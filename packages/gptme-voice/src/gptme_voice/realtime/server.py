@@ -2325,6 +2325,10 @@ class VoiceServer:
             return None
 
         now = time.time() if as_of is None else as_of
+        if as_of is not None and recent_call.ended_at > as_of:
+            # Another call ended after the pre-warm peeked; its prompt does not
+            # know that call, so the record stays for the next one.
+            return None
         age_seconds = now - recent_call.ended_at
         if age_seconds > self.resume_window_seconds:
             group = self._pending_call_groups.get(caller_id)

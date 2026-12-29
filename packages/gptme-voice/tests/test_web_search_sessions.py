@@ -560,6 +560,28 @@ def test_resume_window_is_judged_when_the_prewarm_was_built(
     assert cancelled == (["post-call-unit"] if resumed else [])
 
 
+def test_record_saved_after_the_prewarm_was_built_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An overlapping call may end between the ring and the stream's start."""
+    server = VoiceServer(workspace=str(tmp_path))
+    cancelled: list = []
+    monkeypatch.setattr(server, "_cancel_post_call_schedule", cancelled.append)
+    resume_path = _save_resume_record(server, tmp_path)
+    server._pending_post_calls["+15551212"] = "post-call-unit"
+    record = server._load_recent_call("+15551212")
+    assert record is not None
+
+    consumed = asyncio.run(
+        server._consume_recent_call("+15551212", as_of=record.ended_at - 5)
+    )
+
+    assert consumed is None
+    assert resume_path.exists()
+    assert server._pending_post_calls == {"+15551212": "post-call-unit"}
+    assert cancelled == []
+
+
 def test_failed_resume_consume_still_closes_the_claimed_prewarm(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
