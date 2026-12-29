@@ -22,7 +22,7 @@ def step_script() -> str:
     raise AssertionError("step not found")
 
 
-def run_step(tmp_path: Path, listed: list[dict]) -> list[str]:
+def run_step(tmp_path: Path, listed: list[dict], *, list_exit: int = 0) -> list[str]:
     """Run the step; return the `gh pr create` calls it made."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -30,7 +30,10 @@ def run_step(tmp_path: Path, listed: list[dict]) -> list[str]:
     fake = bin_dir / "gh"
     fake.write_text(
         "#!/bin/sh\n"
-        'if [ "$1 $2" = "pr list" ]; then cat "$FAKE_LIST"; exit 0; fi\n'
+        'if [ "$1 $2" = "pr list" ]; then\n'
+        '  [ "$FAKE_LIST_EXIT" = 0 ] || exit "$FAKE_LIST_EXIT"\n'
+        '  cat "$FAKE_LIST"; exit 0\n'
+        "fi\n"
         'echo "$@" >> "$FAKE_CALLS"\n'
     )
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
@@ -54,6 +57,7 @@ def run_step(tmp_path: Path, listed: list[dict]) -> list[str]:
             "GITHUB_REPOSITORY": "gptme/gptme",
             "GITHUB_REPOSITORY_OWNER": "gptme",
             "FAKE_LIST": str(tmp_path / "list.json"),
+            "FAKE_LIST_EXIT": str(list_exit),
             "FAKE_CALLS": str(calls),
         },
     )
@@ -72,3 +76,10 @@ def test_our_own_open_pr_is_updated_not_duplicated(tmp_path):
 
 def test_no_pr_creates_one(tmp_path):
     assert len(run_step(tmp_path, [])) == 1
+
+
+def test_pr_list_failure_fails_step_without_creating_pr(tmp_path):
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        run_step(tmp_path, [], list_exit=17)
+    assert exc.value.returncode == 17
+    assert not (tmp_path / "calls").exists()
