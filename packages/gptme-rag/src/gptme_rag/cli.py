@@ -171,7 +171,9 @@ class SearchOutputFormatter:
 @click.option("-v", "--verbose", is_flag=True, help="Enable verbose output")
 def cli(verbose: bool):
     """RAG implementation for gptme context management."""
-    handler = RichHandler()
+    # Log to stderr: stdout carries command output (``search --json``) and,
+    # for ``mcp``, the JSON-RPC stream, which a log line would corrupt.
+    handler = RichHandler(console=Console(stderr=True))
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(message)s",

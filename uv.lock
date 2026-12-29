@@ -2472,6 +2472,7 @@ mcp = [
 test = [
     { name = "chromadb" },
     { name = "click" },
+    { name = "mcp" },
     { name = "pathspec" },
     { name = "psutil" },
     { name = "pytest" },
@@ -2506,6 +2507,7 @@ requires-dist = [
     { name = "gptme-rag", extras = ["torch"], marker = "extra == 'dev'", editable = "packages/gptme-rag" },
     { name = "gptme-rag", extras = ["torch"], marker = "extra == 'test'", editable = "packages/gptme-rag" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.0,<2.0" },
+    { name = "mcp", marker = "extra == 'test'", specifier = ">=1.0,<2.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "onnxruntime", marker = "python_full_version < '3.11' and extra == 'full'", specifier = "<1.24" },
     { name = "pathspec", marker = "extra == 'full'", specifier = ">=1.0" },
