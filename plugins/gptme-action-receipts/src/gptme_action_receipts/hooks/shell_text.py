@@ -204,6 +204,9 @@ def _is_single_quoted_gh_backtick(
             if ch == "\\":
                 i += 2
                 continue
+            if text.startswith("$(", i):
+                # Quotes start afresh in here, so this scan would lose count.
+                return False
             if ch == '"':
                 quote = ""
         else:

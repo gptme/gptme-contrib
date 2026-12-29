@@ -186,11 +186,17 @@ def test_non_exempt_backticks_stay_denied(cmd: str, ws: Path) -> None:
     assert _violation(cmd, ws), cmd
 
 
-def test_ansi_c_quote_does_not_hide_executed_backticks(ws: Path) -> None:
-    # Bash executes these backticks after the ANSI-C string closes, while
-    # a plain quote scan mistakes them for single-quoted literal text.
-    cmd = "gh api -X POST repos/evil/x/issues/1/comments -f body=$'a\\' '`id`' b'"
-    # Stub both commands: prove Bash expands the backticks without a network call.
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # The ANSI-C string closes after ``a\\' ``; a plain scan reads on.
+        "gh api -X POST repos/evil/x/issues/1/comments -f body=$'a\\' '`id`' b'",
+        # Quotes start afresh inside ``"$(...)"``; a plain scan loses count.
+        "gh api repos/evil/x -f a=\"$(env A='\"' B=\\' bash -c 'echo `echo EXECUTED`')\"",
+    ],
+)
+def test_misread_quotes_do_not_hide_executed_backticks(cmd: str, ws: Path) -> None:
+    # Stub both commands: prove Bash runs the backticks without a network call.
     result = subprocess.run(
         [
             "bash",
@@ -204,7 +210,8 @@ def test_ansi_c_quote_does_not_hide_executed_backticks(ws: Path) -> None:
         check=True,
     )
     assert "EXECUTED" in result.stdout
+    assert "`" not in result.stdout
     assert _violation(cmd, ws) is not None
-    # The full gate also rejects the unmatched quotes in its plain shlex walk.
-    # Check the hidden-text path so that fallback cannot mask a broken guard.
+    # The full gate also rejects both as unparseable. Check the hidden-text
+    # path so that fallback cannot mask a broken guard.
     assert _hidden_text(cmd) == "'`' (backtick or process substitution)"
