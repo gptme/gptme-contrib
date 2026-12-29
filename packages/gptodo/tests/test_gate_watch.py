@@ -355,7 +355,7 @@ def test_find_task_file_index_sees_added_and_removed_files(tmp_path: Path) -> No
 
 def _age(tasks: Path) -> None:
     """Backdate every directory so the tree counts as quiet."""
-    old = (datetime.now().timestamp() - 60,) * 2
+    old = (datetime.now().timestamp() - 600,) * 2
     for root, _dirs, _files in os.walk(tasks):
         os.utime(root, old)
 

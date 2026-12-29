@@ -106,7 +106,7 @@ def find_task_file(tasks_dir: Path, task_id: str) -> Path | None:
 _STEM_INDEXES: dict[Path, tuple[tuple[tuple[str, int], ...], dict[str, Path]]] = {}
 
 
-_SETTLE_NS = 200_000_000
+_SETTLE_NS = 2_000_000_000
 
 
 def _dir_signature(dirs: tuple[str, ...]) -> tuple[tuple[str, int], ...] | None:
@@ -131,6 +131,7 @@ def _stem_index(tasks_dir: Path) -> dict[str, Path]:
         if _dir_signature(dirs) == cached[0]:
             return cached[1]
     signature: list[tuple[str, int]] = []
+    settled = True
     index: dict[str, Path] = {}
     skipped = False
     pending = [str(tasks_dir)]
@@ -140,6 +141,7 @@ def _stem_index(tasks_dir: Path) -> dict[str, Path]:
             # Stat before listing: a change after this point shows as a newer
             # mtime on the next call and rebuilds the index.
             mtime = os.stat(root).st_mtime_ns
+            settled = settled and time.time_ns() - mtime > _SETTLE_NS
             entries = list(os.scandir(root))
         except OSError:
             # Like rglob: an unreadable or vanished directory is skipped, the
@@ -156,10 +158,10 @@ def _stem_index(tasks_dir: Path) -> dict[str, Path]:
                 first = index.get(path.stem)
                 if first is None or path < first:
                     index[path.stem] = path
-    # Directory mtimes tick coarsely, so a change within a few milliseconds of
-    # the listing can keep the same mtime: only trust an index built after the
-    # tree had been quiet for _SETTLE_NS.
-    if not skipped and time.time_ns() - max(m for _, m in signature) > _SETTLE_NS:
+    # Directory mtimes tick coarsely (up to 2 s on some filesystems), so a change
+    # soon after a listing can keep the same mtime: only keep an index when every
+    # directory had been quiet for _SETTLE_NS *before it was listed*.
+    if settled and not skipped:
         _STEM_INDEXES[tasks_dir] = (tuple(signature), index)
     return index
 
