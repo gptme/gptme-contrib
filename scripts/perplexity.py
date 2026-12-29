@@ -180,13 +180,13 @@ def search(query: str, mode: str, raw: bool) -> None:
         )
     else:
         # Print answer as plain text
-        console.print(result.answer)
+        console.print(result.answer, markup=False)
 
         # Print sources if available
         if result.sources:
             console.print("\nSources:", style="bold")
             for source in result.sources:
-                console.print(f"- {source}")
+                console.print(f"- {source}", markup=False)
 
 
 if __name__ == "__main__":
