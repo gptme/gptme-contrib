@@ -508,12 +508,13 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
         line = lines[i]
         out.append(line)
         i += 1
-        if "<<" not in line:
+        if "<<" not in line and not line.endswith("\\"):
             continue
         # Quoted text and comments are masked and continued lines joined, going by
         # all the lines so far.
         masked = _mask_quoted("\n".join(out))
-        # The body starts after the whole command: join lines that end in a backslash.
+        # A command goes on after a backslash at the line's end, and a body starts
+        # after the whole command.
         while masked.endswith("\\") and i < len(lines):
             line = out[-1] = line[:-1] + lines[i]
             i += 1

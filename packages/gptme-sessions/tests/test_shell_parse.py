@@ -742,6 +742,11 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
         ("cat <<'EOF' \\\n  > notes.md\nhi\nEOF", ["notes.md"]),
         ("cat <<'EOF' | \\\n  bash\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("tee a.md <<'EOF' \\\n  | sort \\\n  | wc -l\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        ("cat > a.sh \\\n  <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh", "b.md"]),
+        ("cat > a.sh <<'EOF' \\\n  && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh", "b.md"]),
+        ("cat \\\n  > a.sh \\\n  <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        ("bash \\\n  <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("echo 'x \\\ny'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
         # A comment and an escaped backslash do not continue.
         ("# see <<EOF \\\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
         ("cat > a.md <<'EOF' \\\\\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
