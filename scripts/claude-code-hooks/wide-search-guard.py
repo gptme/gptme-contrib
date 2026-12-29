@@ -200,8 +200,13 @@ def _plain(text: str, bodies: list[str]) -> str:
             out.append(f"{c}{_QUOTED if mark else ''}{quoted}{c}")
         elif c == "#" and (not start or text[start - 1] in " \t\n;&|("):
             i = text.find("\n", i) if "\n" in text[i:] else len(text)
-        elif c == "\n":
-            out.append(" ; ")
+        elif c == "\n":  # after a | or && the command goes on
+            ended = not "".join(out[-20:]).rstrip().endswith(("|", "&&"))
+            out.append(" ; " if ended else " ")
+        elif c == "&" and (
+            text[i : i + 1] == ">" or text[start - 1 : start] in tuple("<>")
+        ):
+            pass  # part of a redirection: 2>&1, &>file
         elif c == "`" or (c in "<>$" and text[i : i + 1] == "("):
             i += c != "`"
             end = _close(text, i, "`" if c == "`" else ")")
@@ -322,6 +327,8 @@ def _options(prog: str, args: list[str]) -> tuple[list[str], list[tuple[str, str
         if a == "--":
             positional += args[i:]
             break
+        if prog == "fd" and a in ("-x", "-X", "--exec", "--exec-batch"):
+            break  # the rest is the command to run
         if a.startswith("--"):
             name, eq, value = a.partition("=")
             if not eq and name in takes and i < len(args):
@@ -329,8 +336,6 @@ def _options(prog: str, args: list[str]) -> tuple[list[str], list[tuple[str, str
                 i += 1
             options.append((name, value))
         elif a.startswith("-") and len(a) > 1:
-            if prog == "fd" and a in ("-x", "-X"):
-                break  # the rest is the command to run
             for j, ch in enumerate(a[1:], start=1):
                 if f"-{ch}" in takes:
                     value = a[j + 1 :]
