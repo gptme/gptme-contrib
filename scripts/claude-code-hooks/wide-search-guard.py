@@ -132,44 +132,60 @@ _HEREDOC_RE = re.compile(
     re.M,
 )
 _BODY = "<<\x02"  # with its number: where a heredoc body was
-_QUOTED_RE = re.compile(r"\\.|\"(?:\\.|[^\"\\])*\"|'[^']*'", re.S)
+# In one pass, so each only counts where it is not inside another: an escaped
+# character, "...", '...', a comment, the end of a line.
+_TEXT_RE = re.compile(
+    r"\\.|\"(?:\\.|[^\"\\])*\"|'[^']*'|(?:^|(?<=[\s;&|(]))#[^\n]*|\n", re.S
+)
 _LITERAL = "\x01("  # a "$(" in single quotes, which this shell does not run
 _SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
-def _simple_commands(command: str, bodies: list[str]) -> list[tuple[bool, list[str]]]:
-    """(reads a pipe, words) of each simple command. Raises ValueError on unbalanced quotes.
+def _simple_commands(
+    command: str, bodies: list[str]
+) -> list[tuple[tuple[int, ...], bool, list[str]]]:
+    """(subshell, reads a pipe, words) of each simple command.
 
+    A subshell is the numbers of the parentheses around it, outermost first.
     Heredoc bodies go to *bodies*, with their number left in the words. The list
     is shared with nested commands, since a quoted script can hold a heredoc.
+    Raises ValueError on unbalanced quotes.
     """
 
     def take(m: re.Match[str]) -> str:
         bodies.append(m["body"])
         return f"{m['before']} {_BODY}{len(bodies) - 1} {m['after']}"
 
-    text = _HEREDOC_RE.sub(take, command)
-    text = re.sub(r"^\s*#.*$", "", text.replace("\\\n", " "), flags=re.M)
-    text = _QUOTED_RE.sub(
-        lambda m: m[0].replace("$(", _LITERAL) if m[0][0] == "'" else m[0], text
-    )
+    def plain(m: re.Match[str]) -> str:
+        if m[0][0] == "'":
+            return m[0].replace("$(", _LITERAL)
+        return {"\n": " ; ", "#": ""}.get(m[0][0], m[0])
+
+    text = _HEREDOC_RE.sub(take, command).replace("\\\n", " ")
     lexer = shlex.shlex(
-        text.replace("\n", " ; "), posix=True, punctuation_chars=_BREAKS
+        _TEXT_RE.sub(plain, text), posix=True, punctuation_chars=_BREAKS
     )
     lexer.whitespace_split = True
     lexer.commenters = ""
-    commands: list[tuple[bool, list[str]]] = []
+    commands: list[tuple[tuple[int, ...], bool, list[str]]] = []
     words: list[str] = []
-    piped = False
+    shell: tuple[int, ...] = ()
+    piped, opened = False, 0
     for token in lexer:
-        if token and set(token) <= set(_BREAKS):
-            if words:
-                commands.append((piped, words))
-            words, piped = [], token in ("|", "|&")
-        else:
+        if not token or set(token) - set(_BREAKS):
             words.append(token)
+            continue
+        if words:
+            commands.append((shell, piped, words))
+        words, piped = [], token.endswith(("|", "|&")) and not token.endswith("||")
+        for ch in token:
+            if ch == "(":
+                opened += 1
+                shell += (opened,)
+            elif ch == ")":
+                shell = shell[:-1]
     if words:
-        commands.append((piped, words))
+        commands.append((shell, piped, words))
     return commands
 
 
@@ -192,7 +208,8 @@ def _unwrap(words: list[str]) -> tuple[list[str], float | None]:
                 args.pop(0)
         for _ in range(min(positionals, len(args))):
             m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", args.pop(0))
-            limit = float(m[1]) * _SECONDS[m[2]] if m else None
+            # 0 means no limit
+            limit = float(m[1]) * _SECONDS[m[2]] or None if m else None
     return args, limit
 
 
@@ -339,7 +356,15 @@ def _find_wide(
     except ValueError:
         return None  # unbalanced quotes: not ours to judge
     fed: str | None = None  # the heredoc body that reaches this command
-    for piped, words in commands:
+    folders: dict[tuple[int, ...], str | None] = {
+        (): cwd
+    }  # a cd in a subshell ends with it
+    for shell, piped, words in commands:
+        cwd = next(
+            folders[shell[:n]]
+            for n in range(len(shell), -1, -1)
+            if shell[:n] in folders
+        )
         for word in words:  # "$(find / ...)" inside a quoted word
             for inner in re.findall(r"(?<!\\)\$\(([^()]*)\)", word):
                 if hit := _find_wide(inner, cwd, home, bodies, outer, level + 1):
@@ -361,6 +386,7 @@ def _find_wide(
                 if where == ["-"]
                 else _resolve(where[0] if where else "~", cwd, home)
             )
+            folders[shell] = cwd
         elif prog in _SHELLS:
             at = next(
                 (i for i, a in enumerate(rest) if re.fullmatch(r"-[a-z]*c", a)), None
@@ -376,8 +402,8 @@ def _find_wide(
                 i += 2 if rest[i] in _VALUES["ssh"] else 1
             remote = " ".join(rest[i + 1 :])
             run, _ = _unwrap(remote.split())
-            shell = posixpath.basename(run[0]) if run else "sh"
-            if fed and shell in _SHELLS and "-c" not in run:
+            there = posixpath.basename(run[0]) if run else "sh"
+            if fed and there in _SHELLS and "-c" not in run:
                 remote = fed  # the heredoc is the script, not data
             # A timeout around ssh ends ssh, not what it started on the other host.
             if hit := _find_wide(
