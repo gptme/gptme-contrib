@@ -171,3 +171,44 @@ def test_trufflehog_scan_lone_surrogate_raises_runtime_error(
 
     with pytest.raises(RuntimeError, match="TruffleHog scan could not complete"):
         redact.trufflehog_scan("secret\udcff")
+
+
+def test_cli_report_survives_ascii_locale() -> None:
+    """P2 follow-up: --report previews carry U+2026, unencodable in ASCII."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "redact.cli", "--no-env", "--report", "-"],
+        input=b"/home/user/verysecretproject/file.txt\n",
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "ascii:strict"},
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert b"other_home_path" in proc.stdout
+    assert "\u2026".encode() in proc.stdout
+
+
+def test_cli_json_survives_ascii_locale() -> None:
+    """P2 follow-up: the --json surface must not crash under an ASCII locale."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "redact.cli", "--no-env", "--json", "-"],
+        input=b"/home/user/verysecretproject/file.txt\n",
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "ascii:strict"},
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert b"other_home_path" in proc.stdout
+
+
+def test_memory_boundary_dry_run_survives_ascii_locale(tmp_path: Path) -> None:
+    """The surrogate filename must not crash a dry-run under an ASCII locale."""
+    bad_name = os.fsdecode(b"notes_\xff.md")
+    (tmp_path / bad_name).write_text("hello world\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "redact.memory_boundary", str(tmp_path), "--dry-run"],
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "ascii:strict"},
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert b"notes_" in proc.stdout

@@ -739,7 +739,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
     def _safe_print(text: str) -> None:
-        print(text.encode("utf-8", errors="replace").decode("utf-8"))
+        # Encode with the stream's encoding and replace what it cannot carry:
+        # path components may hold lone surrogates (surrogateescape), and an
+        # ASCII locale cannot encode the replacement character through print().
+        buf = getattr(sys.stdout, "buffer", None)
+        if buf is None:
+            print(text.encode("utf-8", errors="replace").decode("utf-8"))
+            return
+        encoding = sys.stdout.encoding or "utf-8"
+        buf.write(text.encode(encoding, errors="replace") + b"\n")
+        buf.flush()
 
     if args.dry_run:
         migration = preview_migration(args.root)

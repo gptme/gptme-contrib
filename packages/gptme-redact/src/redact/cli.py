@@ -152,7 +152,7 @@ def _refuse(result: Result, reason: str, args: argparse.Namespace) -> int:
     result.blocked = True
     result.block_reasons.append(reason)
     if args.json:
-        print(result.to_json())
+        _print_stdout(result.to_json())
     return 2
 
 
@@ -234,7 +234,7 @@ def _main_redact(argv: list[str] | None = None) -> int:
     result.findings.sort(key=lambda f: (-int(f.severity), f.category))
 
     if args.json:
-        print(result.to_json())
+        _print_stdout(result.to_json())
     elif args.report:
         print_report(result)
     else:
@@ -276,6 +276,20 @@ def _encode_output(text: str) -> bytes:
         return text.encode(encoding)
     except UnicodeEncodeError:
         return text.encode("utf-8")
+
+
+def _print_stdout(text: str) -> None:
+    """print()-shaped write that survives a stream encoding narrower than *text*.
+
+    Reports and previews carry a U+2026 ellipsis, which an ASCII locale cannot
+    encode through the text layer. Write bytes like the artifact path does.
+    """
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is None:
+        sys.stdout.write(text + "\n")
+        return
+    buf.write(_encode_output(text) + b"\n")
+    buf.flush()
 
 
 def _stream_fd(path: Path) -> int | None:
@@ -410,18 +424,18 @@ def _write_atomic(path: Path, text: str) -> None:
 def print_report(result: Result) -> None:
     """Print a human-readable findings report."""
     status = "BLOCKED (fail-closed)" if result.blocked else "OK"
-    print(f"status: {status}")
+    _print_stdout(f"status: {status}")
     if result.block_reasons:
-        print("block reasons: " + ", ".join(result.block_reasons))
-    print(f"input chars: {result.input_chars}")
+        _print_stdout("block reasons: " + ", ".join(result.block_reasons))
+    _print_stdout(f"input chars: {result.input_chars}")
     if result.findings:
-        print("findings:")
+        _print_stdout("findings:")
         for f in result.findings:
-            print(
+            _print_stdout(
                 f"  - {f.severity.name.lower():8} {f.category:18} x{f.count:<4} {f.preview}"
             )
     else:
-        print("findings: none")
+        _print_stdout("findings: none")
 
 
 def _build_sanitize_doc_parser() -> argparse.ArgumentParser:
@@ -484,21 +498,21 @@ def _main_sanitize_doc(argv: list[str] | None = None) -> int:
     result = scan_document(text, block_severity=block_sev)
 
     if args.json:
-        print(json.dumps(result.to_dict()))
+        _print_stdout(json.dumps(result.to_dict()))
     elif args.report or result.findings:
         status = (
             "BLOCKED" if result.blocked else ("FINDINGS" if result.findings else "OK")
         )
-        print(f"status: {status}")
-        print(f"input chars: {result.input_chars}")
+        _print_stdout(f"status: {status}")
+        _print_stdout(f"input chars: {result.input_chars}")
         if result.findings:
-            print("findings:")
+            _print_stdout("findings:")
             for f in result.findings:
-                print(
+                _print_stdout(
                     f"  - {f.severity.name.lower():8} {f.category:18} x{f.count:<4} {f.preview}"
                 )
         else:
-            print("findings: none")
+            _print_stdout("findings: none")
 
     if args.strict and result.findings:
         return 2
