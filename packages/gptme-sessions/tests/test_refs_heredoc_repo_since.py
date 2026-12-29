@@ -1,6 +1,7 @@
 """``refs`` finds a PR opened with a heredoc body, and never answers a wrong "no"."""
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -180,6 +181,14 @@ def test_a_variable_repo_is_not_replaced_by_the_checkout(tmp_path: Path) -> None
         ("R=o/r; for R in a/b c/d; do gh pr view 12 -R $R; done", None),
         ("R=o/r; read -r R < f; gh pr view 12 -R $R", None),
         ("R=o/r gh pr view 12 -R $R", None),
+        ("true | R=o/r; gh pr view 12 -R $R", None),
+        ("R=o/r | cat; gh pr view 12 -R $R", None),
+        ("R=o/r & gh pr view 12 -R $R", None),
+        ("R=o/r && true & gh pr view 12 -R $R", None),
+        ("R=o/r && true | cat & gh pr view 12 -R $R", None),
+        ("R=o/r && gh pr view 12 -R $R", "o/r"),
+        ("R=o/r; gh pr view 12 -R $R 2>&1 | cat", "o/r"),
+        ("sleep 1 & R=o/r; gh pr view 12 -R $R", "o/r"),
         ("(R=o/r); gh pr view 12 -R $R", None),
         ("R=$1; gh pr view 12 -R $R", None),
         ("OR=o/r; gh pr view 12 -R $R", None),
@@ -211,6 +220,20 @@ def test_since_takes_a_time_and_all() -> None:
     assert _parse_since("2026-08-24 10:00:00+02:00") == "2026-08-24T10:00:00+02:00"
     assert _parse_since("all") is None
     assert _parse_since(None) is None
+
+
+def test_since_reads_a_time_without_offset_as_local(monkeypatch: pytest.MonkeyPatch) -> None:
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "Europe/Stockholm")
+        time.tzset()
+        try:
+            midnight = datetime.fromisoformat(_parse_since("2026-08-24 00:00") or "")
+            day = datetime.fromisoformat(_parse_since("2026-08-24") or "")
+        finally:
+            patch.undo()
+            time.tzset()
+    assert midnight.isoformat() == "2026-08-24T00:00:00+02:00"
+    assert abs(midnight - day) < timedelta(seconds=5)
 
 
 @pytest.mark.parametrize("since", ["yesterday", "2026-13-45T00:00", "99999999999d"])

@@ -364,12 +364,10 @@ def _parse_since(value: str | None) -> str | None:
     if len(text) > len("YYYY-MM-DD"):
         try:
             moment = datetime.fromisoformat(re.sub(r"[zZ]$", "+00:00", text))
-        except ValueError:
+            # Without an offset it is local time, like a date without a time.
+            return (moment if moment.tzinfo else moment.astimezone()).isoformat()
+        except (OverflowError, ValueError):
             pass
-        else:
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
-            return moment.isoformat()
     days = _parse_since_days(text)
     if days is None:
         return None

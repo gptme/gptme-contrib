@@ -360,25 +360,47 @@ def _times_set(cmd: str, name: str) -> int:
     return len(re.findall(rf"(?<![\w$-]){name}\+?=", cmd))
 
 
+def _in_subshell(following: list[str]) -> bool:
+    """Whether the operators after a command put it in a pipeline or the background."""
+    if following[0].startswith("|") and not following[0].startswith("||"):
+        return True
+    for operator in following:
+        if operator.startswith("&") and not operator.startswith("&&"):
+            return True  # `a && b &` runs all of the list in the background
+        if not operator.startswith(("&&", "|")):
+            return False
+    return False
+
+
 def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
     """Per segment, the variables it is certain to set to a plain ``owner/repo``.
 
     Only the one assignment of a name in *cmd* counts, and not one that may be
     skipped: after ``||``, after ``&&`` unless that follows a ``cd``, or anywhere
     after an ``if``, loop, ``case`` or ``{`` began, whether or not it has ended.
+    One in a pipeline or in the background is set in a subshell and lost.
     """
-    found: list[dict[str, str]] = []
-    compound = False
+    operators: list[str] = []  # operators[i] stands before segments[i], the last at the end
     end = 0
-    previous: list[str] = []
     for segment in segments:
         start = cmd.find(segment, end)
-        operator = cmd[end:start].strip() if start >= 0 else "||"
+        operators.append(cmd[end:start].strip() if start >= 0 else "||")
         end = max(end, start + len(segment))
+    operators.append(cmd[end:].strip())
+
+    found: list[dict[str, str]] = []
+    compound = False
+    previous: list[str] = []
+    for i, segment in enumerate(segments):
         tokens = _shell_tokens(segment)
         compound = compound or not _COMPOUND_WORDS.isdisjoint(tokens)
         words = _command_words(segment)
-        skippable = compound or operator == "||" or (operator == "&&" and previous[:1] != ["cd"])
+        after_and = operators[i].startswith("&&")
+        skippable = (
+            compound
+            or (operators[i].startswith(("|", "&&")) and not (after_and and previous[:1] == ["cd"]))
+            or _in_subshell(operators[i + 1 :])
+        )
         previous = words
         repos: dict[str, str] = {}
         # With command words, `R=o/r gh ...` sets R for that command only.
