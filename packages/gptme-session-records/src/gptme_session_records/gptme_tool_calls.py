@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from gptme_sessions.transcript import fenced_blocks, parse_gptme_toolcalls, runs_legacy_fences
+from gptme_sessions.transcript_source import gptme_parts
 
 # Tools whose block text is a command line.
 _COMMAND_TOOLS = frozenset({"shell", "gh", "tmux"})
@@ -64,9 +65,10 @@ def message_calls(msg: dict, id_prefix: str) -> tuple[list[GptmeCall], list[str]
     a known tool, which a plugin or alias may have run, or it mixes XML calls
     with others, of which gptme runs only one kind.
     """
-    content = msg.get("content")
-    if not isinstance(content, str) or not content:
+    if not isinstance(msg.get("content"), str):
         return [], []
+    # gptme does not run a call drafted inside its thinking, nor count it in the stamps.
+    content = gptme_parts(msg)[0]
     raw_calls = parse_gptme_toolcalls(
         content, legacy_fences=runs_legacy_fences(msg.get("timestamp"))
     )
