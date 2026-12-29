@@ -265,10 +265,13 @@ def test_makefile_test_unit_handles_empty_unit_tests_env():
     import os
     import subprocess
 
+    # CI runs this under `make test-unit UNIT_TESTS=...`, and make hands that
+    # override to every nested make through MAKEFLAGS.
+    env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS")}
     result = subprocess.run(
         ["make", "-n", "test-unit"],
         cwd=REPO_ROOT,
-        env={**os.environ, "UNIT_TESTS": ""},
+        env={**env, "UNIT_TESTS": ""},
         check=True,
         capture_output=True,
         text=True,
@@ -278,6 +281,7 @@ def test_makefile_test_unit_handles_empty_unit_tests_env():
     scoped = subprocess.run(
         ["make", "-n", "test-unit", "UNIT_TESTS=tests/test_select_root_tests.py"],
         cwd=REPO_ROOT,
+        env=env,
         check=True,
         capture_output=True,
         text=True,
