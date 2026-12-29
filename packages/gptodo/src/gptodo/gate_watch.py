@@ -132,6 +132,7 @@ def _stem_index(tasks_dir: Path) -> dict[str, Path]:
             return cached[1]
     signature: list[tuple[str, int]] = []
     index: dict[str, Path] = {}
+    skipped = False
     pending = [str(tasks_dir)]
     while pending:
         root = pending.pop()
@@ -141,7 +142,11 @@ def _stem_index(tasks_dir: Path) -> dict[str, Path]:
             mtime = os.stat(root).st_mtime_ns
             entries = list(os.scandir(root))
         except OSError:
-            return {}  # unreadable tree: nothing resolvable, never cached
+            # Like rglob: an unreadable or vanished directory is skipped, the
+            # rest of the tree still resolves. Its state is not in the
+            # signature, so this index is not kept.
+            skipped = True
+            continue
         signature.append((root, mtime))
         for entry in entries:
             if entry.is_dir(follow_symlinks=False):
@@ -154,7 +159,7 @@ def _stem_index(tasks_dir: Path) -> dict[str, Path]:
     # Directory mtimes tick coarsely, so a change within a few milliseconds of
     # the listing can keep the same mtime: only trust an index built after the
     # tree had been quiet for _SETTLE_NS.
-    if time.time_ns() - max(m for _, m in signature) > _SETTLE_NS:
+    if not skipped and time.time_ns() - max(m for _, m in signature) > _SETTLE_NS:
         _STEM_INDEXES[tasks_dir] = (tuple(signature), index)
     return index
 

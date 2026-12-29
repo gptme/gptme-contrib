@@ -369,3 +369,21 @@ def test_find_task_file_does_not_keep_an_index_built_during_a_change(tmp_path: P
     added = _write_task(tasks, "later")
     os.utime(tasks, ns=(0, 0))  # even a directory mtime that did not move
     assert find_task_file(tasks, "later") == added
+
+
+def test_find_task_file_skips_an_unreadable_directory_like_rglob(tmp_path: Path) -> None:
+    from gptodo.gate_watch import find_task_file
+
+    tasks = tmp_path / "tasks"
+    kept = _write_task(tasks / "archive", "dep")
+    locked = tasks / "locked"
+    locked.mkdir()
+    _write_task(tasks, "top")
+    _age(tasks)
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.R_OK):
+            pytest.skip("directory permissions are not enforced (running as root)")
+        assert find_task_file(tasks, "dep") == kept == _old_find_task_file(tasks, "dep")
+    finally:
+        locked.chmod(0o755)
