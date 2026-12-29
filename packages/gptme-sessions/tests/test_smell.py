@@ -444,8 +444,8 @@ def test_indented_fence_ends_quote_and_heading_context():
     for opener in ("> note", "# Heading", "| a | b |"):
         text = f"{opener}\n  ```\n  x\n  ```\n  Real prose here."
         assert _prose_blocks(text) == [["Real prose here."]], opener
-    # From four columns a fence is not a fence in CommonMark: it continues the
-    # quote or heading, and so does the text after it.
+    # From four columns the line may continue the quote or heading: its context
+    # is left alone, so the indented text after it is not read as prose.
     for opener in ("> note", "# Heading"):
         text = f"{opener}\n    ```\n    x\n    ```\n    Real prose here."
         assert _prose_blocks(text) == [], opener
