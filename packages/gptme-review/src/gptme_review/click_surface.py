@@ -199,17 +199,24 @@ def _moves_a_decorator_across_quotes(lines: list[str]) -> bool:
         return False
     old = [i for i, line in enumerate(lines) if not line.startswith("+")]
     new = [i for i, line in enumerate(lines) if not line.startswith("-")]
-    # The hunk may begin inside a string: take the first reading that works.
+    # The hunk may begin inside a string, and more than one reading can work: any
+    # that moves a decorator counts.
+    readable = False
     for quotes in ("", '"""', "'''"):
         before = _in_string([lines[i][1:] for i in old], quotes)
         after = _in_string([lines[i][1:] for i in new], quotes)
-        if before is not None and after is not None:
-            was, now = dict(zip(old, before)), dict(zip(new, after))
-            return any(
-                was[i] != now[i] and _DECORATOR_RE.match(lines[i][1:])
-                for i in was.keys() & now.keys()
-            )
-    return any(line.startswith(" ") and _DECORATOR_RE.match(line[1:]) for line in lines)
+        if before is None or after is None:
+            continue
+        readable = True
+        was, now = dict(zip(old, before)), dict(zip(new, after))
+        if any(
+            was[i] != now[i] and _DECORATOR_RE.match(lines[i][1:])
+            for i in was.keys() & now.keys()
+        ):
+            return True
+    return not readable and any(
+        line.startswith(" ") and _DECORATOR_RE.match(line[1:]) for line in lines
+    )
 
 
 def _hunk_adds_surface(lines: list[str]) -> bool:

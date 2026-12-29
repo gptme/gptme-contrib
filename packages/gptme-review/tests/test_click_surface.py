@@ -543,6 +543,19 @@ def test_moving_the_end_of_a_string_that_began_above_exposes_a_decorator() -> No
     assert adds_click_surface(patch)
 
 
+def test_every_possible_start_of_the_hunk_is_tried() -> None:
+    # Read as code, the first line opens a string that hides the change. The hunk
+    # really begins inside a double-quoted one, which now ends above the command.
+    patch = _patch(
+        " '''",
+        '+"""',
+        ' @click.command("run")',
+        " def run(): pass",
+        '-"""',
+    )
+    assert adds_click_surface(patch)
+
+
 def test_hunks_are_separate() -> None:
     patch = _patch('-@click.option("--a")') + "\n" + _patch('+@click.option("--a")')
     assert adds_click_surface(patch)
