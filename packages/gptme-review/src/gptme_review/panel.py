@@ -836,7 +836,7 @@ class ReviewerResult:
     tokens: dict = field(default_factory=dict)
     list_price_usd: float | None = None
     error: str = ""
-    #: Calls that returned an answer; 2 means the first one was unreadable.
+    #: Calls made; 2 means the first answer was unreadable.
     attempts: int = 1
 
     def row(self) -> dict:
@@ -888,17 +888,20 @@ def run_reviewer(
     tokens: dict = {}
     cost: float | None = 0.0
     attempts = 0
+    unreadable = ""
     try:
         transport_table = TRANSPORTS if transports is None else transports
         transport = transport_table[reviewer.transport]
         while True:
             elapsed = time.monotonic() - started
-            text, used, reported_cost = transport(
-                reviewer, prompt, timeout - elapsed if attempts else timeout
-            )
             attempts += 1
+            text, used, reported_cost = transport(
+                reviewer, prompt, timeout - elapsed if unreadable else timeout
+            )
             for name, count in used.items():
-                tokens[name] = tokens.get(name, 0) + count
+                # A transport reports None for a count it does not know.
+                known = tokens.get(name)
+                tokens[name] = known if count is None else (known or 0) + count
             call_cost = (
                 reported_cost
                 if reported_cost is not None
@@ -908,11 +911,10 @@ def run_reviewer(
             parsed = parse_review(text)
             if parsed is not None:
                 break
+            unreadable = f"output unparseable: {' '.join(text.split())[:200]!r}"
             elapsed = time.monotonic() - started
             if attempts > 1 or timeout - elapsed < elapsed:
-                raise ReviewError(
-                    f"output unparseable: {' '.join(text.split())[:200]!r}"
-                )
+                raise ReviewError(unreadable)
         findings, change_summary = parsed
         return ReviewerResult(
             reviewer,
@@ -927,13 +929,17 @@ def run_reviewer(
     except BaseException as exc:  # noqa: BLE001
         if isinstance(exc, KeyboardInterrupt | SystemExit):
             raise
+        # If the second call failed to answer, the unreadable first answer is
+        # the fault to report: timeout text would trip the timeout breaker.
         return ReviewerResult(
             reviewer,
             False,
             wall_s=time.monotonic() - started,
             tokens=tokens,
-            list_price_usd=cost if attempts else None,
-            error=f"{type(exc).__name__}: {exc}",
+            list_price_usd=cost if unreadable else None,
+            error=f"ReviewError: {unreadable}"
+            if unreadable
+            else f"{type(exc).__name__}: {exc}",
             attempts=attempts,
         )
 
