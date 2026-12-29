@@ -760,7 +760,11 @@ def _cc_block_text(block: object) -> str:
             return " ".join(
                 map(_cc_block_text, inner if isinstance(inner, list) else [inner or ""])
             )
-        kind = source.get("media_type") or source.get("type") or "unknown type"
+        # A reference keeps its address; a data: URL is binary data again.
+        ref = str(source.get("url") or source.get("file_id") or "")
+        if ref.startswith("data:"):
+            ref = ref[5:].partition(",")[0].partition(";")[0]
+        kind = ref or source.get("media_type") or source.get("type") or "unknown type"
         return f"[{block.get('type') or 'data'}: {kind}]"
     return str(block)
 

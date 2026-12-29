@@ -71,7 +71,18 @@ def test_whole_emoji_and_other_text_stay(tmp_path: Path) -> None:
             },
             "[image: image/png]",
         ),
-        ({"type": "image", "source": {"type": "url", "url": "https://x/a.png"}}, "[image: url]"),
+        (
+            {"type": "image", "source": {"type": "url", "url": "https://x/a.png"}},
+            "[image: https://x/a.png]",
+        ),
+        (
+            {"type": "image", "source": {"type": "url", "url": "data:image/png;base64,iVBOR"}},
+            "[image: image/png]",
+        ),
+        (
+            {"type": "document", "source": {"type": "file", "file_id": "file_01"}},
+            "[document: file_01]",
+        ),
         (
             {"type": "document", "source": {"media_type": "application/pdf", "data": "JVBER"}},
             "[document: application/pdf]",
