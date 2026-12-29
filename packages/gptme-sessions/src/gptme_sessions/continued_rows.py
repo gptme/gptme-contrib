@@ -45,6 +45,14 @@ def prepare(
         "SELECT seq, ts, role, tool_name, text FROM turn_rows WHERE session_key = ? ORDER BY seq",
         (key,),
     ).fetchall()
+    if prefix and pending:
+        # Prune verified this segment and recorded intent before the unlink, then
+        # was killed. A file that still holds one of its turns was not removed.
+        # Any other is the next segment, whatever its clock says, and even when
+        # the filesystem reuses the deleted inode. In doubt this keeps turns.
+        segment = {(ts, role, tool) for _, ts, role, tool, _ in stored[prefix:] if ts}
+        if segment.isdisjoint((m.timestamp, m.role, m.tool_name) for m in transcript.turns):
+            prefix = pending
     before = {ts for seq, ts, *_ in stored if seq < (prefix or count) and ts}
     turns = transcript.turns
     after = {m.timestamp for m in turns if m.timestamp}
@@ -72,16 +80,10 @@ def prepare(
                 and identities[skip] == archived[start + skip]
             ):
                 skip += 1
-    else:
-        if not prefix:
-            if not before or not after or min(after) <= max(before):
-                return None  # not enough evidence of a new, later segment
-            prefix = count
-        elif pending and after and min(after) > max((ts for _, ts, *_ in stored if ts), default=""):
-            # Prune verified this segment and durably recorded intent before
-            # unlink. If it stopped there, wholly later turns are the next
-            # segment, even when the filesystem reuses the deleted inode.
-            prefix = pending
+    elif not prefix:
+        if not before or not after or min(after) <= max(before):
+            return None  # not enough evidence of a new, later segment
+        prefix = count
     conn.execute("DELETE FROM turn_rows WHERE session_key = ? AND seq >= ?", (key, prefix))
     conn.execute("DELETE FROM session_refs WHERE session_key = ? AND seq >= ?", (key, prefix))
     activity = before | after

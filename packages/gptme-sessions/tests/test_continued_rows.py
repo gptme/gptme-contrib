@@ -323,25 +323,47 @@ def test_unmounted_archive_does_not_drop_a_missing_suffix(tmp_path: Path, rebuil
     assert _turns(index) == before
 
 
+@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("minute", [5, 3, 1])  # later, or not: queued message, clock skew
 def test_crash_after_unlink_still_recognizes_the_next_segment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, minute: int, rebuild: bool
 ) -> None:
     path, index, bundles = _pruned(tmp_path)
-    _write(path, "find the walrus", 2)
+    _write(path, "find the walrus", 4)
     session_index.build_index(index, paths=[path], archives=[bundles])
     before = _turns(index)
     (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
-
     _prune_killed_at("_restore_manifests", bundle, index, monkeypatch)
     assert not path.exists()
     with closing(sqlite3.connect(index)) as conn:
         assert conn.execute("SELECT prune_prefix FROM sessions").fetchone() == (3,)
     # No open handle prevents inode reuse. Recovery uses durable prune intent,
     # not a difference in inode numbers.
-    _write(path, "find the otter", 3)
-    session_index.build_index(index, paths=[path], rebuild=True)
+    _write(path, "find the otter", minute)
+    session_index.build_index(index, paths=[path], rebuild=rebuild)
     assert _turns(index)[:3] == before
     assert [text for _, text in _turns(index)[3:]] == ["find the otter"]
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_append_after_a_prune_killed_before_unlink_duplicates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuild: bool
+) -> None:
+    path, index, bundles = _pruned(tmp_path)
+    _write(path, "find the walrus", 2)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    before = _turns(index)
+    (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
+    _prune_killed_at("_remove", bundle, index, monkeypatch)
+    _write(path, "find the otter", 3, append=True)
+    session_index.build_index(index, paths=[path], rebuild=rebuild)
+    assert _turns(index)[:3] == before
+    assert [text for _, text in _turns(index)[3:]] == ["find the otter"]
+    with closing(sqlite3.connect(index)) as conn:
+        assert conn.execute("SELECT archived_prefix, prune_prefix FROM sessions").fetchone() == (
+            2,
+            None,
+        )
 
 
 def test_rebuild_keeps_the_missing_suffix_fingerprint_for_verification(tmp_path: Path) -> None:
