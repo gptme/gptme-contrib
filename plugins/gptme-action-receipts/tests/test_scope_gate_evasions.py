@@ -166,6 +166,30 @@ def test_single_quoted_gh_backtick_allowed(cmd: str, ws: Path) -> None:
     assert _violation(cmd, ws) is None, cmd
 
 
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("wrapper", ["", "env "])
+@pytest.mark.parametrize("command", ["printf", "echo"])
+def test_quoted_assignment_is_one_prefix_word(
+    quote: str, wrapper: str, command: str
+) -> None:
+    # Harmless shell-tool inputs: the command name is not part of X's value.
+    cmd = f"{wrapper}X={quote}y gh api {quote} {command} '`literal`'"
+    assert _hidden_text(cmd) == "'`' (backtick or process substitution)"
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("wrapper", ["", "env "])
+def test_quoted_assignment_before_direct_gh_stays_allowed(
+    quote: str, wrapper: str, ws: Path
+) -> None:
+    cmd = (
+        f"{wrapper}X={quote}y gh api {quote} "
+        "gh api repos/ErikBjare/bob/issues/1 -f body='The `x` case passes'"
+    )
+    assert _hidden_text(cmd) is None
+    assert _violation(cmd, ws) is None
+
+
 @pytest.mark.parametrize(
     "cmd",
     [

@@ -221,7 +221,13 @@ def _is_single_quoted_gh_backtick(
             cmd_start = i
     if not m or not m["single"] or _SHELL_SINK_RE.search(text[m.end() :]):
         return False
-    words = text[cmd_start:pos].split()
+    # Include the complete quoted word so tokenization never sees an open
+    # quote. In particular, whitespace in an assignment value is not a new
+    # command word. The plain-shell scan above still bounds what we accept.
+    try:
+        words = shlex.split(_CONTINUATION_RE.sub("", text[cmd_start : m.end()]))
+    except ValueError:
+        return False
     while words and (assign_re.match(words[0]) or words[0] in wrappers):
         words.pop(0)
     return (
