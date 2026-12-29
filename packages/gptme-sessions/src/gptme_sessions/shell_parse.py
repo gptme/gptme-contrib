@@ -1748,9 +1748,10 @@ def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
                 if stdin is not None and not script:
                     marker = f"__REFS_{'STDIN' if reads_stdin else 'FD'}_{len(stdin)}__"
                     text = "\n".join(body)
-                    # These bodies are restored as literal comment text. An
-                    # unquoted delimiter permits expansions that change links.
-                    stdin[marker] = text if quoted or not ("$" in text or "`" in text) else ""
+                    # Restored bodies must be literal: unquoted heredocs allow
+                    # expansions and escaped newlines that can change links.
+                    dynamic = not quoted and any(ch in text for ch in ("$", "`", "\\"))
+                    stdin[marker] = "" if dynamic else text
                     out[operator] = f" {marker} "
                 if script:
                     script_body = "\n".join(body)

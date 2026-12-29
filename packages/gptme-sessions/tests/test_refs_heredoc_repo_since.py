@@ -46,6 +46,8 @@ LINKED = ("o/r", 12, "linked", 1)
         f"gh pr create -R o/r --body \"$(cat <<'EOF'\n{TEXT}EOF\n)\" --title x --draft",
         f"gh pr create -R o/r --title x --body-file - <<'EOF'\n{TEXT}EOF",
         f"gh pr create -R o/r --title x -F - <<'EOF'\n{TEXT}EOF\n",
+        f"gh pr create -R o/r --title x --body-file=- <<'EOF'\n{TEXT}EOF\n",
+        f"gh pr create -R o/r --title x -F- <<'EOF'\n{TEXT}EOF\n",
         'gh pr create -R o/r --title x --body "$(cat <<EOF\nCloses #12\nEOF\n)"',
     ],
 )
@@ -284,6 +286,33 @@ def test_a_later_stdin_redirect_replaces_a_heredoc(
     command = f"gh pr comment 5 -R o/r -F - {redirects}\nCloses #12\nEOF\n"
     assert refs(command, "") == [("o/r", 5, "commented", 1)] + (
         [LINKED] if linked or not later else []
+    )
+
+
+@pytest.mark.parametrize("wrapper", ["env", "env --", "command env", "timeout 1 env"])
+def test_an_environment_only_command_cannot_assign_a_parent_repo(wrapper: str) -> None:
+    assert refs(f'{wrapper} R=o/r; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("flag", ["--body", "-b", "--title", "-t", "--label", "-l"])
+@pytest.mark.parametrize("value", ["--body-file=-", "-F-", "--body-file", "-F"])
+def test_an_option_value_is_not_a_stdin_body_flag(flag: str, value: str) -> None:
+    command = f"gh pr comment 5 -R o/r {flag} '{value}' <<'EOF'\nCloses #12\nEOF\n"
+    assert refs(command, "") == [("o/r", 5, "commented", 1)]
+
+
+@pytest.mark.parametrize("source", ["cat", "stdin"])
+@pytest.mark.parametrize("quoted", [False, True])
+def test_a_backslash_newline_in_a_heredoc_is_not_a_literal_link(source: str, quoted: bool) -> None:
+    delimiter = "'EOF'" if quoted else "EOF"
+    body = "Closes #1\\\n2\n"
+    argument = (
+        f'--body "$(cat <<{delimiter}\n{body}EOF\n)"'
+        if source == "cat"
+        else f"-F - <<{delimiter}\n{body}EOF\n"
+    )
+    assert refs(f"gh pr comment 5 -R o/r {argument}", "") == [("o/r", 5, "commented", 1)] + (
+        [("o/r", 1, "linked", 1)] if quoted else []
     )
 
 

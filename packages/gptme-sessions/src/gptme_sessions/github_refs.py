@@ -396,15 +396,16 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
     for i, segment in enumerate(segments):
         tokens = _shell_tokens(_mask_substitutions(segment))
         compound = compound or not _COMPOUND_WORDS.isdisjoint(tokens)
-        words = _command_words(segment)
         # Even ``cd && R=o/r`` may be skipped; a command after a later
         # semicolon/newline can still read the inherited value of R.
         skippable = (
             compound or operators[i].startswith(("|", "&&")) or _in_subshell(operators[i + 1 :])
         )
         repos: dict[str, str] = {}
-        # With command words, `R=o/r gh ...` sets R for that command only.
-        if not words and not skippable and _REPO_ASSIGNMENT_RE.search(segment):
+        # Require actual shell assignments, not wrappers such as ``env R=o/r``
+        # whose environment changes cannot persist into the next command.
+        assignment_only = bool(tokens) and all(re.match(r"\w+=", token) for token in tokens)
+        if assignment_only and not skippable and _REPO_ASSIGNMENT_RE.search(segment):
             for token in tokens:
                 name, _, value = token.partition("=")
                 if name.isidentifier() and _repo_flag_slug(value) and _times_set(cmd, name) == 1:
@@ -468,9 +469,9 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
         if end is None or nested or (not m.group(2) and _command_substitutions(text, heredoc=True)):
             out.append(m.group(0))
             continue
-        if not m.group(2) and ("$" in text or "`" in text):
-            # Unquoted heredocs expand parameters/arithmetic as well. Keep
-            # the argument opaque, but do not infer links from its raw text.
+        if not m.group(2) and any(ch in text for ch in ("$", "`", "\\")):
+            # Unquoted heredocs expand parameters/arithmetic and remove escaped
+            # newlines. Keep the argument opaque, without trusting raw links.
             text = ""
         marker = f"__REFS_HEREDOC_{len(texts)}__"
         texts[marker] = text
@@ -492,15 +493,18 @@ def _is_plain_cat(substitution: str) -> bool:
     return words[:1] == ["cat"] and not any(set(w) <= set("();<>|&") for w in words)
 
 
-def _parse_gh_flags(args: list[str]) -> tuple[str | None, str | None, list[str], list[str]]:
+def _parse_gh_flags(
+    args: list[str],
+) -> tuple[str | None, str | None, list[str], list[str], bool]:
     """Parse common ``gh pr/issue`` flags.
 
-    Returns ``(repo_flag, head_flag, body_texts, positionals)``.
+    Returns ``(repo_flag, head_flag, body_texts, positionals, stdin_body)``.
     """
     repo_flag: str | None = None
     head_flag: str | None = None
     bodies: list[str] = []
     positionals: list[str] = []
+    stdin_body = False
     # Flags that take a value we should skip as positional.
     other_value_flags = frozenset(
         {
@@ -569,6 +573,14 @@ def _parse_gh_flags(args: list[str]) -> tuple[str | None, str | None, list[str],
             bodies.append(tok.split("=", 1)[1])
             i += 1
             continue
+        if tok in ("--body-file", "-F") and i + 1 < n:
+            stdin_body = args[i + 1] == "-"
+            i += 2
+            continue
+        if tok.startswith("--body-file=") or tok.startswith("-F"):
+            stdin_body = tok in ("--body-file=-", "-F-")
+            i += 1
+            continue
         if tok in _BODY_VALUE_FLAGS and i + 1 < n:
             i += 2
             continue
@@ -583,15 +595,7 @@ def _parse_gh_flags(args: list[str]) -> tuple[str | None, str | None, list[str],
             continue
         positionals.append(tok)
         i += 1
-    return repo_flag, head_flag, bodies, positionals
-
-
-def _reads_body_from_stdin(args: list[str]) -> bool:
-    return any(
-        arg in ("--body-file=-", "-F-")
-        or (arg in ("-F", "--body-file") and args[i + 1 : i + 2] == ["-"])
-        for i, arg in enumerate(args)
-    )
+    return repo_flag, head_flag, bodies, positionals, stdin_body
 
 
 def _parse_git_push(tokens: list[str]) -> tuple[str | None, str | None] | None:
@@ -931,13 +935,13 @@ def _extract_from_shell(
                 action = action_map[subcmd]
                 kind = "pr" if group == "pr" else "issue"
                 rest = command_words[3:]
-                repo_flag, head_flag, bodies, positionals = _parse_gh_flags(rest)
+                repo_flag, head_flag, bodies, positionals, reads_stdin = _parse_gh_flags(rest)
                 default_repo = (
                     _repo_flag_slug(repo_flag)
                     if repo_flag
                     else resolve_repo_from_dir(cur_cwd, repo_cache)
                 )
-                if stdin_body and _reads_body_from_stdin(rest):
+                if stdin_body and reads_stdin:
                     bodies.append(stdin_body)
                 bodies = [
                     re.sub(r"__REFS_HEREDOC_\d+__", lambda m: heredocs.get(m[0], m[0]), body)
