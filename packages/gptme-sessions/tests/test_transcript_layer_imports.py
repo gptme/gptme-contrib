@@ -49,6 +49,7 @@ TRANSCRIPT_LAYER = {
     "session_index",
     "session_tree",
     "shell_parse",
+    "shell_substitutions",
     "source_stat",
     "trajectory",
     "trajectory_identity",

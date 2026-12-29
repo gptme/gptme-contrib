@@ -35,6 +35,8 @@ from typing import Any
 from .gh_api_args import _gh_api_endpoint as _gh_api_endpoint
 from .gh_api_args import _gh_api_parse as _gh_api_parse
 from .gh_api_args import _gh_api_writes as _gh_api_writes
+from .shell_substitutions import _command_substitution_positions as _command_substitution_positions
+from .shell_substitutions import _subst_end as _subst_end
 
 # ---------------------------------------------------------------------------
 # Optional tree-sitter-bash parser
@@ -1272,37 +1274,6 @@ def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
 
-def _subst_end(cmd: str, i: int) -> int:
-    """Index just past the substitution starting at ``cmd[i]``.
-
-    ``cmd[i]`` is ``$``/``<``/``>`` followed by ``(``, or a backtick.
-    Quotes inside the body are honoured when matching the closing paren.
-    """
-    n = len(cmd)
-    if cmd[i] == "`":
-        end = cmd.find("`", i + 1)
-        return n if end < 0 else end + 1
-    j, depth, inner = i + 2, 1, None
-    while j < n:
-        d = cmd[j]
-        if d == "\\" and inner != "'":
-            j += 2
-            continue
-        if inner:
-            if d == inner:
-                inner = None
-        elif d in "'\"":
-            inner = d
-        elif d == "(":
-            depth += 1
-        elif d == ")":
-            depth -= 1
-            if depth == 0:
-                return j + 1
-        j += 1
-    return n
-
-
 def _split_shell_segments(cmd: str) -> list[str]:
     """Split a shell command on ``|``, ``||``, ``&&``, ``;`` and newlines.
 
@@ -1368,64 +1339,6 @@ def _split_shell_segments_with_separators(cmd: str) -> list[tuple[str, str]]:
 def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
     """Bodies of executed substitutions, without their source positions."""
     return [body for _, body in _command_substitution_positions(cmd, heredoc=heredoc)]
-
-
-def _command_substitution_positions(cmd: str, *, heredoc: bool = False) -> list[tuple[int, str]]:
-    """Bodies of ``$(...)``, backtick and ``<(...)``/``>(...)`` substitutions
-    that bash would execute.
-
-    Substitutions run unquoted and inside double quotes
-    (``x="$(gh api ... -f body=x)"``) but not inside single quotes or shell
-    comments, so ``printf '$(gh api ... -f x)'`` yields nothing. Process
-    substitution only happens unquoted. Only
-    outermost bodies are returned; callers recurse for nested ones.
-    In an unquoted heredoc, quotes and comment markers are literal and only
-    command substitutions (not process substitutions) expand.
-    """
-    bodies: list[tuple[int, str]] = []
-    quote: str | None = None
-    i, n = 0, len(cmd)
-    while i < n:
-        c = cmd[i]
-        if c == "\\" and quote != "'":
-            i += 2
-            continue
-        if heredoc:
-            if c == "`" or cmd.startswith("$(", i):
-                end = _subst_end(cmd, i)
-                offset, closing = (1, "`") if c == "`" else (2, ")")
-                body_end = end - 1 if cmd[end - 1 : end] == closing else end
-                bodies.append((i, cmd[i + offset : body_end]))
-                i = end
-                continue
-            i += 1
-            continue
-        if quote == "'":
-            if c == "'":
-                quote = None
-        elif (c == "$" or (c in "<>" and quote is None)) and cmd[i + 1 : i + 2] == "(":
-            end = _subst_end(cmd, i)
-            body_end = end - 1 if cmd[end - 1 : end] == ")" else end
-            bodies.append((i, cmd[i + 2 : body_end]))
-            i = end
-            continue
-        elif c == "`":
-            end = _subst_end(cmd, i)
-            body_end = end - 1 if cmd[end - 1 : end] == "`" else end
-            bodies.append((i, cmd[i + 1 : body_end]))
-            i = end
-            continue
-        elif quote == '"':
-            if c == '"':
-                quote = None
-        elif c in "'\"":
-            quote = c
-        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n(;|&"):
-            while i < n and cmd[i] != "\n":
-                i += 1
-            continue
-        i += 1
-    return bodies
 
 
 def _shell_tokens(segment: str) -> list[str]:
