@@ -378,13 +378,15 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
     """
     out: list[str] = []
     quote: str | None = None
+    # Last unquoted character as the shell sees it: an escaped space is part of a
+    # word, and `\<newline>` is removed, so `a\<newline>#b` is one word.
+    prev = "\n"
     i = 0
     while i < len(cmd):
         ch = cmd[i]
         if quote is None:
-            # Look at the masked text, so the space in `a\ #b` does not count. Nor
-            # does "{": `${#files[@]}` is a length, not a comment.
-            if ch == "#" and (not out or out[-1] in " \t\n;|&()"):
+            # "{" does not start a word: `${#files[@]}` is a length, not a comment.
+            if ch == "#" and prev in " \t\n;|&()":
                 out.append(ch)
                 i += 1
                 while i < len(cmd) and cmd[i] != "\n":
@@ -392,6 +394,8 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
                     i += 1
                 continue
             out.append(ch)
+            if ch != "\\":
+                prev = ch
             if ch == "\\" and i + 1 < len(cmd):
                 # an escaped `;`/`|` is not a separator; `\<newline>` is a line
                 # continuation, i.e. plain whitespace (neither separator nor argument).
@@ -400,6 +404,7 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
                     out.append(" ")
                 else:
                     out.append("x")
+                    prev = "x"
                 i += 1
             elif ch in "'\"":
                 quote = ch

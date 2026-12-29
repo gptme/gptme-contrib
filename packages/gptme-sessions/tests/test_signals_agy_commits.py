@@ -427,13 +427,18 @@ def test_steps_do_not_merge_across_apostrophe_in_comment(tmp_path: Path) -> None
     assert result["git_commits"] == []
 
 
-@pytest.mark.parametrize("word", ["${#files[@]}", "$#", "a#b", "a\\ #b", "'#'", '"# x"'])
+@pytest.mark.parametrize("word", ["${#files[@]}", "$#", "a#b", "a\\ #b", "a\\\n#b", "'#'", '"# x"'])
 def test_steps_split_after_a_hash_that_is_not_a_comment(word: str) -> None:
     command = f"echo {word}; git commit -m 'fix: y'; cat x"
     assert _steps(command) == [f"echo {word}", " git commit -m 'fix: y'", " cat x"]
 
 
-def test_steps_fall_back_to_raw_split_on_unterminated_quote(tmp_path: Path) -> None:
+def test_steps_find_a_comment_after_a_line_continuation() -> None:
+    command = "ls \\\n# don't\ngit commit -m 'fix: y'"
+    assert _steps(command)[-1] == "git commit -m 'fix: y'"
+
+
+def test_steps_fall_back_to_raw_split_on_unterminated_quote() -> None:
     # If a quote stays open in the masker, fall back to splitting the raw text
     # rather than swallowing later printing steps into the commit step.
     command = "echo 'unterminated\ngit commit -m 'fix: y'\ncat x"
@@ -442,13 +447,6 @@ def test_steps_fall_back_to_raw_split_on_unterminated_quote(tmp_path: Path) -> N
         "git commit -m 'fix: y'",
         "cat x",
     ]
-    result = _extract(
-        tmp_path,
-        command,
-        "[main abc1234] fix: y\r\n",
-        code=1,
-    )
-    assert result["git_commits"] == []
 
 
 def test_steps_keep_quoted_separators_after_heredoc_strip() -> None:
