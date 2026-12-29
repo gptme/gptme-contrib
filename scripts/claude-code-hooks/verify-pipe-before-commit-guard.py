@@ -64,9 +64,7 @@ from __future__ import annotations
 
 import importlib
 import json
-import os
 import re
-import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -78,6 +76,7 @@ _HOOK_DIR = str(Path(__file__).resolve().parent)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
+from installed_gptme import find_gptme_util  # noqa: E402
 from shell_tokens import Pipeline, Word, split_pipelines  # noqa: E402
 
 Stage = tuple[Word, ...]
@@ -493,13 +492,9 @@ def _shared_main() -> int:
     return 0
 
 
-def _shared_evaluate(command: str) -> tuple[bool, str | None]:
+def _shared_evaluate(command: str, cwd: object) -> tuple[bool, str | None]:
     """Return (judged by gptme's engine?, deny reason)."""
-    # A relative PATH entry would name a program in the project being worked on.
-    path = os.environ.get("PATH", os.defpath).split(os.pathsep)
-    exe = shutil.which(
-        "gptme-util", path=os.pathsep.join(p for p in path if os.path.isabs(p))
-    )
+    exe = find_gptme_util(cwd)
     if exe is None:
         return False, None
     # venv, uv tool and pipx installs all keep Python beside the real script.
@@ -539,7 +534,7 @@ def check(payload: Any) -> dict[str, Any] | None:
     # Both engines need a pipe and a publication or claim; most commands stop here.
     if not (_has_pipe(command) and _could_be_relevant(command)):
         return None
-    judged, reason = _shared_evaluate(command)
+    judged, reason = _shared_evaluate(command, payload.get("cwd"))
     if not judged:
         reason = evaluate(command)
     if reason is None:

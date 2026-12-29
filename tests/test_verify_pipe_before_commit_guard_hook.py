@@ -38,7 +38,10 @@ def _load_guard() -> Any:
 
 
 guard = _load_guard()
-guard._shared_evaluate = lambda command: (False, None)  # whatever is installed here
+guard._shared_evaluate = lambda command, cwd: (
+    False,
+    None,
+)  # whatever is installed here
 MASKED = guard.MASKED_REASON
 UNSUPPORTED = guard.UNSUPPORTED_REASON
 

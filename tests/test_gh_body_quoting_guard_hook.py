@@ -42,7 +42,7 @@ guard = _load_guard()
 @pytest.fixture(autouse=True)
 def force_legacy_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the retained legacy corpus independent of installed gptme policy."""
-    monkeypatch.setattr(guard.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: None)
 
 
 def _bash(command: str) -> dict[str, Any]:

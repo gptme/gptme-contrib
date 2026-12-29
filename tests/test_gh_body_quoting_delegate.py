@@ -24,7 +24,7 @@ def guard(monkeypatch: pytest.MonkeyPatch) -> Any:
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module.shutil, "which", lambda _name: "/fake/gptme-util")
+    monkeypatch.setattr(module, "find_gptme_util", lambda _cwd: "/fake/gptme-util")
     return module
 
 
@@ -189,7 +189,7 @@ def test_unavailable_delegate_runs_fallback(
 def test_missing_delegate_keeps_real_legacy_policy(
     guard: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(guard.shutil, "which", lambda _: None)
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: None)
     monkeypatch.setattr(
         guard.subprocess, "run", lambda *a, **k: pytest.fail("no delegate")
     )

@@ -129,7 +129,7 @@ def test_stalled_engine_keeps_the_local_checker(
     def run(argv: list[str], **kwargs: Any) -> None:
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-    monkeypatch.setattr(guard.shutil, "which", lambda *a, **k: "/fixture/gptme-util")
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: "/fixture/gptme-util")
     monkeypatch.setattr(guard.subprocess, "run", run)
     assert _reason(guard.check(payload())) == guard.MASKED_REASON
 
@@ -143,7 +143,7 @@ def test_command_without_pipe_or_publication_starts_no_process(
     monkeypatch.setattr(
         guard.subprocess, "run", lambda *a, **k: pytest.fail("process started")
     )
-    monkeypatch.setattr(guard.shutil, "which", lambda *a, **k: "/fixture/gptme-util")
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: "/fixture/gptme-util")
     assert guard.check(payload(command)) is None
 
 
@@ -235,6 +235,9 @@ def test_installed_engine_applies_contrib_names(
     engine: None, command: str, denied: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(guard, "_SHARED_TIMEOUT", 30)  # a busy machine is no fault
+    # The engine may sit in this checkout's own venv, which the lookup skips.
+    exe = shutil.which("gptme-util")
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: exe)
     monkeypatch.setattr(guard, "evaluate", lambda _: pytest.fail("fallback ran"))
     assert (guard.check(payload(command)) is not None) is denied
 

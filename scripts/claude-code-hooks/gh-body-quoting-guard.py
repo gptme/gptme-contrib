@@ -53,7 +53,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -65,6 +64,7 @@ _HOOK_DIR = str(Path(__file__).resolve().parent)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
+from installed_gptme import find_gptme_util  # noqa: E402
 from shell_tokens import Word, split_pipelines  # noqa: E402
 
 # A standalone ``gh`` word, not part of a longer name (``ghost``, ``gh-cli``).
@@ -366,7 +366,7 @@ def check(payload: Any) -> dict[str, Any] | None:
     ):
         return None
     normalized = {**payload, "tool_name": "Bash"}
-    executable = shutil.which("gptme-util")
+    executable = find_gptme_util(payload.get("cwd"))
     if executable:
         try:
             proc = subprocess.run(
