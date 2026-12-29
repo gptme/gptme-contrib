@@ -28,6 +28,7 @@ TRANSCRIPT_LAYER = {
     "source_evidence",
     "archive",
     "archived_rows",
+    "continued_rows",
     "index_stage",
     "atif",
     "cc_usage",
