@@ -843,7 +843,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 latest_usage = merge_usage(prev_target.usage, usage)
                 if prev_target.is_reasoning and non_reasoning is not None:
                     prev_target.usage = None
-                    prev_target.usage_carried = True
+                    # Moving usage must not erase the first fragment's reply boundary.
                     non_reasoning.usage = latest_usage
                     usage_target_by_msg_id[msg_id] = non_reasoning
                 elif usage is not None:

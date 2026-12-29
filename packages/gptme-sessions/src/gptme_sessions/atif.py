@@ -252,7 +252,10 @@ def session_transcript_to_atif(
 
         # ---- Plain text assistant message -------------------------------
         if role == "assistant":
-            if pending is not None and not pending.get("tool_calls"):
+            if pending is not None and msg.usage_carried:
+                # A continuing reply can emit text/reasoning after a tool result.
+                pending["message"] = (pending["message"] + "\n" + msg.content).strip()
+            elif pending is not None and not pending.get("tool_calls"):
                 # No tool calls yet: set the text on the pending step rather
                 # than emitting a new one (merges text + subsequent tool calls).
                 if not pending["message"]:
@@ -643,12 +646,16 @@ def session_transcript_to_atif_v2(
 
         # ---- Plain text / reasoning assistant message -------------------
         if role == "assistant":
-            if pending is not None and pending["actions"]:
+            if pending is not None and pending["actions"] and not msg.usage_carried:
                 # Tool calls already accumulated: flush and start a new text step
                 # without stealing implicit_target from the flushed tool step.
                 _flush_pending()
                 pending = _new_pending(msg.timestamp, update_implicit=False)
-            elif pending is not None and any(p["type"] == "text" for p in pending["content"]):
+            elif (
+                pending is not None
+                and not msg.usage_carried
+                and any(p["type"] == "text" for p in pending["content"])
+            ):
                 # A message after finished text is its own step, as in v1.7. Keep an
                 # earlier tool step as the target of ID-less results.
                 _flush_pending()

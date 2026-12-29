@@ -586,6 +586,69 @@ def test_v2_claude_reply_split_by_its_results_is_one_step():
 
 
 @pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("fragment_type", ["text", "thinking"])
+@pytest.mark.parametrize("same_reply", [False, True])
+def test_claude_text_fragment_after_result_keeps_reply_group(version, fragment_type, same_reply):
+    from gptme_sessions.transcript import _normalize_cc
+
+    def assistant(reply_id, content):
+        return {
+            "type": "assistant",
+            "message": {
+                "id": reply_id,
+                "content": content,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        }
+
+    def call(call_id):
+        return {"type": "tool_use", "id": call_id, "name": "Read", "input": {}}
+
+    def result(call_id):
+        return {
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "ok"}]
+            },
+        }
+
+    reply_id = "msg_1" if same_reply else "msg_2"
+    fragment_key = "thinking" if fragment_type == "thinking" else "text"
+    records = [
+        assistant("msg_1", [call("a")]),
+        result("a"),
+        assistant(reply_id, [{"type": fragment_type, fragment_key: "Also checking b."}]),
+        assistant(reply_id, [call("b")]),
+        result("b"),
+    ]
+    transcript = _make_transcript(
+        _normalize_cc(records, include_reasoning=True), harness="claude-code"
+    )
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        groups = [[c["tool_call_id"] for c in s.get("tool_calls", [])] for s in steps]
+        tokens = [s["metrics"]["prompt_tokens"] for s in steps]
+        assert "Also checking b." in steps[-1]["message"]
+        assert [r["source_call_id"] for s in steps for r in s["observation"]["results"]] == [
+            "a",
+            "b",
+        ]
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        steps = doc.trajectories[0].steps
+        groups = [[a.action_id for a in s.actions] for s in steps]
+        tokens = [s.metrics.input_tokens for s in steps]
+        assert any(
+            p.text == "Also checking b." or (p.reasoning and p.reasoning.text == "Also checking b.")
+            for p in steps[-1].content
+        )
+        assert [a.output[0].text for s in steps for a in s.actions] == ["ok", "ok"]
+    assert groups == ([["a", "b"]] if same_reply else [["a"], ["b"]])
+    assert tokens == ([10] if same_reply else [10, 10])
+
+
+@pytest.mark.parametrize("version", [1, 2])
 def test_claude_late_reply_fragment_does_not_join_a_different_reply(version):
     from gptme_sessions.transcript import _normalize_cc
 

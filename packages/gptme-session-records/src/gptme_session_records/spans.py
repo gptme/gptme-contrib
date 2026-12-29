@@ -108,7 +108,7 @@ def _gptme_exit_code(content: str) -> int | None:
     lines = content.split("\n")
     outside = "\n".join(line for line, (role, _) in zip(lines, fence_roles(lines)) if role == OUT)
     matches = _GPTME_RETURN_CODE_RE.findall(outside)
-    return int(matches[-1]) if matches else _exit_code(content)
+    return int(matches[-1]) if matches else _exit_code(outside)
 
 
 def _as_int(value: object) -> int | None:
