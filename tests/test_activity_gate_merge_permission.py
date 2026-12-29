@@ -1217,6 +1217,55 @@ def test_note_that_only_mentions_the_maintainer_gets_the_marker(tmp_path: Path) 
     assert f"bob-pm-human-merge-required head={HEAD_B}" in log, log
 
 
+def test_status_reply_that_reads_as_a_handoff_keeps_its_text(tmp_path: Path) -> None:
+    """Only the gate's own note is replaced; a reply that says more is stamped."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    reply = (
+        "CI green ✅ — addressed the review: switched X to Y, dropped Z. "
+        "Ready to merge @ErikBjare"
+    )
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[_gate_note(HEAD_A) | {"body": reply}],
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    log = marker.read_text()
+    assert log.startswith(f"patch:9001\n{reply}"), log
+    assert f"bob-pm-human-merge-required head={HEAD_B}" in log, log
+
+
+def test_human_reply_to_a_current_note_still_arms_the_cooldown(tmp_path: Path) -> None:
+    """A note for this head is finished; re-reading the PR every cycle is waste."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    reply = {
+        "id": 9002,
+        "user": {"login": "ErikBjare", "type": "User"},
+        "created_at": "2026-12-29T02:00:00Z",
+        "body": "Thanks, will merge tomorrow.",
+    }
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[_gate_note(HEAD_B), reply],
+        head_sha=HEAD_B,
+        fail_inline=True,  # proves the inline comments are not read at all
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert not marker.exists(), marker.read_text()
+    [state] = state_dir.glob("*-merge-ready.state")
+    assert state.read_text().startswith(f"{HEAD_B}:")
+
+
 @pytest.mark.parametrize("fail_patch", [False, True])
 def test_marker_only_note_is_edited_not_repeated(
     tmp_path: Path, fail_patch: bool
