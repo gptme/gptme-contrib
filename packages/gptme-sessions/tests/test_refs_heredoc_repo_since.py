@@ -359,6 +359,31 @@ def test_read_does_not_invalidate_an_unrelated_repo() -> None:
     assert refs('R=o/r; read <<< x/y; gh pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]
 
 
+@pytest.mark.parametrize("word", ['"R=o/r"', "'R=o/r'", r"R\=o/r", "'R'=o/r", 'R""=o/r'])
+@pytest.mark.parametrize("prefix", ["", "X=a/b "])
+def test_a_quoted_assignment_word_is_a_command(word: str, prefix: str) -> None:
+    assert refs(f'{prefix}{word}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("assignment", ["R=o/r", "R='o/r'", 'R="o/r"', "X='a b' R=o/r"])
+def test_quoting_only_an_assignment_value_still_sets_a_repo(assignment: str) -> None:
+    assert refs(f'{assignment}; gh pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("blank_lines", [0, 1, 3])
+@pytest.mark.parametrize("suffix", ["", "2", "23"])
+@pytest.mark.parametrize("wrapper", ["{}", 'echo "$({})"'])
+def test_cat_substitution_removes_newlines_before_concatenation(
+    blank_lines: int, suffix: str, wrapper: str
+) -> None:
+    body = "Closes #1\n" + "\n" * blank_lines
+    command = f"gh pr comment 5 -R o/r --body \"$(cat <<'EOF'\n{body}EOF\n){suffix}\""
+    rows = refs(wrapper.format(command), "")
+    assert [r for r in rows if r[2] == "linked"] == [
+        ("o/r", int("1" + suffix), "linked", 1 if wrapper == "{}" else None)
+    ]
+
+
 @pytest.mark.parametrize("builtin", ["readarray -t R < repos.txt", "getopts ab R -a"])
 def test_builtin_writes_invalidate_a_repo_variable(builtin: str) -> None:
     assert refs(f'R=o/r; {builtin}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]

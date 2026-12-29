@@ -411,7 +411,14 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
         repos: dict[str, str] = {}
         # Require actual shell assignments, not wrappers such as ``env R=o/r``
         # whose environment changes cannot persist into the next command.
-        assignment_only = bool(tokens) and all(re.match(r"\w+=", token) for token in tokens)
+        # The name and '=' must be unquoted too: "R=o/r" is a command name,
+        # not an assignment, even though tokenization removes its quotes.
+        raw_names = re.findall(
+            r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=", _mask_quoted(_mask_substitutions(segment))
+        )
+        assignment_only = bool(tokens) and raw_names == [
+            token.partition("=")[0] for token in tokens
+        ]
         if assignment_only and not skippable and _REPO_ASSIGNMENT_RE.search(segment):
             for token in tokens:
                 name, _, value = token.partition("=")
@@ -500,7 +507,7 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
             prefix = enclosing
         quoted = _mask_quoted_with_status(prefix)[1]
         marker = f"__REFS_HEREDOC_{len(texts)}__"
-        texts[marker] = text if quoted else ""
+        texts[marker] = text.rstrip("\n") if quoted else ""
         out.append(marker)
         pos = end.end()
     return "".join(out) + cmd[pos:]
