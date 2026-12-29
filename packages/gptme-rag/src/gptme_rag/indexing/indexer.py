@@ -1805,26 +1805,19 @@ class Indexer:
         # producing a cryptic dimension-mismatch error.  Raise early with a clear
         # message instead.
         if self.embedding_function is not None:
-            query_embeddings = cast(QueryEmbeddings, self.embedding_function([query]))
-            results = self._with_collection_refresh(
-                "query",
-                lambda: self.collection.query(
-                    query_embeddings=query_embeddings,
-                    n_results=query_n_results,
-                    where=search_where or None,  # chromadb 1.x rejects empty dict
-                ),
-            )
+            query_input: dict[str, Any] = {"query_embeddings": self.embedding_function([query])}
         elif self._stored_model_name is not None:
             raise self._model_not_loaded("Cannot search")
         else:
-            results = self._with_collection_refresh(
-                "query",
-                lambda: self.collection.query(
-                    query_texts=[query],
-                    n_results=query_n_results,
-                    where=search_where or None,  # chromadb 1.x rejects empty dict
-                ),
-            )
+            query_input = {"query_texts": [query]}
+        results = self._with_collection_refresh(
+            "query",
+            lambda: self.collection.query(
+                **query_input,
+                n_results=query_n_results,
+                where=search_where or None,  # chromadb 1.x rejects empty dict
+            ),
+        )
 
         result_ids = results["ids"] or [[]]
         result_docs = results["documents"] or [[]]

@@ -100,3 +100,24 @@ def test_refresh_drops_results_cached_from_the_old_collection(tmp_path: Path) ->
 
     a.get_status()  # notices the stale handle
     assert [d.metadata["source"] for d in a.search("same query")[0]] == ["b.md"]
+
+
+@pytest.mark.parametrize("rebuilt_with", ["auto", None])
+def test_auto_mode_recovers_after_a_forced_rebuild(tmp_path: Path, rebuilt_with) -> None:
+    # The MCP server's cached Indexer: it opened an existing index in auto mode,
+    # so its embedder is ours while the rebuilt one may be Chroma's default.
+    p = tmp_path / "chroma"
+    first = Indexer(persist_directory=p, enable_persist=True, embedding_function="auto")
+    first.add_documents([Document(content="old", metadata={"source": "a.md"}, doc_id="1")])
+    cached = Indexer(persist_directory=p, enable_persist=True, embedding_function="auto")
+    rebuilt = Indexer(
+        persist_directory=p,
+        enable_persist=True,
+        embedding_function=rebuilt_with,
+        force_recreate=True,
+    )
+    rebuilt.add_documents([Document(content="new", metadata={"source": "b.md"}, doc_id="2")])
+
+    assert [d.metadata["source"] for d in cached.search("new")[0]] == ["b.md"]
+    cached.add_documents([Document(content="more", metadata={"source": "c.md"}, doc_id="3")])
+    assert cached.get_status()["document_count"] == 2
