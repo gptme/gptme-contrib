@@ -472,6 +472,17 @@ def test_unquoting_text_with_no_decorator_in_it_is_not_new() -> None:
     assert not adds_click_surface(patch)
 
 
+def test_a_docstring_added_near_a_decorator_in_a_mixed_quote_hunk_is_not_new() -> None:
+    # Both quote kinds in the hunk make its quotes unclear, but no string moved.
+    patch = _patch(
+        " # \"\"\" and ''' are examples",
+        ' @click.option("--x")',
+        " def f(x):",
+        '+    """Doc."""',
+    )
+    assert not adds_click_surface(patch)
+
+
 def test_hunks_are_separate() -> None:
     patch = _patch('-@click.option("--a")') + "\n" + _patch('+@click.option("--a")')
     assert adds_click_surface(patch)

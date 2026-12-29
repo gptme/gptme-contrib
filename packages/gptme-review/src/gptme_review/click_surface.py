@@ -176,8 +176,11 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
     ambiguous = ('"""' in changed or "'''" in changed) and (
         ('"""' in quoted and "'''" in quoted) or any(map(_quotes_are_unclear, lines))
     )
-    both_kinds = ambiguous or sum(map(_moves_a_string_end, lines)) % 2 == 1
+    cut_off = sum(map(_moves_a_string_end, lines)) % 2 == 1
+    both_kinds = ambiguous or cut_off
     string_moved = both_kinds
+    # Ambiguity alone doesn't show a string moved, so it can't expose a decorator.
+    quote_edited = cut_off
     run_string_ends = 0
     removed: list[_Decorator] = []
     added: list[_Decorator] = []
@@ -205,10 +208,11 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
             removed, added = [], []
             if run_string_ends % 2:
                 string_moved = not string_moved or both_kinds
+                quote_edited = True
             run_string_ends = 0
             # An unchanged decorator inside a moved string is exposed (or hidden)
             # by the quotes, though neither side's changed lines show it.
-            if string_moved and _DECORATOR_RE.match(line[1:]):
+            if string_moved and quote_edited and _DECORATOR_RE.match(line[1:]):
                 return True
             continue
         run_string_ends += _moves_a_string_end(line)
