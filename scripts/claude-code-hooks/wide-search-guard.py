@@ -38,14 +38,14 @@ import posixpath
 import re
 import shlex
 import sys
-from typing import Any, Iterator
+from typing import Any
 
 MAX_DEPTH = 3
 MAX_DU_SECONDS = 30
 BIG_INDEX = 2_000_000  # bytes of .git/index, about 20,000 files
 _BROAD = frozenset({"/", "/System/Volumes/Data", "/Users", "/home", "/root"})
 _HOME_RE = re.compile(r"/(?:Users|home)/[^/]+")
-_REMOTE_HOME = "/root"  # stands for the unknown home folder behind ssh
+_REMOTE_HOME = "/home/~"  # stands for the unknown home folder behind ssh
 
 REASON = (
     "Blocked: `{cmd}` walks {root}, which takes minutes and loads the disk. Use a lookup that knows where to look:\n"
@@ -71,7 +71,7 @@ REPO_REASON = (
 # Options that take a separate argument, per program.
 _VALUES: dict[str, frozenset[str]] = {
     "grep": frozenset(
-        "-e -f -m -A -B -C -d -D --regexp --file --max-count --include --exclude --exclude-dir "
+        "-e -f -m -A -B -C -d -D --regexp --file --directories --max-count --include --exclude --exclude-dir "
         "--after-context --before-context --context".split()
     ),
     "rg": frozenset(
@@ -128,20 +128,27 @@ _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _BREAKS = ";&|()`"  # what ends a simple command
 _REDIRECT_RE = re.compile(r"^\d*(?:>>?|<)")
 _HEREDOC_RE = re.compile(
-    r"^(?P<head>.*<<-?\s*(?P<q>['\"]?)(?P<end>\w+)(?P=q).*)\n(?:.*\n)*?\s*(?P=end)$",
+    r"^(?P<before>.*)<<-?\s*(?P<q>['\"]?)(?P<end>\w+)(?P=q)(?P<after>.*)\n(?P<body>(?:.*\n)*?)\s*(?P=end)$",
     re.M,
 )
-_RUNS_BODY_RE = re.compile(r"(?:^|[\s|;&(/])(?:bash|sh|zsh|dash|ksh|fish|ssh)(?=\s|$)")
+_BODY = "<<\x02"  # with its number: where a heredoc body was
 _QUOTED_RE = re.compile(r"\\.|\"(?:\\.|[^\"\\])*\"|'[^']*'", re.S)
 _LITERAL = "\x01("  # a "$(" in single quotes, which this shell does not run
 _SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
-def _simple_commands(command: str) -> Iterator[tuple[bool, list[str]]]:
-    """(reads a pipe, words) of each simple command. Raises ValueError on unbalanced quotes."""
-    text = _HEREDOC_RE.sub(
-        lambda m: m[0] if _RUNS_BODY_RE.search(m["head"]) else m["head"], command
-    )
+def _simple_commands(command: str, bodies: list[str]) -> list[tuple[bool, list[str]]]:
+    """(reads a pipe, words) of each simple command. Raises ValueError on unbalanced quotes.
+
+    Heredoc bodies go to *bodies*, with their number left in the words. The list
+    is shared with nested commands, since a quoted script can hold a heredoc.
+    """
+
+    def take(m: re.Match[str]) -> str:
+        bodies.append(m["body"])
+        return f"{m['before']} {_BODY}{len(bodies) - 1} {m['after']}"
+
+    text = _HEREDOC_RE.sub(take, command)
     text = re.sub(r"^\s*#.*$", "", text.replace("\\\n", " "), flags=re.M)
     text = _QUOTED_RE.sub(
         lambda m: m[0].replace("$(", _LITERAL) if m[0][0] == "'" else m[0], text
@@ -151,17 +158,19 @@ def _simple_commands(command: str) -> Iterator[tuple[bool, list[str]]]:
     )
     lexer.whitespace_split = True
     lexer.commenters = ""
+    commands: list[tuple[bool, list[str]]] = []
     words: list[str] = []
     piped = False
     for token in lexer:
         if token and set(token) <= set(_BREAKS):
             if words:
-                yield piped, words
+                commands.append((piped, words))
             words, piped = [], token in ("|", "|&")
         else:
             words.append(token)
     if words:
-        yield piped, words
+        commands.append((piped, words))
+    return commands
 
 
 def _unwrap(words: list[str]) -> tuple[list[str], float | None]:
@@ -281,7 +290,7 @@ def _roots(prog: str, args: list[str], piped: bool) -> list[str]:
         return named or positional[1:] or ["."]
     if prog == "grep" and not (
         names & {"-r", "-R", "--recursive", "--dereference-recursive"}
-        or ("-d", "recurse") in options
+        or {("-d", "recurse"), ("--directories", "recurse")} & set(options)
     ):
         return []
     if not names & {"-e", "-f", "--regexp", "--file", "--files"}:
@@ -315,6 +324,7 @@ def _find_wide(
     command: str,
     cwd: str | None,
     home: str,
+    bodies: list[str],
     outer: float | None = None,
     level: int = 0,
 ) -> str | None:
@@ -325,16 +335,20 @@ def _find_wide(
     if level > 3:
         return None
     try:
-        commands = list(_simple_commands(command))
+        commands = _simple_commands(command, bodies)
     except ValueError:
         return None  # unbalanced quotes: not ours to judge
+    fed: str | None = None  # the heredoc body that reaches this command
     for piped, words in commands:
         for word in words:  # "$(find / ...)" inside a quoted word
             for inner in re.findall(r"(?<!\\)\$\(([^()]*)\)", word):
-                if hit := _find_wide(inner, cwd, home, outer, level + 1):
+                if hit := _find_wide(inner, cwd, home, bodies, outer, level + 1):
                     return hit
         args, limit = _unwrap([w.replace(_LITERAL, "$(") for w in words])
         limit = min((x for x in (limit, outer) if x is not None), default=None)
+        own = [bodies[int(a[len(_BODY) :])] for a in args if a.startswith(_BODY)]
+        fed = own[-1] if own else fed if piped else None
+        piped = piped or any(re.match(r"0?<", a) for a in args)
         args = _without_redirects(args)
         if not args:
             continue
@@ -351,17 +365,27 @@ def _find_wide(
             at = next(
                 (i for i, a in enumerate(rest) if re.fullmatch(r"-[a-z]*c", a)), None
             )
-            if at is not None and at + 1 < len(rest):
-                if hit := _find_wide(rest[at + 1], cwd, home, limit, level + 1):
-                    return hit
+            script = fed if at is None else "".join(rest[at + 1 : at + 2])
+            if script and (
+                hit := _find_wide(script, cwd, home, bodies, limit, level + 1)
+            ):
+                return hit
         elif prog == "ssh":
             i = 0
             while i < len(rest) and rest[i].startswith("-"):
                 i += 2 if rest[i] in _VALUES["ssh"] else 1
             remote = " ".join(rest[i + 1 :])
+            run, _ = _unwrap(remote.split())
+            shell = posixpath.basename(run[0]) if run else "sh"
+            if fed and shell in _SHELLS and "-c" not in run:
+                remote = fed  # the heredoc is the script, not data
             # A timeout around ssh ends ssh, not what it started on the other host.
-            if hit := _find_wide(remote, _REMOTE_HOME, _REMOTE_HOME, None, level + 1):
+            if hit := _find_wide(
+                remote, _REMOTE_HOME, _REMOTE_HOME, bodies, None, level + 1
+            ):
                 return hit
+        elif {"--version", "--help"} & set(rest):
+            continue
         elif prog == "find" or prog in _VALUES:
             if prog == "du" and limit is not None and limit <= MAX_DU_SECONDS:
                 continue
@@ -370,7 +394,7 @@ def _find_wide(
                 cmd = " ".join(args)[:80]
                 if _is_broad(path, home):
                     return REASON.format(cmd=cmd, root=_name(path))
-                if prog == "grep" and _is_big_repo(path):
+                if prog == "grep" and home != _REMOTE_HOME and _is_big_repo(path):
                     return REPO_REASON.format(cmd=cmd, root=path)
     return None
 
@@ -378,7 +402,7 @@ def _find_wide(
 def detect(command: str, cwd: str | None = None, home: str | None = None) -> str | None:
     """Return a deny reason if *command* searches the disk, a home folder or a large repository."""
     home = posixpath.normpath(home or os.path.expanduser("~"))
-    return _find_wide(command, cwd, home)
+    return _find_wide(command, cwd, home, [])
 
 
 def check(payload: dict[str, Any]) -> dict[str, Any] | None:

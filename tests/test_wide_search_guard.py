@@ -97,6 +97,14 @@ guard = _load_guard()
         # A local timeout ends ssh, not the search it started on the other host.
         "timeout 20 ssh host 'du -sh /'",
         "bash -c 'echo $(find / -name x)'",
+        "grep --directories=recurse foo /",
+        "grep --directories recurse foo /",
+        "cat <<'EOF' | bash\nfind / -name x\nEOF",
+        # A script sent over ssh starts in the home folder there.
+        "ssh host <<'EOF'\nfind . -name x\nEOF",
+        "ssh host 'bash -s' <<'EOF'\ncd /\nfind . -name x\nEOF",
+        "ssh host 'sudo bash <<EOF\nfind / -name x\nEOF'",
+        "ssh host 'sudo -n bash -s' <<'EOF'\nfind / -name x\nEOF",
         # One part that can't be read doesn't hide the rest.
         "bash -c 'echo \"' ; find / -name x",
     ],
@@ -152,6 +160,14 @@ def test_denied(command: str) -> None:
         "git log --grep find / -- .",
         "echo 'unbalanced; find / -name x",
         "cd ~ && command -v fd rg",
+        "cd ~ && tree --version; rg --help; fd --version",
+        "cd ~ && rg foo < notes.txt",
+        "cd ~ && rg foo <<'EOF'\nfoo\nEOF",
+        "cd ~ && rg foo <<< bar",
+        "grep --directories=skip foo /etc/*",
+        "ssh host <<'EOF'\ncd /srv/app\nfind . -name x\nEOF",
+        "ssh host 'cat > notes.md' <<'EOF'\nfind / -name x\nEOF",
+        "bash run.sh; cat > notes.md <<'EOF'\nfind / -name x\nEOF",
         "cd ~ && command -V du",
         "git commit -m 'avoid $(find / -name x)'",
         "echo '$(find ~ -name x)' >> notes.md",
@@ -223,6 +239,12 @@ def test_grep_from_the_top_of_a_large_repository(
         assert "git grep" in reason and repo in reason
     small = _repo(tmp_path / "small", 1000)
     assert guard.detect(command, small, HOME) is None
+
+
+def test_repositories_here_say_nothing_about_another_host(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "big", guard.BIG_INDEX)
+    assert guard.detect(f"grep -rn foo {repo}", REPO, HOME)
+    assert guard.detect(f"ssh host 'grep -rn foo {repo}'", REPO, HOME) is None
 
 
 def test_a_linked_worktree_of_a_large_repository(tmp_path: Path) -> None:
