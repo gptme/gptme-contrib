@@ -415,6 +415,16 @@ def _is_sealed_session(conn: sqlite3.Connection, path: str, entry: SealedMember)
     return None
 
 
+def _unread_before(conn: sqlite3.Connection, path: str) -> set[str] | None:
+    """The sha256 of the members that earlier runs could not read for *path*. None
+    when the mark names none: ``archive_gone`` set it, for the exact file sealed."""
+    (mark,) = conn.execute("SELECT archived_at FROM sessions WHERE path = ?", (path,)).fetchone()
+    if mark is None:
+        return set()
+    _, _, unread = mark.partition(" ")
+    return set(unread.split(",")) if unread else None
+
+
 def fall_back_to_sealed(
     conn: sqlite3.Connection,
     gone: Sequence[str],
@@ -465,26 +475,31 @@ def fall_back_to_sealed(
         found.sort(key=lambda members: [m.member.mtime_ns for m in members], reverse=True)
         newest = found[0]
         if target == path:
-            same: bool | None = False
+            same = False
+            unread = _unread_before(conn, path)
             for candidate in found:
+                sha256 = candidate[0].member.sha256
                 match = _is_sealed_session(conn, path, candidate[0])
                 if match:
                     newest, same = candidate, True
                     break
-                if match is None:
-                    same = None  # an unreadable candidate may still hold this session
-            if same is None:
-                # The rows may be the last readable copy. Mark them for keeping,
-                # not as a match: the original fingerprint forces a fresh check.
+                if unread is not None:
+                    unread.add(sha256) if match is None else unread.discard(sha256)
+            if not same and unread:
+                # A member that could not be read, now or by an earlier run that was
+                # given its directory, may still hold this session, and the rows may
+                # be the last readable copy. Mark them for keeping, not as a match:
+                # the original fingerprint forces a fresh check.
                 now = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 conn.execute(
                     "UPDATE sessions SET archived_at = ? WHERE path = ?",
-                    (UNVERIFIED + now, path),
+                    (f"{UNVERIFIED}{now} {','.join(sorted(unread))}", path),
                 )
                 paths.append(path)
                 continue
             if not same:
-                conn.execute("UPDATE sessions SET archived_at = NULL WHERE path = ?", (path,))
+                if unread is not None:
+                    conn.execute("UPDATE sessions SET archived_at = NULL WHERE path = ?", (path,))
                 paths.append(path)
                 continue
         ids = [f"0:{m.member.ino}" for m in newest]  # the device is not recorded, and not compared

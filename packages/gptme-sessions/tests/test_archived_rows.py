@@ -730,6 +730,38 @@ def test_restored_copy_identity_is_retried_after_bundle_recovery(
     assert not _citations(index, "llama")
 
 
+def test_unread_bundle_is_not_forgotten_when_another_directory_is_named(
+    env: dict, tmp_path: Path
+) -> None:
+    """Only the bundle that could not be read can say whose session the rows are;
+    an unrelated chat of the same size in another directory can't."""
+    index, victim, bundles = env["index"], env["paths"][0], env["bundles"]
+    original = victim.read_text()
+    victim.unlink()
+    victim.write_text(original.replace("zebra", "llama").replace("2026-03-01", "2026-06-01"))
+    old = time.time() - 20 * DAY
+    os.utime(victim, (old, old))
+    other = tmp_path / "other-bundles"
+    assert archive.seal([victim], other, older_than_days=7).sealed == 1
+    victim.unlink()
+    victim.write_text(original)
+    build_index(index, paths=env["paths"])
+    victim.unlink()
+    (bundle,) = bundles.glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    bundle.unlink()
+
+    for archives in ([bundles], [other], [bundles, other], [other]):
+        stats = build_index(index, paths=env["paths"][1:], archives=archives)
+        assert (stats.archived, stats.unverified, stats.removed) == (0, 1, 0)
+        assert _citations(index, "zebra") and not _citations(index, "llama")
+
+    bundle.write_bytes(good)
+    stats = build_index(index, paths=env["paths"][1:], archives=[bundles])
+    assert (stats.archived, stats.unverified, stats.removed) == (1, 0, 0)
+    assert _citations(index, "zebra") and not _citations(index, "llama")
+
+
 def test_restored_copy_stays_while_the_bundle_cannot_be_read(env: dict) -> None:
     index, victim = env["index"], env["paths"][0]
     original = victim.read_bytes()

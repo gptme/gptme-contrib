@@ -454,6 +454,8 @@ damaged file) the rows stay and the next run checks again. For a restored copy w
 cannot yet be checked, its indexed fingerprint stays unchanged until the bundle is readable.
 The next `index --archive` checks identity before accepting the sealed member: a restored session
 is archived, and an unrelated session at the same path is dropped without mixing their rows.
+Until the bundle that could not be read is readable again, a run that names other directories
+keeps the session too.
 
 An `--archive` directory with no manifest (an unmounted drive, or a `seal --out` directory that has
 sealed nothing yet) cannot vouch for anything. While any indexed session has no transcript on disk
