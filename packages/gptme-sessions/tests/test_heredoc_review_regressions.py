@@ -868,6 +868,8 @@ def test_skipped_compound_keeps_the_old_script(tmp_path, monkeypatch, tree_sitte
         "if true; then echo x; fi",
         "case x in x) echo y;; esac",
         "f() { echo x; }",
+        "opts=(); { true; }",
+        "echo $(); { true; }",
         "true && echo ${HOME} $(echo y) if for",
         "{ echo x",
     ],
@@ -876,3 +878,45 @@ def test_finished_compound_keeps_the_short_bound(tmp_path, monkeypatch, tree_sit
     end = "; }" if before == "{ echo x" else ""
     command = _SCRIPT.format("# first\n" + _WRITES_B) + f"{before}; {_CUT}{end}; bash run.sh"
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "later",
+    [
+        "cat a.sh && wc -l a.sh > count.txt",
+        "cat a.sh && head -n 1 a.sh > first.txt; cat first.txt",
+        "true && cp a.sh copy.sh; cat copy.sh",
+        f"opts=(); {{ {_CUT}; }}; bash run.sh",
+        f"echo $(); {{ {_CUT}; }}; bash run.sh",
+    ],
+)
+def test_script_that_is_not_run_in_full_has_no_nested_write(
+    tmp_path, monkeypatch, tree_sitter, later
+):
+    command = _SCRIPT.format("# first\n" + _WRITES_B) + later
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "later",
+    [
+        f"cat a.sh > run.sh; true || {_CUT}; bash run.sh",
+        "cat a.sh > run.sh; true || echo hi > run.sh; bash run.sh",
+        "cat a.sh > run.sh; true || head -n 1 a.sh | tee run.sh; bash run.sh",
+        "ln -s a.sh new.sh; true || head -n 1 a.sh > new.sh; bash new.sh",
+        f"{_CUT}; true && cp a.sh run.sh; bash run.sh",
+        f"{_CUT}; true && cp a.sh run.sh && bash run.sh",
+        "( cp a.sh run.sh ); bash run.sh",
+        "(cd . && cp a.sh run.sh) > log.txt; bash run.sh",
+        "( (cp a.sh run.sh) ); bash run.sh",
+        "cp a.sh ')'; bash ')'",
+        # Bodies that run after a later segment, or again after their own first segments.
+        f"{_CUT}; for i in 1 2; do bash run.sh; cp a.sh run.sh; done",
+        f"f() {{ cp a.sh run.sh; }}; {_CUT}; f; bash run.sh",
+    ],
+)
+def test_possible_write_keeps_what_a_later_run_executes(tmp_path, monkeypatch, tree_sitter, later):
+    command = _SCRIPT.format("# first\n" + _WRITES_B) + later
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])

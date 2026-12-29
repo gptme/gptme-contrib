@@ -762,6 +762,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
     # A write after ``&&``/``||`` or in a compound may not happen: copies can't be told.
     conditional = False
     compounds = CompoundTracker()
+    unsure = False  # The previous segment's write may not have happened.
     executed = max(
         (
             _written_script_prefix(header, sub, body, literal=literal)
@@ -777,9 +778,14 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         piped, fed = fed, None
         piped_content, fed_content = fed_content, None
         masked = _mask_quoted(segment)
-        conditional = compounds.may_skip(masked, conditional) or conditional
-        if conditional and writes_files(masked) and _segment_mentions_path(segment, paths):
-            return len(source)
+        if unsure:
+            contents.clear()
+        unsure = writes_files(masked) and _segment_mentions_path(segment, paths)
+        if compounds.may_skip(masked, conditional):
+            if unsure:  # A loop or function can also run its body after later segments.
+                return len(source)
+            conditional = True
+        unsure = unsure and conditional
         if segment.strip():  # Empty lines after &&/|| continue the same conditional list.
             conditional = separator in ("&&", "||") or (conditional and separator == "|")
 

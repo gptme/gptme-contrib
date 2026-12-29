@@ -274,6 +274,9 @@ def track_copies(
         contents.clear()  # Quote-stripped operators or spaced numeric operands are ambiguous.
         return
     words, _ = _without_redirects(words)
+    if not re.search(r"""(['"])\)+\1|\\\)""", segment):
+        while words and words[-1] == ")":  # The end of a subshell is not the destination.
+            words = words[:-1]
     words, directory, may_skip = _copy_words(words)
     if len(words) < 3:
         return
@@ -359,8 +362,8 @@ class CompoundTracker:
         at_command = True  # Only there are words like ``if`` and ``done`` keywords.
         function_name = False
         for token in re.findall(r"[^\s()]*\(\s*\)|[^\s()]*\(|\)|[^\s()]+", masked):
-            if token[-1] == ")" and len(token) > 1:  # ``name()``
-                self._function = at_command = True
+            if token[-1] == ")" and len(token) > 1:  # ``name()``, or an empty ``a=()``/``$()``.
+                self._function = at_command = not re.search("[$=<>]", token)
             elif token[-1] == "(":  # A subshell; with text before it a substitution or array.
                 skip = conditional or self._function
                 self._function = False
