@@ -719,6 +719,14 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
         ("cat > a.sh <<'E'\nEcho=1\ncat > b.md <<X\nhi\nX\nE", ["a.sh"]),
         # These do run.
         ("bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("cat <<'EOF' | bash\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        (
+            "tee a.sh <<'EOF' | sudo sh -s 2>&1 | tail -3\ncat > b.md <<X\nhi\nX\nEOF",
+            ["a.sh", "b.md"],
+        ),
+        # The shell after `&&` or `;` does not read the body.
+        ("cat > a.sh <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        ("cat > a.sh <<'EOF'; echo ls | bash\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
         ("cat > a.md <<EOF\n$(tee b.md <<X\nhi\nX\n)\nEOF", ["a.md", "b.md"]),
         ("cat > a.md <<'A'\nx\nA\ncat > b.md <<'B'\ny\nB", ["a.md", "b.md"]),
         ("cat <<A > a.md; cat <<B > b.md\nx\nA\ny\nB", ["a.md", "b.md"]),

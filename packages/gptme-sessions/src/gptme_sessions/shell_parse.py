@@ -491,7 +491,10 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             body = "\n".join(lines[i:end])
             before = _split_shell_segments(line[: m.start()])[-1]
             after = _HEREDOC_OP_RE.sub(" ", line[m.end() :])
-            if _shell_reads_stdin(_split_shell_segments(f"{before} {after}")[0]):
+            # The shell may come later in the pipeline: `cat <<EOF | bash`.
+            pipeline = re.split(r";|&&|\|\|", _mask_quoted(after))[0]
+            readers = _split_shell_segments(f"{before} {after[: len(pipeline)]}")
+            if any(_shell_reads_stdin(reader) for reader in readers):
                 out.append(_drop_unrun_heredoc_bodies(body))
             elif m.group(5) is not None and not m.group(4):
                 out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
