@@ -2173,9 +2173,14 @@ latest_comment_is_bot_waiting() {
     # lookup unless the fetched comments contain the head-scoped marker.
     # A here-string avoids grep -q closing a pipe early under pipefail when
     # the paginated comment history exceeds the pipe buffer.
+    # A failed lookup must fall through, not report "not waiting": the same
+    # comments still carry a plain handoff phrase, and the jq below ORs the
+    # phrase against the head-scoped marker. Returning 1 here would emit the
+    # author notification as new work and relaunch the NOOP sessions this
+    # suppression exists to stop (aw-server-rust#660 class).
     local head_sha=""
     if grep -qi -- "$PM_HUMAN_MERGE_MARKER" <<< "$comments_json"; then
-        head_sha=$(gh api "repos/$repo/pulls/$number" --jq '.head.sha' 2>/dev/null) || return 1
+        head_sha=$(gh api "repos/$repo/pulls/$number" --jq '.head.sha' 2>/dev/null) || head_sha=""
     fi
 
     # `user` is nullable in GitHub's schema (deleted accounts), so every login
@@ -2340,17 +2345,30 @@ bot_can_merge() {
 #      $MAINTAINER_HANDLE) so the ready-to-merge backlog is visible.
 #   2. Arms has_maintainer_waiting_comment (the comment contains the canonical
 #      anchor phrase), so subsequent cycles suppress the re-emit churn.
+#   3. Ends with the head-scoped PM merge-handoff marker, which is the durable
+#      evidence project-monitoring's dispatch recovery reads back. Without it a
+#      pull-only PR was handed off but recovery kept re-arming the slot: the
+#      anchor only suppresses THIS gate, and every relaunched worker found
+#      nothing to do (ActivityWatch/aw-webui#1604, 2026-12-29; 28 of 29 sampled
+#      ActivityWatch handoffs lacked the marker).
 # Best-effort: a failed comment post is non-fatal (the next cycle retries).
 post_maintainer_waiting_comment() {
     local repo=$1 number=$2 score=$3 ready=${4:-CI-green and mergeable}
+    local head_sha=${5:-}
     local mention=""
     [ -n "${MAINTAINER_HANDLE:-}" ] && mention="@${MAINTAINER_HANDLE} "
     local greptile_note=""
     [ -n "$score" ] && [ "$score" != "null" ] && greptile_note=" (Greptile ${score}/5)"
+    local marker=""
+    if printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$'; then
+        marker="
+
+<!-- ${PM_HUMAN_MERGE_MARKER} head=${head_sha} -->"
+    fi
     local body
     body="${ready}${greptile_note} — **waiting only on a maintainer click**.
 
-${mention}This PR is ready to merge, but the bot has pull-only access to this repo and can't self-merge — surfacing it here so it isn't lost. The monitoring loop will stop re-flagging it now that this note is posted."
+${mention}This PR is ready to merge, but the bot has pull-only access to this repo and can't self-merge — surfacing it here so it isn't lost. The monitoring loop will stop re-flagging it now that this note is posted.${marker}"
     gh pr comment "$number" --repo "$repo" --body "$body" >/dev/null 2>&1 || true
 }
 
@@ -2523,7 +2541,7 @@ check_merge_ready() {
             # markdown mode we skip without writing, so the next jsonl run still
             # sees this PR as fresh and can post the maintainer-waiting comment.
             if [ "$FORMAT" = "jsonl" ]; then
-                post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready"
+                post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready" "$head_sha"
                 echo "${head_sha}:${now}" > "$state_file"
             fi
             continue
