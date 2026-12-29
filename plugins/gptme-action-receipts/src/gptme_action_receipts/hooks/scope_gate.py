@@ -29,17 +29,22 @@ from typing import Any
 
 from gptme_action_receipts.hooks import merge_scan
 from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
+    _BACKTICK_RE,
     _DIR_CHANGE_RE,
     _GH_SHORT_BOOL,
     _GH_SHORT_VALUE,
     _HASH,
+    _HEREDOC_DATA_COMMANDS,
+    _HEREDOC_OPEN_RE,
     _NL,
     _OPERATORS,
     _OPERATORS_LONGEST,
     _REDIRECTS,
     _SEGMENT_END_RE,
     _SEPARATORS,
+    _SHELL_SINK_RE,
     _UNRESOLVED,
+    _is_single_quoted_gh_backtick,
     _mark_newlines,
     _protect_hashes,
     _quote_walk,
@@ -305,17 +310,11 @@ _GH_API_WRITE_HINT_RE = re.compile(
 # ``$(...)`` is not here: the walk recurses into it (``_substitutions``). What
 # stays opaque is text it cannot see into: a backtick or process substitution,
 # and a heredoc that may be fed to a shell (``_hidden_text``).
-_HEREDOC_OPEN_RE = re.compile(r"(?<!<)<<(?!<)")
-_BACKTICK_RE = re.compile(r"`|[<>]\(")
 # A hidden ``gh api`` write is only treated as a merge when the hidden text says
 # merge or reads a body the gate cannot see (a file, stdin, ``$(cat ...)``).
 _MERGE_WORD_RE = re.compile(r"merge", re.IGNORECASE)
 _HIDDEN_INPUT_RE = re.compile(
     r"--input\b|(?:-F|--field|-f|--raw-field)\s+\S*=@|\$\(\s*(?:cat\b|<)"
-)
-# Something later in the command line that runs text it was given.
-_SHELL_SINK_RE = re.compile(
-    r"\|&?\s*(?:\S+\s+)*?(?:bash|sh|zsh|dash|xargs|source|eval)\b|\b(?:source|eval)\b"
 )
 # Commands that only print or search the text they are given, so a quoted
 # command name in their arguments is data, not an action. Not ``find``,
@@ -446,14 +445,13 @@ def _is_inert_text(text: str, pos: int) -> bool:
     return first in _INERT_TEXT_COMMANDS
 
 
-# Commands that read a heredoc as data: ``cat`` prints it, ``gh``/``git`` take it
-# as a body or message (``--body-file - <<EOF``). Anything else may run it.
-_HEREDOC_DATA_COMMANDS = {"cat", "gh", "git"}
-
-
 def _hidden_text(text: str) -> str | None:
     """Why part of ``text`` is invisible to the walk, or None."""
-    if m := _BACKTICK_RE.search(text):
+    for m in _BACKTICK_RE.finditer(text):
+        if m.group(0) == "`" and _is_single_quoted_gh_backtick(
+            text, m.start(), _ASSIGN_RE, _WRAPPERS
+        ):
+            continue
         return f"{m.group(0)!r} (backtick or process substitution)"
     for m in _HEREDOC_OPEN_RE.finditer(text):
         words = _segment_words(text, m.start())

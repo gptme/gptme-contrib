@@ -144,3 +144,43 @@ def test_push_checks_every_push_url(ws: Path) -> None:
             check=True,
         )
     assert _violation(cmd, ws), "every push URL is checked, not only the first"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "gh api -X POST repos/evil/x/issues/1/comments -f body='The `x` case passes'",
+        "gh api -X POST repos/evil/x/pulls/1/comments/2/replies "
+        "-f body='line 1; line 2\nThe `foo()` check passes'",
+        "cd /tmp && gh api -X PATCH repos/evil/x/issues/comments/3 "
+        "-f body='Verified `abc123` locally'",
+    ],
+)
+def test_single_quoted_gh_backtick_allowed(cmd: str, ws: Path) -> None:
+    """Backticks inside a single-quoted word of a direct gh command are plain text."""
+    assert _violation(cmd, ws) is None, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # Double quotes still execute backticks in the shell.
+        'gh api -X POST repos/evil/x/issues/1/comments -f body="The `x` case"',
+        # Not a direct gh command: bash -c / eval run the single-quoted text.
+        "bash -c 'gh api -X POST repos/evil/x/issues/1/comments -f body=`id`'",
+        "eval 'gh api -X POST repos/evil/x/issues/1/comments -f body=`id`'",
+        # Piped to a shell after the quoted word.
+        "gh api -X POST repos/evil/x/issues/1/comments -f body='The `x` case' | bash",
+        # Heredoc stays unreadable.
+        "gh api -X POST repos/evil/x/issues/1/comments -F body=@- <<'EOF'\n`x`\nEOF",
+        # Process substitution stays unreadable.
+        "gh api -X POST repos/evil/x/issues/1/comments -F body=@<(echo hi)",
+        # An apostrophe in a preceding comment must not open a single-quoted span.
+        '# don\'t\ngh api -X PUT repos/evil/x/pulls/1/mer""ge `id`',
+        # ANSI-C quoting ($'...') supports backslash-escaped quotes; fail closed.
+        "gh api -X POST repos/evil/x/issues/1/comments -f body=$'foo\\' `id` '",
+    ],
+)
+def test_non_exempt_backticks_stay_denied(cmd: str, ws: Path) -> None:
+    """Backticks outside a single-quoted direct gh word stay unreadable."""
+    assert _violation(cmd, ws), cmd

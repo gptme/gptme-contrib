@@ -7,6 +7,7 @@ module under the file-size ratchet.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from collections.abc import Callable
@@ -171,6 +172,69 @@ def _tokenize(command: str) -> list[str] | None:
 # End of one shell command: the fallback reads each pattern match up to here.
 _DIR_CHANGE_RE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)\b|\s-C\s")
 _SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
+_HEREDOC_OPEN_RE = re.compile(r"(?<!<)<<(?!<)")
+_BACKTICK_RE = re.compile(r"`|[<>]\(")
+_SHELL_SINK_RE = re.compile(
+    r"\|&?\s*(?:\S+\s+)*?(?:bash|sh|zsh|dash|xargs|source|eval)\b|\b(?:source|eval)\b"
+)
+# Commands that read a heredoc as data: ``cat`` prints it, ``gh``/``git`` take it
+# as a body or message (``--body-file - <<EOF``). Anything else may run it.
+_HEREDOC_DATA_COMMANDS = {"cat", "gh", "git"}
+
+
+def _is_single_quoted_gh_backtick(
+    text: str,
+    pos: int,
+    assign_re: re.Pattern[str],
+    wrappers: frozenset[str] | set[str],
+) -> bool:
+    """Is the backtick at ``pos`` inside a single-quoted word of a direct ``gh``
+    command, with no heredoc and no shell sink after the quoted word?"""
+    if text[pos] != "`" or _HEREDOC_OPEN_RE.search(text):
+        return False
+    quote = ""
+    cmd_start = 0
+    i = 0
+    while i < pos:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+        elif quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = ""
+        else:
+            if ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
+                nl = text.find("\n", i)
+                if nl == -1 or nl >= pos:
+                    return False
+                i = nl + 1
+                cmd_start = i
+                continue
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "$" and i + 1 < len(text) and text[i + 1] in "'(":
+                return False
+            if m := _SEGMENT_END_RE.match(text, i):
+                i = m.end()
+                cmd_start = i
+                continue
+            if ch in "'\"":
+                quote = ch
+        i += 1
+    if quote != "'":
+        return False
+    close_quote = text.find("'", pos + 1)
+    if close_quote == -1 or _SHELL_SINK_RE.search(text[close_quote + 1 :]):
+        return False
+    words = text[cmd_start:pos].split()
+    while words and (assign_re.match(words[0]) or words[0] in wrappers):
+        words.pop(0)
+    return bool(words) and os.path.basename(words[0]) == "gh"
 
 
 def _quote_walk(text: str, ambient: str = "", cut: bool = True) -> tuple[int, str]:
