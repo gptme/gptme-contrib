@@ -348,9 +348,12 @@ class CompoundTracker:
     """Which ``if``, loop, ``case``, group and function bodies are open between segments."""
 
     def __init__(self) -> None:
-        # (closing token, may be skipped, whether a command can start after it)
-        self._open: list[tuple[str, bool, bool]] = []
+        # (closing token, may be skipped, can run again, whether a command can start after it)
+        self._open: list[tuple[str, bool, bool, bool]] = []
         self._function = False  # A function's body follows; it runs only when called.
+        self._segments = 0
+        self.start = 0  # The segment where the outermost open body began.
+        self.runs_again = False  # Whether the last segment was in a loop or function.
 
     def may_skip(self, masked: str, conditional: bool) -> bool:
         """Whether any of a segment is in a body that may not run.
@@ -358,7 +361,11 @@ class CompoundTracker:
         *masked* has quoted text masked. *conditional* says that the segment follows
         ``&&``/``||``, so a group that it opens may be skipped as a whole.
         """
-        skipped = any(skip for _, skip, _ in self._open)
+        if not self._open and not self._function:
+            self.start = self._segments
+        self._segments += 1
+        skipped = any(skip for _, skip, _, _ in self._open)
+        self.runs_again = any(again for _, _, again, _ in self._open)
         at_command = True  # Only there are words like ``if`` and ``done`` keywords.
         function_name = False
         # Separators are still there inside a substitution, which stays in one segment.
@@ -371,22 +378,25 @@ class CompoundTracker:
                 self._function = at_command = not re.search("[$=<>]", token)
             elif token[-1] == "(":  # A subshell; with text before it a substitution or array.
                 skip = conditional or self._function
+                self.runs_again |= self._function
+                self._open.append((")", skip, self._function, token == "("))
                 self._function = False
-                self._open.append((")", skip, token == "("))
                 skipped |= skip
                 at_command = True
             elif token == ")":  # Without an open parenthesis it ends a ``case`` pattern.
                 at_command = True
                 if self._open and self._open[-1][0] == ")":
-                    at_command = self._open.pop()[2]
+                    at_command = self._open.pop()[3]
             elif function_name:
                 self._function, function_name = True, False
             elif not at_command:
                 continue
             elif token in _COMPOUND_ENDS:
                 skip = conditional or self._function or token != "{"
+                again = self._function or _COMPOUND_ENDS[token] == "done"
+                self.runs_again |= again
                 self._function = False
-                self._open.append((_COMPOUND_ENDS[token], skip, True))
+                self._open.append((_COMPOUND_ENDS[token], skip, again, True))
                 skipped |= skip
                 at_command = token not in ("for", "select", "case")
             elif self._open and token == self._open[-1][0]:

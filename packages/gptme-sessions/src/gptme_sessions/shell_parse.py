@@ -763,7 +763,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
     conditional = False
     compounds = CompoundTracker()
     unsure = False  # The previous segment's write may not have happened.
-    repeated = False  # Such a write is in a compound's body.
+    repeated = False  # Such a write is in the body of a loop or function.
     executed = max(
         (
             _written_script_prefix(header, sub, body, literal=literal)
@@ -785,11 +785,11 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         unsure = writes_files(masked) and _segment_mentions_path(segment, paths)
         if compounds.may_skip(masked, conditional):
             conditional = True
-            if unsure and not repeated:
-                # A loop or function can run its body again after later segments, so go
-                # through all of them once more, with every copy unknown from here on.
+            if unsure and compounds.runs_again and not repeated:
+                # The body can run again, also after later segments: go through all from
+                # its start once more, with every copy unknown from here on.
                 repeated = True
-                segments.extend(segments)
+                segments.extend(segments[compounds.start :])
         unsure = unsure and conditional
         if segment.strip():  # Empty lines after &&/|| continue the same conditional list.
             conditional = separator in ("&&", "||") or (conditional and separator == "|")

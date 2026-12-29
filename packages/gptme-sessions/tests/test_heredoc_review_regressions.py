@@ -888,6 +888,8 @@ def test_finished_compound_keeps_the_short_bound(tmp_path, monkeypatch, tree_sit
         "cat a.sh && head -n 1 a.sh > first.txt; cat first.txt",
         "true && cp a.sh copy.sh; cat copy.sh",
         "if true; then cp a.sh backup.sh; fi",
+        f"{_CUT}; bash run.sh; if true; then cp a.sh run.sh; fi",
+        f"{_CUT}; bash run.sh; for i in 1; do cp a.sh run.sh; done",
         "for i in 1 2; do cat a.sh > /dev/null; done",
         "true && { cat a.sh > copy.sh; wc -l copy.sh; }",
         f"v=$(if true; then echo y; fi); {_CUT}; bash run.sh",
@@ -921,6 +923,9 @@ def test_script_that_is_not_run_in_full_has_no_nested_write(
         f"{_CUT}; for i in 1 2; do bash run.sh; cp a.sh run.sh; done",
         "for i in 1 2; do test -f run.sh && bash run.sh; cp a.sh run.sh; done",
         f"f() {{ cp a.sh run.sh; }}; {_CUT}; f; bash run.sh",
+        f"f() {{ if true; then cp a.sh run.sh; fi; }}; {_CUT}; f; bash run.sh",
+        f"f()\n(\ncp a.sh run.sh\n)\n{_CUT}; f; bash run.sh",
+        f"{_CUT}; if true; then for i in 1 2; do bash run.sh; cp a.sh run.sh; done; fi",
         f"cat a.sh > run.sh; if false; then echo x 2>&1; {_CUT}; fi; bash run.sh",
     ],
 )
