@@ -80,8 +80,8 @@ class DirectoryConfig:
     def is_special(self, path: Path) -> bool:
         """Whether ``path`` documents or supports the directory and is no entry in it.
 
-        ``readme.md`` counts like ``README.md``, unless it has frontmatter:
-        ``gptodo add README`` writes a real task to that very name.
+        ``readme.md`` counts like ``README.md``, unless its frontmatter has a
+        ``state``: ``gptodo add README`` writes a real task to that very name.
         """
         if path.name in self.special_files:
             return True
@@ -89,7 +89,14 @@ class DirectoryConfig:
             return False
         try:
             with path.open(encoding="utf-8", errors="replace") as file:
-                return file.readline().rstrip() != "---"
+                if file.readline().rstrip() != "---":
+                    return True
+                for line in file:
+                    if line.rstrip() == "---":
+                        break
+                    if line.startswith("state:"):
+                        return False
+                return True
         except OSError:
             return False  # let the loader report it
 

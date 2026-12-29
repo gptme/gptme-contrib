@@ -289,7 +289,10 @@ def test_load_tasks_single_file_readme_is_not_a_task(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("name", ["readme.md", "Readme.md", "README.MD"])
-def test_readme_is_not_a_task_in_any_casing(tmp_path: Path, monkeypatch, name: str) -> None:
+@pytest.mark.parametrize("text", ["# notes\n", "---\ntitle: Tasks\n---\nstate: of things\n"])
+def test_readme_is_not_a_task_in_any_casing(
+    tmp_path: Path, monkeypatch, name: str, text: str
+) -> None:
     """gptme/gptme-contrib#3807 review: only the exact name README.md was skipped."""
     from gptodo.hints import has_task_files  # noqa: PLC0415
     from gptodo.utils import _LazyArchiveTasks  # noqa: PLC0415
@@ -298,7 +301,7 @@ def test_readme_is_not_a_task_in_any_casing(tmp_path: Path, monkeypatch, name: s
     archive = tasks_dir / "archive"
     archive.mkdir(parents=True)
     readme = tasks_dir / name
-    readme.write_text("# notes\n")
+    readme.write_text(text)
     (archive / name).write_text("# archive notes\n")
     assert not has_task_files(tasks_dir)
     assert load_tasks(tasks_dir, recursive=True) == []
