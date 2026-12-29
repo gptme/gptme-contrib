@@ -1018,8 +1018,11 @@ check_ci_failures() {
             # while the run that replaced it reports "Test (1/4)": compare the
             # text around the placeholder. A name that starts with the
             # placeholder identifies nothing and matches only itself.
+            # Without a custom name there is no placeholder: "release" is replaced
+            # by "release (macos-latest)" (ActivityWatch/aw-tauri#429).
             def same_job($old; $new):
                 $old == $new
+                or ($old != "" and ($new | startswith($old + " (") and endswith(")")))
                 or (($old | contains("${{"))
                     and (($old | split("${{")[0]) as $head
                          | ($old | split("}}")[-1]) as $tail

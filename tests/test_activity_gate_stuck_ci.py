@@ -494,6 +494,26 @@ def test_fallback_shape_missing_workflow_name_does_not_supersede() -> None:
         # Another job, and a name that is nothing but a placeholder.
         ("Test (${{ matrix.shard }}/4)", [("Test (1/2)", "SUCCESS")], "bad"),
         ("${{ matrix.os }}", [("lint", "SUCCESS")], "bad"),
+        # A matrix job without a custom name keeps its bare job name instead
+        # (ActivityWatch/aw-tauri#429).
+        (
+            "release",
+            [
+                ("release (macos-latest)", "SUCCESS"),
+                ("release (windows-latest)", "SUCCESS"),
+            ],
+            "green",
+        ),
+        (
+            "release",
+            [
+                ("release (macos-latest)", "FAILURE"),
+                ("release (windows-latest)", "SUCCESS"),
+            ],
+            "bad",
+        ),
+        ("release", [("release (macos-latest)", "CANCELLED")], "bad"),
+        ("release", [("release-notes", "SUCCESS")], "bad"),
     ],
 )
 def test_unexpanded_matrix_job_is_superseded_by_its_shards(
