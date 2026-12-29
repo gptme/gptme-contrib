@@ -245,6 +245,7 @@ def configured_settings(config: BehaviorConfig | None = None) -> BehaviorSetting
     own = {
         "deadline_pattern": config.deadline_pattern,
         "queue_pattern": config.queue_pattern,
+        "duration_pattern": config.duration_pattern,
     }
     return BehaviorSettings(**{k: re.compile(v) for k, v in own.items() if v is not None})
 

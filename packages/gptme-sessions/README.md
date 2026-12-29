@@ -884,13 +884,14 @@ auto-discovered.
 
 `post-session` adds one row per session to `behavior-counters.jsonl` beside the session records: slow
 searches, minutes left at the end, blocked waiting, failed tool calls and auto-compactions, with the
-start time, run type, model, harness and harness version. The deadline phrase and the queue commands
-differ per agent, so set your own; both are regular expressions:
+start time, run type, model, harness and harness version. The phrase that limits a session and the
+queue commands differ per agent, so set your own; all are regular expressions:
 
 ```toml
 [behavior]
 enabled = true   # the default; false writes no rows
 deadline_pattern = 'Stop by (\d\d):(\d\d) UTC'   # hour and minute; without a match, no "stopped early"
+duration_pattern = 'You have ~?(\d+) minutes'   # instead, for prompts that give a length and no clock time
 queue_pattern = 'gptodo (?:next|ready|status)'
 ```
 
