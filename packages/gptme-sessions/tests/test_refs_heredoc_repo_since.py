@@ -674,3 +674,35 @@ def test_implicit_mapfile_destination_invalidates_a_repository(builtin: str) -> 
 @pytest.mark.parametrize("builtin", ["mapfile -t", "readarray -t"])
 def test_implicit_mapfile_write_preserves_an_unrelated_repository(builtin: str) -> None:
     assert refs(f'R=o/r; {builtin} <<< x/y; gh pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("substitution", ["$(printf 2)", "`printf 2`", "$(cat suffix.txt)"])
+@pytest.mark.parametrize("quoted", [False, True])
+def test_direct_substituted_repository_is_unresolved(substitution: str, quoted: bool) -> None:
+    value = f'"o/r{substitution}"' if quoted else f"o/r{substitution}"
+    # Plain cat retains the existing exception for paired-output confirmation;
+    # its unknown contents still cannot prove which repository was used.
+    ok = 1 if substitution == "$(cat suffix.txt)" else None
+    assert refs(f"gh pr view 12 -R {value}") == [(None, 12, "viewed", ok)]
+
+
+def test_substitution_placeholder_cannot_expand_as_a_known_repo_variable() -> None:
+    assert refs('SUBST=o/r; gh pr view 12 -R "$(printf x/y)"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        'printf -v "$D" x/y',
+        'printf -v"$D" x/y',
+        'printf -v "$(printf R)" x/y',
+        'read "$D" <<< x/y',
+        'read -a"$D" <<< x/y',
+        'mapfile -t "$D" <<< x/y',
+        'readarray -t "$D" <<< x/y',
+        'unset "$D"',
+        'getopts a "$D"',
+    ],
+)
+def test_unknown_builtin_destination_invalidates_a_repository(write: str) -> None:
+    assert refs(f'R=o/r; D=R; {write}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]

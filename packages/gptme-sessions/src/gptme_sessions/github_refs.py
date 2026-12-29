@@ -357,11 +357,12 @@ def _repo_flag_slug(value: str) -> str | None:
 def _times_set(cmd: str, name: str) -> int:
     """How often *cmd* sets a variable; a loop, ``read`` or ``unset`` counts as many times."""
     for segment in _split_shell_segments(cmd):
-        words = _command_words(segment)
+        words = _command_words(_mask_substitutions(segment, placeholder="$?"))
         if words[:1] == ["printf"] and len(words) > 1:
             destination = words[2:3] if words[1] == "-v" else [words[1].removeprefix("-v")]
             if words[1].startswith("-v") and any(
-                re.fullmatch(rf"{re.escape(name)}(?:\[.*\])?", word) for word in destination
+                "$" in word or re.fullmatch(rf"{re.escape(name)}(?:\[.*\])?", word)
+                for word in destination
             ):
                 return 2
         if words[:1] == ["read"] and any(
@@ -370,8 +371,12 @@ def _times_set(cmd: str, name: str) -> int:
             return 2
         if words[:1] and words[0] in {"read", "readarray", "mapfile", "unset", "getopts"}:
             # Tokenization removes quotes around builtin destinations. Treat any
-            # matching argument conservatively rather than interpret all options.
-            if any(re.fullmatch(rf"{re.escape(name)}(?:\[.*\])?", word) for word in words[1:]):
+            # matching or unknown argument conservatively rather than interpret
+            # all options; a dynamic destination could name any inferred repo.
+            if any(
+                "$" in word or re.fullmatch(rf"{re.escape(name)}(?:\[.*\])?", word)
+                for word in words[1:]
+            ):
                 return 2
     # With no destination, read writes REPLY and mapfile/readarray write MAPFILE.
     # Conservatively invalidate those defaults for every call of their builtin.
@@ -423,7 +428,7 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
     for i, segment in enumerate(segments):
         # A substitution result is unknown, not the literal repository suffix
         # SUBST. Use a placeholder that cannot pass repository validation.
-        tokens = _shell_tokens(_mask_substitutions(segment, placeholder="$SUBST"))
+        tokens = _shell_tokens(_mask_substitutions(segment, placeholder="$?"))
         compound = compound or not _COMPOUND_WORDS.isdisjoint(tokens)
         # Even ``cd && R=o/r`` may be skipped; a command after a later
         # semicolon/newline can still read the inherited value of R.
@@ -923,7 +928,7 @@ def _extract_from_shell(
         ):
             repos.clear()
         repos.update(assigned)
-        expanded_seg = _expand_repos(_mask_substitutions(seg), repos)
+        expanded_seg = _expand_repos(_mask_substitutions(seg, placeholder="$?"), repos)
         command_words = _command_words(expanded_seg, keep_interpreter=True)
 
         # Only an executed cd changes the shell directory for later segments.
