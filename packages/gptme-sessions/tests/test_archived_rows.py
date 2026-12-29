@@ -571,6 +571,55 @@ def test_restored_copy_that_is_deleted_again_stays_searchable(env: dict, same_te
     assert _citations(index, "zebra")
 
 
+@pytest.mark.parametrize("copy", ["restored", "unrelated", "bundle_damaged"])
+def test_restored_agy_pair_that_is_deleted_again(tmp_path: Path, copy: str) -> None:
+    """Its row has the size of both files, which no single sealed member has."""
+    logs = tmp_path / "brain" / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    line = {
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "zebra plan",
+    }
+    text = json.dumps(line) + "\n"
+    pair = [logs / "transcript.jsonl", logs / "transcript_full.jsonl"]
+    old = time.time() - 30 * DAY
+    for path in pair:
+        path.write_text(text)
+        os.utime(path, (old, old))
+    bundles, index = tmp_path / "bundles", tmp_path / "sessions.db"
+    assert archive.seal(pair[:1], bundles, older_than_days=7).sealed == 2
+    if copy == "unrelated":
+        text = text.replace("zebra", "llama").replace("2026-03-01", "2026-06-01")
+    for path in pair:
+        path.unlink()
+        path.write_text(text)
+    build_index(index, paths=pair[:1])
+    for path in pair:
+        path.unlink()
+    (bundle,) = bundles.glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    if copy == "bundle_damaged":
+        bundle.unlink()
+        bundle.write_bytes(b"not an xz stream")
+        stats = build_index(index, paths=[], archives=[bundles])
+        assert (stats.unverified, stats.removed) == (1, 0)
+        assert _citations(index, "zebra")
+        bundle.write_bytes(good)
+
+    stats = build_index(index, paths=[], archives=[bundles])
+
+    kept = copy != "unrelated"
+    assert (stats.archived, stats.removed) == (int(kept), int(not kept))
+    assert bool(_citations(index, "zebra")) is kept
+    assert not _citations(index, "llama")
+    build_index(index, paths=[])
+    assert bool(_citations(index, "zebra")) is kept
+
+
 def test_unrelated_transcript_of_the_same_size_does_not_pass_for_the_sealed_one(env: dict) -> None:
     """gptme reuses a path; the size alone must not mix two sessions into one row."""
     index, victim = env["index"], env["paths"][0]

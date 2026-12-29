@@ -388,6 +388,17 @@ def replaced_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     ).fetchall()
 
 
+def _sealed_versions(
+    path: str, file_id: str | None, sealed: Sealed
+) -> list[tuple[SealedMember, ...]]:
+    """What the bundles hold for *path*: single members, or pairs for a native agy
+    log that was read together with its full companion."""
+    versions = [sealed.get(path, ())]
+    if file_id is not None and "|" in file_id:
+        versions.append(sealed.get(str(full_companion_path(Path(path))), ()))
+    return list(product(*versions))
+
+
 def _is_sealed_session(conn: sqlite3.Connection, path: str, entry: SealedMember) -> bool | None:
     """Whether the row at *path* and *entry* are one session, by the rule for a
     changed file on disk: a gptme path can be reused by an unrelated chat.
@@ -420,17 +431,24 @@ def fall_back_to_sealed(
 
     The file may have held other turns than were sealed, so the sessions are also
     marked for a re-read: the index must show what the bundle holds, as a rebuild
-    would. Updates *known* and returns the gone paths under their new names.
+    would (except an agy pair, which ``reparse`` can't read: an edited copy of equal
+    length keeps the edited text). Updates *known* and returns the gone paths under
+    their new names.
     """
     paths = []
     restored = set()
     for path in gone:
         target = path
-        found = [m for m in sealed.get(path, ()) if m.member.size == known[path][0]]
+        size, _, stored_id = known[path]
+        found = [
+            members
+            for members in _sealed_versions(path, stored_id, sealed)
+            if sum(m.member.size for m in members) == size
+        ]
         plain = path.removesuffix(COMPRESSED_SUFFIX)
         if not found and plain not in known and not os.path.lexists(plain):
             target = plain
-            found = list(sealed.get(plain, ()))
+            found = _sealed_versions(plain, None, sealed)
         if (
             not found
             or sealed_as(path, known[path], sealed)
@@ -444,11 +462,12 @@ def fall_back_to_sealed(
         ):
             paths.append(path)
             continue
-        newest = max(found, key=lambda m: m.member.mtime_ns)
+        found.sort(key=lambda members: [m.member.mtime_ns for m in members], reverse=True)
+        newest = found[0]
         if target == path:
             same: bool | None = False
-            for candidate in sorted(found, key=lambda m: m.member.mtime_ns, reverse=True):
-                match = _is_sealed_session(conn, path, candidate)
+            for candidate in found:
+                match = _is_sealed_session(conn, path, candidate[0])
                 if match:
                     newest, same = candidate, True
                     break
@@ -468,16 +487,19 @@ def fall_back_to_sealed(
                 conn.execute("UPDATE sessions SET archived_at = NULL WHERE path = ?", (path,))
                 paths.append(path)
                 continue
-        member = newest.member
-        file_id = f"0:{member.ino}"  # the device is not recorded, and not compared
-        token = session_index._stamp_token(f"{member.mtime_ns}:{file_id}")
+        ids = [f"0:{m.member.ino}" for m in newest]  # the device is not recorded, and not compared
+        file_id = "|".join(ids)
+        token = session_index._stamp_token(
+            ":".join(f"{m.member.mtime_ns}:{i}" for m, i in zip(newest, ids))
+        )
+        size = sum(m.member.size for m in newest)
         conn.execute("UPDATE sessions SET path = ? WHERE path = ?", (target, path))
         conn.execute(
             "UPDATE files SET path = ?, size = ?, mtime_ns = ?, file_id = ? WHERE path = ?",
-            (target, member.size, token, file_id, path),
+            (target, size, token, file_id, path),
         )
         del known[path]
-        known[target] = (member.size, token, file_id)
+        known[target] = (size, token, file_id)
         paths.append(target)
         restored.add(target)
     if restored:
