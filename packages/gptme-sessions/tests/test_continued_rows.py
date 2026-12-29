@@ -425,7 +425,7 @@ def test_upgrade_keeps_archived_rows_when_the_file_already_reappeared(tmp_path: 
 def _restamp(path: Path, timestamp: str | None) -> None:
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     for row in rows:
-        row.pop("timestamp")
+        row.pop("timestamp", None)
         if timestamp:
             row["timestamp"] = timestamp
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -456,6 +456,38 @@ def test_recreated_file_without_turns_keeps_the_archived_ones(tmp_path: Path) ->
     session_index.build_index(index, paths=[path], archives=[bundles])
     assert _turns(index)[:2] == before
     assert [text for _, text in _turns(index)[2:]] == ["find the walrus"]
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+def test_restored_untimestamped_history_after_continuation_is_not_doubled(
+    tmp_path: Path, rebuild: bool, partial: bool
+) -> None:
+    path, index = tmp_path / "logs" / f"{SID}.jsonl", tmp_path / "index.db"
+    bundles = tmp_path / "bundles"
+    _write(path, "find the zebra", 0)
+    _write(path, "zebra found", 1, append=True)
+    _restamp(path, None)
+    old = time.time() - 30 * 86400
+    os.utime(path, (old, old))
+    original = path.read_text()
+    session_index.build_index(index, paths=[path])
+    before = _turns(index)
+    (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
+    assert prune_local_bundles([bundle], index=index, apply=True).files == 1
+    _write(path, "find the walrus", 2)
+    _restamp(path, None)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    assert [text for _, text in _turns(index)] == [t for _, t in before] + ["find the walrus"]
+    # Restore the complete prefix or just its final turn, followed by new text.
+    path.write_text(original.splitlines(keepends=True)[-1] if partial else original)
+    _write(path, "find the otter", 3, append=True)
+    _restamp(path, None)
+    session_index.build_index(index, paths=[path], rebuild=rebuild)
+    assert _turns(index)[:2] == before
+    assert [text for _, text in _turns(index)[2:]] == ["find the otter"]
+    session_index.build_index(index, paths=[path])
+    assert [text for _, text in _turns(index)[2:]] == ["find the otter"]
 
 
 def test_restored_session_without_timestamps_is_not_doubled(tmp_path: Path) -> None:

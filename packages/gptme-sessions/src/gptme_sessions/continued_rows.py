@@ -62,9 +62,7 @@ def prepare(
     archived = [(ts, role, tool, text) for _, ts, role, tool, text in stored]
     identities = [(m.timestamp, m.role, m.tool_name, text) for _, m, text in rendered]
     skip = 0
-    if before & after:
-        if not prefix:
-            return None  # original file restored, before any continuation
+    if prefix:
         # Skip only a matching leading run, not the remaining prefix's length:
         # a restored older segment can immediately be followed by new turns.
         # A nonmatching head is live text even if a later turn is archived.
@@ -72,8 +70,12 @@ def prepare(
         for seq, turn in enumerate(archived[:prefix]):
             positions.setdefault(turn, seq)
         start = positions.get(identities[0]) if identities else None
-        # Without the text: the archived one may come from an older renderer.
-        if [turn[:3] for turn in identities[:prefix]] == [turn[:3] for turn in archived[:prefix]]:
+        # A timestamp identifies a turn across renderer changes. Untimestamped
+        # turns need matching text too: role/tool alone would erase new history.
+        if len(identities) >= prefix and all(
+            turn[:3] == old[:3] and (turn[0] is not None or turn[3] == old[3])
+            for turn, old in zip(identities[:prefix], archived[:prefix])
+        ):
             return None  # complete original prefix restored
         if start is not None:
             while (
@@ -82,7 +84,9 @@ def prepare(
                 and identities[skip] == archived[start + skip]
             ):
                 skip += 1
-    elif not prefix:
+    elif before & after:
+        return None  # original file restored, before any continuation
+    else:
         # The UUID says it is this session, so a file that shares nothing with
         # the archived turns continues them. Its clock is no evidence: a queued
         # message is stamped before the turn it follows.
