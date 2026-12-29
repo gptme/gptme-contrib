@@ -766,3 +766,49 @@ def test_target_directory_tracks_a_new_script_copy(
     (tmp_path / "d").mkdir()
     command = _SCRIPT.format(_WRITES_B) + f"{copier} {option} a.sh; bash d/a.sh"
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize(
+    "option", ["-n", "-fn", "--no-clobber", "--no-clob", "-i", "--interactive", "-u", "--update"]
+)
+@pytest.mark.parametrize(
+    "form", ["{0} short.sh run.sh", "short.sh run.sh {0}", "{0} -T short.sh run.sh"]
+)
+def test_skipped_replacement_keeps_the_old_script(
+    tmp_path, monkeypatch, tree_sitter, copier, option, form
+):
+    # ``touch`` makes the destination newer, so that an update skips it too.
+    command = (
+        _SCRIPT.format("# first\n" + _WRITES_B)
+        + "head -n 1 a.sh > short.sh; cat a.sh > run.sh; touch -d 2001-01-01 short.sh; "
+        + f"{copier} {form.format(option)} < /dev/null; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize("option", ["-n -t d", "-nt d", "-ntd", "-n --target-directory=d"])
+def test_skipped_replacement_in_a_target_directory(
+    tmp_path, monkeypatch, tree_sitter, copier, option
+):
+    (tmp_path / "d").mkdir()
+    command = (
+        _SCRIPT.format("# first\n" + _WRITES_B)
+        + "cat a.sh > d/run.sh; head -n 1 a.sh > run.sh; "
+        + f"{copier} {option} run.sh; bash d/run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("option", ["-f", "-Snew", "--suffix -n", "--suffix=-u", "--"])
+def test_certain_replacement_keeps_the_short_bound(tmp_path, monkeypatch, tree_sitter, option):
+    command = (
+        _SCRIPT.format("# first\n" + _WRITES_B)
+        + "cat a.sh > run.sh; head -n 1 a.sh > short.sh; "
+        + f"cp {option} short.sh run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])

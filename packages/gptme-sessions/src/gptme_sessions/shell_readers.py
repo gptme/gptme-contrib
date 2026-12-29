@@ -274,7 +274,7 @@ def track_copies(
         contents.clear()  # Quote-stripped operators or spaced numeric operands are ambiguous.
         return
     words, _ = _without_redirects(words)
-    words, directory = _copy_words(words)
+    words, directory, may_skip = _copy_words(words)
     if len(words) < 3:
         return
     sources = {os.path.normpath(word) for word in words[1:-1]}
@@ -283,15 +283,25 @@ def track_copies(
         dests.add(os.path.normpath(words[-1]))
     if (sources | dests) & paths:
         paths |= dests
+        if may_skip:  # Each destination holds its old or its new bytes: can't be told.
+            for dest in dests:
+                contents.pop(dest, None)
+            return
         for dest in dests - sources:
             contents.pop(dest, None)
         contents.update(copied_contents(words, contents, sources, directory=directory))
 
 
-def _copy_words(words: list[str]) -> tuple[list[str], bool]:
-    """Normalize cp/mv operands, keeping an explicit target directory separate from sources."""
+def _copy_words(words: list[str]) -> tuple[list[str], bool, bool]:
+    """Normalize cp/mv operands, keeping an explicit target directory separate from sources.
+
+    Also returns whether the last operand comes from a target-directory option, and
+    whether an option (no-clobber, interactive, update) can leave an existing
+    destination as it was.
+    """
     operands = []
     target_directory = None
+    may_skip = False
     options = True
     args = iter(words[1:])
     for word in args:
@@ -306,15 +316,18 @@ def _copy_words(words: list[str]) -> tuple[list[str], bool]:
         elif options and word.startswith("-") and not word.startswith("--"):
             # -t and -S consume the rest of a cluster or the next word. A 't'
             # inside a suffix is data, not another option.
+            may_skip = may_skip or bool(re.match("[^tS]*[niu]", word[1:]))
             if match := re.search("[tS]", word[1:]):
                 value = word[match.end() + 1 :] or next(args, "")
                 if match[0] == "t":
                     target_directory = value
+        elif options and re.match("--(?:no-c|i|u)", word):  # GNU accepts shortened names.
+            may_skip = True
         elif not options or not word.startswith("-"):
             operands.append(word)
     if target_directory is not None:
         operands.append(target_directory)
-    return [words[0], *operands], target_directory is not None
+    return [words[0], *operands], target_directory is not None, may_skip
 
 
 def writes_files(masked: str) -> bool:
