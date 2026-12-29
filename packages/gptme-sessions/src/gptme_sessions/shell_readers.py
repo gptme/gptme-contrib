@@ -98,7 +98,9 @@ def _head_content(args: tuple[str, int, str], body: bytes) -> bytes:
     )
     if UNKNOWN not in kept:
         return kept
-    return body.partition(UNKNOWN)[0] + UNKNOWN
+    # The unknown text may be shorter than the cut: count it as empty, so a script that
+    # could fit keeps its write (a false signal is cheaper than a lost one).
+    return UNKNOWN + _head_content(args, body.replace(UNKNOWN, b""))
 
 
 # Stands for text of unknown length in tracked contents; a shell script holds no NUL.

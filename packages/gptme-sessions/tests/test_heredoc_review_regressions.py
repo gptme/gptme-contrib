@@ -135,24 +135,29 @@ def test_head_retained_prefix_can_execute(tmp_path, monkeypatch, tree_sitter, co
 
 
 @pytest.mark.parametrize("tree_sitter", [True, False])
-def test_head_of_appended_script_may_not_include_body(tmp_path, monkeypatch, tree_sitter):
-    command = (
-        "printf '# prefix\\n%.0s' {1..5} > a.sh\n"
-        "cat >> a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n"
-        "cat a.sh | head -n 5 | bash"
+@pytest.mark.parametrize("prefix_lines", [1, 5])
+@pytest.mark.parametrize("how", ["append", "concatenate"])
+def test_head_after_text_of_unknown_length_keeps_the_write(
+    tmp_path, monkeypatch, tree_sitter, prefix_lines, how
+):
+    # How long the earlier text is can't be told from the command. With one earlier
+    # line Bash runs the script's write; with five it does not. The write is reported
+    # for both, as a lost write is worse than a false one.
+    setup = f"printf '# prefix\\n%.0s' {{1..{prefix_lines}}} > x.sh\n"
+    script = "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n"
+    if how == "append":
+        command = setup.replace("x.sh", "a.sh") + script.replace("> a.sh", ">> a.sh")
+        command += "cat a.sh | head -n 4 | bash"
+    else:
+        command = setup + script + "cat x.sh a.sh | head -n 4 | bash"
+    _check_execution(
+        tmp_path,
+        monkeypatch,
+        tree_sitter,
+        command,
+        ["a.sh", "b.md"],
+        executed=prefix_lines == 1,
     )
-    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
-
-
-@pytest.mark.parametrize("tree_sitter", [True, False])
-def test_head_of_concatenated_copy_respects_prefix_provenance(tmp_path, monkeypatch, tree_sitter):
-    command = (
-        "printf '# prefix\\n%.0s' {1..5} > x.sh\n"
-        "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n"
-        "cat x.sh a.sh > run.sh\n"
-        "cat run.sh | head -n 5 | bash"
-    )
-    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
 
 
 @pytest.mark.parametrize("tree_sitter", [True, False])
@@ -315,7 +320,7 @@ def test_head_retains_only_first_write(tmp_path, monkeypatch, tree_sitter):
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
 
 
-def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
+def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written, *, executed=None):
     if not shutil.which("bash"):
         pytest.skip("Bash is required for the execution oracle")
     program = command.split()[0]
@@ -334,7 +339,7 @@ def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
     # Copy destinations are not heredoc writes. Check the nested write against
     # execution separately, then the parser and the actual transcript caller.
     nested = "tracked.md" if "tracked.md" in command else "b.md"
-    assert (tmp_path / nested).exists() is (nested in written)
+    assert (tmp_path / nested).exists() is (nested in written if executed is None else executed)
     messages = [
         {
             "type": "assistant",
