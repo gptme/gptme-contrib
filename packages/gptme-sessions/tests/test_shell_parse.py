@@ -742,6 +742,10 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
         ("echo 'x <<EOF'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
         ("echo 'x\ny <<EOF'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
         ('echo "x <<EOF"\ncat > b.md <<EOF\nhi\nEOF', ["b.md"]),
+        # Nor does a left shift.
+        ("echo $((1<<2))\ncat > b.md <<EOF\nitems:\n2\nEOF", ["b.md"]),
+        ("(( x = 1 << n ))\ncat > b.md <<EOF\nn\nEOF", ["b.md"]),
+        ("echo $((1<<2)); cat > b.md <<EOF\n2\nEOF", ["b.md"]),
         # No closing line: not taken for a here-document.
         ("echo '1 << n'\ncat > b.md <<X\nhi\nX", ["b.md"]),
     ],

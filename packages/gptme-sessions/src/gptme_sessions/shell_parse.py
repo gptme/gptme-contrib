@@ -488,6 +488,9 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
         for m in _HEREDOC_OP_RE.finditer(line):
             if masked[m.start()] != "<" or line[: m.start()].endswith("<"):  # <<< is a here-string
                 continue
+            opened = masked[: m.start()]
+            if opened.rfind("((") > opened.rfind("))"):  # a left shift: $((1<<2))
+                continue
             word = next(g for g in (m.group(2), m.group(3), m.group(5)) if g is not None)
             end = i
             while end < len(lines):
