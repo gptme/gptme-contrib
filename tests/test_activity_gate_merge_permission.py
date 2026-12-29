@@ -858,7 +858,15 @@ def test_markdown_preview_does_not_consume_handoff_refresh_cooldown(
 
 @pytest.mark.parametrize("marker_only", [False, True])
 @pytest.mark.parametrize(
-    "human_activity", ["comment", "review", "same-second-review", "inline-reply"]
+    "human_activity",
+    [
+        "comment",
+        "review",
+        "same-second-review",
+        "inline-reply",
+        "edited-comment",
+        "edited-inline",
+    ],
 )
 def test_human_after_handoff_blocks_refresh_and_new_note(
     tmp_path: Path, marker_only: bool, human_activity: str
@@ -885,6 +893,25 @@ def test_human_after_handoff_blocks_refresh_and_new_note(
             {"id": i, "user": {"login": "ci[bot]", "type": "Bot"}, "body": "CI"}
             for i in range(100)
         ] + [human | {"id": 9002, "created_at": "2026-12-29T02:00:00Z"}]
+    elif human_activity == "edited-comment":
+        comments.insert(
+            0,
+            human
+            | {
+                "id": 8000,
+                "created_at": "2026-12-29T00:00:00Z",
+                "updated_at": "2026-12-29T02:00:00Z",
+            },
+        )
+    elif human_activity == "edited-inline":
+        inline_comments = [
+            human
+            | {
+                "in_reply_to_id": 1,
+                "created_at": "2026-12-29T00:00:00Z",
+                "updated_at": "2026-12-29T02:00:00Z",
+            }
+        ]
     elif human_activity == "inline-reply":
         # The parent review predates the handoff; replying does not resubmit it.
         reviews = [
@@ -1185,7 +1212,8 @@ def test_note_that_only_mentions_the_maintainer_gets_the_marker(tmp_path: Path) 
     )
     assert result.returncode in (0, 1), result.stderr
     log = marker.read_text()
-    assert log.startswith("patch:9001\nCI green, ready to merge"), log
+    assert log.startswith("patch:9001\nMergeable, with no Actions run"), log
+    assert "CI green" not in log, log
     assert f"bob-pm-human-merge-required head={HEAD_B}" in log, log
 
 

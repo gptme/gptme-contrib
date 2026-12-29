@@ -50,11 +50,16 @@ refresh_maintainer_waiting_comment_marker() {
                 | if ([
                     $all[$idx + 1:][] | select(is_human($bot; $author))
                   ] + [
+                    $all[] | select(is_human($bot; $author)
+                        and .updated_at != null and (.updated_at >= $handoff_at))
+                  ] + [
                     $reviews[] | select(is_human($bot; $author)
-                        and .submitted_at != null and (.submitted_at >= $handoff_at))
+                        and (.updated_at // .submitted_at) != null
+                        and ((.updated_at // .submitted_at) >= $handoff_at))
                   ] + [
                     $inline[] | select(is_human($bot; $author)
-                        and .created_at != null and (.created_at >= $handoff_at))
+                        and (.updated_at // .created_at) != null
+                        and ((.updated_at // .created_at) >= $handoff_at))
                   ] | length) > 0 then {blocked: true}
                   else {id: $all[$idx].id, body: ($all[$idx].body // "")}
                   end
@@ -77,7 +82,7 @@ refresh_maintainer_waiting_comment_marker() {
     esac
 
     local new_body
-    if [ -n "$current_note" ] && [[ "$old_body" == *"but the bot has pull-only access to this repo"* || "$old_body" == "CI-green and mergeable"* ]]; then
+    if [ -n "$current_note" ] && [[ "$old_body" == *"but the bot has pull-only access to this repo"* || "${old_body,,}" == ci-green* || "${old_body,,}" == "ci green"* ]]; then
         # Include legacy gate notes without the pull-only footer: their CI and
         # score claims are about the old head too.
         new_body=$current_note
