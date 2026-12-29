@@ -718,3 +718,51 @@ def test_conditional_state_survives_continuations(
         + f"cat a.sh > run.sh; {guard} {continuation}head -n 1 a.sh > run.sh; bash run.sh"
     )
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("first", ["-n", "-b"])
+@pytest.mark.parametrize("second", ["-n", "-b"])
+@pytest.mark.parametrize("via_copy", [False, True])
+def test_repeated_numbering_keeps_executed_write(
+    tmp_path, monkeypatch, tree_sitter, first, second, via_copy
+):
+    later = (
+        f"cat {first} a.sh > numbered.sh; cat {second} numbered.sh | bash; true"
+        if via_copy
+        else f"cat {first} a.sh | cat {second} | bash; true"
+    )
+    command = _SCRIPT.format("# first\n" + _WRITES_B) + later
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "option", ["--target-directory=d", "--target-directory d", "-td", "-ftd", "-t d"]
+)
+@pytest.mark.parametrize("after_source", [False, True])
+@pytest.mark.parametrize("trailing", ["", " -p", " --suffix=target", " -Starget"])
+@pytest.mark.parametrize("script", ["short.sh", "d/short.sh"])
+def test_target_directory_copy_preserves_unchanged_bound(
+    tmp_path, monkeypatch, tree_sitter, option, after_source, trailing, script
+):
+    (tmp_path / "d").mkdir()
+    args = f"short.sh {option}" if after_source else f"{option} short.sh"
+    command = (
+        _SCRIPT.format("# first\n" + _WRITES_B)
+        + f"head -n 1 a.sh > short.sh; cp {args}{trailing}; bash {script}"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize(
+    "option", ["--target-directory=d", "--target-directory d", "-td", "-ftd", "-t d"]
+)
+def test_target_directory_tracks_a_new_script_copy(
+    tmp_path, monkeypatch, tree_sitter, copier, option
+):
+    (tmp_path / "d").mkdir()
+    command = _SCRIPT.format(_WRITES_B) + f"{copier} {option} a.sh; bash d/a.sh"
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])

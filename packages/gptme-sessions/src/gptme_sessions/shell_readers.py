@@ -223,8 +223,10 @@ def reader_content(
         if len(content) > _MAX_CONTENT:
             return None
     if numbering:
-        if UNKNOWN in content:
-            return None  # Unknown text has unknown lines, so unknown numbers.
+        if UNKNOWN in content or not source.startswith(content):
+            # Only one numbering pass over an original prefix is modelled. A
+            # transformed copy (including already numbered text) stays unbounded.
+            return None
         content = number_lines(content, numbering)
     return _head_content(args, content) if args else content
 
@@ -248,14 +250,18 @@ def heredoc_contents(
 
 
 def copied_contents(
-    words: list[str], known: Mapping[str, bytes], sources: Collection[str]
+    words: list[str],
+    known: Mapping[str, bytes],
+    sources: Collection[str],
+    *,
+    directory: bool = False,
 ) -> dict[str, bytes]:
     """Keep each source's own bytes when cp/mv copies several files into a directory."""
     result = {}
     for src in sources:
         if src in known:
             result[os.path.normpath(os.path.join(words[-1], os.path.basename(src)))] = known[src]
-            if len(words) == 3:
+            if len(words) == 3 and not directory:
                 result[os.path.normpath(words[-1])] = known[src]
     return result
 
@@ -268,50 +274,47 @@ def track_copies(
         contents.clear()  # Quote-stripped operators or spaced numeric operands are ambiguous.
         return
     words, _ = _without_redirects(words)
+    words, directory = _copy_words(words)
     if len(words) < 3:
         return
-    sources = {os.path.normpath(word) for word in words[1:-1] if not word.startswith("-")}
-    dests = {
-        os.path.normpath(words[-1]),
-        *(os.path.normpath(os.path.join(words[-1], os.path.basename(src))) for src in sources),
-    }
+    sources = {os.path.normpath(word) for word in words[1:-1]}
+    dests = {os.path.normpath(os.path.join(words[-1], os.path.basename(src))) for src in sources}
+    if not directory:
+        dests.add(os.path.normpath(words[-1]))
     if (sources | dests) & paths:
         paths |= dests
         for dest in dests - sources:
             contents.pop(dest, None)
-        contents.update(copied_contents(words, contents, sources))
+        contents.update(copied_contents(words, contents, sources, directory=directory))
 
 
-def invalidate_overwritten(
-    words: list[str], contents: dict[str, bytes], paths: Collection[str]
-) -> None:
-    """Forget what a copy held when cp/mv may overwrite it from a file that is not a known copy.
-
-    Any of the script may then run. The destination can be a directory, so it need
-    not be named: ``cp alias.sh dir`` replaces ``dir/alias.sh``.
-    """
+def _copy_words(words: list[str]) -> tuple[list[str], bool]:
+    """Normalize cp/mv operands, keeping an explicit target directory separate from sources."""
     operands = []
+    target_directory = None
     options = True
-    for word in words[1:]:
+    args = iter(words[1:])
+    for word in args:
         if options and word == "--":
             options = False
+        elif options and word == "--target-directory":
+            target_directory = next(args, "")
         elif options and word.startswith("--target-directory="):
-            operands.append(word.split("=", 1)[1])
+            target_directory = word.split("=", 1)[1]
+        elif options and word == "--suffix":
+            next(args, "")  # The backup suffix is not an input file.
         elif options and word.startswith("-") and not word.startswith("--"):
-            # In a short-option cluster, -t consumes the rest as its value.
-            # A separate value (including plain -t dir) is collected below.
-            if "t" in word[1:] and (target := word.split("t", 1)[1]):
-                operands.append(target)
+            # -t and -S consume the rest of a cluster or the next word. A 't'
+            # inside a suffix is data, not another option.
+            if match := re.search("[tS]", word[1:]):
+                value = word[match.end() + 1 :] or next(args, "")
+                if match[0] == "t":
+                    target_directory = value
         elif not options or not word.startswith("-"):
             operands.append(word)
-    known = {os.path.normpath(word) for word in operands[:-1]} & set(paths)
-    for dest in {
-        os.path.normpath(os.path.join(operand, os.path.basename(word)))
-        for operand in operands
-        for word in operands
-    } | {os.path.normpath(word) for word in operands}:
-        if dest not in known:
-            contents.pop(dest, None)
+    if target_directory is not None:
+        operands.append(target_directory)
+    return [words[0], *operands], target_directory is not None
 
 
 def writes_files(masked: str) -> bool:

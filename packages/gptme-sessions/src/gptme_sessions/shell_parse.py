@@ -39,7 +39,6 @@ from .shell_readers import (
     UNKNOWN,
     executed_text,
     heredoc_contents,
-    invalidate_overwritten,
     is_syntax_only_shell,
     reader_content,
     reader_copy_paths,
@@ -779,8 +778,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
             return len(source)
         if segment.strip():  # Empty lines after &&/|| continue the same conditional list.
             conditional = separator in ("&&", "||") or (conditional and separator == "|")
-        if name in ("cp", "mv"):
-            invalidate_overwritten(words, contents, paths)
+
         copies = reader_copy_paths(segment, masked, words)
         truncated = reader_copy_paths(segment, masked, words, truncating_only=True)
         # What an append adds to; a truncated copy starts empty.
