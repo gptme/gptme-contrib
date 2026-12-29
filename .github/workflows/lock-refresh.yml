@@ -70,10 +70,33 @@ jobs:
               --title "$TITLE" --body "$body"
           fi
 
-          # Pushes and PRs made with GITHUB_TOKEN do not trigger workflows, but
-          # workflow_dispatch does. Run every workflow behind a required check
-          # (and install-size) on the branch so they report on the PR's head
-          # commit; a missing one leaves the PR unmergeable.
-          for workflow in pre-commit test-packages test-plugins test-integration; do
+          # GitHub holds the PR's own runs at "action_required" because a bot
+          # opened it (#2936). Approve them: this PR only changes uv.lock on a
+          # branch of this repo. Wait until every workflow behind a required
+          # check has a run that is no longer held; a failed API call is retried.
+          head=$(git rev-parse HEAD)
+          runs="repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$head&event=pull_request&per_page=50"
+          # A fork can open a PR with this same commit; never approve its runs.
+          own=".workflow_runs[] | select(.head_repository.full_name == \"$GITHUB_REPOSITORY\" and .head_branch == \"$BRANCH\")"
+          missing="pre-commit test-packages test-plugins test-integration"
+          for _ in $(seq 12); do
+            sleep 10
+            for id in $(gh api "$runs" --jq "$own | select(.conclusion == \"action_required\") | .id"); do
+              gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/approve" > /dev/null \
+                || echo "::warning::could not approve run $id"
+            done
+            started=$(gh api "$runs" --jq "$own | select(.conclusion != \"action_required\") | .path") || true
+            still=""
+            for workflow in $missing; do
+              grep -qF "/$workflow.yml" <<< "$started" || still="$still $workflow"
+            done
+            missing=$still
+            [ -n "$missing" ] || break
+          done
+
+          # Fall back to workflow_dispatch, which GITHUB_TOKEN may trigger. A
+          # required check that never reports leaves the PR unmergeable.
+          for workflow in $missing; do
+            echo "::warning::$workflow.yml did not start on the PR; dispatching it"
             gh workflow run "$workflow.yml" --ref "$BRANCH"
           done
