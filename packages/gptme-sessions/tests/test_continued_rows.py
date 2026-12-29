@@ -496,6 +496,33 @@ def test_restored_history_is_not_doubled_or_truncated(
     assert [text for _, text in _turns(index)[2:]] == ["find the otter"]
 
 
+@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("timestamped", [False, True])
+def test_partial_restore_after_killed_second_prune_preserves_whole_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuild: bool, timestamped: bool
+) -> None:
+    path, index, bundles = _pruned(tmp_path)
+    _write(path, "find the walrus", 2)
+    _write(path, "find the otter", 3, append=True)
+    if not timestamped:
+        _restamp(path, None)
+    last_turn = path.read_text().splitlines(keepends=True)[-1]
+    old = time.time() - 30 * 86400
+    os.utime(path, (old, old))
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    before = _turns(index)
+    second = archive.seal([path], bundles, older_than_days=7).bundles[0]
+    _prune_killed_at("_restore_manifests", second, index, monkeypatch)
+    assert not path.exists()
+    path.write_text(last_turn)
+    _write(path, "find the lynx", 4, append=True)
+    if not timestamped:
+        _restamp(path, None)
+    session_index.build_index(index, paths=[path], archives=[bundles], rebuild=rebuild)
+    assert _turns(index)[:4] == before
+    assert [text for _, text in _turns(index)[4:]] == ["find the lynx"]
+
+
 def test_continuation_indexes_tool_reference_with_concrete_turn_number(tmp_path: Path) -> None:
     from gptme_sessions.github_refs import extract_transcript_refs
     from gptme_sessions.transcript import read_transcript

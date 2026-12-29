@@ -47,14 +47,14 @@ def prepare(
     ).fetchall()
     if prefix and pending:
         # Prune verified this segment and recorded intent before the unlink, then
-        # was killed. A file that still holds one of its turns was not removed.
-        # Any other is the next segment, whatever its clock says, and even when
-        # the filesystem reuses the deleted inode. In doubt this keeps turns.
+        # was killed. Only a file starting with the entire previous segment
+        # proves that it is still live. A partial restore after the unlink must
+        # not erase the other sealed turns. In doubt preserve the whole segment,
+        # whatever its clock says, even when the filesystem reuses the inode.
         # A timestamp names a turn better than its text, which a renderer can change.
-        segment = {(ts, role, tool, ts or text) for _, ts, role, tool, text in stored[prefix:]}
-        if segment.isdisjoint(
-            (m.timestamp, m.role, m.tool_name, m.timestamp or text) for _, m, text in rendered
-        ):
+        segment = [(ts, role, tool, ts or text) for _, ts, role, tool, text in stored[prefix:]]
+        live = [(m.timestamp, m.role, m.tool_name, m.timestamp or text) for _, m, text in rendered]
+        if live[: len(segment)] != segment:
             prefix = pending
     before = {ts for seq, ts, *_ in stored if seq < (prefix or count) and ts}
     turns = transcript.turns
