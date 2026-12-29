@@ -130,10 +130,11 @@ def _message_text(item: dict) -> str:
 # GPT-Live decides itself when to speak, so a request for quiet can only be
 # honoured by the model. Without this it answers "let me think" turns.
 _QUIET_INSTRUCTIONS = (
-    "\n\nQUIET ON REQUEST: when the caller asks you not to reply, to wait, to be "
-    "quiet or to let them think, say nothing at all, not even an acknowledgement. "
+    "\n\nQUIET ON REQUEST: when the caller asks you not to reply, to be quiet, "
+    "or to let them think, say nothing at all, not even an acknowledgement. "
     "Stay completely silent while they think aloud, including when they pause. "
-    "Speak again only when they ask you a question or invite you to speak."
+    "Speak again when they ask you a question, give you a new instruction or "
+    "correction, or invite you to speak."
 )
 
 
