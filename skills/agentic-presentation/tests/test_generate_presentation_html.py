@@ -433,6 +433,23 @@ def test_images_outside_the_folder_of_the_deck_are_not_embedded(
     assert len(capsys.readouterr().err.splitlines()) == len(sources)
 
 
+def test_an_unreadable_image_does_not_stop_the_deck(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    (tmp_path / "deck").mkdir()
+    (tmp_path / "deck" / "a.png").write_bytes(b"x")
+
+    def refuse(path: Path) -> bytes:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+
+    assert 'src="a.png"' in _build(tmp_path, _image_deck("a.png"))
+    assert "a.png" in capsys.readouterr().err
+
+
 def test_embedded_images_do_not_count_towards_the_size_limit(tmp_path: Path):
     (tmp_path / "deck").mkdir()
     (tmp_path / "deck" / "a.png").write_bytes(b"x" * 100_000)

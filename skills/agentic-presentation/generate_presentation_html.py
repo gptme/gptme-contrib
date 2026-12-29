@@ -580,10 +580,14 @@ def embed_local_images(deck: dict[str, Any], base_dir: Path) -> list[str]:
             path = next(
                 (p for p in paths if p.is_relative_to(base_dir) and p.is_file()), None
             )
-            if media_type is None or path is None:
+            try:
+                content = path.read_bytes() if media_type and path else None
+            except OSError:
+                content = None
+            if content is None:
                 skipped.append(image["src"])
                 continue
-            data = base64.b64encode(path.read_bytes()).decode("ascii")
+            data = base64.b64encode(content).decode("ascii")
             image["src"] = f"data:{media_type};base64,{data}"
     return skipped
 
@@ -625,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for src in embed_local_images(deck, args.input.parent):
         print(
-            f"warning: not embedded, no such image in the deck's folder: {src}",
+            f"warning: not embedded, no readable image in the deck's folder: {src}",
             file=sys.stderr,
         )
     output = render_html(deck).encode("utf-8")
