@@ -71,6 +71,7 @@ ACCENTED = [
     ("Ko\u0308p mjo\u0308lk", "kop-mjolk"),  # accents as separate characters, as macOS writes them
     ("Smørrebrød på Straße in Łódź", "smorrebrod-pa-strasse-in-lodz"),
     ("İstanbul ışık", "istanbul-isik"),
+    ("Ħamrun, Ŧávgŋa", "hamrun-tavgnga"),
 ]
 
 
@@ -93,3 +94,14 @@ def test_id_of_an_accented_title_stays_within_the_limit(workspace: Path) -> None
     result = CliRunner().invoke(cli, ["add", "ß" * 60], input="")
 
     assert result.stdout.strip().splitlines()[-1] == "s" * 50
+
+
+@pytest.mark.parametrize("task_id", ["kop-mjolk", "k-p-mj-lk"])  # today's id, and an older one
+def test_an_accented_title_leads_to_its_task(workspace: Path, task_id: str) -> None:
+    task = "---\nstate: todo\ncreated: 2026-12-01\n---\n\n# Köp mjölk\n"
+    (workspace / "tasks" / f"{task_id}.md").write_text(task, encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["show", "Köp mjölk"])
+
+    assert result.exit_code == 1
+    assert f"did you mean {task_id}?" in " ".join(result.output.split())

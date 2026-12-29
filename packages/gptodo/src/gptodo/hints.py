@@ -104,7 +104,10 @@ def _missing_dependency(dep: str, tasks_dir: Path) -> str:
 
 # Latin letters that Unicode does not split into a base letter and an accent.
 _UNSPLIT_LETTERS = str.maketrans(
-    {"ø": "o", "æ": "ae", "œ": "oe", "ß": "ss", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ı": "i"}
+    {
+        **{"ø": "o", "æ": "ae", "œ": "oe", "ß": "ss", "þ": "th", "ð": "d", "đ": "d"},
+        **{"ł": "l", "ħ": "h", "ŧ": "t", "ŋ": "ng", "ı": "i"},
+    }
 )
 
 
@@ -114,8 +117,12 @@ def title_slug(title: str, max_length: int = 50) -> str:
     Accented letters keep their base letter: "Köp mjölk" is ``kop-mjolk``.
     """
     split = unicodedata.normalize("NFKD", title.lower().translate(_UNSPLIT_LETTERS))
-    plain = "".join(c for c in split if not unicodedata.combining(c)).lower()
-    return re.sub(r"[^a-z0-9]+", "-", plain).strip("-")[:max_length].rstrip("-")
+    plain = "".join(c for c in split if not unicodedata.combining(c))
+    return _ascii_slug(plain, max_length)
+
+
+def _ascii_slug(text: str, max_length: int) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:max_length].rstrip("-")
 
 
 def not_found_detail(task_id: str, tasks_dir: Path) -> str:
@@ -124,7 +131,8 @@ def not_found_detail(task_id: str, tasks_dir: Path) -> str:
     file = tasks_dir / f"{name}.md"
     if file.is_file() and file.name != "README.md":  # a README is not a task
         return f" ({file} exists but could not be read; run: gptodo lint)"
-    for slug in (title_slug(task_id), title_slug(name)):  # a title may contain "/"
+    # A title may contain "/". Older ids dropped accented letters: "k-p-mj-lk".
+    for slug in (title_slug(task_id), title_slug(name), _ascii_slug(task_id, 50)):
         if slug and slug != name and (tasks_dir / f"{slug}.md").is_file():
             return f" (did you mean {slug}?)"
     return ""
