@@ -802,6 +802,8 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         name = words[0].rsplit("/", 1)[-1] if words else ""
         piped, fed = fed, None
         piped_count, fed_count = fed_count, None
+        for dest in _reader_copy_paths(segment, words):  # Copies/appends invalidate older bounds.
+            prefixes.pop(dest, None)
         if name == "cat" and separator == "|" and not _reader_copy_paths(segment, words):
             fed = next((word for word in words[1:] if os.path.normpath(word) in paths), None)
             first_src = cat_first_source(words)

@@ -226,6 +226,18 @@ def test_head_counts_script_bytes_after_tab_stripping(tmp_path, monkeypatch, tre
 
 
 @pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "append", ["cat a.sh >> run.sh", "cat a.sh | tee -a run.sh", "cat a.sh | tee --append run.sh"]
+)
+def test_appending_invalidates_a_short_copy_bound(tmp_path, monkeypatch, tree_sitter, append):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee run.sh; " + append + "; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
 def test_head_retains_only_first_write(tmp_path, monkeypatch, tree_sitter):
     command = (
         "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\ncat > c.md <<Y\nbye\nY\nEOF\n"
