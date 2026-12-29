@@ -70,11 +70,13 @@ _FUNCTION_CALL_REGEX = re.compile(r"(?<![\w.])[A-Za-z_][\w.]*\(")
 # DDE is ``app|topic!item``. In a Markdown table the ``|`` also ends the cell,
 # so the app name is the cell's last token (optionally pipe-escaped, optionally
 # padded by the table serializer) and the ``!item`` part sits later on the same
-# line. The item is a cell reference (``A0``, ``$A$1``, ``_xlbgnm.A1``): a
-# letter-led token holding a digit, so ``ok!1`` or ``wow!`` in a neighbouring
-# cell does not read as one.
+# line. Excel launches the app whatever the item is (``!A0``, ``!A``, ``!''``),
+# so any ``!`` glued to a following character counts; only the prose shapes
+# ``Warning!``, ``a != b`` and ``![image](...)`` are left out. Because the DDE
+# pipe is also the cell separator, a signed word cell followed by such a ``!``
+# in a later cell of the same row still reads as DDE: fail closed.
 _DDE_APP_BEFORE_PIPE_REGEX = re.compile(r"(?<![\w.])[A-Za-z][\w.]*[^\S\n]*\\?\Z")
-_DDE_ITEM_REGEX = re.compile(r"!'?\$?[A-Za-z_][\w.]*?\$?\d")
+_DDE_ITEM_REGEX = re.compile(r"![^\s|=\[]")
 
 
 def _formula_matches(text: str) -> list[re.Match[str]]:
