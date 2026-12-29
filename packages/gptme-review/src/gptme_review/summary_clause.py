@@ -29,17 +29,12 @@ SAME_CLAUSE = (
 )
 
 #: "when the git diff is empty" is about the code; "once again the diff is empty" is not.
+#: Relative "which"/"where" clauses are ambiguous: any noun can refer to
+#: reviewer input ("core.py, for which the diff was not provided"). Keep
+#: those disclaimers rather than exempting them based on the preceding noun.
 _CONDITION_BEFORE_RE = re.compile(
-    r"\b(?:if|when|whenever|where|unless|whether|which)"
+    r"\b(?:if|when|whenever|unless|whether)"
     r"(?:\s+(?:the|a|an|any|no|its|this|that))?(?:\s+(?!(?:the|this|i|we)\b)[\w'’-]+){0,2}\s+$",
-    re.I,
-)
-
-#: "I read the prompt, in which the diff was not included" and "a PR where the
-#: file contents were not provided": the relative clause is about the review's
-#: own input, not the code, so it is not a condition.
-_OWN_INPUT_RELATIVE_RE = re.compile(
-    r"(?:,\s*in|\b(?:prompt|input|PR|pull request|review|request|context|message|conversation|task)\b,?)\s+$",
     re.I,
 )
 
@@ -72,11 +67,6 @@ def describes_code_condition(prose: str, m: re.Match[str]) -> bool:
     if _AS_HERE_AFTER_RE.match(prose, m.end()):
         return False
     before_condition = before[: condition.start()]
-    if condition.group(0).split()[0].lower() in (
-        "where",
-        "which",
-    ) and _OWN_INPUT_RELATIVE_RE.search(before_condition):
-        return False
     sentence = (
         re.split(r"[.;!?]", before_condition)[-1]
         + " "

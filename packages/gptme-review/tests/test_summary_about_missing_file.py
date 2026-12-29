@@ -1,7 +1,7 @@
 """A summary about code that handles missing input is not a failed review."""
 
 import pytest
-from gptme_review.core import summary_disclaims_coverage
+from gptme_review.core import ReviewError, finalize_review, summary_disclaims_coverage
 
 
 @pytest.mark.parametrize(
@@ -25,7 +25,6 @@ from gptme_review.core import summary_disclaims_coverage
         "The command exits when the diff preview is missing.",
         "The diff returns {} because the file is missing.",
         "The diff collapses the output when context lines are elided.",
-        "Prints a marker so readers know which hunks were elided.",
         "The diff, when the file is missing, makes load() return {}.",
         "The helper returns early, and I could not find a caller, when the git diff is empty.",
     ],
@@ -92,6 +91,36 @@ def test_summary_about_missing_input_in_the_code_is_accepted(summary):
 )
 def test_summary_that_could_not_read_its_input_is_still_caught(summary):
     assert summary_disclaims_coverage(summary)
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The PR touches core.py, for which the diff was not provided.",
+        "Two files, where the excerpts were not provided, were skipped",
+        "The attachment for which the post-change file contents were not provided is absent.",
+        "The message where the diff is missing contains no code.",
+    ],
+)
+@pytest.mark.parametrize("policy", ["suppress", "informational"])
+def test_relative_input_disclaimer_cannot_finalize_as_clean(summary, policy):
+    with pytest.raises(ReviewError, match="could not read the input"):
+        finalize_review(
+            [],
+            change_summary={"summary": summary},
+            fully_preloaded_paths={"core.py"},
+            file_contents={"core.py": "value = 1\n"},
+            touched_files={"core.py"},
+            out_of_scope_policy=policy,
+        )
+
+
+def test_ambiguous_code_relative_is_conservatively_rejected():
+    # Relative words alone cannot distinguish code behavior from missing
+    # reviewer input. Repeating this review is preferable to a false clean score.
+    assert summary_disclaims_coverage(
+        "Prints a marker so readers know which hunks were elided."
+    )
 
 
 @pytest.mark.parametrize(
