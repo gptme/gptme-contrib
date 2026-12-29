@@ -773,10 +773,13 @@ def mutate_task(
             in_place = all(op != "set_body" for op, _field, _value in operations)
             text = render_update(raw_text, prior, post, in_place=in_place)
             _write_atomic(path, text, newline)
+    requested_normalized = (
+        normalize_state(str(requested), warn=False) if requested is not None else None
+    )
     if (
         not dry_run
         and completion_effects
-        and requested in ("done", "cancelled")
+        and requested_normalized in ("done", "cancelled")
         and result.effective_state in ("done", "cancelled")
     ):
         run_completion_effects(path)

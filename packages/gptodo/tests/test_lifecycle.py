@@ -884,6 +884,20 @@ def test_batch_edit_drains_committed_effects_on_write_error(tmp_path, monkeypatc
     assert effects == [first]
 
 
+def test_mutate_task_runs_completion_effects_for_normalized_terminal_alias(tmp_path, monkeypatch):
+    import gptodo.lifecycle as lifecycle
+    import gptodo.utils as utils
+
+    task = write_task(tmp_path, "alias-cancel", state="active")
+    monkeypatch.setitem(utils.DEPRECATED_STATE_ALIASES, "canceled", "cancelled")
+    effects: list[Path] = []
+    monkeypatch.setattr(lifecycle, "run_completion_effects", effects.append)
+
+    result = lifecycle.mutate_task(task, [("set", "state", "canceled")])
+    assert result.effective_state == "cancelled"
+    assert effects == [task]
+
+
 @pytest.mark.parametrize("unreadable", ["metadata", "yaml"])
 def test_expire_skips_candidate_that_becomes_unreadable(tmp_path, monkeypatch, unreadable):
     import gptodo.lifecycle as lifecycle
