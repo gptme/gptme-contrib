@@ -526,9 +526,11 @@ def _private_stamp_lock_file(inbox: os.stat_result) -> Path:
     """Return this user's own lock file for a sticky shared inbox."""
     base = os.environ.get("XDG_CACHE_HOME", "").strip()
     try:
-        locks = (Path(base) if base else Path.home() / ".cache") / "gptmail" / "stamp-locks"
+        # XDG: ignore a relative path. It would give each working directory its own lock.
+        cache = Path(base) if os.path.isabs(base) else Path.home() / ".cache"
     except RuntimeError as exc:
         raise OSError(f"no home directory for the stamp lock: {exc}") from exc
+    locks = cache / "gptmail" / "stamp-locks"
     ensure_private_dir(locks)
     # By inode, so every path to the inbox gives the same lock.
     return locks / f"{inbox.st_dev}-{inbox.st_ino}.lock"

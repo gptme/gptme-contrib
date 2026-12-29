@@ -354,3 +354,20 @@ def test_others_cannot_block_stamps_in_a_sticky_inbox(
     # The owner's own stampers still exclude each other.
     with FileLock(lock), pytest.raises(TimeoutError):
         transport_agent.stamp_inbox_flags(path, {"replied": True})
+
+
+def test_the_private_stamp_lock_does_not_depend_on_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """XDG says to ignore a relative XDG_CACHE_HOME."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CACHE_HOME", ".cache")
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    inbox.chmod(0o1777)
+    locks = set()
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        monkeypatch.chdir(tmp_path / name)
+        locks.add(transport_agent._stamp_lock_file(inbox).absolute())
+    assert [lock.parent for lock in locks] == [tmp_path / "home/.cache/gptmail/stamp-locks"]
