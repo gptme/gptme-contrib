@@ -97,7 +97,19 @@ def _read_input(file: str) -> str | None:
         if file == "-":
             buf = getattr(sys.stdin, "buffer", None)
             if buf is not None:
-                text = bytes(buf.read()).decode(sys.stdin.encoding or "utf-8")
+                raw = bytes(buf.read())
+                enc = sys.stdin.encoding or "utf-8"
+                try:
+                    text = raw.decode(enc)
+                except UnicodeDecodeError:
+                    if enc.lower().replace("_", "-") in (
+                        "ascii",
+                        "us-ascii",
+                        "ansi-x3.4-1968",
+                    ):
+                        text = raw.decode("utf-8")
+                    else:
+                        raise
             else:
                 # A replaced stdin (tests) has no buffer; round-trip the text back
                 # through the bytes surrogateescape produced.
@@ -140,7 +152,7 @@ def _refuse(result: Result, reason: str, args: argparse.Namespace) -> int:
     result.blocked = True
     result.block_reasons.append(reason)
     if args.json:
-        print(result.to_json())
+        _print_stdout(result.to_json())
     return 2
 
 
@@ -222,7 +234,7 @@ def _main_redact(argv: list[str] | None = None) -> int:
     result.findings.sort(key=lambda f: (-int(f.severity), f.category))
 
     if args.json:
-        print(result.to_json())
+        _print_stdout(result.to_json())
     elif args.report:
         print_report(result)
     else:
@@ -240,9 +252,53 @@ def _main_redact(argv: list[str] | None = None) -> int:
                 print(f"error: cannot write {args.out}: {exc}", file=sys.stderr)
                 return 2
         else:
-            sys.stdout.write(out)
+            try:
+                out_buf = getattr(sys.stdout, "buffer", None)
+                if out_buf is not None:
+                    data = _encode_output(out)
+                    sys.stdout.flush()
+                    out_buf.write(data)
+                    out_buf.flush()
+                else:
+                    sys.stdout.write(out)
+            except UnicodeEncodeError:
+                print(
+                    "error: stdout encoding cannot represent artifact", file=sys.stderr
+                )
+                return 2
 
     return 2 if result.blocked else 0
+
+
+def _encode_output(text: str, *, report: bool = False) -> bytes:
+    """Preserve the declared encoding; only ASCII streams opt into UTF-8.
+
+    Reports may escape unrepresentable preview characters. Artifacts must not
+    silently transcode or replace content for a non-ASCII declared encoding.
+    Writing bytes preserves newlines, matching raw stdin reads.
+    """
+    encoding = sys.stdout.encoding or "utf-8"
+    if encoding.lower().replace("_", "-") in {"ascii", "us-ascii", "ansi-x3.4-1968"}:
+        encoding = "utf-8"
+    return text.encode(encoding, errors="backslashreplace" if report else "strict")
+
+
+def _print_stdout(text: str) -> None:
+    """print()-shaped write that survives a stream encoding narrower than *text*.
+
+    Reports and previews carry a U+2026 ellipsis, which an ASCII locale cannot
+    encode through the text layer. Write bytes like the artifact path does.
+    """
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is None:
+        encoding = sys.stdout.encoding or "utf-8"
+        safe = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        sys.stdout.write(safe + "\n")
+        return
+    data = _encode_output(text + "\n", report=True)
+    sys.stdout.flush()
+    buf.write(data)
+    buf.flush()
 
 
 def _stream_fd(path: Path) -> int | None:
@@ -254,12 +310,23 @@ def _stream_fd(path: Path) -> int | None:
     > report``) overwrites or orphans what we wrote. Writing to the inherited
     fd keeps one shared offset and never truncates.
     """
-    raw = os.fspath(path)
     fixed = {"/dev/stdin": 0, "/dev/stdout": 1, "/dev/stderr": 2}
-    if raw in fixed:
-        return fixed[raw]
-    match = re.fullmatch(r"/(?:dev|proc/self)/fd/(\d+)", raw)
-    return int(match.group(1)) if match else None
+    current = os.fspath(path)
+    for _ in range(40):
+        if current in fixed:
+            return fixed[current]
+        match = re.fullmatch(r"/(?:dev|proc/self)/fd/(\d+)", current)
+        if match:
+            return int(match.group(1))
+        try:
+            target = os.readlink(current)
+        except OSError:
+            return None
+        if os.path.isabs(target):
+            current = target
+        else:
+            current = os.path.normpath(os.path.join(os.path.dirname(current), target))
+    return None
 
 
 def _write_in_place(path: Path, data: bytes) -> None:
@@ -268,11 +335,14 @@ def _write_in_place(path: Path, data: bytes) -> None:
     Used when mkstemp or os.replace cannot run (read-only directory, sticky
     dir holding another user's file). ``open(path, "wb")`` truncates first, so
     a later write error would destroy the original; keep a copy and restore it.
+    An unreadable pre-image is refused before truncation: without it a failed
+    write cannot be rolled back.
     """
     try:
-        original = path.read_bytes()
+        original: bytes | None = path.read_bytes()
     except FileNotFoundError:
         original = None
+
     try:
         with open(path, "wb") as fh:
             fh.write(data)
@@ -363,18 +433,18 @@ def _write_atomic(path: Path, text: str) -> None:
 def print_report(result: Result) -> None:
     """Print a human-readable findings report."""
     status = "BLOCKED (fail-closed)" if result.blocked else "OK"
-    print(f"status: {status}")
+    _print_stdout(f"status: {status}")
     if result.block_reasons:
-        print("block reasons: " + ", ".join(result.block_reasons))
-    print(f"input chars: {result.input_chars}")
+        _print_stdout("block reasons: " + ", ".join(result.block_reasons))
+    _print_stdout(f"input chars: {result.input_chars}")
     if result.findings:
-        print("findings:")
+        _print_stdout("findings:")
         for f in result.findings:
-            print(
+            _print_stdout(
                 f"  - {f.severity.name.lower():8} {f.category:18} x{f.count:<4} {f.preview}"
             )
     else:
-        print("findings: none")
+        _print_stdout("findings: none")
 
 
 def _build_sanitize_doc_parser() -> argparse.ArgumentParser:
@@ -437,21 +507,21 @@ def _main_sanitize_doc(argv: list[str] | None = None) -> int:
     result = scan_document(text, block_severity=block_sev)
 
     if args.json:
-        print(json.dumps(result.to_dict()))
+        _print_stdout(json.dumps(result.to_dict()))
     elif args.report or result.findings:
         status = (
             "BLOCKED" if result.blocked else ("FINDINGS" if result.findings else "OK")
         )
-        print(f"status: {status}")
-        print(f"input chars: {result.input_chars}")
+        _print_stdout(f"status: {status}")
+        _print_stdout(f"input chars: {result.input_chars}")
         if result.findings:
-            print("findings:")
+            _print_stdout("findings:")
             for f in result.findings:
-                print(
+                _print_stdout(
                     f"  - {f.severity.name.lower():8} {f.category:18} x{f.count:<4} {f.preview}"
                 )
         else:
-            print("findings: none")
+            _print_stdout("findings: none")
 
     if args.strict and result.findings:
         return 2
