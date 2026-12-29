@@ -1178,6 +1178,11 @@ def _strip_trailing_json_commas(raw: str) -> str:
     return "".join(out)
 
 
+# What may follow the comma after a string in a review payload: the next key or
+# array string, a nested value, or (malformed, repaired separately) a closer.
+_JSON_AFTER_STRING_COMMA = re.compile(r',\s*(?:"[^"\\]*"\s*[:,\]]|[\[{}\]])')
+
+
 def repair_json_text(raw: str) -> str:
     """Re-escape a near-JSON string so ``json.loads`` can read it.
 
@@ -1234,7 +1239,12 @@ def repair_json_text(raw: str) -> str:
             j = i + 1
             while j < n and raw[j] in " \t\r\n":
                 j += 1
-            if j < n and raw[j] not in ",]}:":
+            # A `,` alone is not enough: in `f("x", ...)` the content quote after
+            # `x` has one too. What follows the comma must read on as JSON.
+            if j < n and (
+                raw[j] not in ",]}:"
+                or (raw[j] == "," and not _JSON_AFTER_STRING_COMMA.match(raw, j))
+            ):
                 out.append('\\"')
                 i += 1
                 continue
