@@ -56,6 +56,8 @@ def prepare(
     before = {ts for seq, ts, *_ in stored if seq < (prefix or count) and ts}
     turns = transcript.turns
     after = {m.timestamp for m in turns if m.timestamp}
+    archived = [(ts, role, tool, text) for _, ts, role, tool, text in stored]
+    identities = [(m.timestamp, m.role, m.tool_name, text) for _, m, text in rendered]
     skip = 0
     if before & after:
         if not prefix:
@@ -64,16 +66,12 @@ def prepare(
         # a restored older segment can immediately be followed by new turns.
         # A nonmatching head is live text even if a later turn is archived.
         positions: dict[tuple[str | None, str, str | None, str], int] = {}
-        for seq, ts, role, tool, text in stored[:prefix]:
-            positions.setdefault((ts, role, tool, text), seq)
-        identities = [(m.timestamp, m.role, m.tool_name, text) for _, m, text in rendered]
+        for seq, turn in enumerate(archived[:prefix]):
+            positions.setdefault(turn, seq)
         start = positions.get(identities[0]) if identities else None
-        if len(identities) >= prefix and identities[:prefix] == [
-            (ts, role, tool, text) for _, ts, role, tool, text in stored[:prefix]
-        ]:
+        if identities[:prefix] == archived[:prefix]:
             return None  # complete original prefix restored
         if start is not None:
-            archived = [(ts, role, tool, text) for _, ts, role, tool, text in stored[:prefix]]
             while (
                 skip < len(identities)
                 and start + skip < prefix
@@ -81,8 +79,11 @@ def prepare(
             ):
                 skip += 1
     elif not prefix:
-        if not before or not after or min(after) <= max(before):
-            return None  # not enough evidence of a new, later segment
+        # The UUID says it is this session, so a file that shares nothing with
+        # the archived turns continues them. Its clock is no evidence: a queued
+        # message is stamped before the turn it follows.
+        if identities[:count] == archived[:count]:
+            return None  # original file restored, and none of it has a timestamp
         prefix = count
     conn.execute("DELETE FROM turn_rows WHERE session_key = ? AND seq >= ?", (key, prefix))
     conn.execute("DELETE FROM session_refs WHERE session_key = ? AND seq >= ?", (key, prefix))

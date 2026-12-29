@@ -397,6 +397,58 @@ def test_upgrade_keeps_archived_rows_when_the_file_already_reappeared(tmp_path: 
     assert [text for _, text in _turns(index)[2:]] == ["find the walrus"]
 
 
+def _restamp(path: Path, timestamp: str | None) -> None:
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        row.pop("timestamp")
+        if timestamp:
+            row["timestamp"] = timestamp
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("timestamp", ["2026-03-01T10:00:30Z", None])
+def test_first_continuation_does_not_depend_on_the_clock(
+    tmp_path: Path, timestamp: str | None, rebuild: bool
+) -> None:
+    """A queued message is stamped before the last sealed turn; some rows have no stamp."""
+    path, index, bundles = _pruned(tmp_path)
+    before = _turns(index)
+    _write(path, "find the walrus", 2)
+    _restamp(path, timestamp)
+    session_index.build_index(index, paths=[path], archives=[bundles], rebuild=rebuild)
+    assert _turns(index)[:2] == before
+    assert [text for _, text in _turns(index)[2:]] == ["find the walrus"]
+
+
+def test_recreated_file_without_turns_keeps_the_archived_ones(tmp_path: Path) -> None:
+    path, index, bundles = _pruned(tmp_path)
+    before = _turns(index)
+    path.write_text(json.dumps({"type": "summary", "summary": "x", "pad": "x" * 6000}) + "\n")
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    assert _turns(index) == before
+    _write(path, "find the walrus", 2, append=True)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    assert _turns(index)[:2] == before
+    assert [text for _, text in _turns(index)[2:]] == ["find the walrus"]
+
+
+def test_restored_session_without_timestamps_is_not_doubled(tmp_path: Path) -> None:
+    path, index = tmp_path / "logs" / f"{SID}.jsonl", tmp_path / "index.db"
+    _write(path, "find the zebra", 0)
+    _restamp(path, None)
+    old = time.time() - 30 * 86400
+    os.utime(path, (old, old))
+    content = path.read_text()
+    session_index.build_index(index, paths=[path])
+    before = _turns(index)
+    (bundle,) = archive.seal([path], tmp_path / "bundles", older_than_days=7).bundles
+    assert prune_local_bundles([bundle], index=index, apply=True).files == 1
+    path.write_text(content)
+    session_index.build_index(index, paths=[path])
+    assert _turns(index) == before and len(before) == 1
+
+
 @pytest.mark.parametrize("new_head", [False, True])
 def test_restored_segment_does_not_hide_new_turns(tmp_path: Path, new_head: bool) -> None:
     path, index, bundles = _pruned(tmp_path)
