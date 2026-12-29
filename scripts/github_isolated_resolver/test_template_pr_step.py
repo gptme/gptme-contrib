@@ -1,6 +1,8 @@
 """The template's 'open or update the PR' step, run as written with a fake gh."""
 
 import json
+import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -53,7 +55,7 @@ def run_step(tmp_path: Path, listed: list[dict], *, list_exit: int = 0) -> list[
         cwd=tmp_path,
         check=True,
         env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "GITHUB_REPOSITORY": "gptme/gptme",
             "GITHUB_REPOSITORY_OWNER": "gptme",
             "FAKE_LIST": str(tmp_path / "list.json"),
@@ -76,6 +78,25 @@ def test_our_own_open_pr_is_updated_not_duplicated(tmp_path):
 
 def test_no_pr_creates_one(tmp_path):
     assert len(run_step(tmp_path, [])) == 1
+
+
+def test_step_uses_jq_from_the_callers_path(tmp_path, monkeypatch):
+    real_jq = shutil.which("jq")
+    custom_bin = tmp_path / "custom-bin"
+    custom_bin.mkdir()
+    marker = tmp_path / "jq-called"
+    jq = custom_bin / "jq"
+    jq.write_text(
+        f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n"
+        f'exec {shlex.quote(str(real_jq))} "$@"\n'
+    )
+    jq.chmod(jq.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{custom_bin}:{os.environ['PATH']}")
+
+    work = tmp_path / "work"
+    work.mkdir()
+    assert len(run_step(work, [])) == 1
+    assert marker.exists()
 
 
 def test_pr_list_failure_fails_step_without_creating_pr(tmp_path):
