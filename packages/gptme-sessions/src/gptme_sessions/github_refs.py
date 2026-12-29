@@ -483,7 +483,22 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
         # Only a quoted substitution preserves the text as one body argument.
         # An unquoted result undergoes field splitting and globbing; retain the
         # opaque argument but do not claim its complete text as a literal body.
-        quoted = _mask_quoted_with_status("".join(out))[1]
+        prefix = "".join(out)
+        # A surrounding substitution starts a fresh shell quote context:
+        # echo "$(gh ... --body $(cat ...))" does not quote the cat result.
+        while True:
+            enclosing = next(
+                (
+                    body
+                    for start, body in _command_substitution_positions(prefix)
+                    if start + (1 if prefix[start] == "`" else 2) + len(body) == len(prefix)
+                ),
+                None,
+            )
+            if enclosing is None:
+                break
+            prefix = enclosing
+        quoted = _mask_quoted_with_status(prefix)[1]
         marker = f"__REFS_HEREDOC_{len(texts)}__"
         texts[marker] = text if quoted else ""
         out.append(marker)

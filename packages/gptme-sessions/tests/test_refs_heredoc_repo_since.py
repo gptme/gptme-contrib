@@ -20,7 +20,9 @@ Closes #12
 """
 
 
-def refs(command: str, output: str = URL) -> list[tuple[str | None, int | None, str, int | None]]:
+def refs(
+    command: str, output: str | None = URL
+) -> list[tuple[str | None, int | None, str, int | None]]:
     call = NormalizedMessage(
         role="assistant",
         content="",
@@ -29,9 +31,9 @@ def refs(command: str, output: str = URL) -> list[tuple[str | None, int | None, 
         tool_call_id="t",
     )
     result = NormalizedMessage(
-        role="tool_result", content=output, tool_result=output, tool_call_id="t"
+        role="tool_result", content=output or "", tool_result=output, tool_call_id="t"
     )
-    events: list[RefEvent] = extract_refs([call, result])
+    events: list[RefEvent] = extract_refs([call, result] if output is not None else [call])
     return [(e.repo, e.number, e.action, e.ok) for e in events]
 
 
@@ -318,19 +320,20 @@ def test_a_backslash_newline_in_a_heredoc_is_not_a_literal_link(source: str, quo
 
 @pytest.mark.parametrize("quote", ["", '"'])
 @pytest.mark.parametrize("flag", ["--body", "-b", "--body="])
-@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("wrapper", ["{}", "({})", 'echo "$({})"', "echo $({})"])
+@pytest.mark.parametrize("result", ["", None])
 def test_cat_heredoc_links_require_a_quoted_substitution(
-    quote: str, flag: str, nested: bool
+    quote: str, flag: str, wrapper: str, result: str | None
 ) -> None:
     separator = "" if flag.endswith("=") else " "
     command = (
         f"gh pr comment 5 -R o/r {flag}{separator}{quote}$(cat <<'EOF'\nCloses #12\nEOF\n){quote}"
     )
-    if nested:
-        command = f"({command})"
-    rows = refs(command, "")
+    rows = refs(wrapper.format(command), result)
     assert [r for r in rows if r[2] == "linked"] == (
-        [("o/r", 12, "linked", None if nested else 1)] if quote else []
+        [("o/r", 12, "linked", 1 if wrapper == "{}" and result is not None else None)]
+        if quote
+        else []
     )
 
 
