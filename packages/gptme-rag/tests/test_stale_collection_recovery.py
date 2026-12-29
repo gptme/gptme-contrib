@@ -121,3 +121,19 @@ def test_auto_mode_recovers_after_a_forced_rebuild(tmp_path: Path, rebuilt_with)
     assert [d.metadata["source"] for d in cached.search("new")[0]] == ["b.md"]
     cached.add_documents([Document(content="more", metadata={"source": "c.md"}, doc_id="3")])
     assert cached.get_status()["document_count"] == 2
+
+
+def test_rebuild_with_another_model_is_refused_not_mixed(tmp_path: Path) -> None:
+    a, b = _make_pair(tmp_path)
+    a.add_documents([Document(content="old", metadata={"source": "a.md"}, doc_id="1")])
+    b.client.delete_collection(b.collection_name)
+    # Same dimension, so Chroma itself would accept the write.
+    rebuilt = b.client.create_collection(
+        b.collection_name, metadata={"embedding_model": "another-model"}
+    )
+
+    doc = Document(content="new", metadata={"source": "b.md"}, doc_id="2")
+    for use in (lambda: a.add_documents([doc]), lambda: a.add_document(doc), lambda: a.search("x")):
+        with pytest.raises(RuntimeError, match="'another-model'.*Restart"):
+            use()
+    assert rebuilt.count() == 0
