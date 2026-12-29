@@ -140,6 +140,7 @@ def test_command_without_a_pipe_starts_no_process(
     monkeypatch.setattr(
         guard.subprocess, "run", lambda *a, **k: pytest.fail("process started")
     )
+    monkeypatch.setattr(guard.shutil, "which", lambda *a, **k: "/fixture/gptme-util")
     assert guard.check(payload("pytest -q || true; git push")) is None
 
 
@@ -208,6 +209,7 @@ def engine() -> None:
         ("(cat a; ./check) | tail && (git push)", True),
         ("(grep -q TODO f) | cat && (git push)", True),
         ("(sort -c f) | cat && (git push)", True),
+        ("(grep --color=always -C3 x f) | head -c 9 && (git push)", False),
         ("(./check || true) && (git push)", False),
         ("ls a 2>&1 | head && (git push)", False),
         ("./check 2>&1 | head && (git push)", True),
@@ -230,6 +232,9 @@ def test_refused_claim_says_what_a_denied_claim_must_stop(
     monkeypatch.setattr(guard, "_SHARED_TIMEOUT", 30)
     claim = "coordination work-claim owner a | cat && echo go"
     assert "work claim" in (_reason(guard.check(payload(claim))) or "")
+    # The claim here is not the piped command, so the sentence must not say it is.
+    unpiped = "coordination work-claim o a; pytest | tail && git push"
+    assert "If the piped command is" in (_reason(guard.check(payload(unpiped))) or "")
     for other in (
         MASKED,
         "pytest | tail && git-safe-push-master",

@@ -397,8 +397,12 @@ _POLICY_NAMES_RE = re.compile(
     r"|claim-cascade-task\.py|claim-github-issue\.py|seed-idea-backlog\.py)(?![\w\-])"
 )
 _SEGMENT_END_RE = re.compile(r"\|\||&&|[|;\n(){}`]|(?<![<>])&(?!>)")
-# `grep -q`, `sort -c`, `--quiet`, `--check`: the exit status is the answer.
-_CHECK_OPTION_RE = re.compile(r"-\w*[qcC]|--[qsc]")
+# Options that make the exit status the answer (long ones can be abbreviated).
+_GREP_CHECK_RE = re.compile(r"-\w*q|--[qs]")
+_CHECK_OPTIONS = {
+    "sort": re.compile(r"-\w*[cC]|--c"),
+    **dict.fromkeys(("grep", "egrep", "fgrep", "rg"), _GREP_CHECK_RE),
+}
 # Loops and functions can run a later line first.
 _REORDERING_RE = re.compile(
     r"(?<![\w.\-/])(?:for|while|until|select|function|trap|alias)(?![\w.\-/=])"
@@ -409,8 +413,8 @@ _CLAIM_NAMES_RE = re.compile(
     r"|seed-idea-backlog\.py)(?![\w\-])"
 )
 _CLAIM_NOTE = (
-    " A denied work claim must stop every later command in the same way, so run "
-    "the claim in its own Bash call."
+    " If the piped command is a work claim, run the claim in its own Bash call: a "
+    "denied claim must stop every later command."
 )
 _SHARED_FLAG = "--shared-engine"
 _SHARED_TIMEOUT = 3  # seconds
@@ -432,9 +436,11 @@ def _publishes(segment: str) -> bool:
 def _only_prints(segment: str) -> bool:
     """Whether *segment* is empty or a plain producer, not in a checking mode."""
     words = segment.split()
-    return not words or (
-        words[0] in _BENIGN_PRODUCERS
-        and not any(_CHECK_OPTION_RE.match(word) for word in words)
+    if not words:
+        return True
+    checks = _CHECK_OPTIONS.get(words[0])
+    return words[0] in _BENIGN_PRODUCERS and not (
+        checks and any(checks.match(word) for word in words)
     )
 
 
