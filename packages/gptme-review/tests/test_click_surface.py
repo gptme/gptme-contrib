@@ -427,6 +427,51 @@ def test_context_quotes_alone_do_not_make_a_help_edit_new() -> None:
     assert not adds_click_surface(patch)
 
 
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # Deleting the quotes around a commented-out command makes it live; the
+        # command itself is only context.
+        [" x = 1", '-"""', ' @click.command("stats")', " def stats(): pass", '-"""'],
+        # The same with a co-edited option before or after the quote runs.
+        [
+            '-@click.option("--days", help="a")',
+            '+@click.option("--days", help="b")',
+            " def days(): pass",
+            '-"""',
+            ' @click.command("hidden")',
+            " def hidden(): pass",
+            '-"""',
+        ],
+        [
+            '-"""',
+            ' @click.option("--secret", help="a")',
+            " def hidden(): pass",
+            '-"""',
+            " x = 1",
+            '-@click.option("--days", help="a")',
+            '+@click.option("--days", help="b")',
+        ],
+        # A hunk that cuts a string off at its end moved one whose mate is outside.
+        ['-"""', ' @click.option("--secret", help="a")', " def hidden(): pass"],
+        # Single quotes work the same way.
+        ["-'''", ' @click.command("stats")', " def stats(): pass", "-'''"],
+    ],
+)
+def test_unquoting_a_context_decorator_is_new(lines: list[str]) -> None:
+    assert adds_click_surface(_patch(*lines))
+
+
+def test_unquoting_text_with_no_decorator_in_it_is_not_new() -> None:
+    patch = _patch(
+        '-"""',
+        " text",
+        '-"""',
+        " def stats(): pass",
+    )
+    assert not adds_click_surface(patch)
+
+
 def test_hunks_are_separate() -> None:
     patch = _patch('-@click.option("--a")') + "\n" + _patch('+@click.option("--a")')
     assert adds_click_surface(patch)

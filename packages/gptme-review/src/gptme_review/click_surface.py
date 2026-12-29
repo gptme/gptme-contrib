@@ -206,6 +206,10 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
             if run_string_ends % 2:
                 string_moved = not string_moved or both_kinds
             run_string_ends = 0
+            # An unchanged decorator inside a moved string is exposed (or hidden)
+            # by the quotes, though neither side's changed lines show it.
+            if string_moved and _DECORATOR_RE.match(line[1:]):
+                return True
             continue
         run_string_ends += _moves_a_string_end(line)
         # A changed argument belongs to the innermost decorator whose call spans
