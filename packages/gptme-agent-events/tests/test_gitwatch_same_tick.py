@@ -341,3 +341,41 @@ def test_unreadable_repository_is_still_watched_once_it_can_be_read(repo):
         repo.chmod(mode)
     assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("commit", "s2")]
     assert w.poll(rediscover=True) == []
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs file permissions")
+def test_unreadable_repository_does_not_make_cold_branches_tracked(repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    git("push", "-q", "origin", "main:cold/branch", cwd=repo)
+    refs = repo / ".git" / "refs" / "remotes"
+    for d in (refs, refs / "origin", refs / "origin" / "cold"):
+        os.utime(d, (1, 1))  # untouched since long before the watch began
+    w = GitWatcher(slack=0, clock=lambda: time.time() + 100)
+    assert w.watch(str(repo)) is not None
+    w.poll()
+    cold = repo / ".git" / "logs" / "refs" / "remotes" / "origin" / "cold" / "branch"
+    assert cold.exists() and cold not in w._logs
+    mode = repo.stat().st_mode
+    repo.chmod(0)
+    try:
+        w.poll(rediscover=True)
+        w.poll()
+    finally:
+        repo.chmod(mode)
+    w.poll()
+    assert cold not in w._logs
+
+
+def test_directory_replaced_by_a_file_is_forgotten(repo):
+    commit(repo, "c1", "s1")
+    sub = repo / "sub"
+    sub.mkdir()
+    w = GitWatcher()
+    assert w.watch(str(sub)) is not None
+    sub.rmdir()
+    sub.write_text("a file now")
+    w.poll(rediscover=True)
+    assert not w.watches(str(sub))

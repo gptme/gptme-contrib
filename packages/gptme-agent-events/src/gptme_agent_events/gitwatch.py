@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -59,19 +60,20 @@ def _reflog_ts(epoch: str, tz_h: str, tz_m: str) -> str:
     return normalize_ts(dt.isoformat())
 
 
-def _is_gone(path: str | Path) -> bool:
+def _is_gone(path: str | Path, directory: bool = False) -> bool:
     """True if ``path`` was removed, not if it only cannot be read right now.
 
     ``Path.exists()`` and ``is_dir()`` cannot tell the two apart from Python 3.14
     on: they answer ``False`` for every ``OSError``. Before that they raise.
+    With ``directory``, something else in its place counts as removed too.
     """
     try:
-        os.stat(path)
+        mode = os.stat(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
         return True
     except OSError:
-        pass
-    return False
+        return False
+    return directory and not stat.S_ISDIR(mode)
 
 
 class GitWatcher:
@@ -192,12 +194,17 @@ class GitWatcher:
             # The first pass reads only loose-ref dirs, so packed refs pushed
             # since registration are left for the next sweep: floor it at since.
             self._swept[common] = since if first else self.clock()
+            known = dirs or {}
             dirs = self._ref_dirs[common] = {}
             for root, _subdirs, _files in os.walk(refs_root):
                 try:
                     dirs[Path(root)] = Path(root).stat().st_mtime_ns
                 except OSError:
                     continue
+            if not dirs and not _is_gone(refs_root):
+                # Unreadable for now. Forgetting the directories would make the
+                # next hot poll take every one of them, and its logs, for new.
+                dirs.update(known)
             if first:
                 changed = [d for d, m in dirs.items() if m >= (since - self.slack) * 1e9]
             else:
@@ -258,7 +265,8 @@ class GitWatcher:
                 try:
                     mtime = d.stat().st_mtime_ns
                 except OSError:
-                    del dirs[d]
+                    if _is_gone(d):
+                        del dirs[d]
                     continue
                 if mtime == old:
                     continue
@@ -447,7 +455,7 @@ class GitWatcher:
                     if log in self._reported:
                         self._pruned[log] = self._reported.pop(log)
             for common in tuple(self._repos):
-                if _is_gone(common):
+                if _is_gone(common, directory=True):
                     del self._repos[common]
                     self._log_lists.pop(common, None)
                     self._worktrees_sig.pop(common, None)
@@ -455,7 +463,7 @@ class GitWatcher:
                     self._swept.pop(common, None)
                     self._retry = {p for p in self._retry if not p.is_relative_to(common)}
             for directory, common in tuple(self._common.items()):
-                if _is_gone(directory) or _is_gone(common):
+                if _is_gone(directory, directory=True) or _is_gone(common, directory=True):
                     del self._common[directory]
 
         events: list[AgentEvent] = []
