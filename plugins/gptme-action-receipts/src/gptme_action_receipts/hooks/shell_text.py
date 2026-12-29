@@ -203,38 +203,57 @@ _PLAIN_SHELL_RE = re.compile(
 _GH_DATA_COMMANDS = {"api", "issue", "pr", "release", "run", "search"}
 
 
-def _is_single_quoted_gh_backtick(
+def _single_quoted_gh_backtick_end(
     text: str,
     pos: int,
     assign_re: re.Pattern[str],
     wrappers: frozenset[str] | set[str],
-) -> bool:
-    """Is the backtick at ``pos`` inside a single-quoted word of a direct ``gh``
-    command, with only plain shell text before it, no heredoc and no shell sink
-    after the quoted word?"""
+) -> int | None:
+    """End of the exempt single-quoted span containing the backtick at ``pos``,
+    or None. Require a direct ``gh`` command, only plain shell text before the
+    quoted word, no heredoc and no shell sink after it."""
     if text[pos] != "`" or _HEREDOC_OPEN_RE.search(text):
-        return False
+        return None
     cmd_start = i = 0
     while (m := _PLAIN_SHELL_RE.match(text, i)) and m.end() <= pos:
         i = m.end()
         if m["separator"]:
             cmd_start = i
     if not m or not m["single"] or _SHELL_SINK_RE.search(text[m.end() :]):
-        return False
+        return None
     # Include the complete quoted word so tokenization never sees an open
     # quote. In particular, whitespace in an assignment value is not a new
     # command word. The plain-shell scan above still bounds what we accept.
     try:
         words = shlex.split(_CONTINUATION_RE.sub("", text[cmd_start : m.end()]))
     except ValueError:
-        return False
+        return None
     while words and (assign_re.match(words[0]) or words[0] in wrappers):
         words.pop(0)
-    return (
+    if (
         len(words) > 1
         and os.path.basename(words[0]) == "gh"
         and words[1] in _GH_DATA_COMMANDS
-    )
+    ):
+        return m.end()
+    return None
+
+
+def _hidden_backtick(
+    text: str, assign_re: re.Pattern[str], wrappers: frozenset[str] | set[str]
+) -> str | None:
+    """Find hidden substitutions, classifying each quoted backtick span once."""
+    literal_end = 0
+    for m in _BACKTICK_RE.finditer(text):
+        if m.group(0) == "`":
+            if m.start() < literal_end:
+                continue
+            end = _single_quoted_gh_backtick_end(text, m.start(), assign_re, wrappers)
+            if end is not None:
+                literal_end = end
+                continue
+        return f"{m.group(0)!r} (backtick or process substitution)"
+    return None
 
 
 def _quote_walk(text: str, ambient: str = "", cut: bool = True) -> tuple[int, str]:

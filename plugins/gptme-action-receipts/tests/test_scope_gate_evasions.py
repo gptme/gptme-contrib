@@ -166,6 +166,24 @@ def test_single_quoted_gh_backtick_allowed(cmd: str, ws: Path) -> None:
     assert _violation(cmd, ws) is None, cmd
 
 
+@pytest.mark.parametrize(
+    ("tail", "expected"),
+    [("", None), (" && cat <(printf x)", "'<(' (backtick or process substitution)")],
+)
+def test_quoted_markdown_span_is_classified_once(
+    tail: str, expected: str | None
+) -> None:
+    import shlex
+    from unittest.mock import patch
+
+    cmd = "gh api repos/ErikBjare/bob/issues/1 -f body='" + "`x` " * 64 + "'" + tail
+    with patch(
+        "gptme_action_receipts.hooks.shell_text.shlex.split", wraps=shlex.split
+    ) as split:
+        assert _hidden_text(cmd) == expected
+    assert split.call_count == 1
+
+
 @pytest.mark.parametrize("quote", ["'", '"'])
 @pytest.mark.parametrize("wrapper", ["", "env "])
 @pytest.mark.parametrize("command", ["printf", "echo"])

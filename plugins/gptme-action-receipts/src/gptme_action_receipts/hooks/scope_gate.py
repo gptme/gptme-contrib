@@ -44,7 +44,7 @@ from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
     _SEPARATORS,
     _SHELL_SINK_RE,
     _UNRESOLVED,
-    _is_single_quoted_gh_backtick,
+    _hidden_backtick,
     _mark_newlines,
     _protect_hashes,
     _quote_walk,
@@ -447,12 +447,9 @@ def _is_inert_text(text: str, pos: int) -> bool:
 
 def _hidden_text(text: str) -> str | None:
     """Why part of ``text`` is invisible to the walk, or None."""
-    for m in _BACKTICK_RE.finditer(text):
-        if m.group(0) == "`" and _is_single_quoted_gh_backtick(
-            text, m.start(), _ASSIGN_RE, _WRAPPERS
-        ):
-            continue
-        return f"{m.group(0)!r} (backtick or process substitution)"
+    hidden = _hidden_backtick(text, _ASSIGN_RE, _WRAPPERS)
+    if hidden is not None:
+        return hidden
     for m in _HEREDOC_OPEN_RE.finditer(text):
         words = _segment_words(text, m.start())
         if not words or os.path.basename(words[0]) not in _HEREDOC_DATA_COMMANDS:
