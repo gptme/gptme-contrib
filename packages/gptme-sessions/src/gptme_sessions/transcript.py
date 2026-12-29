@@ -759,6 +759,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     compactions: list[tuple[int, dict[str, Any], frozenset[str]]] = []
     summaries_at: set[int] = set()
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
+    last_reply_id: str | None = None
     pending_usage_by_msg_id: dict[
         str, tuple[int, dict[str, int], str | None, str | None, bool]
     ] = {}
@@ -788,6 +789,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 usage = {**(usage or {}), **reasoning_usage}
             raw_msg_id = msg_obj.get("id")
             msg_id = raw_msg_id if isinstance(raw_msg_id, str) and raw_msg_id else None
+            continues_reply = msg_id is not None and msg_id == last_reply_id
+            last_reply_id = msg_id
 
             model_starts.append((len(normalized), msg_obj.get("model")))
             if msg_id is not None:
@@ -845,10 +848,11 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                     usage_target_by_msg_id[msg_id] = non_reasoning
                 elif usage is not None:
                     prev_target.usage = latest_usage
-                # A later record of the reply: its usage sits on an earlier message.
+                # Usage stays on its original reply, but a late fragment must not
+                # join the ATIF step of a different reply emitted in between.
                 carried_by = usage_target_by_msg_id[msg_id]
-                for message in emitted:
-                    message.usage_carried = message is not carried_by
+                for i, message in enumerate(emitted):
+                    message.usage_carried = message is not carried_by and (continues_reply or i > 0)
             else:
                 pending_entry = pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None
                 effective_usage = merge_usage(pending_entry[1] if pending_entry else None, usage)

@@ -585,6 +585,39 @@ def test_v2_claude_reply_split_by_its_results_is_one_step():
     assert (steps[0].metrics.input_tokens, steps[0].metrics.output_tokens) == (10, 5)
 
 
+@pytest.mark.parametrize("version", [1, 2])
+def test_claude_late_reply_fragment_does_not_join_a_different_reply(version):
+    from gptme_sessions.transcript import _normalize_cc
+
+    records = []
+    for block_id, msg_id, tokens in [("a", "msg_1", 10), ("c", "msg_2", 20), ("b", "msg_1", 10)]:
+        records += [
+            {
+                "type": "assistant",
+                "message": {
+                    "id": msg_id,
+                    "content": [{"type": "tool_use", "id": block_id, "name": "Read", "input": {}}],
+                    "usage": {"input_tokens": tokens, "output_tokens": 5},
+                },
+            },
+            {
+                "type": "user",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": block_id}]},
+            },
+        ]
+    transcript = _make_transcript(_normalize_cc(records), harness="claude-code")
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        groups = [[call["tool_call_id"] for call in step.get("tool_calls", [])] for step in steps]
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        groups = [
+            [action.action_id for action in step.actions] for step in doc.trajectories[0].steps
+        ]
+    assert [group for group in groups if group] == [["a"], ["c"], ["b"]]
+
+
 @pytest.mark.parametrize(
     "content",
     ["```shell\nls -la\n```", '@shell(c1): {"command": "ls -la"}'],
