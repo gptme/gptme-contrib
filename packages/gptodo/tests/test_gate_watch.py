@@ -311,3 +311,61 @@ def test_explicit_invalid_task_ref_remains_waiting(tmp_path: Path, ref: str) -> 
     watch = resolve_watch(path, tasks)
     assert watch is not None
     assert watch.check()[0] is False
+
+
+def _old_find_task_file(tasks_dir: Path, task_id: str) -> Path | None:
+    name = Path(task_id).name.removesuffix(".md")
+    direct = tasks_dir / f"{name}.md"
+    if direct.is_file():
+        return direct
+    return next((p for p in sorted(tasks_dir.rglob("*.md")) if p.stem == name), None)
+
+
+def test_find_task_file_index_matches_the_full_tree_walk(tmp_path: Path) -> None:
+    from gptodo.gate_watch import find_task_file
+
+    tasks = tmp_path / "tasks"
+    _write_task(tasks, "top")
+    _write_task(tasks / "archive", "old")
+    _write_task(tasks / "archive", "dup")
+    _write_task(tasks / "templates", "dup")
+    _write_task(tasks / "archive" / "deep", "deeper")
+    (tasks / "notes.txt").write_text("not a task")
+    for task_id in ["top", "old", "dup", "deeper", "missing", "top.md", "../x/old", "[o]ld", "*"]:
+        assert find_task_file(tasks, task_id) == _old_find_task_file(tasks, task_id), task_id
+
+
+def test_find_task_file_index_sees_added_and_removed_files(tmp_path: Path) -> None:
+    from gptodo.gate_watch import find_task_file
+
+    tasks = tmp_path / "tasks"
+    _write_task(tasks, "here")
+    _age(tasks)  # an index is only kept for a tree that has been quiet
+    assert find_task_file(tasks, "later") is None  # builds the index
+    added = _write_task(tasks / "archive", "later")
+    _age(tasks)
+    assert find_task_file(tasks, "later") == added  # rebuilds, and is kept
+    added.unlink()
+    assert find_task_file(tasks, "later") is None
+    _age(tasks)
+    assert find_task_file(tasks, "later") is None  # cached again
+    nested = _write_task(tasks / "a" / "b", "later")  # a new sub-directory
+    assert find_task_file(tasks, "later") == nested
+
+
+def _age(tasks: Path) -> None:
+    """Backdate every directory so the tree counts as quiet."""
+    old = (datetime.now().timestamp() - 60,) * 2
+    for root, _dirs, _files in os.walk(tasks):
+        os.utime(root, old)
+
+
+def test_find_task_file_does_not_keep_an_index_built_during_a_change(tmp_path: Path) -> None:
+    from gptodo.gate_watch import find_task_file
+
+    tasks = tmp_path / "tasks"
+    _write_task(tasks, "here")  # just written: tree is not quiet
+    assert find_task_file(tasks, "later") is None
+    added = _write_task(tasks, "later")
+    os.utime(tasks, ns=(0, 0))  # even a directory mtime that did not move
+    assert find_task_file(tasks, "later") == added

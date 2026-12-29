@@ -20,6 +20,7 @@ dependency file reads as "still waiting", never as resolved.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from collections.abc import Callable
@@ -98,7 +99,64 @@ def find_task_file(tasks_dir: Path, task_id: str) -> Path | None:
         return None
     # ``rglob`` treats its argument as a glob, so a task id containing ``[`` or
     # ``*`` would match the wrong file. Compare stems literally instead.
-    return next((p for p in sorted(tasks_dir.rglob("*.md")) if p.stem == name), None)
+    return _stem_index(tasks_dir).get(name)
+
+
+# tasks_dir -> (directory mtimes the index was built from, stem -> first path)
+_STEM_INDEXES: dict[Path, tuple[tuple[tuple[str, int], ...], dict[str, Path]]] = {}
+
+
+_SETTLE_NS = 200_000_000
+
+
+def _dir_signature(dirs: tuple[str, ...]) -> tuple[tuple[str, int], ...] | None:
+    try:
+        return tuple((d, os.stat(d).st_mtime_ns) for d in dirs)
+    except OSError:
+        return None
+
+
+def _stem_index(tasks_dir: Path) -> dict[str, Path]:
+    """Stem -> the path ``sorted(tasks_dir.rglob("*.md"))`` would find first.
+
+    One sweep resolves many prose ``waiting_for`` strings that name no task, and
+    each used to sort a walk of the whole tree (archive included). The index is
+    reused while every directory's mtime is unchanged: adding, removing or
+    renaming a task file changes its directory's mtime, so an index is only kept once
+    the tree has been quiet for a moment. Contents are never read, only names.
+    """
+    cached = _STEM_INDEXES.get(tasks_dir)
+    if cached is not None:
+        dirs = tuple(d for d, _ in cached[0])
+        if _dir_signature(dirs) == cached[0]:
+            return cached[1]
+    signature: list[tuple[str, int]] = []
+    index: dict[str, Path] = {}
+    pending = [str(tasks_dir)]
+    while pending:
+        root = pending.pop()
+        try:
+            # Stat before listing: a change after this point shows as a newer
+            # mtime on the next call and rebuilds the index.
+            mtime = os.stat(root).st_mtime_ns
+            entries = list(os.scandir(root))
+        except OSError:
+            return {}  # unreadable tree: nothing resolvable, never cached
+        signature.append((root, mtime))
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                pending.append(entry.path)
+            elif entry.name.endswith(".md"):
+                path = Path(entry.path)
+                first = index.get(path.stem)
+                if first is None or path < first:
+                    index[path.stem] = path
+    # Directory mtimes tick coarsely, so a change within a few milliseconds of
+    # the listing can keep the same mtime: only trust an index built after the
+    # tree had been quiet for _SETTLE_NS.
+    if time.time_ns() - max(m for _, m in signature) > _SETTLE_NS:
+        _STEM_INDEXES[tasks_dir] = (tuple(signature), index)
+    return index
 
 
 def run_shell_probe(
