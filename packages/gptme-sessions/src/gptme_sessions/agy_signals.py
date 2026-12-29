@@ -18,7 +18,12 @@ from .signals import (
     _record_deliverable_detail,
     _stated_commit_subjects,
 )
-from .shell_parse import _mask_quoted, _strip_heredoc_bodies, has_git_commit_command
+from .shell_parse import (
+    _mask_quoted,
+    _mask_quoted_with_status,
+    _strip_heredoc_bodies,
+    has_git_commit_command,
+)
 
 
 _COMPOUND_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
@@ -51,9 +56,13 @@ def _steps(command: str) -> list[str]:
     command = _strip_heredoc_bodies(command)
     # Find separators in the quote-masked text (same length), so a ";" or "&&"
     # inside a quoted commit message does not split it, then slice the original.
+    # If a quote stayed open (e.g. shell syntax the masker does not track),
+    # fall back to the raw text so printing steps are never merged into a commit.
+    masked, unterminated = _mask_quoted_with_status(command)
+    scan = command if unterminated else masked
     steps: list[str] = []
     start = 0
-    for sep in _COMPOUND_SPLIT_RE.finditer(_mask_quoted(command)):
+    for sep in _COMPOUND_SPLIT_RE.finditer(scan):
         steps.append(command[start : sep.start()])
         start = sep.end()
     steps.append(command[start:])

@@ -409,6 +409,42 @@ def test_steps_split_only_on_unquoted_separators() -> None:
     ]
 
 
+def test_steps_do_not_merge_across_apostrophe_in_comment(tmp_path: Path) -> None:
+    # An apostrophe inside a '#' comment does not open a string, so adjacent
+    # printing steps must stay separate from the commit step (#3689).
+    command = "cat old.log # don't\ngit commit -m 'fix: y'\ncat x"
+    assert _steps(command) == [
+        "cat old.log # don't",
+        "git commit -m 'fix: y'",
+        "cat x",
+    ]
+    result = _extract(
+        tmp_path,
+        command,
+        "[main abc1234] fix: y\r\n",
+        code=1,
+    )
+    assert result["git_commits"] == []
+
+
+def test_steps_fall_back_to_raw_split_on_unterminated_quote(tmp_path: Path) -> None:
+    # If a quote stays open in the masker, fall back to splitting the raw text
+    # rather than swallowing later printing steps into the commit step.
+    command = "echo 'unterminated\ngit commit -m 'fix: y'\ncat x"
+    assert _steps(command) == [
+        "echo 'unterminated",
+        "git commit -m 'fix: y'",
+        "cat x",
+    ]
+    result = _extract(
+        tmp_path,
+        command,
+        "[main abc1234] fix: y\r\n",
+        code=1,
+    )
+    assert result["git_commits"] == []
+
+
 def test_steps_keep_quoted_separators_after_heredoc_strip() -> None:
     # Separator offsets are found on the heredoc-stripped text and the same
     # text is sliced, so removing a body cannot shift them. The heredoc body

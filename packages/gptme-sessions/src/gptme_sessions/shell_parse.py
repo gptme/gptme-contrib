@@ -370,14 +370,11 @@ _CMD_POS = (
 _COMMIT_AT_CMD_POS_RE = re.compile(_CMD_POS + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)")
 
 
-def _mask_quoted(cmd: str) -> str:
-    """Replace the contents of quoted spans with ``x``, keeping the quotes.
+def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
+    """Like :func:`_mask_quoted`, also returning whether a quote stayed open.
 
-    Length and unquoted text are preserved, so a ``;``, ``|`` or keyword inside
-    ``"..."``/``'...'`` can no longer look like command position, and a quoted
-    value with spaces becomes one ``\\S+`` token. Backslash-escaped characters are masked
-    too (outside single quotes); an unterminated quote masks to the end. A
-    ``$(...)`` inside double quotes is kept verbatim: it executes.
+    Shell ``#`` comments (at word start, outside quotes) are masked to the end
+    of the line so apostrophes or quotes inside comments do not open a string.
     """
     out: list[str] = []
     quote: str | None = None
@@ -385,6 +382,13 @@ def _mask_quoted(cmd: str) -> str:
     while i < len(cmd):
         ch = cmd[i]
         if quote is None:
+            if ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;|&({"):
+                out.append(ch)
+                i += 1
+                while i < len(cmd) and cmd[i] != "\n":
+                    out.append("x")
+                    i += 1
+                continue
             out.append(ch)
             if ch == "\\" and i + 1 < len(cmd):
                 # an escaped `;`/`|` is not a separator; `\<newline>` is a line
@@ -419,7 +423,19 @@ def _mask_quoted(cmd: str) -> str:
                 i += 1
             out.append("x")
         i += 1
-    return "".join(out)
+    return "".join(out), quote is not None
+
+
+def _mask_quoted(cmd: str) -> str:
+    """Replace the contents of quoted spans with ``x``, keeping the quotes.
+
+    Length and unquoted text are preserved, so a ``;``, ``|`` or keyword inside
+    ``"..."``/``'...'`` can no longer look like command position, and a quoted
+    value with spaces becomes one ``\\S+`` token. Backslash-escaped characters are masked
+    too (outside single quotes); an unterminated quote masks to the end. A
+    ``$(...)`` inside double quotes is kept verbatim: it executes.
+    """
+    return _mask_quoted_with_status(cmd)[0]
 
 
 def _re_heredoc_write_paths(cmd: str) -> list[str]:
