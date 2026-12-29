@@ -2573,7 +2573,13 @@ check_merge_ready() {
             # markdown mode we skip without writing, so the next jsonl run still
             # sees this PR as fresh and can post the maintainer-waiting comment.
             if [ "$FORMAT" = "jsonl" ]; then
-                post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready" "$head_sha"
+                # A note with only the marker is no handoff once its head is old,
+                # so it gets here: edit it instead of adding a second one.
+                refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha" \
+                    "$(maintainer_waiting_body "$greptile_score" "$ready" "$head_sha")" || continue
+                if [ "$HANDOFF_NOTE_REFRESHED" = "0" ]; then
+                    post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready" "$head_sha"
+                fi
                 echo "${head_sha}:${now}" > "$state_file"
             fi
             continue

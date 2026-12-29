@@ -1033,3 +1033,31 @@ def test_note_that_only_mentions_the_maintainer_gets_the_marker(tmp_path: Path) 
     log = marker.read_text()
     assert log.startswith("patch:9001\nCI green, ready to merge"), log
     assert f"bob-pm-human-merge-required head={HEAD_B}" in log, log
+
+
+@pytest.mark.parametrize("fail_patch", [False, True])
+def test_marker_only_note_is_edited_not_repeated(
+    tmp_path: Path, fail_patch: bool
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    body = f"Needs a human merge.\n\n<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[_gate_note(HEAD_A) | {"body": body}],
+        head_sha=HEAD_B,
+        fail_patch=fail_patch,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    if fail_patch:  # the next cycle tries again
+        assert not marker.exists()
+        assert not list(state_dir.glob("*-merge-ready.state"))
+        return
+    log = marker.read_text()
+    assert log.startswith("patch:9001\nNeeds a human merge."), log
+    assert "comment:" not in log, log
+    assert HEAD_A not in log, log

@@ -4,10 +4,12 @@
 # "waiting only on a maintainer click" comment in place (PATCH, no second
 # comment) when the PR is ready at a newer head and no human has commented or
 # submitted a review after the note. Best-effort: API failures are non-fatal.
+# HANDOFF_NOTE_REFRESHED tells the caller whether a note was edited.
 # shellcheck shell=bash
 
 refresh_maintainer_waiting_comment_marker() {
     local repo=$1 number=$2 head_sha=${3:-} current_note=${4:-}
+    HANDOFF_NOTE_REFRESHED=0
     printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$' || return 0
 
     local bot="${BOT_USERNAME:-$AUTHOR}"
@@ -76,4 +78,6 @@ ${marker_tag}"
     fi
 
     gh api -X PATCH "repos/$repo/issues/comments/$comment_id" -f "body=$new_body" >/dev/null 2>&1 || return 1
+    # shellcheck disable=SC2034  # read by activity-gate.sh
+    HANDOFF_NOTE_REFRESHED=1
 }
