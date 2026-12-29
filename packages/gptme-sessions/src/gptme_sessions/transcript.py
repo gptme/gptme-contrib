@@ -745,13 +745,21 @@ def _cc_queued_message(record: dict, ts: str | None) -> NormalizedMessage | None
 
 
 def _cc_block_text(block: object) -> str:
-    """Text of one block of a tool result; an image or document is only named."""
+    """Text of one block of a tool result; an image or a binary document is only named."""
     if not isinstance(block, dict):
         return str(block)
     if "text" in block:
         return str(block["text"])
     source = block.get("source")
     if isinstance(source, dict):
+        # A document can also carry its text, as a string or as blocks.
+        if source.get("type") == "text":
+            return str(source.get("data") or "")
+        if source.get("type") == "content":
+            inner = source.get("content")
+            return " ".join(
+                map(_cc_block_text, inner if isinstance(inner, list) else [inner or ""])
+            )
         kind = source.get("media_type") or source.get("type") or "unknown type"
         return f"[{block.get('type') or 'data'}: {kind}]"
     return str(block)

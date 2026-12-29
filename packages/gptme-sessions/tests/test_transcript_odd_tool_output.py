@@ -45,11 +45,8 @@ def test_half_an_emoji_does_not_crash(tmp_path: Path, command: str) -> None:
         "replay": ["replay", str(log), "--tool-input"],
         "search": ["search", "zebra", "--scan"],
     }[command]
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("CLAUDE_CONFIG_DIR", "GPTME_SESSIONS_DIR", "CODEX_HOME")
-    }
+    # Nothing else from the environment: it could point --scan at real logs.
+    env = {k: os.environ[k] for k in ("PATH", "PYTHONPATH", "SYSTEMROOT") if k in os.environ}
     out = subprocess.run(
         [sys.executable, "-m", "gptme_sessions", *args],
         env={**env, "HOME": str(tmp_path), "PYTHONIOENCODING": "utf-8"},
@@ -65,7 +62,7 @@ def test_whole_emoji_and_other_text_stay(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "block, marker",
+    "block, shown",
     [
         (
             {
@@ -79,11 +76,26 @@ def test_whole_emoji_and_other_text_stay(tmp_path: Path) -> None:
             {"type": "document", "source": {"media_type": "application/pdf", "data": "JVBER"}},
             "[document: application/pdf]",
         ),
+        (
+            {
+                "type": "document",
+                "source": {"type": "text", "media_type": "text/plain", "data": "words"},
+            },
+            "words",
+        ),
+        (
+            {
+                "type": "document",
+                "source": {"type": "content", "content": [{"type": "text", "text": "words"}]},
+            },
+            "words",
+        ),
+        ({"type": "document", "source": {"type": "content", "content": "words"}}, "words"),
     ],
 )
-def test_an_image_is_named_not_dumped(tmp_path: Path, block: dict, marker: str) -> None:
+def test_only_binary_data_is_replaced_by_its_name(tmp_path: Path, block: dict, shown: str) -> None:
     log = cc_log(tmp_path, "x", [{"type": "text", "text": "seen"}, block])
-    assert result_text(log) == f"seen {marker}"
+    assert result_text(log) == f"seen {shown}"
 
 
 def test_other_blocks_stay_as_they_are(tmp_path: Path) -> None:
