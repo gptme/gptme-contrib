@@ -44,8 +44,7 @@ def resolve_cooldown_dir(config: RunItemConfigLike) -> Path | None:
     """The dispatch cooldown dir, or None when unset.
 
     bash treats an unset ``PM_DISPATCH_COOLDOWN_DIR`` as "nowhere durable to
-    count" and fails *toward* redelivery (lib.sh:961-962, the
-    ErikBjare/bob#1127 behavior). None here reproduces that.
+    count" and fails *toward* redelivery (lib.sh:961-962). None here reproduces that.
     """
     raw = os.environ.get(DISPATCH_COOLDOWN_DIR_ENV)
     return Path(raw) if raw else None
