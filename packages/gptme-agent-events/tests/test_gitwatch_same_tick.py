@@ -382,3 +382,22 @@ def test_directory_replaced_by_a_file_is_forgotten(repo):
     sub.write_text("a file now")
     w.poll(rediscover=True)
     assert not w.watches(str(sub))
+
+
+def test_branch_namespace_replaced_by_a_branch_is_forgotten(repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    git("push", "-q", "origin", "main:foo/bar", cwd=repo)
+    w = GitWatcher(slack=120)
+    common = w.watch(str(repo))
+    assert common is not None
+    w.poll()
+    foo = common / "refs" / "remotes" / "origin" / "foo"
+    assert foo in w._ref_dirs[common]
+    git("push", "-q", "origin", ":foo/bar", cwd=repo)
+    git("push", "-q", "origin", "main:foo", cwd=repo)
+    assert foo.is_file()
+    w.poll(rediscover=True)
+    assert foo not in w._ref_dirs[common]

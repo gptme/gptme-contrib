@@ -203,7 +203,13 @@ class GitWatcher:
                     continue
             # Keep what is only unreadable for now. A forgotten directory would
             # look new to a later hot poll, and so would all of its logs.
-            dirs.update({d: m for d, m in known.items() if d not in dirs and not _is_gone(d)})
+            dirs.update(
+                {
+                    d: m
+                    for d, m in known.items()
+                    if d not in dirs and not _is_gone(d, directory=True)
+                }
+            )
             if first:
                 changed = [d for d, m in dirs.items() if m >= (since - self.slack) * 1e9]
             else:
