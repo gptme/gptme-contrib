@@ -37,8 +37,12 @@ _TOTAL_TIMEOUT_SECONDS = 20.0
 _MAX_ANSWER_CHARS = 2500
 _MAX_QUERY_CHARS = 300
 _MAX_SOURCES = 8
+_MAX_TITLE_CHARS = 120
+_MAX_URL_CHARS = 300
 # gptme ends a Perplexity answer with this block when the response carried links.
 _SOURCES_HEADING = "\n\nSources:\n"
+# "[1] Title - https://..." or "[1] https://..."
+_SOURCE_LINE = re.compile(r"(\[\d+\] )(.*?)(https?://\S+)")
 _NO_SOURCES = "no source links returned"
 # Mirrors gptme.tools.browser.SEARCH_ENGINE_ERROR_PREFIX; kept local because the
 # browser module is imported lazily.
@@ -231,10 +235,20 @@ def _split_sources(text: str) -> tuple[str, list[str] | str]:
     the whole text would drop the links of exactly the longest answers.
     """
     answer, heading, block = text.strip().rpartition(_SOURCES_HEADING)
-    links = [line.strip() for line in block.splitlines() if line.strip()]
-    if not heading or not all(re.match(r"\[\d+\] .*https?://", ln) for ln in links):
+    lines = [line.strip() for line in block.splitlines() if line.strip()]
+    matches = [_SOURCE_LINE.fullmatch(line) for line in lines]
+    if not heading or not all(matches):
         return text.strip(), _NO_SOURCES
-    return answer.strip(), links[:_MAX_SOURCES]
+    # Titles are web text: bound them. A cut URL would be a wrong one, so an
+    # overlong URL is dropped instead.
+    links = [
+        m[1]
+        + (m[2] if len(m[2]) <= _MAX_TITLE_CHARS else f"{m[2][:_MAX_TITLE_CHARS]}… - ")
+        + m[3]
+        for m in matches
+        if m and len(m[3]) <= _MAX_URL_CHARS
+    ]
+    return answer.strip(), links[:_MAX_SOURCES] or _NO_SOURCES
 
 
 def _search_sync(query: str, backend: str) -> str:
