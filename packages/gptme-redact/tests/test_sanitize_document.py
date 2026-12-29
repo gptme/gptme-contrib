@@ -81,6 +81,25 @@ class TestFormulaInjection:
         assert r.blocked
         assert [f.category for f in r.findings] == ["formula_injection"]
 
+    @pytest.mark.parametrize("trigger", ["=", "+", "-", "@"])
+    @pytest.mark.parametrize("template", ["{formula}", "| value | {formula} |"])
+    def test_detects_bracket_led_workbook_reference(self, trigger, template):
+        text = template.format(formula=f"{trigger}[example.xlsx]Sheet1!A1")
+        r = scan_document(text)
+        assert r.blocked
+        assert [f.category for f in r.findings] == ["formula_injection"]
+        assert r.findings[0].count == 1
+
+    @pytest.mark.parametrize("trigger", ["+", "-", "@", "= "])
+    @pytest.mark.parametrize("template", ["{text}", "| value | {text} |"])
+    def test_does_not_trigger_on_bracket_links_with_parentheses(
+        self, trigger, template
+    ):
+        text = template.format(text=f"{trigger}[Python](docs/Python_(language).md)")
+        r = scan_document(text)
+        assert r.findings == []
+        assert not r.blocked
+
     @pytest.mark.parametrize(
         "text",
         [
@@ -183,6 +202,10 @@ class TestFormulaInjection:
             "| Perf | +12% | O(n*log(n)) |",
             "| -3 | docs/setup(old) |",
             "| -logo | ![logo](logo.png) |",
+            "-[Checklist item](tasks.md)",
+            "+[Added](changelog.md)",
+            "@[alice](people.md)",
+            "| -[Checklist item](tasks.md) | +[Added](changelog.md) |",
             # Pure arithmetic evaluates to a number; nothing executes.
             "+1+1\n-2+3\n",
         ],
