@@ -173,26 +173,41 @@ def cmd_tail_codex(args: argparse.Namespace) -> int:
 
 
 def cmd_tail_claude_code(args: argparse.Namespace) -> int:
-    from pathlib import Path
-
     from . import cc_tailer
 
     client = AWClient(args.server)
     host = _hostname(args.hostname)
+    if args.file:
+        return _tail_claude_code(args, client, host)
+    with cc_tailer.scan_lock(client, host) as acquired:
+        if not acquired:
+            print("another tail-claude-code scan is running, skipping this one", file=sys.stderr)
+            return 0
+        return _tail_claude_code(args, client, host)
+
+
+def _tail_claude_code(args: argparse.Namespace, client: AWClient, host: str) -> int:
+    from pathlib import Path
+
+    from . import cc_tailer
+
     # A scanned transcript is named after its session, so its file stem is the
     # owner to filter copied rows by. An explicit --file has no such guarantee:
     # filtering it by name would drop every row of a renamed or copied file.
     explicit = Path(args.file) if args.file else None
-    files = [explicit] if explicit else cc_tailer.transcripts()
+    files = [explicit] if explicit else cc_tailer.scan_order(client, host, cc_tailer.transcripts())
     if not files:
         print("no Claude Code transcripts found", file=sys.stderr)
         return 0
     total = 0
     failed = False
+    claimed: set[str] | None = None if explicit else set()
     for path in files:
         owner = None if explicit else path.stem
         try:
-            total += cc_tailer.emit_file(client, host, path, gap_s=args.gap, owner=owner)
+            total += cc_tailer.emit_file(
+                client, host, path, gap_s=args.gap, owner=owner, claimed=claimed
+            )
         except AWConnectionError:
             raise
         except _NON_FATAL as exc:

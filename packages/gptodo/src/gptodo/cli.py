@@ -1382,6 +1382,28 @@ def _filter_status_results_by_pool(
     return filtered
 
 
+COMPACT_STATES = ("backlog", "todo", "active", "ready_for_review")
+
+
+def _is_compact(compact: bool | None, dir_type: str) -> bool:
+    """Resolve ``--compact/--full``; without either, only tasks are compact.
+
+    The compact states are task states, so other types would list nothing.
+    """
+    return dir_type == "tasks" if compact is None else compact
+
+
+def _note_compact_default(results: Dict[str, List[TaskInfo]]) -> None:
+    """Say on stderr that the default view left tasks out, and how to see them."""
+    hidden = sum(
+        len(results.get(state, []))
+        for state in CONFIGS["tasks"].states
+        if state not in COMPACT_STATES
+    )
+    if hidden:
+        click.echo(f"{hidden} more task(s) not listed; use --full for all task states.", err=True)
+
+
 def check_directory(
     console: Console,
     dir_type: str,
@@ -1443,9 +1465,7 @@ def check_directory(
             # and awaiting verification. Exclude blocked, deferred, and terminal
             # states so the short view stays focused on real work.
             states_to_show = (
-                [s for s in ("backlog", "todo", "active", "ready_for_review") if s in config.states]
-                if compact
-                else config.states
+                [s for s in COMPACT_STATES if s in config.states] if compact else config.states
             )
 
             # Print active states in order
@@ -1662,9 +1682,12 @@ def _last_committed_author(path: Path, repo_root: Path) -> str:
 @click.option("--type", type=click.Choice(list(CONFIGS.keys())), default="tasks")
 @click.option("--all", is_flag=True, help="Check all directory types")
 @click.option(
-    "--compact",
-    is_flag=True,
-    help="Show only the active work funnel: backlog, todo, active, ready_for_review",
+    "--compact/--full",
+    "compact",
+    default=None,
+    help="List only open work (backlog, todo, active, ready_for_review), or all states. "
+    "Default: --compact for tasks, --full for other types. "
+    "Backlog retains its five-item preview; use list --limit 0 to enumerate every task.",
 )
 @click.option("--summary", is_flag=True, help="Only show summary")
 @click.option("--issues", is_flag=True, help="Only show items with issues")
@@ -1706,7 +1729,7 @@ def status(
 
     # Machine-readable output: stable contract for scripts (avoids grepping
     # rich-rendered human output, which depends on emoji/formatting). The
-    # display-only flags (--compact/--summary/--issues/--github) are ignored;
+    # display-only flags (--compact/--full/--summary/--issues/--github) are ignored;
     # consumers filter the full task list themselves.
     if output_json:
         if all:
@@ -1751,7 +1774,7 @@ def status(
                 console,
                 type_name,
                 repo_root,
-                compact,
+                _is_compact(compact, type_name),
                 summary_only=summary,
                 pool_filter=pool_filter,
                 exclude_pool=exclude_pool,
@@ -1774,7 +1797,7 @@ def status(
             console,
             type,
             repo_root,
-            compact,
+            _is_compact(compact, type),
             summary_only=summary,
             pool_filter=pool_filter,
             exclude_pool=exclude_pool,
@@ -1784,6 +1807,9 @@ def status(
         if type == "tasks" and not get_task_stores_or_usage_error():
             if not has_task_files(repo_root / "tasks"):
                 print_no_tasks(console, repo_root / "tasks")
+
+    if compact is None and not summary and "tasks" in all_results:
+        _note_compact_default(all_results["tasks"])
 
     # Additional filtering based on options
     if issues:
@@ -1806,7 +1832,7 @@ def status(
 
     # Show GitHub issues not yet tracked as task files
     if github:
-        _show_github_issues(console, repo_root, github_repo, compact)
+        _show_github_issues(console, repo_root, github_repo, bool(compact))
     elif github_repo:
         console.print("[yellow]Warning: --repo has no effect without --github[/]")
 
@@ -3169,7 +3195,11 @@ def edit(
                     task_id=task.name,
                     click_error=bool(subtask_edits),
                 )
-            if result.requested_state == "done" and result.effective_state == "done":
+            # Same states as mutate_task: a cancelled task releases its dependents too.
+            if result.requested_state in ("done", "cancelled") and result.effective_state in (
+                "done",
+                "cancelled",
+            ):
                 completion_paths.append(task.path)
             if output_json:
                 task_result: dict = {
@@ -5943,6 +5973,11 @@ def import_issues(
     help="Task type (action=single-step, project=multi-step)",
 )
 @click.option(
+    "--next-action",
+    default=None,
+    help="The concrete next step (not for done or cancelled tasks)",
+)
+@click.option(
     "--waiting-for",
     default=None,
     help="What/who blocks the task (required with --state waiting)",
@@ -5983,6 +6018,7 @@ def add(
     assigned_to: str | None,
     state: str,
     task_type: str,
+    next_action: str | None,
     waiting_for: str | None,
     wait_value: str | None,
     probe: str | None,
@@ -6008,6 +6044,9 @@ def add(
 
         # With options
         gptodo add --priority high --tags infra,context "Improve context loading"
+
+        # Ready to pick up, with its first step
+        gptodo add --state todo --next-action "Reproduce it on v2" "Fix the crash"
 
         # Hidden from the queue until a date
         gptodo add --wait 2026-12-01 "Re-check after earnings"
@@ -6044,6 +6083,12 @@ def add(
     probe = probe.strip() if probe else None
     if probe and state != "waiting":
         raise click.UsageError("--probe is only valid with --state waiting")
+    if next_action is not None:
+        next_action = next_action.strip()
+        if not next_action:
+            raise click.UsageError("--next-action must not be empty")
+        if state in ("done", "cancelled"):
+            raise click.UsageError(f"--next-action is not valid with --state {state}")
 
     wait_iso: str | None = None
     if wait_value is not None:
@@ -6105,7 +6150,7 @@ def add(
             "body starts with a '---' block holding task metadata "
             f"({', '.join(inert_keys)}); it would be stored as inert body text. "
             "Pass these as flags (--state, --wait, --priority, --tags, "
-            "--waiting-for, --assigned-to), set them afterwards with "
+            "--next-action, --waiting-for, --assigned-to), set them afterwards with "
             "`gptodo edit --set`, or pass --allow-frontmatter-body to keep the "
             "block as text."
         )
@@ -6138,6 +6183,8 @@ def add(
     lines.append(f"assigned_to: {assigned_yaml}")
     if "tags" in frontmatter_data:
         lines.append(f"tags: {yaml_inline(frontmatter_data['tags'])}")
+    if next_action:
+        lines.append(f"next_action: {yaml_inline(next_action)}")
     stamp = now.isoformat()
     if state == "waiting":
         lines.append(f"waiting_for: {yaml_inline(waiting_for.strip() if waiting_for else '')}")
@@ -7663,7 +7710,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
         for p in (
             resolver.resolve_all(task_files) if task_files else sorted(tasks_dir.glob("*.md"))
         )
-        if p.name not in CONFIGS["tasks"].special_files
+        if not CONFIGS["tasks"].is_special(p)
     ]
 
     if not paths:

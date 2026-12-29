@@ -9,11 +9,12 @@ gptme-contrib catalog on GitHub Pages.
 
 ## Install
 
-From a gptme-contrib checkout:
+Requires Python 3.11 or newer.
 
 ```bash
+# From a gptme-contrib checkout
 uv pip install -e packages/gptme-vitals
-# or
+# Or straight from GitHub
 pip install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-vitals"
 ```
 
@@ -69,6 +70,11 @@ publish its payload by forgetting a filter. Same shape as
 `metaproductivity/error_lifecycle_publication.py`, where the private snapshot
 lives outside the HTTP root and the served projection is computed separately
 with a different key set.
+
+**A card is never greener than the page it links to.** Set `page_status` when an
+envelope reports one thing to `core.json` (spend) and its page another (a quota
+pool is ahead of pace). Cards and envelope pages show `shown_status`, the worse
+of the two; the rollup still reads `status`.
 
 **A blind page is counted, never hidden.** `roll_up_envelopes` returns
 `pages_total`/`pages_unknown` beside the status. A dimension whose pages are all

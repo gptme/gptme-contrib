@@ -344,6 +344,31 @@ fallback, so `2>/dev/null` does not open a hole.
 
 `detect(command)` is a pure function, so other runtimes can reuse it.
 
+## `wide-search-guard.py` — Deny searches that read far more than they need to
+
+A PreToolUse hook for the Bash tool. `find / -name x` reads every folder on the
+machine, often outlives the tool call, and keeps loading the disk in the
+background, while a narrower lookup answers the same question in a second.
+
+Denied when the search starts at `/`, `/Users`, `/home` or a home folder (also
+as `.` after `cd ~`, or inside `ssh host '...'` and `bash -c '...'`): `find`,
+`fd`, `rg` and `tree` without a depth limit of 3 or less, `grep -r`, `ls -R`, and
+`du` unless it runs under `timeout 30` or shorter (over `ssh`, inside the remote
+command: a local `timeout` leaves it running there). The same commands on any
+folder below that are allowed, except `grep -r` from the top of a large git
+repository (an index of 2 MB, about 20,000 files): it also reads virtualenvs,
+submodules and ignored logs, where `git grep` and `rg` take about a second. The reason names the lookup to use instead.
+Commands it cannot parse pass.
+
+```json
+{"matcher": "Bash", "hooks": [{"type": "command",
+  "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/wide-search-guard.py"}]}
+```
+
+To see whether it helps, compare `slow_searches` from
+`gptme_session_records.behavior_counters` before and after the day it was wired
+in. `detect(command, cwd, home)` has no side effects, so other runtimes can reuse it.
+
 ## `gh-body-quoting-guard.py` — Deny gh text that shell quoting would expand
 
 A PreToolUse hook for the Bash tool. A gh text argument is built by the shell,
@@ -447,6 +472,20 @@ must point at the guard file, and `shell_tokens.py` must sit beside it:
 the matcher.
 
 ## `credential-value-read-guard.py` — Deny reads that print credential values
+
+The hook delegates to `gptme-util guard check --format claude --only secret-path
+--secret-policy contrib` when that explicit policy is supported. It keeps the
+local checker for one supporting release. Missing tools, older gptme versions,
+nonzero exits, timeouts and malformed responses use that checker; they do not
+silently allow the command. This requires the API from
+[gptme/gptme#7695](https://github.com/gptme/gptme/pull/7695), not merely a version
+with the default `secret-path` rule. The default content-aware policy is not a
+substitute for this hook's reach-only scope.
+
+The retained fallback corpus is exercised independently. Delegate tests cover
+response validation and failures; when a supporting CLI is on PATH they also
+exercise the actual process without permitting fallback. The full fixture
+corpus is ported into gptme's policy tests as well.
 
 A PreToolUse hook for the Bash tool, ported from the closed #2909 on the same
 `shell_tokens.py` boundary as the gh guard. Tool output goes to the model and

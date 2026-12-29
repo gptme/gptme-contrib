@@ -120,7 +120,7 @@ def test_smart_skipped_and_not_due_exits_zero(monkeypatch: pytest.MonkeyPatch) -
     ("command", "period", "message"),
     [
         ("weekly", ["--week", "2026-W43"], "No daily summaries found for 2026-W43"),
-        ("monthly", ["--month", "2026-10"], "No weekly summaries found for 2026-10"),
+        ("monthly", ["--month", "2026-10"], "No weekly or daily summaries found for 2026-10"),
     ],
 )
 def test_missing_inputs_are_a_clean_cli_error(tmp_path, monkeypatch, command, period, message):

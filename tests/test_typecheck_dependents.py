@@ -169,7 +169,7 @@ def test_discover_lists_packages_to_typecheck(
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/test-packages.yml").read_text()
     )
-    steps = workflow["jobs"]["discover"]["steps"]
+    steps = workflow["jobs"]["changes"]["steps"]
     script = next(s["run"] for s in steps if s.get("id") == "discover")
     script = script.replace("/tmp/all_packages", "all_packages")
     output = repo / "output"
@@ -191,10 +191,13 @@ def test_discover_lists_packages_to_typecheck(
         check=True,
         capture_output=True,
     )
-    assert output.read_text().splitlines() == [
+    lines = output.read_text().splitlines()
+    assert lines[:2] == [
         "packages=[]",
         f"typecheck_packages={expected}",
     ]
+    expected_install_all = "true" if expected == "all" else "false"
+    assert f"install_size_all={expected_install_all}" in lines
 
 
 @pytest.mark.parametrize("event", ["pull_request", "merge_group"])
@@ -228,7 +231,7 @@ def test_shared_config_pr_typechecks_every_package(
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/test-packages.yml").read_text()
     )
-    steps = workflow["jobs"]["discover"]["steps"]
+    steps = workflow["jobs"]["changes"]["steps"]
     script = next(s["run"] for s in steps if s.get("id") == "discover")
     script = script.replace("/tmp/all_packages", "all_packages")
     output = repo / "output"

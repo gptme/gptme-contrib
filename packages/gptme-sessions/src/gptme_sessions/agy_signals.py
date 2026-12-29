@@ -18,7 +18,12 @@ from .signals import (
     _record_deliverable_detail,
     _stated_commit_subjects,
 )
-from .shell_parse import _mask_quoted, _strip_heredoc_bodies, has_git_commit_command
+from .shell_parse import (
+    _mask_quoted,
+    _mask_quoted_with_status,
+    _strip_heredoc_bodies,
+    has_git_commit_command,
+)
 
 
 _COMPOUND_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
@@ -51,9 +56,15 @@ def _steps(command: str) -> list[str]:
     command = _strip_heredoc_bodies(command)
     # Find separators in the quote-masked text (same length), so a ";" or "&&"
     # inside a quoted commit message does not split it, then slice the original.
+    # If a quote stayed open (e.g. shell syntax the masker does not track),
+    # no step boundaries are trustworthy. Raw splitting can promote quoted data
+    # to commands, so report uncertainty instead of guessing.
+    masked, unterminated = _mask_quoted_with_status(command)
+    if unterminated:
+        return []
     steps: list[str] = []
     start = 0
-    for sep in _COMPOUND_SPLIT_RE.finditer(_mask_quoted(command)):
+    for sep in _COMPOUND_SPLIT_RE.finditer(masked):
         steps.append(command[start : sep.start()])
         start = sep.end()
     steps.append(command[start:])
@@ -62,7 +73,8 @@ def _steps(command: str) -> list[str]:
 
 def _only_quiet_steps_around_commit(command: str) -> bool:
     """True when every step is a commit (in command position) or a git/cd step that prints no commit line."""
-    return all(has_git_commit_command(s) or _QUIET_STEP_RE.match(s) for s in _steps(command))
+    steps = _steps(command)
+    return bool(steps) and all(has_git_commit_command(s) or _QUIET_STEP_RE.match(s) for s in steps)
 
 
 # Short git flags that take the rest of the token as their value ("-mquiet").
@@ -196,7 +208,9 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
     for command, output, exit_code in agy_command_results(msgs):
         if exit_code == 0 and _has_pr_create_command(command):
             _record_created_prs(output, "run_command", prs_submitted, pr_urls, detail_by_value)
-        if not has_git_commit_command(command):
+        if not has_git_commit_command(command) or not _steps(command):
+            # Uncertain quoting cannot prove which step printed a commit line,
+            # even at exit 0 or with a matching subject.
             continue
         # A failed commit proves nothing, even when an earlier step printed an
         # old line with the stated subject. "nothing to commit" is also what

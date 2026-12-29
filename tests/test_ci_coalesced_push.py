@@ -130,7 +130,7 @@ def test_discovery_retains_uncovered_changes(tmp_path, kind, scenario, expected)
     gh.chmod(0o755)
     workflow = yaml.safe_load((ROOT / f".github/workflows/test-{kind}.yml").read_text())
     step = next(
-        s for s in workflow["jobs"]["discover"]["steps"] if s.get("id") == "discover"
+        s for s in workflow["jobs"]["changes"]["steps"] if s.get("id") == "discover"
     )
     event = (
         "pull_request"

@@ -54,7 +54,7 @@ def _meta_html(envelope: PageEnvelope | None) -> str:
             '<div class="card-headline">no data</div>'
             f'<span class="badge {BADGE_CLASS[Status.NO_DATA]}">{Status.NO_DATA}</span> '
         )
-    status = Status(envelope.status)
+    status = envelope.shown_status
     return (
         f'<div class="card-headline">{escape(envelope.headline)}</div>'
         f'<span class="badge {BADGE_CLASS[status]}">{escape(str(status))}</span> '
@@ -132,7 +132,7 @@ def render_envelope_page(
         )
         headline, lines, stamp = "no data", [], ""
     else:
-        status = Status(envelope.status)
+        status = envelope.shown_status
         status_html = (
             f'<span class="badge {BADGE_CLASS[status]}">{escape(str(status))}</span>'
         )

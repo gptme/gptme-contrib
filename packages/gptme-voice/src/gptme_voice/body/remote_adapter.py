@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 from typing import Any
+from uuid import uuid4
 
 from gptme_body_protocol import (
     Command,
@@ -77,6 +78,9 @@ class RemoteAdapter:
         self.capabilities: set[str] = set()
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        # Body nodes deduplicate by command id and outlive this process, so ids
+        # must not start over: a repeated one is acknowledged but not executed.
+        self._command_prefix = f"remote-{uuid4().hex[:12]}"
         self._sequence = 0
         self._telemetry: dict[str, Any] = {}
         self._command_lock = asyncio.Lock()
@@ -201,7 +205,7 @@ class RemoteAdapter:
             await self.ensure_connected()
             self._sequence += 1
             message = Command(
-                command_id=f"remote-{self._sequence:04d}",
+                command_id=f"{self._command_prefix}-{self._sequence:04d}",
                 controller_id=self.controller_id,
                 command=command,  # type: ignore[arg-type]
                 args=args or {},

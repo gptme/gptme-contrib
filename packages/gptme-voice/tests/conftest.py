@@ -47,3 +47,14 @@ def _no_host_twilio_auth_token(monkeypatch: pytest.MonkeyPatch) -> None:
         return real_get(name)
 
     monkeypatch.setattr(server_mod, "_get_config_env", _get)
+
+
+@pytest.fixture(autouse=True)
+def _web_search_backend_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pretend a search backend exists; the host's keys and lynx are not inputs.
+
+    Tests for the no-backend case patch it back to False themselves.
+    """
+    monkeypatch.setattr(
+        "gptme_voice.realtime.web_search.web_search_backend_available", lambda: True
+    )

@@ -2739,30 +2739,33 @@ def _env_names_read_by_worker() -> set[str]:
 
     import gptme_runloops
 
-    source = Path(gptme_runloops.__file__).parent / "run_item.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"))
+    # Every module the run-item worker executes in-process; a helper split out
+    # of run_item.py must stay in scope or its reads go invisible to this guard.
+    package = Path(gptme_runloops.__file__).parent
     names: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not node.args:
-            continue
-        first = node.args[0]
-        if not isinstance(first, ast.Constant) or not isinstance(first.value, str):
-            continue
-        func = node.func
-        if not isinstance(func, ast.Attribute):
-            continue
-        is_environ_get = (
-            func.attr == "get"
-            and isinstance(func.value, ast.Attribute)
-            and func.value.attr == "environ"
-        )
-        is_getenv = (
-            func.attr == "getenv"
-            and isinstance(func.value, ast.Name)
-            and func.value.id == "os"
-        )
-        if is_environ_get or is_getenv:
-            names.add(first.value)
+    for module in ("run_item.py", "redelivery.py"):
+        tree = ast.parse((package / module).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            first = node.args[0]
+            if not isinstance(first, ast.Constant) or not isinstance(first.value, str):
+                continue
+            func = node.func
+            if not isinstance(func, ast.Attribute):
+                continue
+            is_environ_get = (
+                func.attr == "get"
+                and isinstance(func.value, ast.Attribute)
+                and func.value.attr == "environ"
+            )
+            is_getenv = (
+                func.attr == "getenv"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "os"
+            )
+            if is_environ_get or is_getenv:
+                names.add(first.value)
     return names
 
 

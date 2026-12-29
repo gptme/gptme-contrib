@@ -21,6 +21,7 @@ from typing import Any, Iterable
 
 import click
 
+from .config import ConfigError
 from .discovery import (
     ROOT_ENV_HELP,
     discover_harness_sessions,
@@ -29,7 +30,7 @@ from .discovery import (
 )
 from .active_cli import active
 from .archive_cli import prune_command, seal_command
-from .index_cli import index_commands, records_missing
+from .index_cli import chosen_kinds, index_commands, records_missing, run_options
 
 HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
 DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
@@ -65,6 +66,7 @@ _RECORD_COMMANDS: frozenset[str] = frozenset(
         "cost-attribution",
         "dedup",
         "export",
+        "grades",
         "judge",
         "post-session",
         "prompts",
@@ -231,6 +233,12 @@ class _SessionsGroup(click.Group):
     """Click group that keeps reader commands fast and loads record commands lazily."""
 
     _records_state: str = "unloaded"  # "unloaded" | "loaded" | "absent"
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except ConfigError as exc:
+            raise click.ClickException(str(exc)) from exc
 
     def _ensure_records(self) -> bool:
         if self._records_state != "unloaded":
@@ -618,6 +626,7 @@ def transcript(path: Path, as_json: bool, messages_only: bool, include_reasoning
     default=None,
     help="Only match turns with this role (needs the index)",
 )
+@run_options
 @click.option("--scan", is_flag=True, help="Ignore the index and scan transcripts for a substring")
 def search(
     query: str,
@@ -629,6 +638,8 @@ def search(
     as_json: bool,
     file_path: str | None,
     role: str | None,
+    kinds: tuple[str, ...],
+    subagents: bool,
     scan: bool,
 ) -> None:
     """Search session transcripts for a query string.
@@ -637,6 +648,9 @@ def search(
     over all indexed sessions: every word must occur in the same turn, and
     "quoted phrases" match in order. Each excerpt carries a citation
     (<session_id>:<seq>) that 'gptme-sessions read' accepts.
+
+    Subagents are searched as sessions of their own. Eval runs are left out
+    unless --kind asks for them.
 
     Without one, or with --scan or --case-sensitive, it is a substring scan of
     the last 30 days, ranked by recency then hit count.
@@ -647,10 +661,12 @@ def search(
         gptme-sessions search "refactor" --file src/mymodule.py
     """
     from .search import search_sessions, strip_controls
-    from .session_index import IndexMissing, search_index
+    from .session_index import IndexMissing, search_index, stale_index_note
 
     results = None
+    needs_index = "--role" if role else "--kind" if kinds else "" if subagents else "--no-subagents"
     if not (scan or case_sensitive):
+        note = stale_index_note()  # before the search: a rebuild may be swapped in
         try:
             found = search_index(
                 query,
@@ -659,21 +675,28 @@ def search(
                 max_results=max_results,
                 role=role,
                 file_path=file_path,
+                kinds=chosen_kinds(kinds),
+                subagents=subagents,
+                allow_older=True,
             )
         except IndexMissing as exc:
-            if role:
+            if needs_index:
                 raise click.ClickException(str(exc))
             click.echo(f"{exc} (scanning instead)", err=True)
         else:
             results = found.results
+            if note:
+                click.echo(note, err=True)
             click.echo(
                 f"Searched the index for {query!r} (updated {found.updated_at or 'never'})",
                 err=True,
             )
+            if found.coverage:
+                click.echo(found.coverage.describe(), err=True)
             if found.partial:
                 click.echo("No turn has every term; showing partial matches.", err=True)
-    elif role:
-        raise click.UsageError("--role needs the index; drop --scan/--case-sensitive")
+    elif needs_index:
+        raise click.UsageError(f"{needs_index} needs the index; drop --scan/--case-sensitive")
 
     if results is None:
         days = 30 if days is None else days
@@ -703,6 +726,8 @@ def search(
                         "hit_count": r.hit_count,
                         "started_at": r.started_at.isoformat() if r.started_at else None,
                         "summary": r.summary,
+                        "kind": r.kind,
+                        "parent_session_id": r.parent_session_id,
                         "snippets": [dataclasses.asdict(s) for s in r.snippets],
                     }
                     for r in results
@@ -720,6 +745,10 @@ def search(
     for r in results:
         harness_label = f"[{r.harness}]"
         header = f"  {r.display_date}  {harness_label}  {r.session_id}  ({r.hit_count} hit(s))"
+        if r.kind in ("eval", "test"):
+            header += f"  {r.kind}"
+        if r.parent_session_id:
+            header += f"  parent: {r.parent_session_id}"
         click.echo(strip_controls(header))
         if r.summary:
             click.echo(f"    {strip_controls(r.summary)}")

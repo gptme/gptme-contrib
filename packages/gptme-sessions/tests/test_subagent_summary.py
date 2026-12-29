@@ -125,6 +125,8 @@ def test_cmd_mutation_strong_verbs_are_acting() -> None:
         'gh api graphql -f query=\'{repository(owner:"o",name:"r"){id}}\' --jq .data',
         "gh api graphql -F n=5 -f query='query($n:Int!){viewer{id}}'",
         'gh api graphql -f query="query { viewer { login } }"',
+        # An escaped ``$`` inside double quotes is a literal character, not expansion.
+        'gh api graphql -f query="query { viewer { login } } \\$notavar"',
         "gh api graphql -f query='\n  # who am I\n  {viewer{login}}'",
         "gh api graphql -f query='{a}'; gh api graphql -f query='{b}'",
     ],
@@ -152,6 +154,9 @@ def test_cmd_mutation_graphql_query_is_a_read(command: str) -> None:
         "gh api graphql -f query=$Q -f query='{a}'",
         "gh api graphql -f query='{a}' -F 'query=@m.graphql'",
         "gh api graphql -f query='{a}' --raw-field query=$(cat m.graphql)",
+        # Double quotes still expand: the document sent is not the one visible here.
+        'gh api graphql -f query="query A{viewer{login}} $(cat m.graphql)" -f operationName=B',
+        'gh api graphql -f query="query A{a} `cat m.graphql`"',
         # A document that only appears inside quoted text is not the call's.
         "echo \"e.g. gh api graphql -f query='{a}'\"; gh api graphql -F query=@m.graphql",
         # A query does not hide a write next to it.
@@ -1111,6 +1116,12 @@ def test_scan_gptme_reads_calls_from_message_text() -> None:
         "```ipython\n%%script bash --bg\ngit push origin fix\n```\n",
         "```ipython\n%%script --bg /bin/sh\ngit push origin fix\n```\n",
         "```ipython\nx = 1\n!git push origin fix\n```\n",
+        # The assignment form runs the same shell command.
+        "```ipython\nout = !git push origin fix\n```\n",
+        "```ipython\nfiles = %system rm -rf /home/alice/repo/build\n```\n",
+        # A writefile cell's body is a file, not Python the heredoc can be read for.
+        "```ipython\n%%writefile /home/alice/repo/x.py\nprint(1)\n```\n",
+        "```ipython\n%%file -a /home/alice/repo/x.py\nprint(1)\n```\n",
         '@ipython(c1): {"code": "%%sh\\nrm -rf /home/alice/repo/build"}',
         """@ipython(c1): {"code": "open('/home/alice/repo/x.py', 'w').write('y')"}""",
         "```gh pr create --title x --body y\n```\n",
@@ -1124,6 +1135,39 @@ def test_gptme_child_that_writes_from_python_or_gh_is_acting(call: str) -> None:
         [{"role": "assistant", "content": call, "timestamp": "2026-03-01T10:00:01Z"}]
     )
     assert classify_agent(scan.tools, scan.bash_cmds, scan.write_paths)[0] == "acting"
+
+
+@pytest.mark.parametrize("backslashes", range(5))
+@pytest.mark.parametrize("expansion", ["$DOC", "$(cat m.graphql)", "`cat m.graphql`"])
+def test_gptme_graphql_expansion_respects_backslash_pairs(backslashes: int, expansion: str) -> None:
+    from gptme_sessions.subagent_summary import _scan_gptme
+
+    if expansion.startswith("`") and backslashes % 2:
+        expansion = expansion[:-1] + "\\`"  # Both literal backticks must be escaped.
+    command = 'gh api graphql -f query="query A{a} ' + "\\" * backslashes + expansion + '"'
+    scan = _scan_gptme([{"role": "assistant", "content": f"```shell\n{command}\n```\n"}])
+    expected = "acting" if backslashes % 2 == 0 else "readonly"
+    assert classify_agent(scan.tools, scan.bash_cmds, scan.write_paths)[0] == expected
+
+
+@pytest.mark.parametrize("magic", ["%%writefile", "%%file -a", "%%writefile --append"])
+@pytest.mark.parametrize(
+    "body", ["open('out.txt','w').write('x')", "!git push origin fix", "%system git push"]
+)
+@pytest.mark.parametrize("call_format", ["fence", "native"])
+def test_gptme_scratch_writefile_body_is_data(magic: str, body: str, call_format: str) -> None:
+    from gptme_sessions.subagent_summary import _scan_gptme
+
+    code = f"{magic} /tmp/scratch/t.py\n{body}"
+    call = (
+        f"```ipython\n{code}\n```\n"
+        if call_format == "fence"
+        else "@ipython(c1): " + json.dumps({"code": code})
+    )
+    scan = _scan_gptme([{"role": "assistant", "content": call}])
+    assert scan.write_paths == ["/tmp/scratch/t.py"]
+    assert classify_agent(scan.tools, scan.bash_cmds, scan.write_paths)[0] == "scratch"
+    assert scan.bash_cmds == []
 
 
 @pytest.mark.parametrize("magic", ["", "%%script python3\n", "%%script --bg /usr/bin/node\n"])

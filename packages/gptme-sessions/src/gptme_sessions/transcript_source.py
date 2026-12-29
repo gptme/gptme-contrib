@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .compressed import decompress, is_compressed, read_session_bytes
 from .cursor import cursor_rows, load_cursor_document
 from .pi import active_pi_records
 from .trajectory import _parse_trajectory_with_tail, detect_format
@@ -101,6 +102,9 @@ def read_transcript_source(
                 f"{path} is a directory and does not contain conversation.jsonl"
             )
         path = jsonl
+    if is_compressed(path):
+        # Supplied bytes are the original source, including for sealed members.
+        data = read_session_bytes(path) if data is None else decompress(data)
     # A Cursor file is one JSON document, so it never reaches the JSONL parser.
     cursor_document = load_cursor_document(path, data)
     if cursor_document is not None:
@@ -138,7 +142,11 @@ def read_transcript_source(
             if not _cc_row_is_owned(row, owner):
                 continue
             uid = row.get("uuid")
-            if isinstance(uid, str) and uid and row.get("type") in ("assistant", "user"):
+            if (
+                isinstance(uid, str)
+                and uid
+                and row.get("type") in ("assistant", "user", "attachment")
+            ):
                 if uid in seen:
                     continue
                 seen.add(uid)
@@ -271,6 +279,19 @@ def claude_injected(r: dict) -> bool:
         or source == "system"
         or turn in ("task_notification", "scheduled", "peer", "auto_continuation")
     )
+
+
+def cc_origin(record: dict) -> str:
+    """Who produced a Claude Code user record (see ``NormalizedMessage.origin``)."""
+    origin = record.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind == "peer" or record.get("turnOrigin") == "peer":
+        return "peer"
+    if isinstance(kind, str) and kind and kind != "human":
+        return kind
+    if claude_injected(record):
+        return "injected"
+    return "human"
 
 
 def message_text(content: object) -> str:

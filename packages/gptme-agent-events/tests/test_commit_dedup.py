@@ -13,7 +13,9 @@ import pytest
 
 
 from gptme_agent_events import Follower
+from gptme_sessions import shell_parse
 from gptme_agent_events.event import AgentEvent
+from gptme_agent_events.extractors import landing_detail
 from gptme_agent_events.gitwatch import GitWatcher
 
 NOW = 1_794_484_800.0  # 2026-11-12T12:00:00Z
@@ -864,3 +866,324 @@ def test_pending_pushes_resolve_each_sha_once_per_pass(repo, monkeypatch):
     shell_rev = f"{shell.detail['sha']}^{{commit}}"
     assert resolved.count(shell_rev) == 1, "shell tip never compared, or re-resolved"
     assert len(resolved) == len(set(resolved))
+
+
+# -- shell results without a hash -----------------------------------------------
+
+
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("subdirectory", [False, True])
+def test_late_result_without_a_hash_is_not_a_second_commit(repo, tmp_path, linked, subdirectory):
+    if linked:
+        commit(repo, "base")
+        checkout = tmp_path / "linked"
+        git("worktree", "add", "-b", "linked", str(checkout), cwd=repo)
+        repo = checkout
+    directory = repo / "subdir" if subdirectory else repo
+    directory.mkdir(exist_ok=True)
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(directory))
+    w.poll()  # Drain the base commit needed to create a linked worktree.
+    f = Follower([], git=w, clock=lambda: now[0])
+    sha = commit(repo, "quiet", None)
+    assert w.has_head_reflog(str(directory))
+    events = f._with_git([], False)
+    now[0] += 6
+    events += f._with_git([], False)  # released from the reflog alone
+    now[0] += 20
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(directory)},  # `git commit -q` prints no hash
+    )
+    events += f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    assert [e.detail.get("sha") for e in events if e.kind == "commit"] == [sha[:12]]
+
+
+def test_refused_commit_behind_a_pipe_is_not_a_commit(repo):
+    now = [100.0]
+    commit(repo, "earlier", None)
+    w = GitWatcher(clock=lambda: 4e9)  # the earlier commit is history
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    f._with_git([], False)
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo)},
+    )
+    events = f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    assert events == []
+
+
+def test_quiet_commit_without_a_reflog_is_still_reported(repo):
+    """core.logAllRefUpdates=false: the shell result is the only evidence."""
+    git("config", "core.logAllRefUpdates", "false", cwd=repo)
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "quiet", None)
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo)},
+    )
+    assert f._with_git([shell], False) == []
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+def test_quiet_commit_in_an_unknown_directory_is_still_reported(repo):
+    """`cd "$WT" && git commit -q`: the session cwd's reflog proves nothing."""
+    now = [100.0]
+    commit(repo, "earlier", None)
+    w = GitWatcher(clock=lambda: 4e9)
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"cwd": str(repo)},
+    )
+    assert f._with_git([shell], False) == []
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+@pytest.mark.parametrize(
+    "detail", [{"ref": "origin/main"}, {"remote": "origin"}], ids=["new-branch", "quiet"]
+)
+def test_late_push_result_without_a_hash_is_not_a_second_push(repo, detail):
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "c", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    events = f._with_git([], True)
+    now[0] += 6
+    events += f._with_git([], True)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), **detail},
+    )
+    now[0] += 20
+    events += f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    assert [e.detail.get("source") for e in events if e.kind == "push"] == ["git"]
+    # The receipt is used up: a further push without a reflog is a push of its own.
+    f._with_git([shell], False)
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+@pytest.mark.parametrize(
+    "detail", [{"ref": ""}, {"remote": "mirror"}, {}], ids=["url", "other-remote", "unknown"]
+)
+def test_push_that_went_elsewhere_does_not_use_up_a_receipt(repo, detail):
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "c", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    f._with_git([], True)
+    now[0] += 6
+    f._with_git([], True)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), **detail},
+    )
+    f._with_git([shell], False)
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+@pytest.mark.parametrize(
+    "command", ["git push -q origin feature", "git push -q origin", "git push -q"]
+)
+def test_quiet_push_in_a_single_branch_clone_is_not_a_late_report_of_another_branch(
+    repo, monkeypatch, command
+):
+    """A feature push leaves no receipt, so it must not use up main's."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    now = [100.0]
+    git(
+        "config",
+        "--replace-all",
+        "remote.origin.fetch",
+        "+refs/heads/main:refs/remotes/origin/main",
+        cwd=repo,
+    )
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "c", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    f._with_git([], True)
+    now[0] += 6
+    f._with_git([], True)
+    git("checkout", "-q", "-b", "feature", cwd=repo)
+    git("config", "push.default", "current", cwd=repo)
+    git(*command.split()[1:], cwd=repo)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail=landing_detail("push", command, str(repo), ""),
+    )
+    assert shell.detail["ref"] == ""
+    f._with_git([shell], False)
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["fast", "late"])
+@pytest.mark.parametrize("pushed", [("main", "other"), ("main",)], ids=["both", "one-twice"])
+def test_quiet_push_of_two_branches_is_reported_once_per_branch(repo, late, pushed):
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "c", None)
+    git("branch", "other", cwd=repo)
+    git("push", "-q", "origin", *pushed, cwd=repo)
+    if len(pushed) == 1:  # two receipts, but none for the other branch
+        commit(repo, "d", None)
+        git("push", "-q", "origin", "main", cwd=repo)
+    events = f._with_git([], True)
+    if late:
+        now[0] += 26
+        events += f._with_git([], True)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "refs": "origin/main origin/other"},
+    )
+    events += f._with_git([shell], False)
+    for _ in range(2):
+        now[0] += 6
+        events += f._with_git([], False)
+    pushes = [e for e in events if e.kind == "push"]
+    assert sorted(e.detail["ref"] for e in pushes if e is not shell) == [
+        f"origin/{b}" for b in (pushed if len(pushed) == 2 else ("main", "main"))
+    ]
+    assert (shell in pushes) is (len(pushed) == 1)
+
+
+@pytest.mark.parametrize("command", ["git push -q origin main", "git push origin main"])
+@pytest.mark.parametrize("late", [False, True], ids=["fast", "late"])
+def test_push_of_another_sessions_tip_is_reported_once(repo, command, late, monkeypatch):
+    """After a rebase the tip's trailer names its author, not the session that pushed (#2372)."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "authored earlier", "sess-A")
+    pushed = subprocess.run(
+        command.split(), cwd=repo, env=ENV, check=True, capture_output=True, text=True
+    )
+    events = f._with_git([], True)
+    if late:
+        now[0] += 26
+        events += f._with_git([], True)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="sess-B",
+        tool="Bash",
+        detail=landing_detail("push", command, str(repo), pushed.stderr),
+    )
+    events += f._with_git([shell], False)
+    for _ in range(2):
+        now[0] += 6
+        events += f._with_git([], False)
+    assert [e.detail.get("source") for e in events if e.kind == "push"] == ["git"]
+
+
+# -- renamed remotes ----------------------------------------------------------
+
+
+def test_first_sight_of_many_remote_branches_compares_namesakes_only(tmp_path, monkeypatch):
+    """Comparing every new reflog with every known one took 11 s for 1,000 branches."""
+    watcher = GitWatcher()
+    root = watcher._remote_root = tmp_path / "logs" / "refs" / "remotes"
+    (root / "origin").mkdir(parents=True)
+    compared = []
+    is_relative_to = Path.is_relative_to
+
+    def counted(self, *other):
+        compared.append(self)
+        return is_relative_to(self, *other)
+
+    monkeypatch.setattr(Path, "is_relative_to", counted)
+    for i in range(50):
+        log = root / "origin" / f"b{i}"
+        log.write_text(f"{0:040x} {i:040x} A <a@b> 2000000000 +0000\tupdate by push\n")
+        assert len(watcher._new_lines(log, 0.0)) == 1
+    assert len(compared) <= 100  # was 50 * 50 / 2
+
+
+def test_remote_rename_does_not_repeat_pushes(repo):
+    w = GitWatcher(slack=120)
+    w.watch(str(repo))
+    w.poll()
+    commit(repo, "c", "s")
+    git("push", "-q", "origin", "main", cwd=repo)
+    assert [e.kind for e in w.poll(rediscover=True)] == ["commit", "push"]
+    git("remote", "rename", "origin", "upstream", cwd=repo)
+    assert w.poll(rediscover=True) == []
+    # Pushes after the rename are reported, once each.
+    commit(repo, "d", "s")
+    git("push", "-q", "upstream", "main", cwd=repo)
+    refs = [e.detail.get("ref") for e in w.poll(rediscover=True) if e.kind == "push"]
+    assert refs == ["upstream/main"]
+
+
+def test_remote_rename_seen_by_a_hot_poll_does_not_repeat_pushes(repo):
+    w = GitWatcher(slack=120)
+    w.watch(str(repo))
+    w.poll()
+    commit(repo, "c", "s")
+    git("push", "-q", "origin", "main", cwd=repo)
+    assert [e.kind for e in w.poll(rediscover=True)] == ["commit", "push"]
+    git("remote", "rename", "origin", "upstream", cwd=repo)
+    assert w.poll() == []
+    assert w.poll(rediscover=True) == []

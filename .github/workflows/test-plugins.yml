@@ -30,7 +30,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Detect which paths changed to skip expensive jobs on unrelated PRs
+  # Detect changed paths and discover/shard the plugin matrix in one job,
+  # avoiding an extra serial runner wait between path detection and discovery.
   changes:
     name: Plugins / detect changes
     # Every other PR job needs this one, so a draft runs only `required`.
@@ -46,8 +47,13 @@ jobs:
       queue_passed: ${{ steps.queue.outputs.passed }}
       plugins: ${{ steps.filter.outputs.plugins }}
       action_receipts: ${{ steps.filter.outputs.action_receipts }}
+      discovered_plugins: ${{ steps.discover.outputs.plugins }}
+      shards: ${{ steps.shard.outputs.shards }}
     steps:
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0  # Needed for git diff against the base on PRs, merge groups and pushes
+
     - uses: dorny/paths-filter@v3
       id: filter
       with:
@@ -76,144 +82,129 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: echo "passed=$(scripts/github/push-passed-in-queue.sh test-plugins.yml)" >> "$GITHUB_OUTPUT"
 
-  # Discovery job - outputs plugin matrix dynamically using Makefile (single source of truth)
-  # On PRs, filters the matrix to only plugins with actual file changes
-  discover:
-    needs: changes
-    # Always run on push to master; on PRs and in the merge queue, only when
-    # plugin code changed
-    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.plugins == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      plugins: ${{ steps.discover.outputs.plugins }}
-      shards: ${{ steps.shard.outputs.shards }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # Needed for git diff against the base on PRs and merge groups
+    # Runs on push too (even when queue_passed == true) so integration-tests
+    # still knows which plugins changed on master.
+    - name: Discover plugins with tests
+      id: discover
+      if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || steps.filter.outputs.plugins == 'true'
+      env:
+        BASE_REF: ${{ github.base_ref }}
+        BEFORE: ${{ github.event.before }}
+        MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # Get all plugins from Makefile (single source of truth)
+        make ci-list-plugins-json > /tmp/all_plugins.json
 
-      - name: Discover plugins with tests
-        id: discover
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE: ${{ github.event.before }}
-          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Get all plugins from Makefile (single source of truth)
-          make ci-list-plugins-json > /tmp/all_plugins.json
-
-          # Only success establishes coverage: a failed or in-progress run may
-          # never reach its test matrix. Filter server-side so queued/cancelled
-          # bursts cannot crowd the baseline out of the response. If the lookup
-          # fails, is empty, or finds a non-ancestor, clear BEFORE to run fully;
-          # event.before alone would omit changes from replaced runs.
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            BEFORE=""
-            covered=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/test-plugins.yml/runs?branch=${GITHUB_REF_NAME}&event=push&status=success&per_page=50" \
-              --jq '[.workflow_runs[] | select(.id < (env.GITHUB_RUN_ID | tonumber) and .status == "completed" and .conclusion == "success")][0].head_sha // empty' \
-              2>/dev/null || true)
-            if [[ -n "$covered" ]] \
-                && git cat-file -e "${covered}^{commit}" 2>/dev/null \
-                && git merge-base --is-ancestor "$covered" HEAD; then
-              echo "Diffing from $covered, the last successful run of this workflow"
-              BEFORE="$covered"
-            else
-              echo "No successful ancestor baseline; running all plugins"
-            fi
+        # Only success establishes coverage: a failed or in-progress run may
+        # never reach its test matrix. Filter server-side so queued/cancelled
+        # bursts cannot crowd the baseline out of the response. If the lookup
+        # fails, is empty, or finds a non-ancestor, clear BEFORE to run fully;
+        # event.before alone would omit changes from replaced runs.
+        if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+          BEFORE=""
+          covered=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/test-plugins.yml/runs?branch=${GITHUB_REF_NAME}&event=push&status=success&per_page=50" \
+            --jq '[.workflow_runs[] | select(.id < (env.GITHUB_RUN_ID | tonumber) and .status == "completed" and .conclusion == "success")][0].head_sha // empty' \
+            2>/dev/null || true)
+          if [[ -n "$covered" ]] \
+              && git cat-file -e "${covered}^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "$covered" HEAD; then
+            echo "Diffing from $covered, the last successful run of this workflow"
+            BEFORE="$covered"
+          else
+            echo "No successful ancestor baseline; running all plugins"
           fi
+        fi
 
-          # Files changed by this PR, by this merge queue group (queued merge
-          # commit vs the base it was built on), or by this push to master.
-          # Schedule/dispatch runs (and pushes or groups we can't diff, e.g. a
-          # new branch or a force-push past the old head) test everything.
-          changed=""
-          full=1
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
-            full=0
-          elif [[ "$GITHUB_EVENT_NAME" == "merge_group" && -n "$MERGE_GROUP_BASE" ]] \
-              && git cat-file -e "${MERGE_GROUP_BASE}^{commit}" 2>/dev/null; then
-            changed=$(git diff --name-only "$MERGE_GROUP_BASE" HEAD)
-            full=0
-          elif [[ "$GITHUB_EVENT_NAME" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] \
-              && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            changed=$(git diff --name-only "$BEFORE" HEAD)
-            full=0
-          fi
+        # Files changed by this PR, by this merge queue group (queued merge
+        # commit vs the base it was built on), or by this push to master.
+        # Schedule/dispatch runs (and pushes or groups we can't diff, e.g. a
+        # new branch or a force-push past the old head) test everything.
+        changed=""
+        full=1
+        if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+          changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          full=0
+        elif [[ "$GITHUB_EVENT_NAME" == "merge_group" && -n "$MERGE_GROUP_BASE" ]] \
+            && git cat-file -e "${MERGE_GROUP_BASE}^{commit}" 2>/dev/null; then
+          changed=$(git diff --name-only "$MERGE_GROUP_BASE" HEAD)
+          full=0
+        elif [[ "$GITHUB_EVENT_NAME" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] \
+            && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+          changed=$(git diff --name-only "$BEFORE" HEAD)
+          full=0
+        fi
 
-          if [[ "$full" == "0" ]]; then
+        if [[ "$full" == "0" ]]; then
 
-            # If shared config changed, run all plugins (can't tell which are affected)
-            if echo "$changed" | grep -qE '^(Makefile|pyproject\.toml|uv\.lock|\.github/workflows/test-plugins\.yml)'; then
-              echo "Shared config changed, running all plugins"
+          # If shared config changed, run all plugins (can't tell which are affected)
+          if echo "$changed" | grep -qE '^(Makefile|pyproject\.toml|uv\.lock|\.github/workflows/test-plugins\.yml)'; then
+            echo "Shared config changed, running all plugins"
+            plugins=$(cat /tmp/all_plugins.json)
+          else
+            # Files directly under plugins/ (not in a subdirectory) also trigger full run
+            if echo "$changed" | grep -qE '^plugins/[^/]+$'; then
+              echo "Root-level plugins/ file changed, running all plugins"
               plugins=$(cat /tmp/all_plugins.json)
             else
-              # Files directly under plugins/ (not in a subdirectory) also trigger full run
-              if echo "$changed" | grep -qE '^plugins/[^/]+$'; then
-                echo "Root-level plugins/ file changed, running all plugins"
-                plugins=$(cat /tmp/all_plugins.json)
-              else
-                # Extract affected plugin names from changed paths (plugins/<name>/...)
-                affected=$(echo "$changed" | sed -n 's|^plugins/\([^/]*\)/.*|\1|p' | sort -u)
+              # Extract affected plugin names from changed paths (plugins/<name>/...)
+              affected=$(echo "$changed" | sed -n 's|^plugins/\([^/]*\)/.*|\1|p' | sort -u)
 
-                if [ -z "$affected" ]; then
-                  echo "No plugin files changed, skipping tests"
-                  plugins="[]"
-                else
-                  # Filter all plugins to only affected ones
-                  plugins=$(echo "$affected" | python3 -c "import json,sys; all_plugins=json.load(open('/tmp/all_plugins.json')); affected=set(sys.stdin.read().strip().split('\n')); print(json.dumps([p for p in all_plugins if p in affected]))")
-                fi
+              if [ -z "$affected" ]; then
+                echo "No plugin files changed, skipping tests"
+                plugins="[]"
+              else
+                # Filter all plugins to only affected ones
+                plugins=$(echo "$affected" | python3 -c "import json,sys; all_plugins=json.load(open('/tmp/all_plugins.json')); affected=set(sys.stdin.read().strip().split('\n')); print(json.dumps([p for p in all_plugins if p in affected]))")
               fi
             fi
-          else
-            plugins=$(cat /tmp/all_plugins.json)
           fi
+        else
+          plugins=$(cat /tmp/all_plugins.json)
+        fi
 
-          echo "plugins=$plugins" >> $GITHUB_OUTPUT
-          echo "Discovered plugins: $plugins"
+        echo "plugins=$plugins" >> $GITHUB_OUTPUT
+        echo "Discovered plugins: $plugins"
 
-      # Bundle the plugins into a few shards for the test matrix, as
-      # test-packages.yml does: a plugin's install + tests take ~0.5 min,
-      # while each job pays its own runner provisioning, checkout and Python
-      # setup and holds one of the org's 20 shared concurrent job slots.
-      # Shards: min(5, ceil(n/8)); round-robin over the sorted list so a
-      # plugin keeps its shard between runs. Timeout: ~1.5 min per plugin
-      # plus setup, capped at 25.
-      - name: Shard plugins
-        id: shard
-        env:
-          ITEMS: ${{ steps.discover.outputs.plugins }}
-        run: |
-          python3 - <<'PY'
-          import json, math, os
-          items = sorted(json.loads(os.environ["ITEMS"]))
-          count = min(5, math.ceil(len(items) / 8))
-          shards = []
-          for i in range(count):
-              members = items[i::count]
-              shards.append({
-                  "id": i + 1,
-                  "of": count,
-                  "plugins": " ".join(members),
-                  "timeout": min(25, 10 + math.ceil(1.5 * len(members))),
-              })
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"shards={json.dumps(shards)}\n")
-          for shard in shards:
-              print(f"shard {shard['id']}/{shard['of']}: {shard['plugins']}")
-          PY
+    # Bundle the plugins into a few shards for the test matrix, as
+    # test-packages.yml does: a plugin's install + tests take ~0.5 min,
+    # while each job pays its own runner provisioning, checkout and Python
+    # setup and holds one of the org's 20 shared concurrent job slots.
+    # Shards: min(5, ceil(n/8)); round-robin over the sorted list so a
+    # plugin keeps its shard between runs. Timeout: ~1.5 min per plugin
+    # plus setup, capped at 25.
+    - name: Shard plugins
+      id: shard
+      if: >-
+        steps.queue.outputs.passed != 'true' &&
+        ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || steps.filter.outputs.plugins == 'true')
+      env:
+        ITEMS: ${{ steps.discover.outputs.plugins }}
+      run: |
+        python3 - <<'PY'
+        import json, math, os
+        items = sorted(json.loads(os.environ["ITEMS"]))
+        count = min(5, math.ceil(len(items) / 8))
+        shards = []
+        for i in range(count):
+            members = items[i::count]
+            shards.append({
+                "id": i + 1,
+                "of": count,
+                "plugins": " ".join(members),
+                "timeout": min(25, 10 + math.ceil(1.5 * len(members))),
+            })
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            out.write(f"shards={json.dumps(shards)}\n")
+        for shard in shards:
+            print(f"shard {shard['id']}/{shard['of']}: {shard['plugins']}")
+        PY
 
-
-  # Test the plugins in a few shards (see "Shard plugins" in discover)
+  # Test the plugins in a few shards (see "Shard plugins" in changes)
   test:
     name: test (${{ matrix.python-version }}, shard ${{ matrix.shard.id }}/${{ matrix.shard.of }})
-    needs: [changes, discover]
-    if: needs.changes.outputs.queue_passed != 'true' && needs.discover.result == 'success' && needs.discover.outputs.plugins != '[]'
+    needs: changes
+    if: needs.changes.outputs.queue_passed != 'true' && needs.changes.outputs.discovered_plugins != '' && needs.changes.outputs.discovered_plugins != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.shard.timeout }}
     strategy:
@@ -222,7 +213,7 @@ jobs:
         # PRs test the 3.10 floor only, where newer-syntax breaks show up.
         # Merge queue, push, schedule and dispatch keep both ends of the range.
         python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.10"]') || fromJSON('["3.10", "3.13"]') }}
-        shard: ${{ fromJson(needs.discover.outputs.shards) }}
+        shard: ${{ fromJson(needs.changes.outputs.shards) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -343,8 +334,8 @@ jobs:
   # tests found". Plugins without tests/integration are skipped before
   # install; the rest get a fresh venv each, as before.
   integration-tests:
-    needs: discover
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.discover.result == 'success' && needs.discover.outputs.plugins != '[]'
+    needs: changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.changes.result == 'success' && needs.changes.outputs.discovered_plugins != '' && needs.changes.outputs.discovered_plugins != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -361,7 +352,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-          PLUGINS: ${{ needs.discover.outputs.plugins }}
+          PLUGINS: ${{ needs.changes.outputs.discovered_plugins }}
         run: |
           integration_test_plugin() {
             # Activate by hand (what bin/activate does) after creating the
@@ -391,13 +382,13 @@ jobs:
             exit 1
           fi
 
-  # Coverage report (combined for all plugins)
+  # Coverage report (combined for all plugins). Runs on PRs when plugins
+  # changed, plus nightly schedule and manual dispatch. Skipped on merge_group
+  # and push: metric-only (never gates), and master pushes don't need to
+  # reinstall every plugin when the nightly schedule already uploads master.
   coverage:
     needs: changes
-    # Always run on push to master; on PRs, only when plugin code changed.
-    # Skipped in the merge queue: it gates nothing (every run ends in
-    # `|| true`), and a Codecov upload for a temporary queue branch is noise.
-    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || needs.changes.outputs.plugins == 'true')
+    if: github.event_name != 'merge_group' && github.event_name != 'push' && (github.event_name != 'pull_request' || needs.changes.outputs.plugins == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -451,7 +442,7 @@ jobs:
   # out on purpose.
   required:
     name: Plugins / required
-    needs: [changes, discover, test, typecheck, action-receipts-deny]
+    needs: [changes, test, typecheck, action-receipts-deny]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

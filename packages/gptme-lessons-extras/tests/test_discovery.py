@@ -311,3 +311,146 @@ def test_discovery_warns_when_unrelated_field_breaks_frontmatter(
     assert LessonDiscovery().extract_features(lesson).keywords == set()
     assert str(lesson) in caplog.text
     assert "mapping values are not allowed" in caplog.text
+
+
+@pytest.mark.parametrize("raw_json", ["null", "[]", '"bad"', "42"])
+def test_load_metrics_handles_non_dict_json_root(tmp_path: Path, raw_json: str) -> None:
+    """Non-object JSON roots in network_metrics.json should return empty metrics."""
+    history_dir = tmp_path / ".lessons-history"
+    metrics_dir = history_dir / "metrics"
+    metrics_dir.mkdir(parents=True)
+    (metrics_dir / "network_metrics.json").write_text(raw_json, encoding="utf-8")
+
+    discovery = LessonDiscovery(history_dir=history_dir)
+
+    assert discovery.load_metrics() == {}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        None,
+        [],
+        "bad",
+        {"success_rate": None},
+        {"success_rate": True},
+        {"success_rate": False},
+        {"success_rate": "high"},
+        {"success_rate": ""},
+        {"success_rate": []},
+        {"success_rate": {}},
+        {"success_rate": "nan"},
+        {"success_rate": "inf"},
+        {"success_rate": "-inf"},
+        {"success_rate": 10**400},
+    ],
+)
+def test_score_success_rate_handles_malformed_metrics(entry: object) -> None:
+    """Malformed lesson metrics or success_rate values should fall back to 0.5."""
+    discovery = LessonDiscovery()
+
+    assert discovery.score_success_rate("demo", {"demo": entry}) == 0.5
+
+
+@pytest.mark.parametrize(
+    ("rate", "score"), [(85, 0.5), (5, 0.5), (-3, 0.5), (0, 0.0), (1, 1.0)]
+)
+def test_score_success_rate_out_of_range_is_neutral(rate: float, score: float) -> None:
+    """A percentage or a negative rate counts as no data, not as a top score."""
+    discovery = LessonDiscovery()
+
+    assert discovery.score_success_rate("a", {"a": {"success_rate": rate}}) == score
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b'{"metrics": "\xff\xfe"}', b'{"metrics": ' + b"[" * 200_000],
+    ids=["not-utf8", "deeply-nested"],
+)
+def test_load_metrics_ignores_unreadable_file(tmp_path: Path, content: bytes) -> None:
+    """Bytes that are not UTF-8, or endless nesting, read as no metrics."""
+    discovery = LessonDiscovery()
+    discovery.history_dir = tmp_path
+    (tmp_path / "metrics").mkdir()
+    (tmp_path / "metrics" / "network_metrics.json").write_bytes(content)
+
+    assert discovery.load_metrics() == {}
+
+
+def test_score_success_rate_preserves_valid_values() -> None:
+    """Valid numeric success_rate values including 0.0 should be preserved."""
+    discovery = LessonDiscovery()
+
+    assert discovery.score_success_rate("zero", {"zero": {"success_rate": 0.0}}) == 0.0
+    assert (
+        discovery.score_success_rate("str", {"str": {"success_rate": "0.75"}}) == 0.75
+    )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        None,
+        [],
+        "bad",
+        {"adoption_count": None},
+        {"adoption_count": True},
+        {"adoption_count": False},
+        {"adoption_count": "many"},
+        {"adoption_count": ""},
+        {"adoption_count": []},
+        {"adoption_count": {}},
+        {"adoption_count": float("nan")},
+        {"adoption_count": float("inf")},
+    ],
+)
+def test_score_adoption_handles_malformed_metrics(entry: object) -> None:
+    """Malformed lesson metrics or adoption_count values should fall back to 0.0."""
+    discovery = LessonDiscovery()
+
+    assert discovery.score_adoption("demo", {"demo": entry}) == 0.0
+
+
+def test_score_adoption_saturates_huge_integer() -> None:
+    """Huge integer adoption_count should clamp before float division and saturate to 1.0."""
+    discovery = LessonDiscovery()
+
+    assert (
+        discovery.score_adoption("demo", {"demo": {"adoption_count": 10**400}}) == 1.0
+    )
+
+
+def test_recommend_survives_malformed_metrics_json(tmp_path: Path) -> None:
+    """recommend() should not crash when network_metrics.json has null/malformed fields."""
+    lessons_dir = tmp_path / "lessons" / "tools"
+    _write_lesson(lessons_dir / "alpha.md", "Alpha")
+    _write_lesson(lessons_dir / "beta.md", "Beta")
+
+    history_dir = tmp_path / ".lessons-history"
+    metrics_dir = history_dir / "metrics"
+    metrics_dir.mkdir(parents=True)
+    (metrics_dir / "network_metrics.json").write_text(
+        json.dumps(
+            {
+                "metrics": {
+                    "alpha": {
+                        "success_rate": None,
+                        "adoption_count": None,
+                    },
+                    "beta": None,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    discovery = LessonDiscovery(
+        lessons_dir=tmp_path / "lessons", history_dir=history_dir
+    )
+
+    recs = discovery.recommend(keywords=["shell"], top_k=2)
+
+    assert len(recs) == 2
+    for rec in recs:
+        assert rec.success_score == 0.5
+        assert rec.adoption_score == 0.0

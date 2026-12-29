@@ -169,3 +169,19 @@ async def test_local_client_plays_cue_at_original_speed(monkeypatch, during_spee
     await player._receive_audio(ws)
     stream.write.assert_called_once()
     assert player._playing is during_speech
+
+
+@pytest.mark.parametrize(
+    ("server", "expected"),
+    [
+        ("ws://localhost:8080/local", "ws://localhost:8080/local?context=a+b%26c"),
+        (
+            "ws://localhost:8080/local?vision=1",
+            "ws://localhost:8080/local?vision=1&context=a+b%26c",
+        ),
+    ],
+)
+def test_client_adds_its_context_to_the_server_url(server: str, expected: str) -> None:
+    from gptme_voice.realtime import client
+
+    assert client._with_context(server, "a b&c") == expected

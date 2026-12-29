@@ -93,6 +93,13 @@ if argv[0] == "api":
     endpoint, jq_expr = parse_endpoint_and_jq(argv)
     if os.environ.get("TEST_FAIL_ENDPOINT") and os.environ["TEST_FAIL_ENDPOINT"] in endpoint:
         sys.exit(1)
+    if endpoint and endpoint == os.environ.get("TEST_FAIL_EXACT_ENDPOINT"):
+        sys.exit(1)
+    if endpoint == "graphql" and "TEST_THREADS_RESOLVED" in os.environ:
+        nodes = [{"isResolved": r} for r in json.loads(os.environ["TEST_THREADS_RESOLVED"])]
+        threads = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}
+        print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}))
+        sys.exit(0)
     if "notifications" in endpoint:
         notifs = [{
             "id": notif_id,
@@ -100,7 +107,8 @@ if argv[0] == "api":
             "updated_at": notif_updated,
             "subject": {
                 "title": "build(deps): bump aw-webui",
-                "url": f"https://api.github.com/repos/{notif_repo}/pulls/{notif_number}",
+                "url": os.environ.get("TEST_SUBJECT_URL")
+                or f"https://api.github.com/repos/{notif_repo}/pulls/{notif_number}",
                 "type": subject_type,
                 "latest_comment_url": latest_comment_url,
             },
@@ -112,7 +120,7 @@ if argv[0] == "api":
     if re.search(r"/(comments|reviews)/\d+$", endpoint):
         print(apply_jq({"user": {"login": latest_comment_login}}, jq_expr))
         sys.exit(0)
-    if "/issues/" in endpoint and "/comments" in endpoint:
+    if ("/issues/" in endpoint or "/commits/" in endpoint) and "/comments" in endpoint:
         if "--paginate" in argv:
             out = pages(comments)
         else:
@@ -444,6 +452,66 @@ def test_first_sight_self_comment_emits_with_actor_class() -> None:
             "id": NOTIF_ID,
             "updated_at": "2026-08-26T17:15:04Z",
         }
+
+
+@pytest.mark.parametrize("output_format", ["jsonl", "markdown"])
+@pytest.mark.parametrize(
+    ("state", "threads", "fail_endpoint", "human", "emits"),
+    [
+        ("closed", "[]", "", False, False),
+        ("closed", "[true, true]", "", False, False),
+        # A finding left open on a merged PR is still work.
+        ("closed", "[true, false]", "", False, True),
+        ("open", "[]", "", False, True),
+        # A person wrote before our comment: they may be owed a reply.
+        ("closed", "[]", "", True, True),
+        # Failed lookups must not swallow the notification.
+        ("closed", "[]", "graphql", False, True),
+        ("closed", "[]", f"repos/{NOTIF_REPO}/issues/{NOTIF_NUMBER}", False, True),
+    ],
+)
+def test_first_sight_self_comment_on_closed_pr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    threads: str,
+    fail_endpoint: str,
+    human: bool,
+    emits: bool,
+    output_format: str,
+) -> None:
+    """Our own comment on a merged PR with nothing open starts no session.
+
+    On 2026-12-26 and 12-27, 90 of the 92 sessions started this way did nothing.
+    """
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("TEST_SUBJECT_STATE", state)
+    monkeypatch.setenv("TEST_THREADS_RESOLVED", threads)
+    monkeypatch.setenv("TEST_FAIL_EXACT_ENDPOINT", fail_endpoint)
+    own = {
+        "user": {"login": "test-author", "type": "User"},
+        "body": "Review: no findings.",
+        "created_at": "2026-08-26T17:00:00Z",
+    }
+    earlier = [_human_comment("2026-08-26T16:00:00Z")] if human else []
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="comment",
+        comments=[*earlier, own],
+        output_format=output_format,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    if output_format == "jsonl":
+        actor = "human" if human else "self"
+        assert [item["detail"] for item in _emitted_notifications(result.stdout)] == (
+            [f"comment; actor_class={actor}"] if emits else []
+        )
+    else:
+        assert ("notification" in result.stdout.lower()) == emits, result.stdout
+    # Consumed either way, so the next poll does not look it up again.
+    assert (state_dir / f"notif-{NOTIF_ID}.state").read_text() == "2026-08-26T17:15:04Z"
 
 
 def test_actor_probe_failure_fails_open() -> None:
@@ -1000,3 +1068,134 @@ def test_mention_fallback_without_matching_mention_stays_unknown(tmp_path):
     result = _run_gate(tmp_path, state_dir, reason="mention", comments=[comment])
     assert result.returncode == 0, result.stderr
     assert _emitted_notifications(result.stdout)[0]["detail"] == "mention"
+
+
+COMMIT_SHA = "bbafce40284464f55a59e509bfc648232ca3a387"
+
+
+@pytest.fixture
+def commit_subject(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "TEST_SUBJECT_URL",
+        f"https://api.github.com/repos/{NOTIF_REPO}/commits/{COMMIT_SHA}",
+    )
+
+
+@pytest.mark.parametrize("output_format", ["jsonl", "markdown"])
+@pytest.mark.parametrize(
+    ("reason", "comments", "emits"),
+    [
+        ("author", ["github-actions[bot]"], False),
+        ("comment", ["github-actions[bot]"], False),
+        ("author", ["ErikBjare", "github-actions[bot]"], True),
+        ("author", ["github-actions[bot]", "ErikBjare"], True),
+        ("mention", ["github-actions[bot]"], True),
+        ("author", [], True),
+    ],
+)
+def test_bot_only_commit_comment_is_consumed(
+    tmp_path: Path,
+    commit_subject: None,
+    output_format: str,
+    reason: str,
+    comments: list[str],
+    emits: bool,
+) -> None:
+    """A CI bot's comment on a commit is consumed; a person's still dispatches."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason=reason,
+        subject_type="Commit",
+        output_format=output_format,
+        comments=[
+            {
+                "user": {"login": login, "type": "Bot" if "[bot]" in login else "User"},
+                "body": "x",
+                "created_at": f"2026-08-26T16:3{index}:00Z",
+                "updated_at": f"2026-08-26T16:3{index}:00Z",
+            }
+            for index, login in enumerate(comments)
+        ],
+    )
+    assert result.returncode == (0 if emits else 1), result.stderr
+    if output_format == "jsonl":
+        emitted = _emitted_notifications(result.stdout)
+        assert len(emitted) == int(emits)
+        assert all("subject_id" not in item for item in emitted)
+    else:
+        assert ("notifications — 1 actionable" in result.stdout) is emits
+    # Consumed or emitted, the watermark is written, so it is not looked at again.
+    assert (state_dir / f"notif-{NOTIF_ID}.state").read_text() == "2026-08-26T17:15:04Z"
+
+
+def test_failed_commit_comment_lookup_still_emits(
+    tmp_path: Path, commit_subject: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_FAIL_ENDPOINT", f"/commits/{COMMIT_SHA}/comments")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    # A bot comment, so a lookup that worked would consume the notification.
+    result = _run_gate(
+        tmp_path, state_dir, subject_type="Commit", comments=[_bot_comment()]
+    )
+    assert result.returncode == 0, result.stderr
+    assert len(_emitted_notifications(result.stdout)) == 1
+
+
+@pytest.mark.parametrize("output_format", ["jsonl", "markdown"])
+@pytest.mark.parametrize(
+    ("logins", "prior", "emits"),
+    [
+        (["github-actions[bot]", "test-author"], "2026-08-26T16:00:00Z", False),
+        (["ErikBjare", "test-author"], "2026-08-26T16:00:00Z", True),
+        (["github-actions[bot]", "test-author"], None, True),
+    ],
+)
+def test_own_reply_on_a_commit_is_consumed_once_seen(
+    tmp_path: Path,
+    commit_subject: None,
+    output_format: str,
+    logins: list[str],
+    prior: str | None,
+    emits: bool,
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="comment",
+        subject_type="Commit",
+        output_format=output_format,
+        prior_timestamp=prior,
+        comments=[
+            {
+                "user": {"login": login, "type": "Bot" if "[bot]" in login else "User"},
+                "body": "x",
+                "created_at": f"2026-08-26T16:3{index}:00Z",
+            }
+            for index, login in enumerate(logins)
+        ],
+    )
+    assert result.returncode == (0 if emits else 1), result.stderr
+
+
+def test_crashed_scan_is_not_reported_as_no_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exit 1 means "scanned, nothing found"; a crash must exit 2."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    broken_sort = tmp_path / "sort"  # _run_gate puts tmp_path first on PATH
+    broken_sort.write_text("#!/bin/sh\nexit 1\n")
+    broken_sort.chmod(0o755)
+    callers_dir = tmp_path / "callers"
+    callers_dir.mkdir()
+    monkeypatch.setenv("PARALLEL_TMPDIR", str(callers_dir))
+    result = _run_gate(tmp_path, state_dir)
+    assert callers_dir.is_dir(), "the gate deleted a directory it did not make"
+    assert result.returncode == 2, result.stderr
+    assert "scan ended early (exit 1)" in result.stderr

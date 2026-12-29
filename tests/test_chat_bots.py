@@ -569,6 +569,9 @@ class Bot:
             "CHAT_STANDIN": url,
             "XDG_CONFIG_HOME": str(tmp_path / "config"),
             "XDG_DATA_HOME": str(self.data),
+            # mock/echo has no vision, so gptme would ask it to go over every
+            # answer about a photo once more, and it would echo the photo twice
+            "GPTME_CHECK_CLAIMS": "0",
         }
         self.process: subprocess.Popen | None = None
 

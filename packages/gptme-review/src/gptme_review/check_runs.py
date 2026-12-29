@@ -199,13 +199,27 @@ _EXPRESSION_RE = re.compile(r"\$\{\{.*?\}\}")
 def _matrix_job_names(raw_name: str) -> re.Pattern[str] | None:
     """What a matrix job is called once ``Test (${{ matrix.shard }}/4)`` is filled in.
 
-    ``None`` for a name without an expression, and for one that consists of nothing
-    else: any job of the workflow would fit that.
+    A name without an expression can be a matrix job too: GitHub then adds the values
+    itself, and ``Test`` becomes ``Test (3.12, linux)``. ``None`` for a name that is
+    nothing but an expression: any job of the workflow would fit that.
     """
     parts = _EXPRESSION_RE.split(raw_name)
-    if len(parts) == 1 or not any(char.isalpha() for part in parts for char in part):
+    if len(parts) == 1:
+        return re.compile(re.escape(raw_name) + r" \(.+\)")
+    if not any(char.isalpha() for part in parts for char in part):
         return None
     return re.compile(".+".join(re.escape(part) for part in parts))
+
+
+def _fixed_text(raw_name: str) -> tuple[int, bool]:
+    """How much of a filled-in name a raw one spells out, to pick the best fit.
+
+    A default name is followed by `` (…)``, which counts. When ``Test`` and
+    ``Test (${{ matrix.py }})`` fit equally well, the one that says so is meant.
+    """
+    explicit = "${{" in raw_name
+    text = _EXPRESSION_RE.sub("", raw_name) if explicit else f"{raw_name} ()"
+    return len(text), explicit
 
 
 def _started_matrix_jobs(raw_names: set[str], names: set[str]) -> set[str]:
@@ -222,7 +236,7 @@ def _started_matrix_jobs(raw_names: set[str], names: set[str]) -> set[str]:
             if (pattern := _matrix_job_names(raw)) and pattern.fullmatch(name)
         ]
         if fits and "${{" not in name:
-            started.add(max(fits, key=lambda raw: len(_EXPRESSION_RE.sub("", raw))))
+            started.add(max(fits, key=_fixed_text))
     return started
 
 
@@ -235,7 +249,8 @@ def _drop_replaced_matrix_shells(
     cancelled earlier leaves the raw ``Test (${{ matrix.shard }}/4)`` on the head. No
     later run can replace that context, because its own jobs have real names, so the
     head would stay red for good. ``gh pr ready`` does this to every PR whose draft run
-    was still waiting (gptme/gptme#7163).
+    was still waiting (gptme/gptme#7163). A matrix job without a ``name:`` has the same
+    problem: it is plain ``Test`` until its run gets that far, and ``Test (3.12)`` after.
 
     It stops counting only when a newer run of the same workflow has the jobs that it
     stood for: they are then judged by themselves. Until they exist (they can wait for
@@ -252,10 +267,18 @@ def _drop_replaced_matrix_shells(
 
     def replaced(check: dict[str, Any]) -> bool:
         run = _workflow_run(check)
-        if run is None or not _is_cancelled(check) or "${{" not in str(check["name"]):
+        if run is None or not _is_cancelled(check):
             return False
         workflow = str(check.get("workflowName") or "")
         own = jobs[workflow, run]
+        name = str(check["name"])
+        if "${{" not in name:
+            # ``test`` beside ``test (a)`` in one run is a job of its own, not a matrix
+            # that never got its names: a newer ``test (b)`` says nothing about it.
+            default = _matrix_job_names(name)
+            filled_in = {other for other in own if "${{" not in other}
+            if default and any(default.fullmatch(other) for other in filled_in):
+                return False
         return any(
             check["name"] in _started_matrix_jobs(own, there - own)
             for (other, newer), there in jobs.items()

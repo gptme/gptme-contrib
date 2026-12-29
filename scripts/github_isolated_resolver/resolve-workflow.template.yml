@@ -128,10 +128,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -o pipefail
           [ "$(jq -r .status publish.json)" = published ] || exit 0
           branch=$(jq -r .branch publish.json)
           jq -r .pr_body publish.json > pr-body.md
-          if [ -z "$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --json number --jq '.[0].number')" ]; then
+          # --head matches the branch name only, so a fork PR from a branch of the
+          # same name would hide ours. Count only PRs whose head repository is
+          # owned by this repository's owner.
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --json number,headRepositoryOwner \
+            | jq --arg owner "$GITHUB_REPOSITORY_OWNER" '[.[] | select(.headRepositoryOwner.login == $owner)] | length')
+          if [ "$existing" = 0 ]; then
             gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" \
               --title "$(jq -r .pr_title publish.json)" --body-file pr-body.md
           fi

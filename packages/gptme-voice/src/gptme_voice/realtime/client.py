@@ -13,6 +13,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -27,6 +28,19 @@ except ImportError:
 
 import click
 import websockets
+
+# Same as in local_caller.py, not imported: this file also runs as a plain script.
+MAX_CLIENT_CONTEXT_CHARS = 500
+
+
+def _with_context(server_url: str, context: str) -> str:
+    """Add a note for the agent to the server URL."""
+    parts = urlsplit(server_url)
+    query = [
+        *parse_qsl(parts.query, keep_blank_values=True),
+        ("context", context[:MAX_CLIENT_CONTEXT_CHARS]),
+    ]
+    return urlunsplit(parts._replace(query=urlencode(query)))
 
 
 class LocalVoiceTest:
@@ -82,9 +96,17 @@ class LocalVoiceTest:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
-                # Cancel pending tasks
+                # Stop the other direction and collect both results, so a
+                # closed connection isn't reported as an unhandled exception.
                 for task in pending:
                     task.cancel()
+                results = await asyncio.gather(*done, *pending, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception) and not isinstance(
+                        result, websockets.ConnectionClosedOK
+                    ):
+                        raise result
+                print("Call ended.")
 
         except Exception as e:
             print(f"Error: {e}")
@@ -195,9 +217,16 @@ class LocalVoiceTest:
 @click.option(
     "--server", default="ws://localhost:8080/local", help="Server WebSocket URL"
 )
-def main(server: str):
+@click.option(
+    "--context",
+    help="A short note for the agent before the call starts, for example where "
+    "you are calling from. Nothing is sent without it.",
+)
+def main(server: str, context: str | None):
     """Local voice interface test client."""
-    test = LocalVoiceTest(server_url=server)
+    test = LocalVoiceTest(
+        server_url=_with_context(server, context) if context else server
+    )
 
     async def _run():
         try:

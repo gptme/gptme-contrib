@@ -15,7 +15,6 @@ import json
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from html import unescape
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,12 +22,14 @@ from .agy import agy_session_id
 from .cc_usage import token_counter
 from .codex_legacy import project_legacy_record, record_datetime
 from .codex_results import decode_codex_result
+from .compressed import is_compressed, session_stem
 from .cursor import cursor_session_id, cursor_title, normalize_cursor
 from .discovery import (
     extract_project,
     extract_session_name,
 )
 from .gptme_fences import CLOSE, JOIN, OPEN, fence_roles
+from .gptme_xml import iter_xml_calls
 from .pi import active_pi_records, extract_usage_pi
 from .source_evidence import (
     CC_REASONING_FIELDS,
@@ -46,9 +47,14 @@ from .source_evidence import (
     parent_session,
 )
 from .trajectory import _parse_timestamp
+from .transcript_metadata import SESSION_END_BLOCK_CLOSE as SESSION_END_BLOCK_CLOSE
+from .transcript_metadata import SESSION_END_BLOCK_OPEN as SESSION_END_BLOCK_OPEN
+from .transcript_metadata import cc_session_metadata
+from .transcript_metadata import parse_session_end_block as parse_session_end_block
 from .transcript_metadata import extract_model as _extract_model
 from .transcript_source import (
-    claude_injected,
+    cc_origin,
+    message_text,
     codex_source,
     codex_summary,
     gptme_parts,
@@ -95,6 +101,14 @@ class NormalizedMessage:
         auto-continuation prompts), or the harness's own ``origin.kind``
         (e.g. ``"task-notification"``). Every non-``"human"`` turn is
         emitted as ``system``: it is not the user's request.
+    mid_turn : bool
+        True for a message delivered while the agent was already working (a
+        background job result, or something typed or sent by a peer). It did
+        not start a turn, so it must not be counted as a wake or a new prompt.
+    reply_id : str | None
+        Source assistant reply identity, when recorded by the harness. Unlike
+        ``usage_carried``, this identifies reply boundaries independently of
+        which fragment owns the usage.
     usage_carried : bool
         True for a fragment of one source record that was split into several
         messages when the record's usage sits on another fragment, and for a
@@ -137,50 +151,13 @@ class NormalizedMessage:
     model: str | None = None
     compaction: dict | None = None
     approval: dict | None = None
+    mid_turn: bool = False
+    reply_id: str | None = None
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""
         d = asdict(self)
         return {k: v for k, v in d.items() if v is not None and v is not False}
-
-
-# Structured session-end block emitted by gptme's SESSION_END hook (see
-# gptme/tools/complete.py). It is an HTML comment inside a ``ui_only`` system
-# message, so it lives in the transcript but never reaches a provider request.
-SESSION_END_BLOCK_OPEN = "<!-- gptme:session-end "
-SESSION_END_BLOCK_CLOSE = " -->"
-
-
-def parse_session_end_block(messages: list[dict]) -> dict[str, Any] | None:
-    """Read hook metadata from raw gptme records, before normalization.
-
-    Only ``ui_only`` system records can carry hook metadata; matching user,
-    assistant or tool-result text is ordinary content, not a session outcome.
-    Callers must restrict extraction to gptme trajectories.
-
-    The newest block wins: a resumed log can carry the block from an earlier
-    run, and only the last one describes the session that just finished.
-    Malformed payloads are ignored rather than raised — a transcript reader
-    must never fail because a diagnostic tail block was truncated.
-    """
-    for message in reversed(messages):
-        if message.get("role") != "system" or message.get("ui_only") is not True:
-            continue
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        if not (
-            content.startswith(SESSION_END_BLOCK_OPEN) and content.endswith(SESSION_END_BLOCK_CLOSE)
-        ):
-            continue
-        raw = content[len(SESSION_END_BLOCK_OPEN) : -len(SESSION_END_BLOCK_CLOSE)]
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
 
 
 @dataclass
@@ -373,24 +350,6 @@ def _is_injected_context(content: str, ui_only: bool = False) -> bool:
     return bool(_INJECTED_CONTEXT_RE.match(content))
 
 
-# Attributes of an XML call. gptme takes their values as the tool's arguments,
-# e.g. <patch args="path/to/file">.
-_XML_ATTRS = r"""((?:\s+[\w-]+=(?:"[^"]*"|'[^']*'))*)\s*"""
-_XML_ATTR_VALUE_RE = re.compile(r"""=(?:"([^"]*)"|'([^']*)')""")
-
-# gptme XML format: <tool-use><tool_name>body</tool_name></tool-use>
-_XML_TOOLUSE_RE = re.compile(
-    r"<tool-use>\s*<([\w-]+)" + _XML_ATTRS + r">(.*?)</\1>\s*</tool-use>",
-    re.DOTALL,
-)
-
-# gptme Anthropic-style XML: <function_calls><invoke name="…">…</invoke></function_calls>
-_FUNCTION_CALLS_RE = re.compile(r"<function_calls>(.*?)</function_calls>", re.DOTALL)
-_INVOKE_RE = re.compile(
-    r'<invoke\s+name="([\w-]+)"' + _XML_ATTRS + r">(.*?)</invoke>",
-    re.DOTALL,
-)
-
 # Markdown lang tags that map to a different canonical tool name.
 _LANG_TO_TOOL: dict[str, str] = {"py": "ipython"}
 # Tags gptme ran until v0.20.0. Since then they are code samples in a reply.
@@ -472,16 +431,6 @@ def _block_input(tool_name: str, args: str, body: str) -> dict[str, Any]:
     return {"args": args.split(), "content": body}
 
 
-def _xml_args(attrs: str) -> str:
-    """The attribute values of an XML call, as gptme's own output joins them.
-
-    In an attribute, unlike in text, gptme's HTML parser leaves ``&copy=2`` alone:
-    only entities that end in a semicolon count.
-    """
-    values = " ".join(a or b for a, b in _XML_ATTR_VALUE_RE.findall(attrs))
-    return re.sub(r"&#?\w+;", lambda m: unescape(m.group()), values)
-
-
 def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[dict[str, Any]]:
     """Parse tool calls from a gptme assistant message.
 
@@ -510,9 +459,6 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
     # transcripts), not an invocation — gptme's own parser skips these ranges
     # too. Without this, a ```txt example would be exported as a real call.
     fence_ranges = [(start, end) for start, end, _, _ in fenced_blocks(content)]
-
-    def in_fence(pos: int) -> bool:
-        return any(start <= pos < end for start, end in fence_ranges)
 
     # --- Native @tool(id): {json} ---
     search_from = 0
@@ -567,51 +513,17 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
             }
         )
 
-    # --- XML <tool-use> ---
-    for m in _XML_TOOLUSE_RE.finditer(content):
-        if in_fence(m.start()):
-            continue
-        tool_name = m.group(1)
+    # --- XML <tool-use> and <function_calls> ---
+    for xml in iter_xml_calls(content, fence_ranges, _KNOWN_TOOL_LANGS):
         results.append(
             {
-                "tool_name": tool_name,
-                "tool_input": _block_input(
-                    tool_name, _xml_args(m.group(2)), unescape(m.group(3).strip())
-                ),
+                "tool_name": xml.tool,
+                "tool_input": xml.params or _block_input(xml.tool, xml.args, xml.content),
                 "call_id": None,
-                "start": m.start(),
-                "end": m.end(),
+                "start": xml.start,
+                "end": xml.end,
             }
         )
-
-    # --- XML <function_calls> (Anthropic-style used by some gptme sessions) ---
-    for wrapper in _FUNCTION_CALLS_RE.finditer(content):
-        if in_fence(wrapper.start()):
-            continue
-        invokes = list(_INVOKE_RE.finditer(wrapper.group(1)))
-        for index, m in enumerate(invokes):
-            tool_name = m.group(1)
-            args = _xml_args(m.group(2))
-            body = m.group(3).strip()
-            # Extract simple <param>value</param> pairs inside invoke body. With
-            # attributes, the body is the tool's content and may hold any tags.
-            params: dict[str, Any] = {}
-            if not args:
-                for pm in re.finditer(r"<([\w]+)>(.*?)</\1>", body, re.DOTALL):
-                    params[pm.group(1)] = unescape(pm.group(2).strip())
-            results.append(
-                {
-                    "tool_name": tool_name,
-                    "tool_input": params or _block_input(tool_name, args, unescape(body)),
-                    "call_id": None,
-                    # Consume wrapper tags with the first/last call so they
-                    # do not become assistant prose during normalization.
-                    "start": wrapper.start() if index == 0 else wrapper.start(1) + m.start(),
-                    "end": (
-                        wrapper.end() if index == len(invokes) - 1 else wrapper.start(1) + m.end()
-                    ),
-                }
-            )
 
     results.sort(key=lambda x: x["start"])
     # Inner syntax belongs to the enclosing call's arguments, not the trace.
@@ -775,55 +687,55 @@ def _normalize_gptme(
     return normalized
 
 
-def _cc_origin(record: dict) -> str:
-    """Who produced a Claude Code user record (see ``NormalizedMessage.origin``)."""
-    origin = record.get("origin")
-    kind = origin.get("kind") if isinstance(origin, dict) else None
-    if kind == "peer" or record.get("turnOrigin") == "peer":
-        return "peer"
-    if isinstance(kind, str) and kind and kind != "human":
-        return kind
-    if claude_injected(record):
-        return "injected"
-    return "human"
+def _cc_queued_message(record: dict, ts: str | None) -> NormalizedMessage | None:
+    """A message Claude Code delivered mid-turn, or None for other attachments.
+
+    These are ``queued_command`` attachments; no user record repeats them.
+    """
+    att = record.get("attachment")
+    if not isinstance(att, dict) or att.get("type") != "queued_command":
+        return None
+    content = message_text(att.get("prompt"))
+    if not content:
+        return None
+    origin = cc_origin(att)
+    # Records without an origin still name the mode or carry the tag.
+    if not att.get("origin") and (
+        att.get("commandMode") == "task-notification" or content.startswith("<task-notification>")
+    ):
+        origin = "task-notification"
+    return NormalizedMessage(
+        role="user" if origin == "human" else "system",
+        content=content,
+        timestamp=ts,
+        origin=origin,
+        mid_turn=True,
+    )
 
 
-def cc_session_metadata(msgs: list[dict]) -> dict[str, Any]:
-    """Title, linked PRs and latest git branch from Claude Code records. Pure."""
-    titles: dict[str, str] = {}
-    pr_links: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    branch: str | None = None
-    for record in msgs:
-        rec_type = record.get("type")
-        if rec_type == "custom-title" and isinstance(record.get("customTitle"), str):
-            titles["custom"] = record["customTitle"]
-        elif rec_type == "ai-title" and isinstance(record.get("aiTitle"), str):
-            titles["ai"] = record["aiTitle"]
-        elif rec_type == "pr-link" and isinstance(record.get("prUrl"), str):
-            url = record["prUrl"]
-            if url not in seen:
-                seen.add(url)
-                number = record.get("prNumber")
-                pr_links.append(
-                    {
-                        "url": url,
-                        "number": number if isinstance(number, int) else None,
-                        "repo": record.get("prRepository")
-                        if isinstance(record.get("prRepository"), str)
-                        else None,
-                    }
-                )
-        git_branch = record.get("gitBranch")
-        if isinstance(git_branch, str) and git_branch:
-            branch = git_branch
-    source = "custom" if titles.get("custom") else ("ai" if titles.get("ai") else None)
-    return {
-        "title": titles[source] if source else None,
-        "title_source": source,
-        "pr_links": pr_links,
-        "git_branch": branch,
-    }
+def _cc_block_text(block: object) -> str:
+    """Text of one block of a tool result; an image or a binary document is only named."""
+    if not isinstance(block, dict):
+        return str(block)
+    if "text" in block:
+        return str(block["text"])
+    source = block.get("source")
+    if isinstance(source, dict):
+        # A document can also carry its text, as a string or as blocks.
+        if source.get("type") == "text":
+            return str(source.get("data") or "")
+        if source.get("type") == "content":
+            inner = source.get("content")
+            return " ".join(
+                map(_cc_block_text, inner if isinstance(inner, list) else [inner or ""])
+            )
+        # A reference keeps its address; a data: URL is binary data again.
+        ref = str(source.get("url") or source.get("file_id") or "")
+        if ref.startswith("data:"):
+            ref = ref[5:].partition(",")[0].partition(";")[0]
+        kind = ref or source.get("media_type") or source.get("type") or "unknown type"
+        return f"[{block.get('type') or 'data'}: {kind}]"
+    return str(block)
 
 
 def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[NormalizedMessage]:
@@ -832,6 +744,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     CC format: each record has ``type`` in (``"user"``, ``"assistant"``, ``"result"``).
     - assistant: message.content is a list of blocks (text or tool_use)
     - user: message.content is a prompt string, or a list of text/tool_result blocks
+    - attachment: a ``queued_command`` is a message that arrived mid-turn
     """
     normalized: list[NormalizedMessage] = []
     model_starts: list[tuple[int, object]] = []
@@ -840,6 +753,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     compactions: list[tuple[int, dict[str, Any], frozenset[str]]] = []
     summaries_at: set[int] = set()
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
+    last_reply_id: str | None = None
     pending_usage_by_msg_id: dict[
         str, tuple[int, dict[str, int], str | None, str | None, bool]
     ] = {}
@@ -869,6 +783,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 usage = {**(usage or {}), **reasoning_usage}
             raw_msg_id = msg_obj.get("id")
             msg_id = raw_msg_id if isinstance(raw_msg_id, str) and raw_msg_id else None
+            continues_reply = msg_id is not None and msg_id == last_reply_id
+            last_reply_id = msg_id
 
             model_starts.append((len(normalized), msg_obj.get("model")))
             if msg_id is not None:
@@ -921,10 +837,16 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 latest_usage = merge_usage(prev_target.usage, usage)
                 if prev_target.is_reasoning and non_reasoning is not None:
                     prev_target.usage = None
+                    prev_target.usage_carried = True
                     non_reasoning.usage = latest_usage
                     usage_target_by_msg_id[msg_id] = non_reasoning
                 elif usage is not None:
                     prev_target.usage = latest_usage
+                # Usage stays on its original reply, but a late fragment must not
+                # join the ATIF step of a different reply emitted in between.
+                carried_by = usage_target_by_msg_id[msg_id]
+                for i, message in enumerate(emitted):
+                    message.usage_carried = message is not carried_by and (continues_reply or i > 0)
             else:
                 pending_entry = pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None
                 effective_usage = merge_usage(pending_entry[1] if pending_entry else None, usage)
@@ -932,6 +854,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                     if emitted:
                         target = non_reasoning if non_reasoning is not None else emitted[0]
                         target.usage = effective_usage
+                        for message in emitted:
+                            message.usage_carried = message is not target
                         if msg_id is not None:
                             usage_target_by_msg_id[msg_id] = target
                             pending_usage_by_msg_id.pop(msg_id, None)
@@ -967,6 +891,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                                 usage_only=True,
                             )
                         )
+            for message in emitted:
+                message.reply_id = msg_id
             normalized.extend(emitted)
 
         elif rec_type == "system" and record.get("subtype") == "compact_boundary":
@@ -990,7 +916,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 summaries_at.add(len(normalized))
             approval = cc_approval(record)
             content_list = record.get("message", {}).get("content", [])
-            origin = _cc_origin(record)
+            origin = cc_origin(record)
             injected = origin != "human"
             if isinstance(content_list, str):
                 # A typed prompt (and `claude -p` input) is a bare string.
@@ -1013,10 +939,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 if item.get("type") == "tool_result":
                     result_content = item.get("content", "")
                     if isinstance(result_content, list):
-                        result_str = " ".join(
-                            c.get("text", str(c)) if isinstance(c, dict) else str(c)
-                            for c in result_content
-                        )
+                        result_str = " ".join(_cc_block_text(c) for c in result_content)
                     else:
                         result_str = str(result_content) if result_content else ""
                     normalized.append(
@@ -1041,6 +964,11 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                                 origin=origin,
                             )
                         )
+
+        elif rec_type == "attachment":
+            queued = _cc_queued_message(record, ts)
+            if queued is not None:
+                normalized.append(queued)
 
         elif rec_type == "result":
             # Final result record — emit as system message if it has content
@@ -1067,6 +995,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             is_reasoning=is_reasoning,
             usage=pending_usage,
             usage_only=True,
+            # ATIF keeps known replies in separate steps (gptme-contrib#4206).
+            reply_id=msg_id,
         )
         annotate_models([placeholder], [(0, model_by_msg_id.get(msg_id))])
         placeholders.setdefault(insert_idx, []).append((msg_id, placeholder))
@@ -1101,6 +1031,7 @@ def _normalize_codex(
     Codex format uses typed records:
     - ``response_item`` with payload.type == ``"message"``: assistant/user text
     - ``response_item`` with payload.type in function/custom_tool_call: tool call
+    - ``response_item`` with payload.type == ``"web_search_call"``: ``web_search`` call
     - ``response_item`` with payload.type in function/custom_tool_call_output: tool result
     Developer messages map to system instructions, never assistant actions.
     """
@@ -1230,13 +1161,18 @@ def _normalize_codex(
                         pending_assistant_idx = len(normalized) - 1
                     pending_hidden_reasoning = None
 
-            elif payload_type in ("function_call", "custom_tool_call"):
-                tool_name = payload.get("name", "")
-                args = (
-                    payload.get("input", "")
-                    if payload_type == "custom_tool_call"
-                    else payload.get("arguments", "")
-                )
+            elif payload_type in ("function_call", "custom_tool_call", "web_search_call"):
+                if payload_type == "web_search_call":
+                    # Built-in search: ``action`` is {type: search, query, queries}
+                    # or {type: open_page, url}; no output record follows it.
+                    tool_name = "web_search"
+                    args = payload.get("action") or {}
+                elif payload_type == "custom_tool_call":
+                    tool_name = payload.get("name", "")
+                    args = payload.get("input", "")
+                else:
+                    tool_name = payload.get("name", "")
+                    args = payload.get("arguments", "")
                 if isinstance(args, str):
                     try:
                         decoded = json.loads(args)
@@ -1255,8 +1191,13 @@ def _normalize_codex(
                         timestamp=ts,
                         tool_name=tool_name,
                         tool_input=tool_input,
-                        tool_call_id=payload.get("call_id") or None,
+                        tool_call_id=payload.get("call_id")
+                        or (payload.get("id") if payload_type == "web_search_call" else None)
+                        or None,
                         cwd=call_cwd,
+                        # A web search has no output record; its failure lives here.
+                        is_error=payload_type == "web_search_call"
+                        and payload.get("status") == "failed",
                     )
                 )
                 if reply_ended:
@@ -1292,6 +1233,8 @@ def _normalize_copilot(msgs: list[dict]) -> list[NormalizedMessage]:
     - ``assistant.message``: agent turn with toolRequests[]
     - ``tool.execution_complete``: tool result
     - ``user.message``: user input (if present)
+
+    The text of a message is in ``content``.
     """
     normalized: list[NormalizedMessage] = []
 
@@ -1301,7 +1244,7 @@ def _normalize_copilot(msgs: list[dict]) -> list[NormalizedMessage]:
         data = record.get("data") or {}
 
         if rec_type == "assistant.message":
-            text = data.get("text", "") or ""
+            text = data.get("content") or data.get("text") or ""
             tool_requests = data.get("toolRequests") or []
             if text:
                 normalized.append(NormalizedMessage(role="assistant", content=text, timestamp=ts))
@@ -1348,7 +1291,7 @@ def _normalize_copilot(msgs: list[dict]) -> list[NormalizedMessage]:
             )
 
         elif rec_type == "user.message":
-            text = data.get("text", "") or ""
+            text = data.get("content") or data.get("text") or ""
             if text:
                 normalized.append(NormalizedMessage(role="user", content=text, timestamp=ts))
 
@@ -1794,7 +1737,7 @@ def normalize_letta(
             if content:
                 messages.append(NormalizedMessage(role=role, content=content, timestamp=ts))
 
-    return SessionTranscript(
+    transcript = SessionTranscript(
         schema_version=TRANSCRIPT_SCHEMA_VERSION,
         session_id=session_id or "letta-ingest",
         harness=harness,
@@ -1806,11 +1749,40 @@ def normalize_letta(
         capabilities=["view_transcript"] if messages else [],
         messages=messages,
     )
+    return _with_clean_text(transcript)
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+
+def _encodable(value: Any) -> Any:
+    """*value* with half an emoji (a lone surrogate) in its strings replaced by ``?``.
+
+    JSON can carry one, for example when a harness cuts output in the middle of
+    an emoji, but it can be neither printed nor stored. The index does the same.
+    """
+    if isinstance(value, str):
+        return value if value.isascii() else value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_encodable(k): _encodable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_encodable(v) for v in value]
+    return value
+
+
+def _with_clean_text(transcript: SessionTranscript) -> SessionTranscript:
+    """*transcript* with every text in it and its messages made ``_encodable``.
+
+    Not the names that can come from a file or directory: they must keep matching it.
+    """
+    names = ("session_id", "session_name", "project", "trajectory_path")
+    for part in (transcript, *transcript.messages):
+        for name, value in vars(part).items():
+            if value and name != "messages" and name not in names:
+                setattr(part, name, _encodable(value))
+    return transcript
 
 
 def read_transcript(
@@ -1911,7 +1883,7 @@ def read_transcript(
         project = str(header.get("cwd")) if header.get("cwd") else None
         for entry in pi_active_records:
             if entry.get("type") == "session_info" and isinstance(entry.get("name"), str):
-                session_name = entry["name"]
+                session_name = _encodable(entry["name"])
         pi_usage = extract_usage_pi(msgs)
         raw_provider = pi_usage.get("provider")
         provider = str(raw_provider) if raw_provider else None
@@ -1938,8 +1910,14 @@ def read_transcript(
         session_id = cursor_session_id(msgs, path)
     elif path.suffix == ".jsonl" and fmt == "gptme":
         session_id = path.parent.name
+    elif fmt == "copilot" and path.name == "events.jsonl":
+        # Every Copilot session is called events.jsonl; its directory is the ID.
+        session_id = path.parent.name
     else:
-        session_id = path.stem if path.suffix == ".jsonl" else path.name
+        # A compressed rollout (.jsonl.zst) keeps the plain file's stem, so
+        # Codex compressing a session does not change its id or citations.
+        stem = session_stem(path) if is_compressed(path) else path.stem
+        session_id = stem if path.suffix == ".jsonl" or is_compressed(path) else path.name
 
     capabilities: list[str] = []
     if norm_msgs:
@@ -1947,7 +1925,7 @@ def read_transcript(
 
     parent_session_id, parent_reason = parent_session(fmt, msgs, path)
 
-    return SessionTranscript(
+    transcript = SessionTranscript(
         schema_version=TRANSCRIPT_SCHEMA_VERSION,
         session_id=session_id,
         harness=harness,
@@ -1971,6 +1949,7 @@ def read_transcript(
         **(cc_session_metadata(msgs) if fmt == "claude_code" else {}),
         **(cursor_title(msgs) if fmt == "cursor" else {}),
     )
+    return _with_clean_text(transcript)
 
 
 # ---------------------------------------------------------------------------

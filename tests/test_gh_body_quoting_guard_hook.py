@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +37,12 @@ def _load_guard() -> Any:
 
 
 guard = _load_guard()
+
+
+@pytest.fixture(autouse=True)
+def force_legacy_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the retained legacy corpus independent of installed gptme policy."""
+    monkeypatch.setattr(guard.shutil, "which", lambda _name: None)
 
 
 def _bash(command: str) -> dict[str, Any]:
@@ -397,6 +404,7 @@ def _run_hook(stdin_text: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         cwd=cwd,
+        env={**os.environ, "PATH": ""},
         timeout=30,
         check=False,
     )

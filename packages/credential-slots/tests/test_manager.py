@@ -634,7 +634,7 @@ class TestHealDriftTo:
         )
         for sub in mgr.subscriptions:
             _write_slot(mgr.slot_path(sub), stale_ms)
-        live = mgr.live_path
+        live: Path = mgr.live_path
         if live_present:
             if live_is_symlink:
                 # Broken symlink — detect_live_slot_drift reports drift with
@@ -1054,3 +1054,77 @@ class TestDetectSlotIdentityDrift:
             "current_fingerprint",
             "reason",
         }
+
+
+class TestExpiryAndJsonGuards:
+    """Regression tests for gptme/gptme-contrib#4098, #4099, and #4100."""
+
+    def test_bool_expires_at_rejected_everywhere(self, tmp_path: Path) -> None:
+        from credential_slots.manager import _parse_oauth_expiry
+
+        for val in (True, False):
+            assert _parse_oauth_expiry({"claudeAiOauth": {"expiresAt": val}}) is None
+
+            slot = tmp_path / f".credentials.json.bob_{val}"
+            slot.write_text(
+                json.dumps(
+                    {"claudeAiOauth": {"expiresAt": val, "refreshToken": "rt_123"}}
+                ),
+                encoding="utf-8",
+            )
+            fresh, reason = slot_is_fresh(slot)
+            assert fresh is False
+            assert "unreadable or no expiresAt" in reason
+            assert reason_is_refreshable(reason) is False
+
+        mgr = SlotManager(creds_dir=tmp_path, subscriptions=["bob"])
+        mgr.slot_path("bob").write_text(
+            json.dumps(
+                {"claudeAiOauth": {"expiresAt": True, "refreshToken": "rt_123"}}
+            ),
+            encoding="utf-8",
+        )
+        res = mgr.switch_to("bob", "test", probe_ok=True)
+        assert res.ok is False
+
+        mgr.live_path.write_text(
+            json.dumps({"claudeAiOauth": {"expiresAt": True}}),
+            encoding="utf-8",
+        )
+        heal_res = mgr.heal_drift_to("bob")
+        assert heal_res.ok is False
+        assert "missing expiresAt" in heal_res.reason
+
+    def test_heal_drift_to_handles_deeply_nested_json(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # How deep the decoder can go depends on the C stack from Python 3.15 on,
+        # so no nesting depth is sure to overflow it. Raise what it raises instead.
+        def loads(s: bytes, *args: object, **kwargs: object) -> object:
+            raise RecursionError("maximum recursion depth exceeded")
+
+        mgr = SlotManager(creds_dir=tmp_path, subscriptions=["bob"])
+        mgr.live_path.write_bytes(b"[]")
+        monkeypatch.setattr(json, "loads", loads)
+        res = mgr.heal_drift_to("bob")
+        assert res.ok is False
+        assert "malformed JSON" in res.reason
+
+    def test_slot_is_fresh_sub_second_remaining_is_within_grace(
+        self, tmp_path: Path
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from credential_slots.manager import REASON_WITHIN_GRACE
+
+        now = datetime(2026, 12, 29, 0, 0, 0, tzinfo=timezone.utc)
+        future_ms = int((now + timedelta(milliseconds=500)).timestamp() * 1000)
+        slot = tmp_path / ".credentials.json.bob"
+        slot.write_text(
+            json.dumps({"claudeAiOauth": {"expiresAt": future_ms}}),
+            encoding="utf-8",
+        )
+        fresh, reason = slot_is_fresh(slot, grace_seconds=300, now=now)
+        assert fresh is False
+        assert reason.startswith(REASON_WITHIN_GRACE)
+        assert reason_is_refreshable(reason) is True

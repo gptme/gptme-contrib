@@ -11,6 +11,7 @@ from click.testing import CliRunner
 
 import gptodo.cli as gptodo_cli
 from gptodo.cli import cli
+from gptodo.lib import generate_task_filename
 
 
 @pytest.fixture
@@ -63,3 +64,44 @@ def test_title_without_ascii_alnum_gets_usable_id(workspace: Path, title: str) -
         shown = runner.invoke(cli, ["show", task_id])
         assert shown.exit_code == 0, shown.output
         assert title in shown.output
+
+
+ACCENTED = [
+    ("Köp mjölk åt Åsa", "kop-mjolk-at-asa"),
+    ("Ko\u0308p mjo\u0308lk", "kop-mjolk"),  # accents as separate characters, as macOS writes them
+    ("Smørrebrød på Straße in Łódź", "smorrebrod-pa-strasse-in-lodz"),
+    ("İstanbul ışık", "istanbul-isik"),
+    ("Ħamrun, Ŧávgŋa", "hamrun-tavgnga"),
+]
+
+
+@pytest.mark.parametrize(("title", "slug"), ACCENTED)
+def test_accented_letters_keep_their_base_letter(workspace: Path, title: str, slug: str) -> None:
+    result = CliRunner().invoke(cli, ["add", title], input="")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip().splitlines()[-1] == slug
+    # The heading keeps the title as typed.
+    assert f"# {title}" in (workspace / "tasks" / f"{slug}.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("title", "slug"), ACCENTED)
+def test_import_names_accented_titles_like_add(title: str, slug: str) -> None:
+    assert generate_task_filename(title, 12, "github") == f"{slug}-12.md"
+
+
+def test_id_of_an_accented_title_stays_within_the_limit(workspace: Path) -> None:
+    result = CliRunner().invoke(cli, ["add", "ß" * 60], input="")
+
+    assert result.stdout.strip().splitlines()[-1] == "s" * 50
+
+
+@pytest.mark.parametrize("task_id", ["kop-mjolk", "k-p-mj-lk"])  # today's id, and an older one
+def test_an_accented_title_leads_to_its_task(workspace: Path, task_id: str) -> None:
+    task = "---\nstate: todo\ncreated: 2026-12-01\n---\n\n# Köp mjölk\n"
+    (workspace / "tasks" / f"{task_id}.md").write_text(task, encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["show", "Köp mjölk"])
+
+    assert result.exit_code == 1
+    assert f"did you mean {task_id}?" in " ".join(result.output.split())

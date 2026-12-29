@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 
@@ -11,6 +12,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from gptodo.utils import (
+    CONFIGS,
     TaskInfo,
     _terminal_at_head,
     task_has_waiting_blocker,
@@ -66,7 +68,7 @@ def print_nothing_ready(
     blocked = [(t, _blockers(t, all_tasks, issue_cache)) for t in tasks]
     blocked = [(t, reasons) for t, reasons in blocked if reasons]
     if not blocked:
-        console.print("[dim]No open task matches. All tasks: gptodo status[/]")
+        console.print("[dim]No open task matches. All tasks: gptodo status --full[/]")
         return
     for task, reasons in blocked[:MAX_BLOCKED_SHOWN]:
         console.print(f"  {escape(task.name)}: {escape('; '.join(reasons))}", soft_wrap=True)
@@ -76,7 +78,7 @@ def print_nothing_ready(
 
 def has_task_files(tasks_dir: Path) -> bool:
     """Whether *tasks_dir* holds a file that is meant to be a task, readable or not."""
-    return any(p.name != "README.md" for p in tasks_dir.glob("*.md"))
+    return any(not CONFIGS["tasks"].is_special(p) for p in tasks_dir.glob("*.md"))
 
 
 def print_no_tasks(console: Console, *tasks_dirs: Path) -> None:
@@ -96,23 +98,43 @@ def print_no_tasks(console: Console, *tasks_dirs: Path) -> None:
 def _missing_dependency(dep: str, tasks_dir: Path) -> str:
     """Why the loader does not know *dep*: no such file, or one it cannot read."""
     file = f"{glob.escape(dep.rpartition(':')[2])}.md"  # store:id with GPTODO_TASKS_PATH
-    if any(tasks_dir.glob(file)) or any(tasks_dir.glob(f"archive/**/{file}")):
+    found = [*tasks_dir.glob(file), *tasks_dir.glob(f"archive/**/{file}")]
+    if any(not CONFIGS["tasks"].is_special(p) for p in found):
         return f"{dep} could not be read (run: gptodo lint)"
     return f"{dep} does not exist (renamed or deleted?)"
 
 
-def title_slug(title: str) -> str:
-    """The id ``gptodo add`` gives a title; empty without ASCII letters or digits."""
-    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50].rstrip("-")
+# Latin letters that Unicode does not split into a base letter and an accent.
+_UNSPLIT_LETTERS = str.maketrans(
+    {
+        **{"ø": "o", "æ": "ae", "œ": "oe", "ß": "ss", "þ": "th", "ð": "d", "đ": "d"},
+        **{"ł": "l", "ħ": "h", "ŧ": "t", "ŋ": "ng", "ı": "i"},
+    }
+)
+
+
+def title_slug(title: str, max_length: int = 50) -> str:
+    """The id a title gets; empty without Latin letters or digits.
+
+    Accented letters keep their base letter: "Köp mjölk" is ``kop-mjolk``.
+    """
+    split = unicodedata.normalize("NFKD", title.lower().translate(_UNSPLIT_LETTERS))
+    plain = "".join(c for c in split if not unicodedata.combining(c))
+    return _ascii_slug(plain, max_length)
+
+
+def _ascii_slug(text: str, max_length: int) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:max_length].rstrip("-")
 
 
 def not_found_detail(task_id: str, tasks_dir: Path) -> str:
     """What to add to "not found": the file cannot be read, or the id was a title."""
     name = Path(task_id).name.removesuffix(".md")
     file = tasks_dir / f"{name}.md"
-    if file.is_file() and file.name != "README.md":  # a README is not a task
+    if file.is_file() and not CONFIGS["tasks"].is_special(file):  # a README is not a task
         return f" ({file} exists but could not be read; run: gptodo lint)"
-    for slug in (title_slug(task_id), title_slug(name)):  # a title may contain "/"
+    # A title may contain "/". Older ids dropped accented letters: "k-p-mj-lk".
+    for slug in (title_slug(task_id), title_slug(name), _ascii_slug(task_id, 50)):
         if slug and slug != name and (tasks_dir / f"{slug}.md").is_file():
             return f" (did you mean {slug}?)"
     return ""

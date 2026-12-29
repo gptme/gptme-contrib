@@ -39,7 +39,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         (["ready", "--jsonl"], 2),
         (["status", "--compact"], 4),  # shown-*, blocked and the one with an issue
         (["status", "--summary"], 0),
-        (["status"], 6),
+        (["status", "--full"], 6),
         (["ready", "--overdue"], 6),
     ],
 )

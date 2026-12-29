@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -72,11 +73,11 @@ def _git_toplevel(directory: Path) -> Path | None:
         result = subprocess.run(
             ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
             capture_output=True,
-            text=True,
             timeout=10,
         )
         if result.returncode == 0:
-            return Path(result.stdout.strip())
+            # Raw bytes, as in _tracked_source_files: the path may not be UTF-8.
+            return Path(os.fsdecode(result.stdout.strip()))
     except (subprocess.TimeoutExpired, OSError):
         pass
     return None
@@ -218,7 +219,7 @@ def _written_under_racy_rule(entry: dict[str, object]) -> bool:
 
 def _repo_cache_key(directory: Path) -> str:
     """Return a stable cache key for a repo directory (sha256 of resolved path)."""
-    return hashlib.sha256(str(directory.resolve()).encode()).hexdigest()[:16]
+    return hashlib.sha256(os.fsencode(directory.resolve())).hexdigest()[:16]
 
 
 def _read_cache(cache_key: str) -> dict[str, object] | None:
@@ -229,6 +230,8 @@ def _read_cache(cache_key: str) -> dict[str, object] | None:
     try:
         entry = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
+        return None
+    if not isinstance(entry, dict):
         return None
 
     # Check cache TTL
@@ -245,7 +248,7 @@ def _read_cache(cache_key: str) -> dict[str, object] | None:
     if entry.get("version") != ARTIFACT_VERSION:
         return None
 
-    return entry  # type: ignore[no-any-return]
+    return entry
 
 
 def _write_cache(cache_key: str, map_data: dict[str, object]) -> None:
@@ -365,9 +368,10 @@ def _load_existing_map(path: Path) -> dict[str, object] | None:
         return None
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)  # type: ignore[no-any-return]
+            data = json.load(f)
     except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
         return None
+    return data if isinstance(data, dict) else None
 
 
 def _map_is_fresh(
@@ -546,6 +550,10 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+
+    # Print paths that are not valid UTF-8 as their raw bytes instead of crashing.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="surrogateescape")
 
     if args.check:
         sys.exit(cmd_check(args))

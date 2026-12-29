@@ -21,7 +21,7 @@ tool:
 | `check_agent(session_id)` | `gptodo status <session_id>` (broken, see below) |
 | `list_agents()` | `gptodo agents --json` |
 | `list_tasks(state="active")` | `gptodo list`, plus `--active-only` when `state="active"` |
-| `task_status(compact=True)` | `gptodo status [--compact]` |
+| `task_status(compact=True)` | `gptodo status --compact`, or `--full` when `compact=False` |
 | `add_task(title, description="", priority="medium", task_type="action")` | `gptodo add <title> --priority ... --type ...` |
 
 The tool also gives the model instructions for working as a coordinator: break the work
@@ -36,6 +36,8 @@ down, delegate focused sub-tasks, monitor them, then synthesize the results.
     it falls back to `uv run python3 -m gptodo` inside `packages/gptodo`
 
   If neither is found, the tool reports itself as unavailable.
+  Use the CLI from the same gptme-contrib revision as this plugin:
+  `task_status(compact=False)` requires a CLI that supports `status --full`.
 - For background delegation, everything `gptodo spawn` needs: `tmux` and the chosen
   backend CLI (`gptme` or `claude`).
 

@@ -15,12 +15,14 @@ Two on-disk shapes exist:
   wrappers carry the prompt and final response only.
 
 Native planner tool calls carry ``{name, args}`` and no call ID, and ``GENERIC``
-results carry no reference back to a call. This module does not invent links
-between the two.
+results carry no reference back to a call. ``normalize_agy`` pairs them first-in,
+first-out within a planner step and gives each pair a generated ``seq-N`` id; see
+:mod:`gptme_sessions.agy_transcript` for when it declines to.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -474,13 +476,13 @@ def is_agy_native(msgs: list[dict]) -> bool:
     return bool(msgs) and is_agy_native_record(msgs[0])
 
 
-def _read_jsonl_tolerant(path: Path) -> list[dict]:
+def _read_jsonl_tolerant(path: Path, data: bytes | None = None) -> list[dict]:
     """Read JSON objects from *path*, skipping blank/malformed (e.g. partial) lines."""
     records: list[dict] = []
     try:
         # Decode each line independently: a writer can leave a partial UTF-8
         # code point at EOF without invalidating earlier complete records.
-        with open(path, "rb") as fh:
+        with io.BytesIO(data) if data is not None else open(path, "rb") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -539,7 +541,9 @@ def _event_key(record: dict) -> tuple[object, object, object]:
     return (record.get("step_index"), record.get("type"), record.get("created_at"))
 
 
-def restore_truncated_fields(msgs: list[dict], path: Path) -> list[dict]:
+def restore_truncated_fields(
+    msgs: list[dict], path: Path, *, full_data: bytes | None = None
+) -> list[dict]:
     """Restore fields the compact log marked as truncated from the full companion.
 
     Only fields named in ``truncated_fields`` are replaced, and only from the
@@ -549,10 +553,10 @@ def restore_truncated_fields(msgs: list[dict], path: Path) -> list[dict]:
     if not any(isinstance(r.get("truncated_fields"), list) for r in msgs):
         return msgs
     companion = full_companion_path(path)
-    if companion is None or not companion.is_file():
+    if companion is None or (full_data is None and not companion.is_file()):
         return msgs
     full_by_key: dict[tuple[object, object, object], dict] = {}
-    for record in _read_jsonl_tolerant(companion):
+    for record in _read_jsonl_tolerant(companion, full_data):
         if is_agy_native_record(record):
             full_by_key.setdefault(_event_key(record), record)
     restored: list[dict] = []

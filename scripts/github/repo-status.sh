@@ -446,6 +446,20 @@ check_repo() {
     esac
 }
 
+# The user's recently pushed source repos, as [{nameWithOwner, pushedAt}].
+_personal_repos() {
+    local user="$1" repos
+    if repos=$(gh repo list "$user" --no-archived --source --json nameWithOwner,pushedAt --limit 10); then
+        printf '%s' "$repos"
+        return
+    fi
+    gh api 'user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100' \
+        | jq --arg user "$user" '[.[]
+            | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
+            | select((.archived or .fork) | not)
+            | {nameWithOwner: .full_name, pushedAt: .pushed_at}]'
+}
+
 echo "=== Repository CI Status ==="
 echo
 
@@ -480,8 +494,18 @@ else
     trap 'rm -rf "$TMPDIR"' EXIT
 
     # Fetch repo lists in parallel
-    gh repo list gptme --no-archived --json nameWithOwner --jq '.[].nameWithOwner' --limit 30 > "$TMPDIR/org_repos.txt" 2>/dev/null &
-    gh repo list "${GH_USER:-ErikBjare}" --no-archived --source --json nameWithOwner,pushedAt --limit 10 > "$TMPDIR/personal_repos.json" 2>/dev/null &
+    # GitHub lists each security advisory's temporary private fork
+    # (<repo>-ghsa-xxxx-xxxx-xxxx) as an org repo. Those forks run no Actions
+    # (404, shown as Unavailable) and, under a fixed limit, pushed real repos
+    # out of the list, so drop them before the limit applies.
+    #
+    # `gh repo list` is GraphQL. When that quota is spent it lists nothing,
+    # although every CI read below is REST and still works, so the org list is
+    # REST and the personal list falls back to it. The fallback asks user/repos,
+    # not users/X/repos: the latter leaves out private repos.
+    gh api --paginate 'orgs/gptme/repos?per_page=100' \
+        --jq '.[] | select(.archived | not) | .full_name | select(test("-ghsa(-[a-z0-9]{4}){3}$") | not)' > "$TMPDIR/org_repos.txt" 2>/dev/null &
+    _personal_repos "${GH_USER:-ErikBjare}" > "$TMPDIR/personal_repos.json" 2>/dev/null &
     wait
 
     # Get 5 most recently pushed personal repos

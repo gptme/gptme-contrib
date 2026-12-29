@@ -836,6 +836,8 @@ class ReviewerResult:
     tokens: dict = field(default_factory=dict)
     list_price_usd: float | None = None
     error: str = ""
+    #: Calls made; 2 means the first answer was unreadable.
+    attempts: int = 1
 
     def row(self) -> dict:
         return {
@@ -850,6 +852,7 @@ class ReviewerResult:
             "tokens": self.tokens,
             "list_price_usd": self.list_price_usd,
             "n_findings": len(self.findings),
+            **({"attempts": self.attempts} if self.attempts > 1 else {}),
             **({"error": self.error[:300]} if self.error else {}),
         }
 
@@ -875,22 +878,44 @@ def run_reviewer(
     prices: Mapping[str, Mapping[str, tuple[float, float]]] | None = None,
     transports: Mapping[str, Transport] | None = None,
 ) -> ReviewerResult:
-    """Run one reviewer; never raises (a dead reviewer is a result, not a crash)."""
+    """Run one reviewer; never raises (a dead reviewer is a result, not a crash).
+
+    An answer without a readable findings list is asked for once more if the
+    time left covers a second call as long as the first. It must not count as
+    "no findings". Tokens and cost cover both calls, also when the review fails.
+    """
     started = time.monotonic()
+    tokens: dict = {}
+    cost: float | None = 0.0
+    attempts = 0
+    unreadable = ""
     try:
         transport_table = TRANSPORTS if transports is None else transports
-        text, tokens, reported_cost = transport_table[reviewer.transport](
-            reviewer, prompt, timeout
-        )
-        parsed = parse_review(text)
-        if parsed is None:
-            raise ReviewError(f"output unparseable: {' '.join(text.split())[:200]!r}")
+        transport = transport_table[reviewer.transport]
+        while True:
+            elapsed = time.monotonic() - started
+            attempts += 1
+            text, used, reported_cost = transport(
+                reviewer, prompt, timeout - elapsed if unreadable else timeout
+            )
+            for name, count in used.items():
+                # None is a count the transport does not know; so is the sum.
+                known = tokens.get(name, 0)
+                tokens[name] = None if known is None or count is None else known + count
+            call_cost = (
+                reported_cost
+                if reported_cost is not None
+                else list_price_usd(reviewer, used, prices)
+            )
+            cost = None if cost is None or call_cost is None else cost + call_cost
+            parsed = parse_review(text)
+            if parsed is not None:
+                break
+            unreadable = f"output unparseable: {' '.join(text.split())[:200]!r}"
+            elapsed = time.monotonic() - started
+            if attempts > 1 or timeout - elapsed < elapsed:
+                raise ReviewError(unreadable)
         findings, change_summary = parsed
-        cost = (
-            reported_cost
-            if reported_cost is not None
-            else list_price_usd(reviewer, tokens, prices)
-        )
         return ReviewerResult(
             reviewer,
             True,
@@ -899,15 +924,27 @@ def run_reviewer(
             wall_s=time.monotonic() - started,
             tokens=tokens,
             list_price_usd=cost,
+            attempts=attempts,
         )
     except BaseException as exc:  # noqa: BLE001
         if isinstance(exc, KeyboardInterrupt | SystemExit):
             raise
+        error = f"{type(exc).__name__}: {exc}"
+        if unreadable and unreadable not in error:
+            # The second call failed. Keep its error (quota, login), but not
+            # timeout text: that call had less time, and this reviewer did
+            # answer, so it must not trip the timeout breaker.
+            if "timed out" in error:
+                error = "ReviewError: no second answer in the time left"
+            error = f"{error}; first {unreadable}"
         return ReviewerResult(
             reviewer,
             False,
             wall_s=time.monotonic() - started,
-            error=f"{type(exc).__name__}: {exc}",
+            tokens=tokens,
+            list_price_usd=cost if unreadable else None,
+            error=error,
+            attempts=attempts,
         )
 
 

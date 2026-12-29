@@ -589,9 +589,9 @@ def test_search_invalid_weights_does_not_leak_warning_handler(tmp_path):
 def test_search_non_json_surfaces_warning_to_human(tmp_path):
     """Non-json search must show arbitrary warning text without Rich parsing it.
 
-    stdout is redirected to /dev/null during init/search in *both* modes, and
-    RichHandler logs to stdout — so without an explicit re-emit the warning is
-    swallowed and a human sees a healthy-looking result set.
+    Log output is hidden during init/search in *both* modes, so without an
+    explicit re-emit the warning is swallowed and a human sees a
+    healthy-looking result set.
     """
     from unittest.mock import Mock, patch as mock_patch
 
@@ -624,6 +624,61 @@ def test_search_non_json_surfaces_warning_to_human(tmp_path):
 
     assert result.exit_code == 0, result.output
     assert warning in result.output
+
+
+def test_search_non_json_shows_warning_once_and_hides_info(tmp_path):
+    """With the CLI's stderr RichHandler installed, search must not show its logs.
+
+    Under pytest the root logger already has handlers, so the CLI's
+    ``logging.basicConfig`` installs nothing; install the same handler here.
+    Non-json search keeps stderr visible, so an unmuted handler would print
+    the INFO line and print the warning a second time beside the re-emit.
+    """
+    from unittest.mock import Mock, patch as mock_patch
+
+    from rich.console import Console
+    from rich.logging import RichHandler
+
+    fake_doc = Document(content="hello world", metadata={"source": "test.txt"}, doc_id="doc1")
+    mock_indexer = Mock()
+    mock_indexer.search.return_value = ([fake_doc], [0.1], None)
+    assembled = Mock()
+    assembled.documents = [fake_doc]
+    assembled.truncated = False
+    mock_assembler = Mock()
+    mock_assembler.assemble_context.return_value = assembled
+    mock_assembler.count_tokens.return_value = 2
+    warning = "Embedding model mismatch; continuing with stored model"
+
+    def make_indexer(*args, **kwargs):
+        log = logging.getLogger("gptme_rag.indexing.indexer")
+        log.info("INFO-WHILE-LOADING")
+        log.warning(warning)
+        return mock_indexer
+
+    root = logging.getLogger()
+    handler = RichHandler(console=Console(stderr=True, width=200))
+    level_before = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    try:
+        with (
+            mock_patch("gptme_rag.cli.Indexer", side_effect=make_indexer),
+            mock_patch("gptme_rag.cli.ContextAssembler", return_value=mock_assembler),
+        ):
+            result = CliRunner().invoke(
+                cli,
+                ["search", "test query", "--persist-dir", str(tmp_path / "index")],
+            )
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level_before)
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count(warning) == 1, result.output
+    assert "INFO-WHILE-LOADING" not in result.output
+    # The handler is restored afterwards.
+    assert handler.level == logging.NOTSET
 
 
 def test_search_non_json_surfaces_warning_before_failure(tmp_path):

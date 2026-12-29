@@ -32,9 +32,20 @@ This is the controller use case behind
 ```bash
 pipx install aw-watcher-agent   # or: pip install aw-watcher-agent / uv tool install aw-watcher-agent
 # latest unreleased master:
-pip install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/aw-watcher-agent"
+uv tool install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/aw-watcher-agent"
 # or, from a gptme-contrib checkout:
-pip install -e packages/aw-watcher-agent
+uv pip install -e packages/aw-watcher-agent
+```
+
+On master, aw-watcher-agent depends on `gptme-sessions`, which is not on PyPI
+yet. uv takes it from the same repository, but plain `pip` looks for it on
+PyPI and fails with "No matching distribution found for gptme-sessions". To
+use pip, name both packages in one command:
+
+```bash
+pip install \
+  "gptme-sessions @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-sessions" \
+  "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/aw-watcher-agent"
 ```
 
 This installs the `aw-watcher-agent` command. You need a running aw-server
@@ -82,13 +93,13 @@ aw-watcher-agent tail-claude-code            # every transcript
 aw-watcher-agent tail-claude-code --gap 600  # split blocks on 10 min idle
 ```
 
-Only `timestamp`, `sessionId` and `cwd` are read; prompts, replies and tool
+Only `timestamp`, `sessionId`, `uuid` and `cwd` are read; prompts, replies and tool
 payloads are never touched. A session is split into blocks on idle gaps
 longer than `--gap` (default 15 min), so a session left open overnight is not
 counted as agent time. The trailing block is held back until it has been idle
-for `--gap`, and a per-transcript cursor records each successful post. Overlapping
-invocations skip transcripts already being processed. Cursor writes are atomic;
-retrying a failed later post does not replay the checkpointed prefix. Once blocks
+for `--gap`, and a per-transcript cursor records each successful post. A scan
+that starts while another one is running is skipped, and `--file` skips a transcript
+that is already being processed. Cursor writes are atomic; retrying a failed later post does not replay the checkpointed prefix. Once blocks
 have been emitted, changing `--gap` for that transcript is rejected rather than
 posting overlapping representations. A digest of the checkpointed event metadata
 also rejects historical inserts, rewrites or truncation that change already emitted
@@ -116,9 +127,21 @@ transcript's file name are skipped, so each block is posted once, from the trans
 that owns it. `--file` is exempt: a file you name yourself is processed as-is, because
 its name is not a session id and filtering by it would drop every row.
 
-A cursor written by an older version for such a transcript recorded the copied rows;
-it now fails the checkpointed-prefix check. Delete that one cursor to let the
-transcript be re-imported. The re-import posts every row the transcript owns (the
+A forked session copies rows too, but under its own `sessionId`; only their `uuid` is
+unchanged. The scan gives each `uuid` to one transcript and skips it in the others, so
+the shared time is posted once and the fork adds only what was done in it. This is
+decided the first time a transcript is scanned and kept in its cursor, so it still holds
+after Claude Code deletes the original. Transcripts that already have a cursor come
+first, then new ones from oldest to newest (by creation time, or by last write where
+Python does not expose it, as on Linux). `--file` is exempt here as well.
+
+A cursor written before forks were recognized stays valid: that transcript keeps the
+copied rows it already posted, and new work is posted once. The duplicates already in the
+bucket are not removed.
+
+A cursor written for a resumed transcript by a version without the `sessionId` filter
+recorded the copied rows; it now fails the checkpointed-prefix check. Delete that one
+cursor to let the transcript be re-imported. The re-import posts every row the transcript owns (the
 copied rows stay filtered), so reconcile the events it already posted — both the
 copied ones and its own — before deleting it, e.g. by `timestamp`, `duration` and
 `session_id`.

@@ -21,7 +21,8 @@ It plugs into sibling packages when they are installed:
 - [gptodo](../gptodo/README.md) — used to load `tasks/` with proper type coercion (falls back to
   plain frontmatter parsing when absent). Any task files with YAML frontmatter work.
 - [gptme-sessions](../gptme-sessions/README.md) — powers the sessions snapshot (`--sessions`) and
-  the live `/api/sessions*` endpoints.
+  the live `/api/sessions*` endpoints. Without `days` these leave out archived sessions, because
+  reading every archive is slow on a large store; `?days=365` reads the archives of that period.
 
 Design notes and roadmap: [DESIGN.md](./DESIGN.md) and
 [gptme-contrib#382](https://github.com/gptme/gptme-contrib/issues/382).

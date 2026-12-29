@@ -23,6 +23,7 @@ Usage:
 
 import importlib.util
 import json
+import logging
 import os
 import re
 import sys
@@ -43,6 +44,7 @@ from .storage import InsightStorage, StoredInsight
 HAS_ANTHROPIC = importlib.util.find_spec("anthropic") is not None
 # The SDK import costs ~0.8 s, so it is resolved on first use. Tests monkeypatch this.
 Anthropic: Any = None
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -498,14 +500,46 @@ Generate the delta operations now:"""
 
         deltas = []
         for delta_file in status_dir.glob("*.json"):
-            delta_data = json.loads(delta_file.read_text(encoding="utf-8"))
+            try:
+                delta_data = json.loads(delta_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+                logger.warning("Skipping corrupt delta file %s: %s", delta_file, e)
+                continue
+
+            if not isinstance(delta_data, dict):
+                logger.warning(
+                    "Skipping non-object delta file %s (got %s)",
+                    delta_file,
+                    type(delta_data).__name__,
+                )
+                continue
+
+            delta_id = delta_data.get("delta_id")
+            lesson_id = delta_data.get("lesson_id")
+            operations = delta_data.get("operations")
+            created = delta_data.get("created")
+            source_insights = delta_data.get("source_insights")
+
+            if (
+                not isinstance(delta_id, str)
+                or not isinstance(lesson_id, str)
+                or not isinstance(operations, list)
+                or not isinstance(created, str)
+                or not isinstance(source_insights, list)
+                or not all(isinstance(item, str) for item in source_insights)
+            ):
+                logger.warning(
+                    "Skipping incomplete or invalid delta file %s", delta_file
+                )
+                continue
+
             deltas.append(
                 {
-                    "delta_id": delta_data["delta_id"],
-                    "lesson_id": delta_data["lesson_id"],
-                    "operations_count": len(delta_data["operations"]),
-                    "created": delta_data["created"],
-                    "source_insights": delta_data["source_insights"],
+                    "delta_id": delta_id,
+                    "lesson_id": lesson_id,
+                    "operations_count": len(operations),
+                    "created": created,
+                    "source_insights": source_insights,
                 }
             )
 

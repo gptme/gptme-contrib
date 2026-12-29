@@ -1414,3 +1414,34 @@ dependencies = [{ name = "shared" }]
     assert "old-client" not in resolved
     assert "shared==2.0" in resolved
     assert "independent==1.0" in resolved
+
+
+def test_check_packages_multiple_only_targets(tmp_path):
+    """Passing multiple package names checks only those targets and fails on missing ones."""
+    import check_install_size
+
+    pkgs = tmp_path / "packages"
+    for name in ("pkg-a", "pkg-b", "pkg-c"):
+        d = pkgs / name
+        d.mkdir(parents=True)
+        (d / "pyproject.toml").write_text(f'[project]\nname = "{name}"\n')
+
+    measured: list[str] = []
+
+    def fake_measure(pkg_path: Path, pkg_name: str) -> float:
+        measured.append(pkg_name)
+        return 10.0
+
+    with patch.object(
+        check_install_size, "measure_install_size", side_effect=fake_measure
+    ):
+        res = check_install_size.check_packages(pkgs, only=["pkg-a", "pkg-c"])
+        assert res.all_pass is True
+        assert measured == ["pkg-a", "pkg-c"]
+
+        measured.clear()
+        missing_res = check_install_size.check_packages(
+            pkgs, only=["pkg-a", "does-not-exist"]
+        )
+        assert missing_res.all_pass is False
+        assert measured == []

@@ -52,13 +52,14 @@ python3 skills/agentic-presentation/generate_presentation_html.py \
   -o /tmp/agentic-presentation-demo.html
 ```
 
-The rendered HTML has built-in keyboard navigation: **→** or **Space** / **Enter** to advance, **←** to go back.
+The rendered HTML has built-in keyboard navigation: **→** or **Space** / **Enter** to advance, **←** to go back. On a slide longer than the screen, **↓** / **↑** and **Page Down** / **Page Up** scroll.
 
 ## Output Contract
 
 - The generated file must be standalone HTML with inline CSS and JavaScript.
 - Do not depend on CDNs for the MVP path; offline rendering is a hard constraint.
-- Keep generated HTML below 500KB for ordinary decks. Use `--max-kb` to enforce the limit.
+- Keep generated HTML below 500KB for ordinary decks. Use `--max-kb` to change the limit. Embedded images don't count towards it.
+- Local images are embedded. Keep them in the folder of the deck JSON, or below it, and give their path relative to it. Images from `http(s)` addresses are not embedded and need a connection.
 - Escape all user-provided text through the generator; do not hand-write HTML fragments inside slide JSON.
 
 ## Authoring Guidance

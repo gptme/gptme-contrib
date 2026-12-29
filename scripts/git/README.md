@@ -25,7 +25,10 @@ own dirty changes, even when the target no longer exists. The warning names the
 common config and prints a shell-quoted, file-anchored repair command. Preserve
 that config and coordinate with other sessions before deciding to unset the
 value; do not restore the apparent dirty files or bypass hooks with `--no-verify`.
-This check never repairs automatically and does not identify the writer.
+This check never repairs automatically and does not identify the writer. One known
+writer is uv older than 0.11.8: run in a commit hook from a linked worktree, it
+runs `git init` for an uncached git dependency without clearing `GIT_DIR` and
+`GIT_WORK_TREE`. Upgrade uv before repairing, or the value comes back.
 Submodule configs, separate Git directories not named `.git`, and per-worktree
 `config.worktree` entries are not flagged. The `.git` basename is a heuristic:
 a separate Git directory itself named `.git` is also refused, even when its
@@ -102,6 +105,13 @@ When `index.lock` blocks a restore, each retry rechecks the live index, flags,
 ancestors and disk against the old commit. A sibling change during contention
 skips that group and records it in `gsc-unreconciled.tsv`; a prior clean check
 does not authorize overwriting later work.
+
+Every changed group is recorded in `gsc-unreconciled.tsv` before the first
+restore, and its row is removed once it is restored. A killed run therefore
+leaves rows for the files it did not reach. SIGTERM and SIGHUP are ignored from the
+ref move until the restores are done, and blocked for the materializer's git
+children, because git replaces an ignored signal with its own handler once it holds
+`index.lock`.
 
 Checks intentionally use raw bytes without clean filters. A file that Git
 considers clean only after normalization/filtering may therefore be skipped.

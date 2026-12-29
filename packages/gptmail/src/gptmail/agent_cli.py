@@ -45,11 +45,24 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import click
 import yaml
 
 from gptmail.agent_answers import attach_answer_command
+from gptmail.agent_hosts import (
+    address_host,
+    base_name,
+    broadcast_recipients,
+    entry_key,
+    for_this_host,
+    is_own_message,
+    peer_entries,
+    require_known_host,
+    require_own_host,
+    route,
+)
 from gptmail.agent_sessions import (
     attach_session_commands,
     pulled_session_mailbox,
@@ -67,6 +80,7 @@ from gptmail.transport.agent import (
     _FM_DELIM,
     AgentTransport,
     Deliver,
+    current_host,
     local_delivery_time,
     meta_of,
     sanitize_single_line,
@@ -252,9 +266,16 @@ def _read_body(content: str | None) -> str:
 
 
 def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:
-    """Load the agent registry from ``messages/agents.yaml`` ({} if absent)."""
+    """Load the agent registry from ``messages/agents.yaml`` ({} if absent or empty).
+
+    Exits 1 when the file is there but unusable: ``{}`` would let ``pull`` report
+    "no new mail" and ``broadcast`` report success. An entry that is not a mapping
+    keeps its name with empty settings, so sending to it is a failed delivery.
+    """
     config_path = _messages_dir() / "agents.yaml"
-    if not config_path.exists():
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         if warn_missing:
             click.echo(
                 f"Warning: no agent registry at {config_path}\n"
@@ -262,10 +283,26 @@ def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:
                 err=True,
             )
         return {}
-    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        raise click.ClickException(f"invalid agent registry at {config_path}: {exc}") from exc
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise click.ClickException(
+            f"invalid agent registry at {config_path}: expected a YAML mapping."
+        )
     # Normalise keys to lowercase so lookups (which use ``to.lower()``) match
     # registries that use mixed-case agent names like ``Bob``.
-    return {k.lower(): v for k, v in raw.items()}
+    agents: dict[str, dict[str, str]] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            click.echo(f"Warning: ignoring invalid agent key {k!r} in {config_path}.", err=True)
+            continue
+        if v is not None and not isinstance(v, dict):
+            click.echo(f"Warning: agent {k!r} in {config_path} is not a mapping.", err=True)
+            v = None
+        agents[k.strip().lower()] = v or {}
+    return agents
 
 
 def _resolve_alias(agents: dict[str, dict[str, str]], name: str) -> str:
@@ -278,7 +315,7 @@ def _resolve_alias(agents: dict[str, dict[str, str]], name: str) -> str:
     target = str((agents.get(name) or {}).get("alias_of") or "").lower()
     if not target or target == name:
         return name
-    if target not in agents:
+    if target not in agents and not any(base_name(key) == target for key in agents):
         click.echo(f"Error: '{name}' is an alias of unknown agent '{target}'.", err=True)
         sys.exit(1)
     click.echo(f"Note: '{name}' is an alias; sending to '{target}'.", err=True)
@@ -357,7 +394,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
 
     def _deliver(local_path: Path, recipient: str) -> bool:
         agent = agents.get(recipient)
-        if not agent:
+        if agent is None:
             click.echo(
                 f"Error: unknown agent '{recipient}'. Known: {', '.join(agents)}",
                 err=True,
@@ -516,12 +553,17 @@ def _send_lock(transport: AgentTransport, key: str) -> FileLock:
 
 
 def _recent_outbox_duplicate(
-    transport: AgentTransport, to: str, subject: str, session: str | None = None
+    transport: AgentTransport,
+    to: str,
+    subject: str,
+    session: str | None = None,
+    host: str | None = None,
 ) -> str | None:
     """Return a delivered outbox message to ``to``/``session`` with ``subject`` within the TTL.
 
     ``session`` is part of the identity: a session-addressed send targets a
     different mailbox than a plain send, so they must not suppress each other.
+    ``host`` likewise: two machines of one agent are two recipients.
     """
     cutoff = time.time() - OUTBOX_DEDUP_TTL
     want_session = (session or "").strip().lower()
@@ -535,6 +577,8 @@ def _recent_outbox_duplicate(
         if not meta or meta.get("delivered") is False:
             continue
         if str(meta.get("to", "")).lower() != to or meta.get("subject") != subject:
+            continue
+        if str(meta.get("to_host") or "").lower() != (host or ""):
             continue
         if str(meta.get("to_session") or "").strip().lower() == want_session:
             return path.name
@@ -559,6 +603,16 @@ def _delivery_failed(message_id: str, *, mailbox: str = "default") -> bool:
     return len(parts) >= 3 and any(
         line.strip() == "delivered: false" for line in parts[1].splitlines()
     )
+
+
+def _send_or_fail(
+    transport: AgentTransport, to: str, subject: str, body: str, **kwargs: Any
+) -> str:
+    """Send, and report a refused message (secret found, no scanner) without a traceback."""
+    try:
+        return transport.send(to, subject, body, **kwargs)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _track_sent(
@@ -673,16 +727,25 @@ def _pending_messages(
     # message_id, so a reply only answers a message from the agent it went to:
     # otherwise carol could name alice's inbox file as her message_id and a
     # reply to carol would clear alice's message.
-    replied_to: set[tuple[str, str]] = set()
+    # The third item is the machine the reply went to ("" when it named none and
+    # answers the message whichever machine sent it).
+    replied_to: set[tuple[str, str, str]] = set()
     my_outbox_ids: set[str] = set()
     if outbox.exists():
         for f in outbox.glob("*.md"):
             m = meta_of(f)
-            if m and m.get("in_reply_to"):
+            if m and m.get("in_reply_to") and not m.get("receipt_for"):
                 recipient = str(m.get("to") or "")
                 delivered_ok = m.get("delivered") is not False
-                if delivered_ok or not _is_push_reachable(recipient, agents):
-                    replied_to.add((recipient.strip().lower(), str(m["in_reply_to"])))
+                key = entry_key(agents, recipient.strip().lower(), m.get("to_host"))
+                if delivered_ok or not _is_push_reachable(key, agents):
+                    replied_to.add(
+                        (
+                            recipient.strip().lower(),
+                            str(m["in_reply_to"]),
+                            str(m.get("to_host") or "").strip().lower(),
+                        )
+                    )
             my_outbox_ids.add(normalize_message_id(f.name))
             if m and m.get("message_id"):
                 my_outbox_ids.add(normalize_message_id(m["message_id"]))
@@ -694,8 +757,10 @@ def _pending_messages(
         m = meta_of(f)
         if not m:
             continue
-        if m.get("from") is None or (m.get("from") == self_name and not m.get("to_session")):
+        if m.get("from") is None or (is_own_message(m, self_name) and not m.get("to_session")):
             continue
+        if m.get("receipt_for"):
+            continue  # a status note about our message, never an ask
         if not _addressed_to(m, self_name):
             continue
         if not _reply_expected(m, no_reply_subject_patterns):
@@ -703,7 +768,12 @@ def _pending_messages(
         if m.get("replied"):
             continue
         sender = str(m.get("from")).strip().lower()
-        if {(sender, f.name), (sender, str(m.get("message_id") or ""))} & replied_to:
+        sent_from = str(m.get("from_host") or "").strip().lower()
+        if any(
+            (sender, mid, host) in replied_to
+            for mid in (f.name, str(m.get("message_id") or ""))
+            for host in {"", sent_from}
+        ):
             continue
         in_reply_to = m.get("in_reply_to")
         thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
@@ -1009,7 +1079,7 @@ def _remote_pending_rows(
             # explicitly instead of relying on the remote login environment.
             REMOTE_PATH_PREFIX,
             f"cd {shlex.quote(agent['workspace'])}",
-            f"AGENT_NAME={shlex.quote(agent_name)} {shlex.join(cmd)}",
+            f"AGENT_NAME={shlex.quote(base_name(agent_name))} {shlex.join(cmd)}",
         ]
     )
     try:
@@ -1067,9 +1137,7 @@ def _fleet_pending_rows(
     rows = _outbox_rows_for_recipient(mailboxes, recipient=recipient, self_name=self_name)
     if not fleet:
         return rows
-    for agent_name, agent in agents.items():
-        if agent_name == self_name:
-            continue
+    for agent_name, agent in peer_entries(agents, self_name).items():
         # Receive-only and pull-only peers expose no outbox to read over SSH:
         # anything they owe us arrives as a pushed message in our own inbox.
         if agent.get("delivery") in ("pull-only", "receive-only"):
@@ -1213,6 +1281,10 @@ def _scanner_available() -> bool:
 @click.group(name="agent")
 def agent() -> None:
     """Inter-agent SSH messaging (filesystem inbox/outbox over AgentTransport)."""
+    try:
+        current_host()
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
 
 
 @agent.command()
@@ -1280,15 +1352,23 @@ def send(
         _parse_duration(watch_timeout)  # validate before sending anything
     body = _read_body(content)
     agents = _load_agents()
+    host = address_host(agents, to)
     to, session = split_session_address(agents, to)
-    if to == _self_name() and session is None:
+    require_own_host(to, host, _self_name())
+    if to == _self_name() and session is None and host is None:
         click.echo("Error: cannot send a message to yourself.", err=True)
         sys.exit(1)
-    if to not in agents:
+    if to not in agents and host is None:
         click.echo(f"Error: unknown agent '{to}'. Known: {', '.join(agents)}", err=True)
         sys.exit(1)
     to = _resolve_alias(agents, to)
-    if to == _self_name() and (session is None or agents[to].get("delivery") == "pull-only"):
+    require_own_host(to, host, _self_name())
+    agents, host = route(agents, to, host)
+    if (
+        to == _self_name()
+        and host in (None, current_host())
+        and (session is None or agents[to].get("delivery") == "pull-only")
+    ):
         click.echo("Error: cannot send a message to yourself.", err=True)
         sys.exit(1)
     mailbox = _normalize_mailbox(mailbox)
@@ -1297,35 +1377,44 @@ def send(
     recipient = to
     # As the transport stores it, so the dedup below compares like with like.
     subject = sanitize_single_line(subject)
-    lock_key = f"{recipient}/{session}" if session else recipient  # plain key unchanged
+    address = f"{recipient}@{host}" if host else recipient
+    lock_key = f"{address}/{session}" if session else address  # plain key unchanged
     with _send_lock(transport, f"send:{lock_key}|{subject}"):
         duplicate = (
-            None if force else _recent_outbox_duplicate(transport, recipient, subject, session)
+            None
+            if force
+            else _recent_outbox_duplicate(transport, recipient, subject, session, host)
         )
         if not duplicate:
-            message_id = transport.send(
-                to, subject, body, reply_expected=not no_reply, to_session=session
+            message_id = _send_or_fail(
+                transport,
+                to,
+                subject,
+                body,
+                reply_expected=not no_reply,
+                to_session=session,
+                to_host=host,
             )
     if duplicate:
         click.echo(
-            f"Skipping: '{subject}' was already sent to {recipient} within the last "
+            f"Skipping: '{subject}' was already sent to {address} within the last "
             f"{OUTBOX_DEDUP_TTL // 60} min ({duplicate}). Use --force to send anyway.",
             err=True,
         )
         if watch_reply:
-            _watch_sent_reply(ctx, duplicate, recipient, mailbox, watch_timeout, watch_interval)
+            _watch_sent_reply(ctx, duplicate, address, mailbox, watch_timeout, watch_interval)
         return
     _track_sent(transport, message_id, reply_to=None)
     if _delivery_failed(message_id, mailbox=mailbox):
         click.echo(
-            f"Delivery to {to.lower()} FAILED — saved to outbox (delivered: false). "
+            f"Delivery to {address} FAILED — saved to outbox (delivered: false). "
             "It was NOT received.",
             err=True,
         )
         sys.exit(1)
-    click.echo(f"Sent to {to.lower()}{f'/{session}' if session else ''}: {subject}")
+    click.echo(f"Sent to {address}{f'/{session}' if session else ''}: {subject}")
     if watch_reply:
-        _watch_sent_reply(ctx, message_id, recipient, mailbox, watch_timeout, watch_interval)
+        _watch_sent_reply(ctx, message_id, address, mailbox, watch_timeout, watch_interval)
     elif not no_reply:
         mailbox_arg = "" if mailbox == "default" else f" --mailbox {shlex.quote(mailbox)}"
         click.echo(
@@ -1374,20 +1463,19 @@ def broadcast(subject: str, content: str | None, mailbox: str, no_reply: bool) -
     body = _read_body(content)
     agents = _load_agents()
     mailbox = _normalize_mailbox(mailbox)
-    transport = _transport(deliver=_ssh_deliver(agents, mailbox=mailbox), mailbox=mailbox)
-    # An alias is another name for a listed agent; mailing it too only adds a dead copy.
-    recipients = [
-        name
-        for name, cfg in agents.items()
-        if name != _self_name() and not (cfg or {}).get("alias_of")
-    ]
+    recipients = broadcast_recipients(agents, _self_name())
     if not recipients:
         click.echo("No other agents in registry.", err=True)
         return
     failures = []
     subject = sanitize_single_line(subject)
     for name in recipients:
-        message_id = transport.send(name, subject, body, reply_expected=not no_reply)
+        to, _, address_host_part = name.partition("@")
+        routed, host = route(agents, to, address_host_part)
+        transport = _transport(deliver=_ssh_deliver(routed, mailbox=mailbox), mailbox=mailbox)
+        message_id = _send_or_fail(
+            transport, to, subject, body, reply_expected=not no_reply, to_host=host
+        )
         _track_sent(transport, message_id, reply_to=None)
         if _delivery_failed(message_id, mailbox=mailbox):
             click.echo(f"Delivery to {name} FAILED (delivered: false).", err=True)
@@ -1420,6 +1508,15 @@ def broadcast(subject: str, content: str | None, mailbox: str, no_reply: bool) -
     ),
 )
 @click.option(
+    "--expect-host",
+    default=None,
+    metavar="HOST",
+    help=(
+        "Refuse a message whose from_host (the sending machine) is not HOST. "
+        "Bind it per key, like --expect-sender."
+    ),
+)
+@click.option(
     "--max-bytes",
     default=MAX_MESSAGE_BYTES,
     show_default=True,
@@ -1427,7 +1524,11 @@ def broadcast(subject: str, content: str | None, mailbox: str, no_reply: bool) -
     help="Refuse a message larger than this many bytes.",
 )
 def receive_cmd(
-    workspace: Path | None, mailbox: str | None, expect_sender: str | None, max_bytes: int
+    workspace: Path | None,
+    mailbox: str | None,
+    expect_sender: str | None,
+    expect_host: str | None,
+    max_bytes: int,
 ) -> None:
     """Receive one message on stdin and publish it to the inbox.
 
@@ -1473,7 +1574,9 @@ def receive_cmd(
             raw,
             inbox,
             expected_sender=bound_sender,
+            expected_host=expect_host,
             self_name=_self_name(),
+            self_host=current_host(),
         )
     except ReceiveError as e:
         raise click.ClickException(str(e)) from None
@@ -1487,17 +1590,15 @@ def doctor() -> None:
     ``agent send`` scans outbound text with ``require_scanner=True`` and refuses
     to deliver without the scanner, so a missing ``redact`` package blocks every
     send. Report it here instead of at the first blocked message: a plain
-    reinstall of the CLI drops the extra requirement (gptme-contrib#2051).
+    reinstall of the CLI without its ``secrets`` extra drops the scanner
+    (gptme-contrib#2051).
     """
     if not _scanner_available():
         raise click.ClickException(
             "Outbound secret scanner unavailable: the `redact` package is missing "
             "or incompatible, so `gptmail agent send` refuses to deliver.\n"
-            "Install it alongside the CLI, e.g.\n"
-            '  uv tool install --force "git+https://github.com/gptme/gptme-contrib'
-            '#subdirectory=packages/gptmail" \\\n'
-            '    --with "gptme-redact @ git+https://github.com/gptme/gptme-contrib'
-            '.git#subdirectory=packages/gptme-redact"\n'
+            "Install the CLI together with it (needs Python 3.11 or newer), e.g.\n"
+            '  uv tool install --force "gptmail[secrets]"\n'
             "PyPI `redact` is an unrelated project; the scanner's distribution is "
             "`gptme-redact`."
         )
@@ -1654,8 +1755,24 @@ def ack(message_id: str, mailbox: str | None) -> None:
         "same message carrying a lower fence than one it already accepted."
     ),
 )
-def reply(message_id: str, content: str | None, mailbox: str | None, fence: int | None) -> None:
-    """Reply to an inbox message, threading via in_reply_to."""
+@click.option(
+    "--progress",
+    is_flag=True,
+    help=(
+        "Send a status note ('started', 'waiting for CI') instead of the answer: the "
+        "message stays pending here and unanswered there. Works any number of times, "
+        "also after the reply."
+    ),
+)
+def reply(
+    message_id: str, content: str | None, mailbox: str | None, fence: int | None, progress: bool
+) -> None:
+    """Reply to an inbox message, threading via in_reply_to.
+
+    With --progress, send a status note that links to it with receipt_for instead.
+    """
+    if progress and fence is not None:
+        raise click.UsageError("--fence guards the answer; it cannot be combined with --progress.")
     resolved = _resolve_message(message_id, folder="inbox", mailbox=mailbox)
     if resolved is None:
         click.echo(_message_not_found_error(message_id, mailbox=mailbox), err=True)
@@ -1667,9 +1784,6 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
     # (outbox and push alike), not the session mailbox the question arrived in.
     return_mailbox = reply_mailbox(meta_of(msg_path) or {}, mailbox_name)
     transport = _transport(mailbox=mailbox_name)
-    outbound = _transport(
-        deliver=_ssh_deliver(agents, mailbox=return_mailbox), mailbox=return_mailbox
-    )
     local_id = msg_path.relative_to(transport.inbox.resolve()).as_posix()
     # Hold the lock from the replied re-check until replied:true is stamped, so
     # a concurrent session replying to the same message sees the stamp.
@@ -1680,9 +1794,10 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
             sys.exit(1)
         # Idempotency guard: skip if a prior session already stamped replied:true.
         # Protects against cascade reprocessing sending duplicate replies.
-        if original.get("replied"):
+        if original.get("replied") and not progress:
             click.echo(
-                f"Skipping {message_id}: already replied (idempotency guard).",
+                f"Skipping {message_id}: already replied (idempotency guard). "
+                "Use --progress for a further status note.",
                 err=True,
             )
             return
@@ -1691,15 +1806,44 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
             click.echo(f"Error: cannot determine sender of {message_id}", err=True)
             sys.exit(1)
         recipient = _resolve_alias(agents, recipient)
+        # Back to the machine that asked, when the registry has an entry for it.
+        agents, host = route(agents, recipient, original.get("from_host"))
+        require_known_host(agents, recipient, original.get("from_host"))
+        # Mail from this machine (a send to one of our own sessions) needs no entry.
+        if recipient == _self_name() and not is_own_message(
+            {**original, "from": recipient}, recipient
+        ):
+            if host is None:
+                raise click.ClickException(
+                    f"no registry entry '{recipient}@{sanitize_single_line(original['from_host'])}' "
+                    "to reply to."
+                )
+            require_own_host(recipient, host, _self_name())
+        outbound = _transport(
+            deliver=_ssh_deliver(agents, mailbox=return_mailbox), mailbox=return_mailbox
+        )
         subject = sanitize_single_line(original.get("subject", ""))
-        if not subject.lower().startswith("re:"):
+        if progress:
+            subject = f"Status: {subject}"  # not "Re:", which readers take for an answer
+        elif not subject.lower().startswith("re:"):
             subject = f"Re: {subject}"
         # The inbox filename is local; receive-only peers retain the sender's
         # original ID in frontmatter for reply links across the wire.
         parent_id = str(original.get("message_id") or local_id)
-        reply_id = outbound.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
+        reply_id = _send_or_fail(
+            outbound,
+            recipient,
+            subject,
+            body,
+            reply_to=None if progress else parent_id,
+            reply_fence=fence,
+            to_host=host,
+            receipt_for=parent_id if progress else None,
+        )
         if _delivery_failed(reply_id, mailbox=return_mailbox):
-            if return_mailbox != mailbox_name and not _is_push_reachable(recipient, agents):
+            if progress:
+                pass  # nothing was answered, so there is nothing to stamp
+            elif return_mailbox != mailbox_name and not _is_push_reachable(recipient, agents):
                 try:
                     _mark_replied(msg_path)  # a pulled draft; this outbox scan cannot see it
                 except OSError as exc:
@@ -1712,6 +1856,10 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
                 err=True,
             )
             sys.exit(1)
+        if progress:
+            _track_sent(outbound, reply_id, reply_to=None)
+            click.echo(f"Sent status to {recipient}: {subject}")
+            return
         _track_sent(outbound, reply_id, reply_to=parent_id, local_reply_to=local_id)
         try:
             _mark_replied(msg_path)
@@ -1860,12 +2008,20 @@ def _pulled_binding_error(path: Path, *, peer: str, recipient: str) -> str | Non
     if meta is None:
         return "no parseable frontmatter"
     sender = str(meta.get("from") or "").strip().lower()
-    if sender != peer.strip().lower():
+    name, _, host = peer.strip().lower().partition("@")
+    if sender != name:
         return f"'from' is {sender or '(missing)'!r}, not the peer {peer!r}"
+    from_host = str(meta.get("from_host") or "").strip().lower()
+    if host and from_host and from_host != host:
+        return f"'from_host' is {from_host!r}, not the peer {peer!r}"
     to = meta.get("to")
     targets = to if isinstance(to, list) else [to]
     if recipient.strip().lower() not in {str(t or "").strip().lower() for t in targets}:
         return f"'to' does not name {recipient!r}"
+    to_host = str(meta.get("to_host") or "").strip().lower()
+    own = current_host()
+    if to_host and own is not None and to_host != own:
+        return f"'to_host' is {to_host!r}, not this machine"
     return None
 
 
@@ -1923,6 +2079,8 @@ def _fetch_from_agent(
     new_files: list[Path] = []
     any_scp_failure = False
     for row in rows:
+        if not for_this_host(row, self_name):
+            continue
         filename = str(row.get("file") or "")
         try:
             dest = _pull_destination(row, fallback_mailbox=fallback_mailbox)
@@ -1940,7 +2098,9 @@ def _fetch_from_agent(
         try:
             already_received = any(
                 meta.get("message_id") == filename
-                and str(meta.get("from", "")).lower() == agent_name.lower()
+                and str(meta.get("from", "")).lower() == base_name(agent_name.lower())
+                and str(meta.get("from_host") or "").strip().lower()
+                == str(row.get("from_host") or "").strip().lower()
                 for path in dest.parent.glob("*.md")
                 if (meta := meta_of(path))
             )
@@ -2078,9 +2238,7 @@ def pull(
     if dry_run and not json_output:
         click.echo("[dry-run] Listing candidates only; message binding is not verified.")
 
-    for agent_name, agent_cfg in agents.items():
-        if agent_name == self_name:
-            continue
+    for agent_name, agent_cfg in peer_entries(agents, self_name).items():
         # Skip pull-only agents (no inbound SSH) and receive-only peers: the
         # forced command exposes no shell, so fetching from their outbox is not
         # possible. Replies from them arrive pushed into our own inbox instead.
@@ -2107,6 +2265,8 @@ def pull(
                 continue
             agents_polled.append(agent_name)
             for row in _dry_rows:
+                if not for_this_host(row, self_name):
+                    continue
                 filename = str(row.get("file") or "")
                 try:
                     dest = _pull_destination(row, fallback_mailbox=mailboxes[0])
@@ -2219,7 +2379,8 @@ def status(mailbox: str, all_mailboxes: bool) -> None:
         window=window,
         agents=agents,
     )
-    click.echo(f"Agent:    {_self_name()}")
+    host = current_host()
+    click.echo(f"Agent:    {_self_name()}{f'@{host}' if host else ''}")
     click.echo(f"Registry: {', '.join(agents) or '(none)'}")
     click.echo(f"Mailbox:  {mailboxes[0] if len(mailboxes) == 1 else ', '.join(mailboxes)}")
     click.echo(f"Inbox:    {inbox_count}")
@@ -2339,7 +2500,7 @@ def watch(
                 and isinstance(root_to, str)
                 and str(root_meta.get("from", "")).lower() == recipient
             ):
-                from_agents = root_to.lower()
+                from_agents = entry_key(agents, root_to.lower(), root_meta.get("to_host"))
 
     if mailbox is None:
         mailbox = "default"
@@ -2352,7 +2513,7 @@ def watch(
             click.echo(f"Warning: unknown agent '{u}' in --from, skipping.", err=True)
         watch_agents = {n: agents[n] for n in names if n in agents}
     else:
-        watch_agents = {k: v for k, v in agents.items() if k != recipient}
+        watch_agents = peer_entries(agents, recipient)
 
     # Exclude pull-only agents (no inbound SSH), receive-only peers (no shell to
     # read their outbox) and incompletely configured agents (no SSH).
@@ -2418,7 +2579,13 @@ def watch(
             **({"timeout": budget} if deadline is not None else {}),
         )
         _budget(20, check_local=True)  # Reject late rows, but retain timely pushes.
-        return rows
+        return None if rows is None else [row for row in rows if for_this_host(row, recipient)]
+
+    def _watched_key(meta: dict) -> str:
+        """The watched registry key a local message came from: per host, else plain."""
+        name = str(meta.get("from", "")).lower()
+        key = entry_key(agents, name, meta.get("from_host"))
+        return key if key in watch_agents else name
 
     reported: set[str] = set()
     local_baseline: set[str] = set()
@@ -2436,7 +2603,7 @@ def watch(
             if key in local_baseline:
                 continue
             local_baseline.add(key)
-            sender = str(meta.get("from", "")).lower()
+            sender = _watched_key(meta)
             # SSH-polled peers are reported by their remote baseline below,
             # even if they also SCP-push a local copy during migration.
             if (
@@ -2473,17 +2640,19 @@ def watch(
                         continue
                 except FileNotFoundError:
                     continue  # A concurrent consumer moved the inbox file.
-            sender = str(meta.get("from", "")).lower()
+            sender = _watched_key(meta)
             if (
                 path.parent in local_inboxes
-                and sender != recipient
+                and not is_own_message(meta, recipient)
+                and not meta.get("receipt_for")
                 and (from_agents is None or sender in watch_agents)
                 and _addressed_to(meta, recipient)
+                and for_this_host(meta, recipient)
             ):
                 candidates.append((key, meta, sender, True))
         for agent_name, rows in remote.items():
             for row in rows:
-                if not row.get("file"):
+                if not row.get("file") or row.get("receipt_for"):
                     continue
                 key = _thread_key(row["file"])
                 if sanitize_single_line(key) != key:

@@ -40,6 +40,8 @@ guard = _load_guard()
 
 @pytest.fixture(autouse=True)
 def clean_reader_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the retained fallback corpus independently exercised after migration.
+    monkeypatch.setattr(guard, "_delegate_to_gptme_util", lambda payload: (False, None))
     # Ordinary cases must not depend on the developer's reader configuration.
     # Environment-specific cases below explicitly set the settings they test.
     monkeypatch.delenv("POSIXLY_CORRECT", raising=False)

@@ -538,3 +538,154 @@ def test_budget_unresolved_base_does_not_lower_a_stale_baseline(repo, capsys):
     assert read_baseline()["files"] == {"big.py": 15}
     captured = capsys.readouterr()
     assert "leaving the entry unchanged" in captured.out
+
+
+@pytest.fixture
+def branch(repo, monkeypatch):
+    """A feature branch that already grew big.py (15 on master) by 2 lines."""
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    baseline({"big.py": 15})
+    write("big.py", 15)
+    commit()
+    git("branch", "-M", "master")
+    git("update-ref", "refs/remotes/origin/master", "HEAD")
+    git("checkout", "-qb", "feature")
+    write("big.py", 17)
+    commit()
+
+
+def git(*args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("checkout", "-qb", "another"),
+        ("branch", "-M", "renamed"),
+        ("update-ref", "refs/remotes/upstream/trunk", "HEAD"),
+        ("symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/trunk"),
+    ],
+)
+def test_branch_git_helper_ignores_global_hooks(branch, repo, monkeypatch, args):
+    hooks = repo / "global-hooks"
+    hooks.mkdir()
+    marker = repo / "hook-ran"
+    for name in ("post-checkout", "reference-transaction"):
+        hook = hooks / name
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+    config = repo / "global-gitconfig"
+    config.write_text(f"[core]\n\thooksPath = {hooks}\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    git(*args)
+    assert not marker.exists()
+
+
+def test_budget_counts_earlier_commits_of_a_local_branch(branch, capsys):
+    # 2 more lines are within the budget of 3, but the pull request adds 4.
+    assert ratchet.main([*BUDGET, write("big.py", 19)]) == 1
+    err = capsys.readouterr().err
+    assert "grew by 4 lines (from 15 to 19) on this branch" in err
+    assert "FILE_SIZE_RATCHET_BASE" in err
+
+
+def test_budget_local_branch_over_budget_only_blocks_new_growth(branch):
+    write("big.py", 20)
+    commit()
+    assert ratchet.main([*BUDGET, "big.py"]) == 0  # the commit leaves it alone
+    assert ratchet.main([*BUDGET, write("big.py", 19)]) == 0  # or shrinks it
+    assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
+
+
+@pytest.mark.parametrize("state", ["default", "detached", "merging", "stacked", "ci"])
+def test_budget_measures_other_local_commits_from_head(branch, monkeypatch, state):
+    if state == "default":
+        git("checkout", "-qB", "master")
+    elif state == "detached":
+        git("checkout", "-q", "--detach")
+    elif state == "merging":
+        # A plain file, as `git merge` leaves it: newer git's update-ref refuses it.
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True)
+        Path(".git/MERGE_HEAD").write_text(head, encoding="utf-8")
+    elif state == "stacked":
+        monkeypatch.setenv("FILE_SIZE_RATCHET_BASE", "HEAD")
+    else:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert ratchet.main([*BUDGET, write("big.py", 19)]) == 0
+    assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
+
+
+@pytest.mark.parametrize("diverged", [False, True])
+def test_budget_ignores_growth_a_stale_fork_has_not_synced(branch, capsys, diverged):
+    # origin is a fork that still has 15 lines; upstream/trunk already has 17.
+    git("update-ref", "refs/remotes/upstream/trunk", "HEAD")
+    git("symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/trunk")
+    if diverged:
+        git("checkout", "-qb", "upstream-tip")
+        write("upstream.py", 1)
+        commit()
+        git("update-ref", "refs/remotes/upstream/trunk", "HEAD")
+        git("checkout", "feature")
+        write("big.py", 18)
+        commit()
+    base = ratchet.local_branch_base()
+    assert base is not None
+    assert ratchet.lines_at(base, "big.py") == 17
+    assert ratchet.main([*BUDGET, write("big.py", 19)]) == 0
+    assert "grew by 2 lines (from 17 to 19) on this branch" in capsys.readouterr().out
+    assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
+
+
+def test_budget_readded_file_compares_to_current_head(branch, capsys):
+    git("rm", "big.py")
+    commit("remove file")
+    # Recreating a missing file really is growth of the current commit.
+    assert ratchet.lines_at("HEAD", "big.py") is None
+    assert ratchet.main([*BUDGET, write("big.py", 22)]) == 1
+    capsys.readouterr()
+    commit("recreate file")
+    # Once recreation is committed, touching it without growth must pass.
+    assert ratchet.lines_at("HEAD", "big.py") == 22
+    assert ratchet.main([*BUDGET, write("big.py", 22)]) == 0
+    assert "already over the limit" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("override", ["env", "cli", "remote-head"])
+def test_budget_unknown_remote_default_needs_metadata_or_override(
+    branch, repo, monkeypatch, override
+):
+    # Reproduce `remote add upstream ... && fetch upstream`, not a hand-made HEAD.
+    # Git 2.48+ records the remote's HEAD on fetch unless told not to; older git
+    # ignores the setting and never records it.
+    upstream = repo.parent / f"upstream-{override}.git"
+    git("clone", "--bare", "--quiet", ".", str(upstream))
+    git(f"--git-dir={upstream}", "branch", "-m", "feature", "trunk")
+    git("remote", "add", "upstream", str(upstream))
+    git("config", "remote.upstream.followRemoteHEAD", "never")
+    git("fetch", "--quiet", "upstream")
+    missing = subprocess.run(
+        ["git", "symbolic-ref", "--quiet", "refs/remotes/upstream/HEAD"],
+        capture_output=True,
+    )
+    assert missing.returncode == 1
+    write("big.py", 19)
+    command = [sys.executable, str(Path(ratchet.__file__).resolve()), *BUDGET, "big.py"]
+    # Accepted limitation: no metadata says trunk is the remote default. The hook
+    # stays offline instead of treating arbitrary feature refs as default branches.
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "grew by 4 lines" in result.stderr
+    if override == "env":
+        monkeypatch.setenv("FILE_SIZE_RATCHET_BASE", "upstream/trunk")
+    elif override == "cli":
+        command.append("--base=upstream/trunk")
+    else:
+        git("remote", "set-head", "upstream", "-a")
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "grew by 2 lines" in result.stdout

@@ -1215,19 +1215,10 @@ def test_index_openrouter_fallback_does_not_destroy_existing_openrouter_collecti
 
 
 def test_openrouter_fallback_guard_uses_looks_like_openrouter_not_bare_slash(tmp_path):
-    """The OpenRouter fallback guard must use _looks_like_openrouter_model(), not 'if "/" in model'.
+    """A slashed sentence-transformer name is not reported as an OpenRouter index.
 
-    Regression test for P1: when --embedding-function openrouter is passed without an API key
-    and the collection stores a sentence-transformer model name containing a slash
-    (e.g. 'sentence-transformers/all-MiniLM-L6-v2' or 'BAAI/bge-large-en-v1.5'),
-    the bare 'if "/" in _stored_for_guard' guard raised a misleading ValueError claiming
-    the collection was indexed with OpenRouter.  The user was told to set OPENROUTER_API_KEY
-    even though the collection was sentence-transformer-backed and no API key is needed.
-
-    After the fix, the Indexer constructor must NOT raise a ValueError mentioning
-    OPENROUTER_API_KEY for sentence-transformer collections.  Recreating the collection
-    with the ModernBERT fallback is legitimate here (the user asked for openrouter, which
-    fell back to modernbert — re-indexing with modernbert is the correct outcome).
+    Without a key the collection is left unchanged, like any other index built
+    with a model the fallback cannot stand in for.
     """
     import os
 
@@ -1256,12 +1247,7 @@ def test_openrouter_fallback_guard_uses_looks_like_openrouter_not_bare_slash(tmp
     # Remove the API key so OpenRouterEmbedding.__init__ triggers the ModernBERT fallback.
     env_backup = os.environ.pop("OPENROUTER_API_KEY", None)
     try:
-        # The Indexer constructor must NOT raise ValueError mentioning OPENROUTER_API_KEY.
-        # The ST collection has a slashed model name, but it is NOT an OpenRouter collection.
-        # The guard should use _looks_like_openrouter_model() and let this proceed (the
-        # collection may be legitimately re-indexed with the ModernBERT fallback).
-        raised_openrouter_error = False
-        try:
+        with pytest.raises(ValueError, match="built with") as error:
             Indexer(
                 persist_directory=persist_dir,
                 enable_persist=True,
@@ -1269,16 +1255,7 @@ def test_openrouter_fallback_guard_uses_looks_like_openrouter_not_bare_slash(tmp
                 collection_name="default",
                 allow_recreate=True,
             )
-        except ValueError as e:
-            if "OPENROUTER_API_KEY" in str(e):
-                raised_openrouter_error = True
-
-        assert not raised_openrouter_error, (
-            "P1 regression: the OpenRouter fallback guard falsely raised ValueError about "
-            "OPENROUTER_API_KEY for a sentence-transformer collection (model name contains '/' "
-            "but is NOT an OpenRouter model).  Use _looks_like_openrouter_model() instead of "
-            "'if \"/\" in stored_model'."
-        )
+        assert "OpenRouter model" not in str(error.value)
     finally:
         if env_backup is not None:
             os.environ["OPENROUTER_API_KEY"] = env_backup

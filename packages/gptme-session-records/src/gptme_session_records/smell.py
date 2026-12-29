@@ -311,7 +311,12 @@ def _prose_blocks(text: str) -> list[list[str]]:
             if current:
                 blocks.append(current)
                 current = []
-            if not indent:
+            # A fence indented under four columns is never a lazy continuation
+            # of a quote, heading or table row, so it ends them. From four
+            # columns it may be an indented code block or a lazy continuation,
+            # so the quote or heading context is left as it was.
+            # A list item's own fence is still covered by item_col.
+            if indent < 4:
                 in_block = False
             if outside_item:
                 item_col = None

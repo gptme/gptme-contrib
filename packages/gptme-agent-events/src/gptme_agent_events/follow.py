@@ -919,12 +919,51 @@ class Follower:
             if self._emitted(common, e):
                 continue  # a duplicate shell report, or the reflog already won
             if now - seen >= hold:
+                if self._adds_nothing(common, e):
+                    continue
                 self._mark_emitted(now, common, e)
                 kept.append(e)
             else:
                 waiting.append((seen, common, e))
         self._git_shell = waiting
         return kept
+
+    def _adds_nothing(self, common: Path, e: AgentEvent) -> bool:
+        """Whether an unpaired shell landing without a hash is no landing of its own.
+
+        A commit in a checkout with a HEAD reflog is always in that reflog. If
+        none was left to pair with, it was reported already (a slow command), or
+        it never happened (a refusal hidden by ``| tail``). A push may go to a
+        URL that has no reflog, so it is dropped only for the one receipt of its
+        own ref or remote (one of each ref if it names several), and never when
+        neither is known.
+        """
+        assert self.git is not None
+        if e.detail.get("sha"):
+            return False
+        if e.kind == "commit":
+            directory = e.detail.get("dir")  # without it, the checkout is a guess
+            return isinstance(directory, str) and self.git.has_head_reflog(directory)
+        refs = self._push_refs(e)
+        remote = e.detail.get("remote")
+        if not refs and not remote:
+            return False
+        receipts = [
+            item
+            for item in self._git_emitted
+            if item[1] == common
+            and item[2] == e.kind
+            and item[4]
+            and (refs & item[5] if refs else any(r.startswith(f"{remote}/") for r in item[5]))
+        ]
+        # A quiet push of several branches names them all: one receipt for each
+        # accounts for the whole push.
+        named = sorted(ref for item in receipts for ref in item[5])
+        if not receipts or (len(receipts) > 1 and named != sorted(refs)):
+            return False
+        for receipt in receipts:
+            self._git_emitted.remove(receipt)
+        return True
 
     def _same_tip(self, common: Path, e: AgentEvent, shell: AgentEvent) -> bool:
         """Whether a reflog event and a shell event name the same commit."""

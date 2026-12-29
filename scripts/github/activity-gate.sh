@@ -7,7 +7,7 @@
 # Exit codes:
 #   0 = actionable work found (work items printed to stdout)
 #   1 = no actionable work found (nothing printed)
-#   2 = usage error
+#   2 = usage error, or the scan crashed (nothing printed)
 #
 # Usage:
 #   activity-gate.sh --author AUTHOR [--org ORG] [--repo EXTRA_REPO]... [--state-dir DIR]
@@ -213,11 +213,32 @@ portable_hash() {
 # Echoes one flat JSON array of comments (oldest first). `flatten` accepts both
 # gh's concatenated per-page arrays and an already-slurped array of pages.
 # Returns non-zero when the API call or parse fails.
+#
+# One run asks about the same thread from several checks (Greptile score, AI
+# verdict, maintainer handoff), so a run reads each thread once: 39 of 163 reads
+# in a measured run were repeats. The memo lives in the run's own temp dir and
+# goes with it, and is dropped before the notification checks; a failed read is
+# not kept.
 fetch_issue_comments_json() {
-    local repo=$1 number=$2 raw
+    local repo=$1 number=$2 raw memo=""
+    if [ -n "${PARALLEL_TMPDIR:-}" ]; then
+        # Dot-prefixed: the result collector globs $PARALLEL_TMPDIR/*. "__" keeps
+        # a-b/c and a/b-c apart: an owner login cannot contain an underscore.
+        memo="$PARALLEL_TMPDIR/.comments-${repo//\//__}-${number}"
+        if [ -s "$memo" ]; then
+            cat "$memo"
+            return 0
+        fi
+    fi
     raw=$(gh api "repos/${repo}/issues/${number}/comments?per_page=100" --paginate 2>/dev/null) \
         || return 1
-    printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null
+    raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
+    if [ -n "$memo" ]; then
+        # BASHPID, not $$: parallel repo subshells share $$.
+        { printf '%s\n' "$raw" > "$memo.$BASHPID" && mv "$memo.$BASHPID" "$memo"; } 2>/dev/null \
+            || rm -f "$memo.$BASHPID" 2>/dev/null || true
+    fi
+    printf '%s\n' "$raw"
 }
 
 # Echoes one flat JSON array of submitted PR reviews. A single page
@@ -2070,9 +2091,14 @@ has_maintainer_waiting_comment() {
     # handoff comment and re-posts it every cooldown cycle.
     local author="${AUTHOR:-$bot}"
 
-    local bot_comments
-    bot_comments=$(gh api "repos/$repo/issues/$number/comments?per_page=100" \
-        --jq "[.[] | select((.user.login // \"\" | ascii_downcase) == (\"$bot\" | ascii_downcase) or (.user.login // \"\" | ascii_downcase) == (\"$author\" | ascii_downcase)) | .body] | join(\"\n\")" 2>/dev/null) || return 1
+    local comments_json bot_comments
+    comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 1
+    bot_comments=$(printf '%s' "$comments_json" | jq -r \
+        --arg bot "$bot" --arg author "$author" '
+        [.[] | select(
+            (.user.login // "" | ascii_downcase) == ($bot | ascii_downcase)
+            or (.user.login // "" | ascii_downcase) == ($author | ascii_downcase)
+        ) | .body] | join("\n")' 2>/dev/null) || return 1
 
     [ -n "$bot_comments" ] || return 1
 
@@ -2152,9 +2178,14 @@ latest_comment_is_bot_waiting() {
     # lookup unless the fetched comments contain the head-scoped marker.
     # A here-string avoids grep -q closing a pipe early under pipefail when
     # the paginated comment history exceeds the pipe buffer.
+    # A failed lookup must fall through, not report "not waiting": the same
+    # comments still carry a plain handoff phrase, and the jq below ORs the
+    # phrase against the head-scoped marker. Returning 1 here would emit the
+    # author notification as new work and relaunch the NOOP sessions this
+    # suppression exists to stop (aw-server-rust#660 class).
     local head_sha=""
     if grep -qi -- "$PM_HUMAN_MERGE_MARKER" <<< "$comments_json"; then
-        head_sha=$(gh api "repos/$repo/pulls/$number" --jq '.head.sha' 2>/dev/null) || return 1
+        head_sha=$(gh api "repos/$repo/pulls/$number" --jq '.head.sha' 2>/dev/null) || head_sha=""
     fi
 
     # `user` is nullable in GitHub's schema (deleted accounts), so every login
@@ -2290,7 +2321,8 @@ pr_has_unresolved_human_thread() {
     return 0
 }
 
-# Return 0 if the bot account has merge permission on $repo, 1 if it does not.
+# Print whether the bot account lacks merge permission on $repo: "0" (it can
+# merge), "1" (it cannot) or "unknown" (the call failed). Always exits 0.
 #
 # A bot contributing to an external/upstream repo via a fork typically has
 # pull-only access — it can open PRs but can NEVER self-merge. Dispatching a
@@ -2298,18 +2330,19 @@ pr_has_unresolved_human_thread() {
 # session can't merge and has nothing else to do), so merge_ready should be
 # suppressed there and handed to a maintainer instead.
 #
-# FAIL-OPEN: on any API error or unexpected output we return 0 (assume the bot
-# can merge), so an API failure doesn't silently suppress a genuinely mergeable
-# PR. Stderr is swallowed intentionally — API blips are transient, and noise on
-# every cycle is worse than a missed permission downgrade (the next cycle retries).
+# FAIL-OPEN: the caller emits on "unknown", so an API failure doesn't silently
+# suppress a genuinely mergeable PR. It must not take it as proof that a handoff
+# note needs no refresh. Stderr is swallowed intentionally — API blips are
+# transient, and noise on every cycle is worse than a missed permission downgrade
+# (the next cycle retries).
 # Cost: one bounded gh call per repo per cycle (cached by the caller).
-bot_can_merge() {
+bot_lacks_merge_permission() {
     local repo=$1
     local can
     can=$(gh api "repos/$repo" \
         --jq '.permissions | ((.push // false) or (.maintain // false) or (.admin // false))' \
-        2>/dev/null) || return 0
-    [ "$can" = "true" ]
+        2>/dev/null) || { echo unknown; return 0; }
+    if [ "$can" = "true" ]; then echo 0; else echo 1; fi
 }
 
 # Post a one-time "waiting only on a maintainer click" status comment on a
@@ -2319,19 +2352,41 @@ bot_can_merge() {
 #      $MAINTAINER_HANDLE) so the ready-to-merge backlog is visible.
 #   2. Arms has_maintainer_waiting_comment (the comment contains the canonical
 #      anchor phrase), so subsequent cycles suppress the re-emit churn.
+#   3. Ends with the head-scoped PM merge-handoff marker, which is the durable
+#      evidence project-monitoring's dispatch recovery reads back. Without it a
+#      pull-only PR was handed off but recovery kept re-arming the slot: the
+#      anchor only suppresses THIS gate, and every relaunched worker found
+#      nothing to do (ActivityWatch/aw-webui#1604, 2026-12-29; 28 of 29 sampled
+#      ActivityWatch handoffs lacked the marker).
 # Best-effort: a failed comment post is non-fatal (the next cycle retries).
 post_maintainer_waiting_comment() {
-    local repo=$1 number=$2 score=$3 ready=${4:-CI-green and mergeable}
+    local repo=$1 number=$2 body
+    shift 2
+    body=$(maintainer_waiting_body "$@")
+    gh pr comment "$number" --repo "$repo" --body "$body" >/dev/null 2>&1 || true
+}
+
+# The note's text, also used to rewrite it for a new head: what it says about CI
+# and the review score holds only for the head it was written for.
+maintainer_waiting_body() {
+    local score=$1 ready=${2:-CI-green and mergeable} head_sha=${3:-}
     local mention=""
     [ -n "${MAINTAINER_HANDLE:-}" ] && mention="@${MAINTAINER_HANDLE} "
     local greptile_note=""
     [ -n "$score" ] && [ "$score" != "null" ] && greptile_note=" (Greptile ${score}/5)"
-    local body
-    body="${ready}${greptile_note} — **waiting only on a maintainer click**.
+    local marker=""
+    if printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$'; then
+        marker="
 
-${mention}This PR is ready to merge, but the bot has pull-only access to this repo and can't self-merge — surfacing it here so it isn't lost. The monitoring loop will stop re-flagging it now that this note is posted."
-    gh pr comment "$number" --repo "$repo" --body "$body" >/dev/null 2>&1 || true
+<!-- ${PM_HUMAN_MERGE_MARKER} head=${head_sha} -->"
+    fi
+    printf '%s' "${ready}${greptile_note} — **waiting only on a maintainer click**.
+
+${mention}This PR is ready to merge, but the bot has pull-only access to this repo and can't self-merge — surfacing it here so it isn't lost. The monitoring loop will stop re-flagging it now that this note is posted.${marker}"
 }
+
+# shellcheck source=activity-gate-handoff-refresh.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-handoff-refresh.sh"
 
 # Find PRs that are ready to merge: CI green, no conflicts, and Greptile score
 # is acceptable (>= 5/5, or no Greptile review at all for simple PRs).
@@ -2377,7 +2432,7 @@ check_merge_ready() {
     # never self-merge, so their ready PRs are handed to a maintainer instead of
     # dispatched as NOOP sessions. Computed lazily below on first candidate so a
     # repo with zero merge-ready PRs pays no permission-check cost.
-    local bot_lacks_merge=""  # "": unknown, "0": can merge, "1": cannot
+    local bot_lacks_merge=""  # "": not asked yet, else bot_lacks_merge_permission
 
     # Filter to PRs with CLEAN merge state and MERGEABLE status
     echo "$prs" | jq -c '.[] | select(.mergeStateStatus == "CLEAN" and .mergeable == "MERGEABLE")' | while read -r pr_data; do
@@ -2473,13 +2528,34 @@ check_merge_ready() {
             continue
         fi
 
+        local ready="CI-green and mergeable" detail="CI green, mergeable"
+        if [ "$ci_reported" != "true" ]; then
+            ready="Mergeable, with no Actions run or commit status on this head"
+            detail="mergeable, no CI reported"
+        fi
+
         # Suppress re-emits when the bot already signalled it is waiting only on
         # a maintainer merge click. The state file is still updated so we stay
         # on the normal cooldown schedule once the situation changes (new HEAD,
         # new review, CI change that forces the "waiting" comment to be
         # refreshed into a different status).
         if has_maintainer_waiting_comment "$repo" "$pr_number"; then
-            echo "${head_sha}:${now}" > "$state_file"
+            if [ "$FORMAT" = "jsonl" ]; then
+                if [ -z "$bot_lacks_merge" ]; then
+                    bot_lacks_merge=$(bot_lacks_merge_permission "$repo")
+                fi
+                if [ "$bot_lacks_merge" = "1" ]; then
+                    # Only arm cooldown once the marker is current or refresh was
+                    # intentionally skipped; a transient API/PATCH failure retries
+                    # on the next cycle instead of locking out for 12 hours.
+                    if refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha" \
+                        "$(maintainer_waiting_body "$greptile_score" "$ready" "$head_sha")"; then
+                        echo "${head_sha}:${now}" > "$state_file"
+                    fi
+                elif [ "$bot_lacks_merge" = "0" ]; then
+                    echo "${head_sha}:${now}" > "$state_file"
+                fi
+            fi
             continue
         fi
 
@@ -2489,12 +2565,7 @@ check_merge_ready() {
         # suppression above for future cycles), then skip the emit. Permission is
         # per-repo, so resolve it lazily on the first candidate and reuse.
         if [ -z "$bot_lacks_merge" ]; then
-            if bot_can_merge "$repo"; then bot_lacks_merge="0"; else bot_lacks_merge="1"; fi
-        fi
-        local ready="CI-green and mergeable" detail="CI green, mergeable"
-        if [ "$ci_reported" != "true" ]; then
-            ready="Mergeable, with no Actions run or commit status on this head"
-            detail="mergeable, no CI reported"
+            bot_lacks_merge=$(bot_lacks_merge_permission "$repo")
         fi
         if [ "$bot_lacks_merge" = "1" ]; then
             # Only post from a real (jsonl) dispatch pass, not a markdown preview.
@@ -2502,7 +2573,13 @@ check_merge_ready() {
             # markdown mode we skip without writing, so the next jsonl run still
             # sees this PR as fresh and can post the maintainer-waiting comment.
             if [ "$FORMAT" = "jsonl" ]; then
-                post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready"
+                # A note with only the marker is no handoff once its head is old,
+                # so it gets here: edit it instead of adding a second one.
+                refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha" \
+                    "$(maintainer_waiting_body "$greptile_score" "$ready" "$head_sha")" || continue
+                if [ "$HANDOFF_NOTE_CURRENT" = "0" ]; then
+                    post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready" "$head_sha"
+                fi
                 echo "${head_sha}:${now}" > "$state_file"
             fi
             continue
@@ -2546,18 +2623,33 @@ notification_comment_is_closed_noise() {
     [ "$actor" = "bot" ] || [ "$actor" = "self" ]
 }
 
+# Returns exit 0 when a PR notification classed "self" leaves nothing to do: a
+# repeat bump, or a first sight of a closed/merged PR with every review thread
+# resolved ("self" on first sight means no human ever wrote there). An open PR
+# or an unresolved finding still emits. Fails open on any lookup error.
+notification_self_echo_is_done() {
+    local repo="$1" number="$2" prior="$3" nodes
+    [ -n "$prior" ] && return 0
+    notification_subject_is_closed "$repo" "$number" || return 1
+    nodes=$(_fetch_review_thread_nodes "${repo%%/*}" "${repo#*/}" "$number") || return 1
+    printf '%s' "$nodes" | jq -e 'all(.[]; .isResolved)' >/dev/null 2>&1
+}
+
 # Collect comment/review actors in timestamp order, bounded to a notification
 # snapshot. Shared by noise classification and mention attribution so pagination
 # and post-snapshot edits have the same semantics in both paths.
-# Args: <owner/repo> <number> [kind: pr|pr-all|issue] [until].
+# Args: <owner/repo> <number> [kind: pr|pr-all|issue|commit] [until].
+# kind=commit takes the commit SHA as <number> and reads its commit comments.
 notification_activity_json() {
     local repo=$1 number=$2 kind="${3:-pr}" until="${4:-}"
     local comments_json reviews_json review_comments_json
+    local comments_path="repos/$repo/issues/$number/comments"
+    [ "$kind" = "commit" ] && comments_path="repos/$repo/commits/$number/comments"
     comments_json=$(gh api --paginate --slurp \
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
-        "repos/$repo/issues/$number/comments?per_page=100" 2>/dev/null) || return 1
-    if [ "$kind" = "issue" ]; then
+        "$comments_path?per_page=100" 2>/dev/null) || return 1
+    if [ "$kind" = "issue" ] || [ "$kind" = "commit" ]; then
         reviews_json='[[]]'
         review_comments_json='[[]]'
     else
@@ -2618,9 +2710,10 @@ notification_activity_json() {
 # CI/review bots are matched too. Failure direction is safe: an unknown actor
 # class returns "unknown" and the caller keeps today's emit behavior.
 # Args: <owner/repo> <number> [kind] [since] [until]. kind=issue skips PR-only
-# activity; kind=pr-all also reads inline comments. With since, any later
-# human activity wins even if automation commented afterward. With until,
-# activity newer than the notification snapshot is left for the next poll.
+# activity; kind=commit takes a SHA; kind=pr-all also reads inline comments.
+# With since, any later human activity wins even if automation commented
+# afterward. With until, activity newer than the notification snapshot is left
+# for the next poll.
 notification_latest_actor_class() {
     local repo=$1 number=$2 kind="${3:-pr}" since="${4:-}" until="${5:-}"
     local bot="${BOT_USERNAME:-$AUTHOR}"
@@ -2656,6 +2749,8 @@ notification_latest_actor_class() {
     ' 2>/dev/null || printf 'unknown'
 }
 
+# shellcheck source=activity-gate-commit-notif.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-commit-notif.sh"
 # shellcheck source=activity-gate-mention-actor.sh
 . "$(dirname "${BASH_SOURCE[0]}")/activity-gate-mention-actor.sh"
 
@@ -2722,6 +2817,7 @@ def notification_priority:
             title: .subject.title,
             detail: .reason,
             subject_type: (.subject.type // ""),
+            subject_id: (.subject.url // "" | split("/") | last // ""),
             latest_comment_url: (.subject.latest_comment_url // "")
         }' 2>/dev/null | while IFS= read -r item; do
             local notif_id notif_updated state_file map_file prior repo number
@@ -2744,7 +2840,7 @@ def notification_priority:
             # works on ISO-8601 timestamps.
             if [ -z "$prior" ] && [ "$_notif_state_established" -eq 0 ]; then
                 printf '%s' "$notif_updated" > "$state_file"
-                [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                write_notif_map "$map_file" "$repo" "$number"
             elif [ -z "$prior" ] || [ "$prior" \< "$notif_updated" ]; then
                 # Author-reason PR notifications on a PR that already has a
                 # maintainer-waiting comment are Codecov/Greptile re-unreads,
@@ -2756,6 +2852,13 @@ def notification_priority:
                 local _subj_type _notif_reason _actor_class="" _last_commenter="" _comment_kind=""
                 _subj_type=$(echo "$item" | jq -r '.subject_type // ""')
                 _notif_reason=$(echo "$item" | jq -r '.detail // ""')
+                if [ "$_subj_type" = "Commit" ] \
+                        && notification_commit_is_noise "$repo" \
+                            "$(echo "$item" | jq -r '.subject_id // ""')" \
+                            "$_notif_reason" "$prior" "$notif_updated"; then
+                    printf '%s' "$notif_updated" > "$state_file"
+                    continue
+                fi
                 if [ "$_subj_type" = "PullRequest" ] \
                         && [ "$_notif_reason" = "author" ] \
                         && [ "$number" -gt 0 ] 2>/dev/null \
@@ -2777,7 +2880,7 @@ def notification_priority:
                         && [ "$number" -gt 0 ] 2>/dev/null \
                         && notification_subject_is_closed "$repo" "$number"; then
                     printf '%s' "$notif_updated" > "$state_file"
-                    [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                    write_notif_map "$map_file" "$repo" "$number"
                     continue
                 fi
                 # `comment` on a closed thread whose latest actor is bot/self:
@@ -2806,7 +2909,8 @@ def notification_priority:
                 # watermark, inspect all human activity rather than blindly emit
                 # a routine coverage report. An earlier human comment or inline
                 # review still wins over a later bot bump. Repeat self-only bumps
-                # are consumed too; first-sight self activity remains eligible.
+                # are consumed too; first-sight self activity remains eligible
+                # unless the PR is closed with no unresolved review thread.
                 # Issues with a prior watermark get the same treatment for
                 # reason=comment; first sight stays eligible because there is no
                 # previously dispatched window to consume. A nightly
@@ -2823,7 +2927,8 @@ def notification_priority:
                     _actor_class=$(notification_latest_actor_class \
                         "$repo" "$number" "$_actor_kind" "$_actor_since" "$notif_updated")
                     if [ "$_actor_class" = "bot" ] \
-                            || { [ -n "$prior" ] && [ "$_actor_class" = "self" ]; }; then
+                            || { [ "$_actor_class" = "self" ] \
+                                && notification_self_echo_is_done "$repo" "$number" "$prior"; }; then
                         printf '%s' "$notif_updated" > "$state_file"
                         printf '%s#%s' "$repo" "$number" > "$map_file"
                         continue
@@ -2857,10 +2962,10 @@ def notification_priority:
                             id: (.id | tostring),
                             updated_at: (.updated_at | tostring)
                         }
-                        | del(.id, .updated_at, .subject_type, .latest_comment_url)
+                        | del(.id, .updated_at, .subject_type, .subject_id, .latest_comment_url)
                         | .detail = $detail'
                     printf '%s' "$notif_updated" > "$state_file"
-                    [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                    write_notif_map "$map_file" "$repo" "$number"
                 fi
             fi
         done
@@ -2868,7 +2973,7 @@ def notification_priority:
         # Count new notifications and create state files (process substitution avoids subshell)
         local new_count=0
         while IFS= read -r line; do
-            local notif_id notif_updated state_file map_file prior repo number notif_reason notif_subject_type
+            local notif_id notif_updated state_file map_file prior repo number notif_reason notif_subject_type notif_subject_id
             notif_id=${line%%$'\t'*}
             remaining=${line#*$'\t'}
             notif_updated=${remaining%%$'\t'*}
@@ -2878,7 +2983,9 @@ def notification_priority:
             number=${remaining%%$'\t'*}
             remaining=${remaining#*$'\t'}
             notif_reason=${remaining%%$'\t'*}
-            notif_subject_type=${remaining#*$'\t'}
+            remaining=${remaining#*$'\t'}
+            notif_subject_type=${remaining%%$'\t'*}
+            notif_subject_id=${remaining#*$'\t'}
             state_file="$STATE_DIR/notif-${notif_id}.state"
             map_file="$STATE_DIR/notif-${notif_id}.map"
             prior=""
@@ -2890,10 +2997,15 @@ def notification_priority:
             # count as new activity.
             if [ -z "$prior" ] && [ "$_notif_state_established" -eq 0 ]; then
                 printf '%s' "$notif_updated" > "$state_file"
-                [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                write_notif_map "$map_file" "$repo" "$number"
             elif [ -z "$prior" ] || [ "$prior" \< "$notif_updated" ]; then
                 printf '%s' "$notif_updated" > "$state_file"
-                [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                write_notif_map "$map_file" "$repo" "$number"
+                if [ "$notif_subject_type" = "Commit" ] \
+                        && notification_commit_is_noise "$repo" "$notif_subject_id" \
+                            "$notif_reason" "$prior" "$notif_updated"; then
+                    continue
+                fi
                 # Mirror the jsonl branch's drop-only staleness filter: a
                 # mention/author notification on a closed/merged thread has
                 # nothing actionable — suppress it without counting it as new
@@ -2924,18 +3036,22 @@ def notification_priority:
                     local _actor_class
                     _actor_class=$(notification_latest_actor_class "$repo" "$number" "$_actor_kind" "$_actor_since" "$notif_updated")
                     if [ "$_actor_class" = "bot" ] \
-                            || { [ -n "$prior" ] && [ "$_actor_class" = "self" ]; }; then
+                            || { [ "$_actor_class" = "self" ] \
+                                && notification_self_echo_is_done "$repo" "$number" "$prior"; }; then
                         continue
                     fi
                 fi
                 new_count=$((new_count + 1))
             fi
-        done < <(echo "$notifs" | jq -r '"\(.id)\t\(.updated_at)\t\(.repository.full_name)\t\(.subject.url // "" | split("/") | last | tonumber? // 0)\t\(.reason // "")\t\(.subject.type // "")"' 2>/dev/null)
+        done < <(echo "$notifs" | jq -r '"\(.id)\t\(.updated_at)\t\(.repository.full_name)\t\(.subject.url // "" | split("/") | last | tonumber? // 0)\t\(.reason // "")\t\(.subject.type // "")\t\(.subject.url // "" | split("/") | last // "")"' 2>/dev/null)
         echo "$new_count"
     fi
 }
 
 # --- Main ---
+
+# shellcheck source=activity-gate-exit.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-exit.sh"
 
 # Deduplicate repos (EXTRA_REPOS may overlap with org repos)
 all_repos=$(discover_repos | sort -u)
@@ -2945,7 +3061,6 @@ all_items=""
 # are repo-prefixed, no cross-repo contention). Collect output via temp files.
 # Cap concurrency at 8 to avoid GitHub API rate limits.
 PARALLEL_TMPDIR=$(mktemp -d)
-trap 'rm -rf "$PARALLEL_TMPDIR"' EXIT
 MAX_PARALLEL=8
 running=0
 
@@ -3035,6 +3150,10 @@ for f in "$PARALLEL_TMPDIR"/*; do
 done
 shopt -u nullglob
 
+# A notification is consumed on what its thread says, so a comment newer than
+# the repo checks' copy must be seen: read those threads again.
+rm -f "$PARALLEL_TMPDIR"/.comments-*
+
 if [ "$FORMAT" = "jsonl" ]; then
     notif_items=$(check_notifications)
     [ -n "$notif_items" ] && all_items+="$notif_items"$'\n'
@@ -3047,6 +3166,7 @@ fi
 
 # Trim trailing newlines and check if we found anything
 all_items=$(echo "$all_items" | sed '/^$/d')
+_scan_finished=1
 
 if [ -n "$all_items" ]; then
     if [ "$FORMAT" = "markdown" ]; then

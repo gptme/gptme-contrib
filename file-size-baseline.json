@@ -23,7 +23,7 @@
     "packages/gptme-sessions/tests/test_post_session.py": 2096,
     "packages/gptme-sessions/tests/test_sessions.py": 9157,
     "packages/gptme-voice/src/gptme_voice/realtime/server.py": 3797,
-    "packages/gptme-voice/tests/test_server.py": 4780,
+    "packages/gptme-voice/tests/test_server.py": 4684,
     "packages/gptme-voice/tests/test_tool_bridge.py": 2516,
     "packages/gptodo/src/gptodo/cli.py": 7856,
     "packages/gptodo/src/gptodo/utils.py": 2602,
@@ -33,11 +33,9 @@
     "scripts/github/activity-gate.sh": 2930,
     "scripts/github/self-merge-check.py": 5199,
     "scripts/twitter/twitter.py": 2019,
-    "scripts/twitter/workflow.py": 3355,
     "tests/test_cc_match_lessons.py": 3270,
     "tests/test_git_safe_commit.py": 3186,
     "tests/test_greptile_helper.py": 2389,
-    "tests/test_self_merge_check.py": 3766,
-    "tests/test_twitter_workflow_drafts.py": 3278
+    "tests/test_self_merge_check.py": 3766
   }
 }

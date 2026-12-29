@@ -142,10 +142,15 @@ def copilot_jsonl(tmp_path: Path) -> Path:
             "data": {"producer": "copilot-agent", "selectedModel": "gpt-5.4"},
         },
         {
+            "type": "user.message",
+            "timestamp": "2026-03-01T10:00:00.500Z",
+            "data": {"content": "Write a test.", "transformedContent": "<now/> Write a test."},
+        },
+        {
             "type": "assistant.message",
             "timestamp": "2026-03-01T10:00:01.000Z",
             "data": {
-                "text": "Writing a test file.",
+                "content": "Writing a test file.",
                 "toolRequests": [
                     {
                         "name": "write",
@@ -486,6 +491,74 @@ class TestNormalizeGptme:
             [parsed] = parse_gptme_toolcalls(content)
             assert (parsed["tool_name"], parsed["tool_input"]) == expected
             assert content[parsed["start"] : parsed["end"]] == content
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            # The cases of gptme's own test_xml_call_content_is_kept_as_written.
+            (
+                "<h1>T</h1>\n<p>&lt;b&gt; &amp; &nbsp;</p>",
+                "<h1>T</h1>\n<p>&lt;b&gt; &amp; &nbsp;</p>",
+            ),
+            ("cat <<EOF > f\n<b>x</b>\nEOF", "cat <<EOF > f\n<b>x</b>\nEOF"),
+            ("curl 'x?a=1&copy=2&notify=3'", "curl 'x?a=1&copy=2&notify=3'"),
+            ("ls <file> 2>&1 | sort", "ls <file> 2>&1 | sort"),
+            ("make &amp;&amp; sort &lt; in", "make && sort < in"),
+            ("echo &amp;lt; &#39;x&#39;", "echo &lt; 'x'"),
+            ("echo '</shell>' done", "echo '</shell>' done"),
+            ("<![CDATA[echo '<b>' &amp;]]>", "echo '<b>' &amp;"),
+            (
+                "<![CDATA[echo '<tool-use><shell>x</shell></tool-use>']]>",
+                "echo '<tool-use><shell>x</shell></tool-use>'",
+            ),
+        ],
+    )
+    def test_xml_call_content_is_kept_as_written(self, body, expected):
+        """Only escapes are decoded, and none if the content has a closing tag."""
+        content = f"Is 1 < 2?\n<tool-use>\n<shell>\n{body}\n</shell>\n</tool-use> after"
+        [call] = parse_gptme_toolcalls(content)
+        assert (call["tool_name"], call["tool_input"]) == ("shell", {"content": expected})
+        assert content[: call["start"]] == "Is 1 < 2?\n"
+        assert content[call["end"] :] == " after"
+
+    def test_xml_block_with_several_calls(self):
+        """Every call of a block counts, and none in a comment or a fence."""
+        content = (
+            "<!-- <tool-use><shell>no</shell></tool-use> -->\n"
+            "```txt\n<!-- <tool-use>\n```\n"
+            '<tool-use><save args="a.html"><i>1</i></save><Shell>2</Shell>'
+            "<github.getIssue>{}</github.getIssue><todo/></tool-use>"
+            '<function_calls><invoke name="shell"><command>3</command></invoke></function_calls>'
+        )
+        calls = parse_gptme_toolcalls(content)
+        assert [(c["tool_name"], c["tool_input"]) for c in calls] == [
+            ("save", {"path": "a.html", "content": "<i>1</i>"}),
+            ("shell", {"content": "2"}),
+            ("github.getIssue", {"content": "{}"}),
+            ("todo", {"content": ""}),
+            ("shell", {"command": "3"}),
+        ]
+        spans = [content[c["start"] : c["end"]] for c in calls]
+        assert "".join(spans) == content[content.index("<tool-use><save") :]
+
+    @pytest.mark.parametrize(
+        "before", ["A `<tool-use>` block:\n", "<tool-use>\n", "<tool-use>x</tool-use> "]
+    )
+    def test_mentioned_xml_tag_does_not_hide_the_call(self, before):
+        """gptme's lenient parser runs the call that follows such a tag."""
+        content = f"{before}<tool-use><shell>ls</shell></tool-use>"
+        [call] = parse_gptme_toolcalls(content)
+        assert (call["tool_name"], call["tool_input"]) == ("shell", {"content": "ls"})
+        assert content[: call["start"]] == before
+
+    def test_mentioned_function_calls_tag_does_not_hide_the_calls(self):
+        prose = "Use a `<function_calls>` block.\n"
+        tool_use = "<tool-use><shell>ls</shell></tool-use>"
+        invoke = '<function_calls>Now: <invoke name="read">a</invoke></function_calls>'
+        content = f"{prose}{tool_use}\n{prose}{invoke}"
+        calls = parse_gptme_toolcalls(content)
+        assert [c["tool_name"] for c in calls] == ["shell", "read"]
+        assert [content[c["start"] : c["end"]] for c in calls] == [tool_use, invoke]
 
     def test_function_calls_multiple_invokes(self):
         """Each invoke keeps its own arguments, without leaking wrapper prose."""
@@ -835,7 +908,19 @@ class TestReadTranscript:
         t = read_transcript(copilot_jsonl)
         assert t.harness == "copilot"
         assert t.model == "gpt-5.4"
-        assert len(t.messages) > 0
+        assert [(m.role, m.content) for m in t.messages] == [
+            ("user", "Write a test."),
+            ("assistant", "Writing a test file."),
+            ("assistant", ""),  # the tool call
+            ("tool_result", "File written"),
+        ]
+
+    def test_copilot_session_id_is_the_directory(self, copilot_jsonl: Path):
+        """Every Copilot session file is called events.jsonl."""
+        session = copilot_jsonl.parent / "11111111-2222-4333-8444-555555555555"
+        session.mkdir()
+        t = read_transcript(copilot_jsonl.rename(session / "events.jsonl"))
+        assert t.session_id == session.name
 
     def test_grok_transcript(self, grok_jsonl: Path):
         t = read_transcript(grok_jsonl)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import uuid
 from collections import deque
@@ -15,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO, TextIO
 
+from .behavior_history import BehaviorHistory
+from .grade_history import GradeHistory
 from .record import ATTEMPT_KINDS, SessionRecord
 
 try:
@@ -23,6 +26,18 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
     _fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+_MONTH_RE = re.compile(r"\d{4}-\d{2}")
+
+
+def window_start(days: float | None) -> datetime | None:
+    """Start of a window of ``days`` ending now; None when it has no start."""
+    if days is None:
+        return None
+    try:
+        return datetime.now(timezone.utc) - timedelta(days=days)
+    except OverflowError:  # longer than the calendar
+        return None
 
 
 def _fsync_directory(path: Path) -> None:
@@ -273,6 +288,16 @@ def _line_digest(line: str) -> str:
     return hashlib.sha256(line.encode("utf-8", "surrogateescape")).hexdigest()
 
 
+# A row may skip parsing in ``rewrite()`` only if its *first* key is a non-empty
+# string ``session_id`` (how the store itself writes rows). Anything else, such
+# as a nested ``session_id``, a falsy non-string id, or a different key order,
+# takes the parse path so an id-less row still gets its derived id persisted.
+# So does any row with a backslash or a second ``"session_id"`` literal: the last
+# duplicate key wins in ``json.loads``, so a later ``null``/``""``/escaped
+# (``"tar\\u0067et"``) value changes the row's real id behind the first key.
+_FAST_ROW_ID_RE = re.compile(r'\s*\{\s*"session_id"\s*:\s*"[^"\\]+"')
+
+
 def _row_json(record: SessionRecord) -> str:
     """Serialize a record for the store, omitting a store-invented timestamp.
 
@@ -441,6 +466,28 @@ class SessionStore:
         )
         return True
 
+    def grade_history(self) -> GradeHistory:
+        """The append-only grade history that sits beside the records file."""
+        return GradeHistory(self.sessions_dir)
+
+    def behavior_history(self) -> BehaviorHistory:
+        """The per-session behavior counters that sit beside the records file."""
+        return BehaviorHistory(self.sessions_dir)
+
+    def _flush_grade_events(self, records: list[SessionRecord]) -> None:
+        """Move queued grades from ``records`` into the grade history."""
+        events = [event for record in records for event in record._grade_events]
+        if not events:
+            return
+        try:
+            self.grade_history().append(events)
+        except OSError as exc:
+            # The record is already stored; a failed history write must not
+            # make the caller retry it. The value then reads as ``unknown``.
+            logger.warning("grade history not written (%d row(s) lost): %s", len(events), exc)
+        for record in records:
+            record._grade_events.clear()
+
     def append(self, record: SessionRecord) -> Path:
         """Append and durably acknowledge one record after file and namespace sync."""
         with self.lock():
@@ -459,9 +506,10 @@ class SessionStore:
                 _fsync_directory(self.sessions_dir)
             _remember_stored(record, row)
             setattr(record, "_store_path", self.path)
+            self._flush_grade_events([record])
         return self.path
 
-    def archive_paths(self) -> list[Path]:
+    def archive_paths(self, since: datetime | None = None) -> list[Path]:
         """Rotated archive files for this store, oldest name first.
 
         Named ``<stem>-archive-*.jsonl`` next to the active file (e.g.
@@ -469,8 +517,19 @@ class SessionStore:
         ``rotate()`` writes to them and nothing ever rewrites them, which is
         the whole point — the active file stays small enough that a
         read-modify-write cycle is cheap.
+
+        ``since`` leaves out the monthly archives that can only hold older
+        records. ``rotate()`` files a record under the month of its own
+        timestamp, in that timestamp's UTC offset, hence the day of slack.
+        A file whose name is not a month is always included.
         """
-        return sorted(self.sessions_dir.glob(f"{self._archive_stem()}-archive-*.jsonl"))
+        stem = f"{self._archive_stem()}-archive-"
+        paths = sorted(self.sessions_dir.glob(f"{stem}*.jsonl"))
+        if since is None:
+            return paths
+        first = (since - timedelta(days=1)).strftime("%Y-%m")
+        months = {p: p.stem.removeprefix(stem) for p in paths}
+        return [p for p in paths if not _MONTH_RE.fullmatch(months[p]) or months[p] >= first]
 
     def _archive_stem(self) -> str:
         """Name prefix shared by ``rotate()`` writes and ``archive_paths()`` reads."""
@@ -513,15 +572,20 @@ class SessionStore:
         """
         return list(self.iter_all(include_archives))
 
-    def iter_all(self, include_archives: bool = False) -> Iterator[SessionRecord]:
+    def iter_all(
+        self, include_archives: bool = False, since: datetime | None = None
+    ) -> Iterator[SessionRecord]:
         """Like :meth:`load_all`, but yield records one at a time.
 
         For read-only consumers that only need a few fields of each record.
         A loaded record keeps its stored row for ``rewrite()``, so the full
         history held as a list costs well over a gigabyte on a host with
         ~100k records; streaming keeps one record in memory at a time.
+
+        ``since`` skips archives that are entirely older (see
+        :meth:`archive_paths`). It does not filter the records themselves.
         """
-        paths = [*self.archive_paths(), self.path] if include_archives else [self.path]
+        paths = [*self.archive_paths(since), self.path] if include_archives else [self.path]
         for path in paths:
             yield from self._iter_path(path)
 
@@ -591,6 +655,22 @@ class SessionStore:
             emitted_indices: set[int] = set()
             out_lines: list[str] = []
             taken_ids: set[str] = set()
+            # Fast path for small upserts (e.g. single-record grade updates):
+            # untouched rows that cannot match any target session_id and are
+            # not id-less pass through verbatim without JSON decode/encode.
+            # This is not JSON validation: the fallback below also preserves
+            # malformed/undecodable rows verbatim rather than dropping them.
+            fast_target_ids: tuple[str, ...] = ()
+            if 0 < len(by_id) <= 64 and all(
+                isinstance(tid, str)
+                and tid
+                and tid.isascii()
+                and '"' not in tid
+                and "\\" not in tid
+                and not tid.startswith("noid-")
+                for tid in by_id
+            ):
+                fast_target_ids = tuple(by_id)
 
             if self.path.exists():
                 with open(
@@ -600,6 +680,18 @@ class SessionStore:
                     newline="",
                 ) as f:
                     for raw in f:
+                        if (
+                            fast_target_ids
+                            and _FAST_ROW_ID_RE.match(raw)
+                            and "\\" not in raw
+                            and raw.count('"session_id"') == 1
+                            and '"noid-' not in raw
+                            and not any(tid in raw for tid in fast_target_ids)
+                        ):
+                            if not raw.strip():
+                                continue
+                            out_lines.append(raw if raw.endswith("\n") else raw + "\n")
+                            continue
                         line = raw.strip()
                         if not line:
                             continue
@@ -656,6 +748,7 @@ class SessionStore:
                 if record._store_invented.get("session_id") not in (None, record.session_id):
                     del record._store_invented["session_id"]
                     record._store_invented.pop(_DERIVED_ID_FIELD, None)
+            self._flush_grade_events(records)
         return self.path
 
     def _without_archived(self, records: list[SessionRecord]) -> list[SessionRecord]:
@@ -927,31 +1020,31 @@ class SessionStore:
         default. Mutation paths must pass ``include_archives=False`` to keep
         archived records out of active-file rewrites.
         """
-        records = self.load_all(include_archives=include_archives)
-        if model:
-            records = [r for r in records if r.model_normalized == model or r.model == model]
-        if run_type:
-            records = [r for r in records if r.run_type == run_type]
-        if category:
-            records = [r for r in records if r.category == category]
-        if harness:
-            records = [r for r in records if r.harness == harness]
-        if outcome:
-            records = [r for r in records if r.outcome == outcome]
-        if project:
-            records = [r for r in records if r.project and project in r.project]
-        if since_days is not None:
-            cutoff = datetime.now(timezone.utc).timestamp() - (since_days * 86400)
-            filtered = []
-            for r in records:
-                try:
-                    ts = datetime.fromisoformat(r.timestamp.replace("Z", "+00:00")).timestamp()
-                    if ts >= cutoff:
-                        filtered.append(r)
-                except (ValueError, TypeError):
-                    continue
-            records = filtered
-        return records
+        since = window_start(since_days)
+
+        def matches(r: SessionRecord) -> bool:
+            if model and r.model_normalized != model and r.model != model:
+                return False
+            if run_type and r.run_type != run_type:
+                return False
+            if category and r.category != category:
+                return False
+            if harness and r.harness != harness:
+                return False
+            if outcome and r.outcome != outcome:
+                return False
+            if project and not (r.project and project in r.project):
+                return False
+            if since_days is None:
+                return True
+            try:
+                ts = datetime.fromisoformat(r.timestamp.replace("Z", "+00:00")).timestamp()
+            except (ValueError, TypeError):
+                return False
+            return since is None or ts >= since.timestamp()
+
+        # Filter while streaming: a one-day query must not hold the whole history.
+        return [r for r in self.iter_all(include_archives, since) if matches(r)]
 
     def stats(
         self,

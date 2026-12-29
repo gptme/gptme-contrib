@@ -20,6 +20,8 @@ from typing import Any, Dict, List
 
 import yaml  # type: ignore[import-untyped]
 
+from gptodo.hints import title_slug
+
 
 def yaml_inline(value: Any) -> str:
     """Render ``value`` as a one-line double-quoted YAML flow value.
@@ -244,15 +246,9 @@ def generate_task_filename(title: str, number: str | int, source: str) -> str:
     Returns:
         Filename in format: slug-number.md
     """
-    import re
-
-    # Convert to lowercase and replace non-alphanumeric with hyphens
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower())
-    # Remove leading/trailing hyphens and limit length
-    slug = slug.strip("-")[:40].rstrip("-")
-    # A title with no ASCII letters or digits (e.g. Japanese) leaves an empty slug;
+    # A title with no Latin letters or digits (e.g. Japanese) leaves an empty slug;
     # "-12" would be an id the CLI reads as an option.
-    slug = slug or "task"
+    slug = title_slug(title, max_length=40) or "task"
     # Add number and extension
     return f"{slug}-{number}.md"
 

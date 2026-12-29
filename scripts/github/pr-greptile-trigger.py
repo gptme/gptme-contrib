@@ -22,6 +22,10 @@ Environment:
     GREPTILE_REPOS  Comma-separated list of repos to scan. Overrides the built-in
                     defaults when set. Example:
                     GREPTILE_REPOS=gptme/gptme,gptme/gptme-contrib python3 ...
+    GREPTILE_STATUS_CACHE
+                    Path of the review-state cache (default
+                    ~/.cache/gptme/pr-greptile-trigger-status.json). Set to
+                    "off" to ask the helper about every PR on every run.
 
 Exit codes:
     0  All helper requests handled without error (including safe skips), or nothing to do.
@@ -79,6 +83,27 @@ INITIAL_REVIEW_GRACE_MINUTES = int(_initial_grace)
 
 SAFE_HELPER = Path(__file__).with_name("greptile-helper.sh")
 
+# Review states that depend only on the PR's comments, reviews and commits, so an
+# unchanged ``updatedAt`` + head SHA means the helper would answer the same again.
+# Everything else (in-progress, stale, needs-re-review, backoff, error) depends on
+# time, reactions or the availability file, and is always re-asked.
+# Each helper ``status`` call costs ~0.3 CPU-s (a bash start-up plus several
+# ``gh api`` reads); a scan of ~50 mostly-settled PRs was 18 of its 26 CPU-s.
+CACHEABLE_STATES = {"already-reviewed", "awaiting-initial-review"}
+# What the helper prints when it will never post an initial review on this PR
+# (one was already attempted, or the lifetime cap is spent). Greptile may simply not
+# review that repo, so the PR stays "awaiting-initial-review" and every run would ask
+# again, ~0.3 CPU-s each, for the same refusal. Anything else, or any failure, is
+# never remembered.
+# ``BACKOFF:`` is safe here only because the memo is recorded solely for
+# ``awaiting-initial-review`` PRs: the helper's initial-review path (lifetime cap,
+# trigger already attempted, or in flight and then attempted) never lifts by waiting.
+# Its re-review ``BACKOFF:`` (cap since the last review) can lift with time, but that
+# path serves ``needs-re-review``/``stale`` PRs, which are never memoised.
+TRIGGER_NOOP_MARKERS = ("Not triggering again", "BACKOFF:")
+# Bound how long a cached answer can stand in for the helper, whatever the PR does.
+STATUS_CACHE_TTL_SECONDS = 6 * 3600
+
 
 @dataclass
 class PRInfo:
@@ -88,6 +113,8 @@ class PRInfo:
     url: str
     review_state: str
     created_at: str | None = None
+    updated_at: str | None = None
+    head: str | None = None
 
 
 def _parse_created_at(created_at: str | None) -> datetime | None:
@@ -147,6 +174,73 @@ def run_gh(args: list[str], timeout: int = 30) -> str:
         return ""
 
 
+def _status_cache_path() -> Path | None:
+    raw = os.environ.get("GREPTILE_STATUS_CACHE", "").strip()
+    if raw.lower() in {"off", "0", "none"}:
+        return None
+    if raw:
+        return Path(raw)
+    return Path.home() / ".cache" / "gptme" / "pr-greptile-trigger-status.json"
+
+
+def load_status_cache(path: Path | None) -> dict[str, Any]:
+    """Read the cache; any unreadable or malformed file reads as empty."""
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_status_cache(path: Path | None, cache: dict[str, Any]) -> None:
+    """Write atomically; a failed write only costs the next run its speedup."""
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(cache, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def cached_review_state(
+    entry: Any, raw_pr: dict[str, Any], now: float | None = None
+) -> str | None:
+    """The cached state if the PR is unchanged since it was recorded, else None."""
+    updated_at = raw_pr.get("updatedAt")
+    head = raw_pr.get("headRefOid")
+    if not (updated_at and head and isinstance(entry, dict)):
+        return None
+    if entry.get("state") not in CACHEABLE_STATES:
+        return None
+    if entry.get("updated_at") != updated_at or entry.get("head") != head:
+        return None
+    checked = entry.get("checked_at")
+    if not isinstance(checked, int | float):
+        return None
+    if (now if now is not None else time.time()) - checked > STATUS_CACHE_TTL_SECONDS:
+        return None
+    return str(entry["state"])
+
+
+def _trigger_noop_known(entry: Any, pr: PRInfo, now: float | None = None) -> bool:
+    """True if the helper already refused this PR's initial review and nothing changed."""
+    if pr.review_state != "awaiting-initial-review" or not isinstance(entry, dict):
+        return False
+    if not entry.get("trigger_noop"):
+        return False
+    return (
+        cached_review_state(
+            entry, {"updatedAt": pr.updated_at, "headRefOid": pr.head}, now
+        )
+        is not None
+    )
+
+
 def get_gh_user() -> str:
     """Get the authenticated GitHub username."""
     return run_gh(["api", "user", "-q", ".login"]) or ""
@@ -170,7 +264,7 @@ def fetch_prs(repo: str, author: str) -> list[dict[str, Any]] | None:
             "--state",
             "open",
             "--json",
-            "number,title,url,createdAt",
+            "number,title,url,createdAt,updatedAt,headRefOid",
         ]
     )
     if not raw:
@@ -281,13 +375,40 @@ def _run(args: argparse.Namespace) -> int:
     # Fetch all open PRs
     all_prs: list[PRInfo] = []
     fetch_errors = 0
+    cache_path = _status_cache_path()
+    old_cache = load_status_cache(cache_path)
+    # Entries for repos this run does not scan (--repo) are left alone.
+    new_cache: dict[str, Any] = {
+        k: v for k, v in old_cache.items() if k.split("#")[0] not in repos
+    }
     for repo in repos:
         prs = fetch_prs(repo, author)
         if prs is None:  # hard fetch failure (auth, timeout, missing gh)
             fetch_errors += 1
+            # Keep this repo's entries; the others are rebuilt so closed PRs drop out.
+            new_cache.update(
+                {k: v for k, v in old_cache.items() if k.startswith(f"{repo}#")}
+            )
             continue
         for raw_pr in prs:
-            review_state = review_state_for_pr(repo, int(raw_pr["number"]))
+            key = f"{repo}#{int(raw_pr['number'])}"
+            entry = old_cache.get(key)
+            review_state = cached_review_state(entry, raw_pr)
+            if review_state is not None:
+                new_cache[key] = entry
+            else:
+                review_state = review_state_for_pr(repo, int(raw_pr["number"]))
+                if (
+                    review_state in CACHEABLE_STATES
+                    and raw_pr.get("updatedAt")
+                    and raw_pr.get("headRefOid")
+                ):
+                    new_cache[key] = {
+                        "state": review_state,
+                        "updated_at": raw_pr["updatedAt"],
+                        "head": raw_pr["headRefOid"],
+                        "checked_at": time.time(),
+                    }
             all_prs.append(
                 PRInfo(
                     repo=repo,
@@ -296,8 +417,13 @@ def _run(args: argparse.Namespace) -> int:
                     url=str(raw_pr["url"]),
                     review_state=review_state,
                     created_at=raw_pr.get("createdAt"),
+                    updated_at=raw_pr.get("updatedAt"),
+                    head=raw_pr.get("headRefOid"),
                 )
             )
+
+    if new_cache != old_cache:
+        save_status_cache(cache_path, new_cache)
 
     if not all_prs:
         if fetch_errors == len(repos):
@@ -429,12 +555,27 @@ def _run(args: argparse.Namespace) -> int:
         f"\nRequesting {len(actionable)} Greptile reviews through the safe helper...\n"
     )
     handled = 0
+    cache_dirty = False
     for i, pr in enumerate(actionable):
-        print(f"  Requesting {pr.repo}#{pr.number}...", end=" ", flush=True)
+        key = f"{pr.repo}#{pr.number}"
+        if _trigger_noop_known(new_cache.get(key), pr):
+            print(
+                f"  Requesting {key}... ✅ skipped (helper refused earlier; PR unchanged)"
+            )
+            handled += 1
+            continue
+        print(f"  Requesting {key}...", end=" ", flush=True)
         success, detail = trigger_greptile(pr.repo, pr.number)
         if success:
             print("✅ handled (may be safely skipped)")
             handled += 1
+            if (
+                pr.review_state == "awaiting-initial-review"
+                and key in new_cache
+                and any(m in detail for m in TRIGGER_NOOP_MARKERS)
+            ):
+                new_cache[key]["trigger_noop"] = True
+                cache_dirty = True
         else:
             print("❌")
         if detail:
@@ -442,6 +583,9 @@ def _run(args: argparse.Namespace) -> int:
         # Small delay to avoid rate limiting (skip after last item)
         if i < len(actionable) - 1:
             time.sleep(1)
+
+    if cache_dirty:
+        save_status_cache(cache_path, new_cache)
 
     print(f"\nDone: {handled}/{len(actionable)} helper requests handled without error.")
     if handled == 0:

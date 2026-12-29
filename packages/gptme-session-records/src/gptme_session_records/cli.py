@@ -17,6 +17,7 @@ from typing import Any, TextIO, cast
 
 import click
 
+from gptme_sessions.compressed import other_form
 from gptme_sessions.discovery import (
     ROOT_ENV_HELP,
     discover_harness_sessions,
@@ -42,6 +43,17 @@ from gptme_sessions.reader_cli import (
     main,
     search,  # noqa: F401
     transcript,  # noqa: F401
+)
+from .grade_history import (
+    DIM_OUTCOME,
+    PROCESS_OUTCOMES,
+    current as _current_grades,
+    diff_versions,
+    extractor_version,
+    mixed_versions_note,
+    select_version,
+    version_counts,
+    with_unknown,
 )
 from .post_session import (
     VALID_AB_GROUPS,
@@ -80,6 +92,7 @@ from .store import (
     compute_run_analytics,
     format_run_analytics,
     format_stats,
+    window_start,
 )
 
 logger = logging.getLogger(__name__)
@@ -192,12 +205,16 @@ def _assign_extracted_if_missing(record: SessionRecord, field: str, value: objec
     return _assign_if_missing(record, field, value)
 
 
-def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool:
+def _apply_extract_result_to_record(
+    record: SessionRecord, result: dict, *, revision: str | None = None
+) -> bool:
     """Backfill missing fields on an existing record from ``extract_from_path`` output."""
     changed = False
 
     if record.outcome == "unknown" and "outcome" not in record.annotated_fields:
-        record.outcome = "productive" if result.get("productive") else "noop"
+        outcome = "productive" if result.get("productive") else "noop"
+        record.record_outcome(outcome, transcript_revision=revision)
+        record.outcome = outcome
         changed = True
     changed |= _assign_extracted_if_missing(
         record, "duration_seconds", int(result.get("session_duration_s") or 0)
@@ -235,14 +252,16 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
     return changed
 
 
-def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
+def _refresh_resumable_extract_result(
+    record: SessionRecord, result: dict, *, revision: str | None = None
+) -> bool:
     """Monotonically refresh source-derived fields on a resumed session.
 
     A file whose latest assistant turn stopped normally can be resumed later.
     Preserve caller/manual annotations, while promoting trajectory outcomes,
     counters, and discovered deliverables as the append-only history grows.
     """
-    changed = _apply_extract_result_to_record(record, result)
+    changed = _apply_extract_result_to_record(record, result, revision=revision)
 
     usage = result.get("usage")
     # Older extraction semantics coerced absent cost to 0.0. If the current
@@ -263,6 +282,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         and record.outcome in ("unknown", "noop")
     ):
         if record.outcome != "productive":
+            record.record_outcome("productive", transcript_revision=revision)
             record.outcome = "productive"
             changed = True
 
@@ -323,7 +343,10 @@ def _merge_concurrent_record_updates(
     Sync intentionally extracts outside the store lock because trajectory
     parsing can be slow. Before rewriting, compare the final locked re-read
     with the original snapshot: fields changed by another writer win, while
-    fields untouched on disk retain sync's extracted values.
+    fields untouched on disk retain sync's extracted values. An outcome that
+    loses here to another grader also loses its queued grade-history row, or the
+    newest row would name a value the record does not hold. An operator's
+    annotation is no grader's verdict, so the row (and its ``prior``) stays.
     """
     latest_by_id = {record.session_id: record for record in latest_records}
     for record in records:
@@ -350,6 +373,12 @@ def _merge_concurrent_record_updates(
                 continue
             if hasattr(record, field):
                 setattr(record, field, latest_value)
+                if field == "outcome" and field not in latest.annotated_fields:
+                    record._grade_events[:] = [
+                        event
+                        for event in record._grade_events
+                        if event.dimension != DIM_OUTCOME or event.value == latest_value
+                    ]
             else:
                 record._legacy_fields[field] = latest_value
 
@@ -1343,7 +1372,8 @@ def runs(ctx: click.Context, since: str, as_json: bool, non_worthwhile: tuple[st
         # window before pair collapsing: a worker inside the window whose
         # controller started earlier would otherwise be dropped here and its
         # kept controller filtered out, silently omitting the session.
-        rows = load_session_rows_all([*store.archive_paths(), store.path], session_ids=ids)
+        archives = store.archive_paths(window_start(since_days))
+        rows = load_session_rows_all([*archives, store.path], session_ids=ids)
         analytics["class_share"] = class_share(rows, non_worthwhile)
     if as_json:
         click.echo(json.dumps(analytics, indent=2))
@@ -2550,6 +2580,15 @@ def sync(
     # Warn when a large number of new sessions would be imported.
     # This catches accidental wide-window syncs (e.g. --since 90d) that inflate stats.
     discovered_paths = {_normalize_session_path(entry["path"]) for entry in discovered}
+    # Codex compresses a rollout, or writes the plain one again: the same session, so its
+    # record moves. Discovery never returns both forms.
+    moved_paths: set[str] = set()
+    for path_str in discovered_paths - existing_by_path.keys():
+        moved = existing_by_path.get(other_form(path_str))
+        if moved is not None:
+            moved.trajectory_path = path_str
+            existing_by_path[path_str] = moved
+            moved_paths.add(path_str)
     new_count_estimate = len(discovered_paths - existing_by_path.keys())
     if not dry_run and new_count_estimate > 100:
         window_warn = _fmt_since(since_days)
@@ -2580,7 +2619,7 @@ def sync(
                 except TrajectoryIdentityError as exc:
                     click.echo(f"  skipping {existing.session_id}: {exc}", err=True)
                     continue
-            needs_update = False
+            needs_update = path_str in moved_paths
             signal_extraction_failed = False
 
             # Update model if it was previously unknown and we now know it.
@@ -2661,7 +2700,9 @@ def sync(
                     try:
                         result = extract_from_path(traj_path, **extract_options)
                         if existing.harness in {"pi", "agy"}:
-                            needs_update |= _refresh_resumable_extract_result(existing, result)
+                            needs_update |= _refresh_resumable_extract_result(
+                                existing, result, revision=source_revision
+                            )
                             # Persist the revision captured before extraction.
                             # If the source appends concurrently, the next sync sees a
                             # different revision and re-extracts the unseen tail.
@@ -2677,9 +2718,13 @@ def sync(
                                 needs_update = True
                         else:
                             if resumable_source_changed:
-                                needs_update |= _refresh_resumable_extract_result(existing, result)
+                                needs_update |= _refresh_resumable_extract_result(
+                                    existing, result, revision=source_revision
+                                )
                             else:
-                                needs_update |= _apply_extract_result_to_record(existing, result)
+                                needs_update |= _apply_extract_result_to_record(
+                                    existing, result, revision=source_revision
+                                )
                             if "trajectory_revision" not in existing.annotated_fields:
                                 needs_update |= existing.trajectory_revision != source_revision
                                 existing.trajectory_revision = source_revision
@@ -2821,10 +2866,7 @@ def sync(
         click.echo(f"{still_writing} session(s) written in the last 10 minutes: sync again later.")
 
 
-# Process-level outcomes that trajectory extraction cannot reconstruct.
-# post_session() sets these from exit_code / policy checks, which outrank
-# the extractor's binary productive/noop mapping.
-_PROCESS_OUTCOMES = frozenset({"failed", "violated_policy"})
+_PROCESS_OUTCOMES = PROCESS_OUTCOMES
 
 
 def _regrade_outcome(
@@ -2882,7 +2924,11 @@ def regrade(
 
     Process-level outcomes (``failed``, ``violated_policy``) are never
     overwritten — the extractor cannot reconstruct them from a trajectory.
-    A stored ``trajectory_grade`` is not changed either, despite the name.
+    A stored ``trajectory_grade`` is not changed either, despite the name: it
+    can use evidence the transcript lacks. The new grade from the transcript
+    alone is kept in the grade history as ``transcript_grade``.
+    Records whose transcript is missing (including after pruning) are skipped
+    without changing their outcome or other stored fields.
 
     After running this command, the store is updated in place.  Bandit
     posteriors are caller-side; recompute them separately from the corrected
@@ -2922,24 +2968,18 @@ def regrade(
     for rec in candidates:
         traj = Path(rec.trajectory_path) if rec.trajectory_path else None
         if traj is None or not traj.is_file():
-            if rec.outcome in _PROCESS_OUTCOMES or "outcome" in rec.annotated_fields:
-                unchanged += 1
-                continue
             no_trajectory += 1
             if dry_run:
                 click.echo(
-                    f"  no-trajectory: {rec.session_id}  "
-                    f"outcome={rec.outcome}  (would reset to unknown)"
+                    f"  not regraded: transcript missing: {rec.session_id}  outcome={rec.outcome}"
                 )
-            else:
-                rec.outcome = "unknown"
-                mutated.append(rec)
-            regraded += 1
             continue
 
         try:
             if rec.harness == "claude-code":
                 validate_claude_trajectory(traj, rec.cc_session_uuid)
+            # Before extraction, so a row never names content the grader did not read.
+            revision = _trajectory_revision(traj)
             result = extract_from_path(traj)
         except Exception as exc:
             click.echo(
@@ -2955,6 +2995,18 @@ def regrade(
             annotated="outcome" in rec.annotated_fields,
         )
         record_changed = False
+
+        extractor_decided = (
+            "outcome" not in rec.annotated_fields and rec.outcome not in _PROCESS_OUTCOMES
+        )
+        if not dry_run and extractor_decided:
+            # Kept even when the value did not change: a version that agrees
+            # with the old one is what a version comparison needs to see.
+            # Operator-annotated and process outcomes are not the extractor's
+            # verdict, so they are not recorded under its version.
+            rec.record_outcome(new_outcome, transcript_revision=revision)
+        if not dry_run:
+            rec.record_transcript_grade(result, transcript_revision=revision)
 
         if rec.outcome != new_outcome:
             if dry_run:
@@ -2975,7 +3027,7 @@ def regrade(
             # Backfill deliverables/duration that the old extractor missed.
             # _apply_extract_result_to_record skips outcome when != "unknown",
             # so it is safe to call after we've already set the new outcome.
-            if _apply_extract_result_to_record(rec, result):
+            if _apply_extract_result_to_record(rec, result, revision=revision):
                 record_changed = True
             if record_changed:
                 mutated.append(rec)
@@ -2989,11 +3041,38 @@ def regrade(
             _merge_concurrent_record_updates(mutated, store.load_all(), original_records)
             store.rewrite(mutated)
 
+    if not dry_run:
+        # rewrite() flushed the grades of the records it stored, after they
+        # were accepted. Unchanged records are not rewritten, so their grades
+        # go to the history here.
+        # Under the store lock, like the flush inside rewrite(): the history
+        # append reads before it writes, so two overlapping writers could
+        # both emit the same row.
+        # A record that was rewritten is not flushed here: rewrite() flushed
+        # it, or dropped it (rotate() archived it meanwhile) and its grade was
+        # never stored.
+        rewritten = {id(rec) for rec in mutated}
+        unchanged_recs = [rec for rec in candidates if id(rec) not in rewritten]
+        with store.lock():
+            if any(rec._grade_events for rec in unchanged_recs):
+                # Another writer may have changed an outcome since the first read.
+                _merge_concurrent_record_updates(unchanged_recs, store.load_all(), original_records)
+            # The records are stored already: a history failure is reported,
+            # like in rewrite(), and does not fail the command.
+            try:
+                store.grade_history().append(
+                    [event for rec in unchanged_recs for event in rec._grade_events]
+                )
+            except OSError as exc:
+                click.echo(f"warning: grade history not written: {exc}", err=True)
+        for rec in candidates:
+            rec._grade_events.clear()
+
     parts = []
     verb = "Would regrade" if dry_run else "Regraded"
     parts.append(f"{verb} {regraded} record(s)")
     if no_trajectory:
-        parts.append(f"{no_trajectory} missing trajectory (reset to unknown)")
+        parts.append(f"{no_trajectory} not regraded: transcript missing")
     if unchanged:
         parts.append(f"{unchanged} already correct")
     if errors:
@@ -4101,6 +4180,112 @@ def rotate(ctx: click.Context, keep_days: int, dry_run: bool, as_json: bool) -> 
             click.echo(f"skipped {result['skipped_duplicate']} already-archived record(s)")
         for month, count in sorted(by_month.items()):
             click.echo(f"  {month}: {count}")
+
+
+@cli.group("grades")
+def grades_group() -> None:
+    """Read the grade history: every grade and outcome, with its grader version.
+
+    ``regrade`` and the judge append to ``grade-history.jsonl`` next to the
+    records and never erase a row. The newest row per session and dimension is
+    the current one: the newest value a grader computed. An outcome an operator
+    set with ``annotate`` is not a grader's verdict and is not a row, so the
+    record can hold a different value than the current row. Grades from before
+    the history are shown with version ``unknown``.
+    """
+
+
+def _grade_events(ctx: click.Context):
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    return with_unknown(store.grade_history().load(), store.load_all(include_archives=True))
+
+
+@grades_group.command("show")
+@click.argument("session_id", required=False)
+@click.option(
+    "--dimension", default=None, help="outcome, transcript_grade, productivity or alignment"
+)
+@click.option("--version", default=None, help="Only rows produced by this grader version")
+@click.option("--current", "only_current", is_flag=True, help="Only the current row per session")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def grades_show(
+    ctx: click.Context,
+    session_id: str | None,
+    dimension: str | None,
+    version: str | None,
+    only_current: bool,
+    as_json: bool,
+) -> None:
+    """List history rows, for one session (SESSION_ID prefix) or for all."""
+    events = _grade_events(ctx)
+    if session_id:
+        events = [e for e in events if e.session_id.startswith(session_id)]
+    if dimension:
+        events = [e for e in events if e.dimension == dimension]
+    if only_current:
+        events = list(_current_grades(events).values())
+    if version:
+        events = select_version(events, version)
+    events.sort(key=lambda e: (e.session_id, e.dimension, e.at))
+    if as_json:
+        click.echo(json.dumps([e.to_row() for e in events], indent=2))
+        return
+    for e in events:
+        model = f"  model={e.model}" if e.model else ""
+        click.echo(
+            f"{e.session_id}  {e.dimension:<12} {e.value}  "
+            f"{e.producer_kind}@{e.producer_version}{model}  {e.at}"
+        )
+    for dim in sorted({e.dimension for e in events}):
+        note = mixed_versions_note(events, dim)
+        if note:
+            click.echo(f"note: current rows {note}", err=True)
+
+
+@grades_group.command("versions")
+@click.pass_context
+def grades_versions(ctx: click.Context) -> None:
+    """Count current grades per dimension and grader version."""
+    events = _grade_events(ctx)
+    for (dimension, version), n in sorted(version_counts(events).items()):
+        click.echo(f"{dimension:<12} {version:<28} {n}")
+    click.echo(f"extractor version now: {extractor_version()}")
+
+
+@grades_group.command("diff")
+@click.option("--from", "from_version", required=True, help="Older grader version")
+@click.option("--to", "to_version", required=True, help="Newer grader version")
+@click.option(
+    "--dimension",
+    default="outcome",
+    show_default=True,
+    help="outcome, transcript_grade, productivity or alignment",
+)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def grades_diff(
+    ctx: click.Context,
+    from_version: str,
+    to_version: str,
+    dimension: str,
+    as_json: bool,
+) -> None:
+    """How many sessions changed between two grader versions, and by how much."""
+    result = diff_versions(_grade_events(ctx), dimension, from_version, to_version)
+    if as_json:
+        click.echo(json.dumps(result.__dict__, indent=2))
+        return
+    click.echo(
+        f"{dimension}: {result.changed} of {result.compared} sessions graded by both "
+        f"changed ({from_version} -> {to_version})"
+    )
+    if result.mean_delta is not None:
+        click.echo(
+            f"mean delta {result.mean_delta:+.3f}, mean absolute delta {result.mean_abs_delta:.3f}"
+        )
+    for transition, n in sorted(result.transitions.items(), key=lambda kv: -kv[1]):
+        click.echo(f"  {transition}: {n}")
 
 
 cli.add_command(compare)

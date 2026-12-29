@@ -114,15 +114,33 @@ harness and tool: commits match by SHA when available, otherwise a unique result
 of the same kind in the same repository within five seconds is required. A
 trailer always wins over shell attribution. Events may wait up to five seconds
 for a tool result from the next poll; unmatched shell evidence is emitted as a
-fallback (including repositories with reflogs disabled). Ambiguous concurrent
+fallback (including repositories with reflogs disabled), except where it adds
+nothing: a commit result without a hash is dropped when the checkout has a HEAD
+reflog, because the reflog either reported that commit already or shows that
+none was made (a refusal hidden by `| tail`). This can lose a real quiet commit
+when its result first reveals the checkout more than two minutes after the
+commit: that entry predates the watcher's registration window. Ambiguous concurrent
 results are not used to guess a session. Pass `--no-git` to rely on shell output
-only.
+only. Deduplication also has a bounded ordering window: if a quiet push result
+is emitted after the five-second wait and its reflog is discovered only later,
+the push can be reported twice. Without a printed SHA, that earlier shell result
+has no durable identity with which to suppress a later reflog event safely.
 
 Without git watching, or for repos that can't be resolved, commits, pushes and
 PRs are reported when the tool **result** shows the command succeeded; a failed
-call becomes `error` instead. PRs always come from the tool result (`gh pr
-create` output). gptme's markdown tool format has no call ids, so there they
-are reported with the call.
+call becomes `error` instead. A dry run, `--help` or text that only mentions a command
+does not count. A command that is still running in the background reports
+nothing when the harness's background notice is recognized; with git watching,
+its commit or push arrives through the reflog. Claude Code's text-only background
+notice is recognized at the start of the result, not after arbitrary command
+output (which could itself quote a notice). A notice appended after earlier output
+can therefore be mistaken for completion. PRs always come from the tool result (`gh pr
+create` output). A PR URL is attached only when that output can be attributed to
+creation: a lookup elsewhere in a compound command may print an existing PR's
+URL, even if it is the only URL. Ambiguous commands can still emit an unlinked
+`pr_open`; success of the whole shell command does not prove that every step
+succeeded. gptme's markdown tool format has no call ids, so there they are
+reported with the call.
 
 Codex results decode structured exit codes and stdout inside `exec` text blocks,
 including legacy shell metadata. A nonzero result is an error, not a landing;

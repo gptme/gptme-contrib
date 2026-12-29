@@ -36,10 +36,11 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows
-from .agy import native_full_companion
+from . import archived_rows, continued_rows, index_stage, lineage
 from .archive import ArchiveError, empty_dirs, load_sealed
+from .compressed import DecompressorUnavailable, other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
+from .config import ConfigError, config_path, load_config
 from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
@@ -57,6 +58,13 @@ from .search import (
     _extract_summary,
     _message_text,
     citable_session_id,
+)
+from .source_stat import (  # noqa: F401  (some are used through this module)
+    _only_device_changed,
+    _source_fingerprint,
+    _source_identity,
+    _stamp_token,
+    source_fingerprint,
 )
 from .transcript import NormalizedMessage, SessionTranscript, read_transcript
 
@@ -87,7 +95,19 @@ class IndexRecord(Protocol):
 # 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
 # 11: render nested tool-input strings verbatim instead of JSON-escaping them.
 # 13: rows number SessionTranscript.turns, so a reply that showed nothing is not a turn.
-INDEX_VERSION = 13
+# 14: parent, kind of run and host on sessions; Claude Code subagents and gptme evals are indexed.
+# 15: messages that reached Claude Code mid-turn are turns.
+# 16: Copilot messages have their text, so its prompts and replies are turns.
+# 18: an image in a Claude Code tool result is named, not stored as base64 (17: #4174).
+# 19: retain the archived prefix when a pruned UUID session continues.
+INDEX_VERSION = 19
+# Oldest version the read commands (search, read, sql, schema, refs) still serve
+# while a rebuild is due or running. They select the columns that 14 added. 15
+# and 16 renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
+# with the current transcript reader, still needs the current version.
+# Raise this when a bump changes a column or table the readers select from.
+MIN_READABLE_VERSION = 14
+STAGE_SUFFIX = ".new"  # a rebuild is built here and swapped in when complete
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -121,11 +141,24 @@ CREATE TABLE sessions (
     deliverables TEXT,
     -- Set when the transcript left the disk but a verified sealed bundle holds
     -- it: the rows stay, so search and read keep working.
-    archived_at TEXT
+    archived_at TEXT,
+    -- Immutable turns preceding the live file of a resumed, pruned session.
+    archived_prefix INTEGER NOT NULL DEFAULT 0,
+    -- Durable intent while prune is between its verified plan and unlink.
+    prune_prefix INTEGER,
+    -- Who started it, for a subagent or a fork; reason is 'subagent' or 'fork'.
+    parent_session_id TEXT,
+    parent_reason TEXT,
+    -- work, eval, test or unknown; kind_source says how that is known.
+    kind TEXT NOT NULL DEFAULT 'unknown',
+    kind_source TEXT NOT NULL DEFAULT 'inferred',
+    -- NULL when the transcript is not in one of this host's own log directories.
+    host TEXT
 );
 CREATE INDEX sessions_by_id ON sessions(session_id);
 CREATE INDEX sessions_by_record ON sessions(record_id);
 CREATE INDEX sessions_by_recency ON sessions(recency_at);
+CREATE INDEX sessions_by_parent ON sessions(parent_session_id);
 CREATE TABLE files (
     path TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
@@ -375,17 +408,45 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     return _open_writer_counting(path, rebuild)[0]
 
 
+def _existing_version(path: Path) -> int | None:
+    """Version of the index at *path*; refuses a file that is not a session index.
+
+    Inspect read-only before chmod, WAL setup or deletion. Even --rebuild only
+    discards a recognizable index, never an arbitrary file at a misconfigured
+    path. An unrecognizable corrupt index must be moved aside by its owner,
+    since we cannot distinguish it from unrelated data.
+    """
+    try:
+        version, tables = _probe_index(path)
+        recognized = (
+            version is not None
+            and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
+        )
+    except OSError as exc:
+        # Unreadable path, or no room for the probe's scratch copy: the file may
+        # well be our index, so don't tell the user to discard it.
+        raise SessionIndexError(
+            f"could not inspect the existing session index at {path}: {exc}; "
+            f"free disk space or fix its permissions, or set {INDEX_ENV} to a new path"
+        ) from exc
+    except (sqlite3.DatabaseError, ValueError, TypeError):
+        recognized = False
+    if not recognized:
+        raise SessionIndexError(
+            f"refusing to overwrite a file that is not a recognizable session index: {path}; "
+            f"set {INDEX_ENV} to a new path or move this file aside yourself"
+        )
+    return version
+
+
 def _open_writer_counting(
     path: Path, rebuild: bool, sealing: bool = False, empty_dirs: Sequence[Path] = ()
 ) -> tuple[sqlite3.Connection, int]:
-    """Open the index for writing; caller holds the writer lock.
+    """Open the index for writing in place; caller holds the writer lock.
 
     Also returns how many sessions with no transcript were carried into a fresh index.
-
-    Inspect existing files read-only before chmod, WAL setup or deletion. Even
-    --rebuild only discards a recognizable index, never an arbitrary file at a
-    misconfigured path. An unrecognizable corrupt index must be moved aside by
-    its owner, since we cannot distinguish it from unrelated data.
+    A rebuild or version change discards the old index first; :func:`build_index`
+    builds those beside it instead (:func:`.index_stage.open_build_writer`).
     """
     version = None
     _sweep_stale_probes(path)
@@ -393,26 +454,7 @@ def _open_writer_counting(
     if carry.exists() and not path.exists():
         carry.rename(path)  # an earlier run stopped between parking and rebuilding
     if path.exists():
-        try:
-            version, tables = _probe_index(path)
-            recognized = (
-                version is not None
-                and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
-            )
-        except OSError as exc:
-            # Unreadable path, or no room for the probe's scratch copy: the file may
-            # well be our index, so don't tell the user to discard it.
-            raise SessionIndexError(
-                f"could not inspect the existing session index at {path}: {exc}; "
-                f"free disk space or fix its permissions, or set {INDEX_ENV} to a new path"
-            ) from exc
-        except (sqlite3.DatabaseError, ValueError, TypeError):
-            recognized = False
-        if not recognized:
-            raise SessionIndexError(
-                f"refusing to overwrite a file that is not a recognizable session index: {path}; "
-                f"set {INDEX_ENV} to a new path or move this file aside yourself"
-            )
+        version = _existing_version(path)
         if rebuild or version != INDEX_VERSION:
             if not archived_rows.park(path, carry, sealing=sealing, empty_dirs=empty_dirs):
                 # A carry left by an earlier run duplicates this index; importing
@@ -420,6 +462,10 @@ def _open_writer_counting(
                 archived_rows.drop_stale_carry(path, carry)
                 _remove_db(path)
             version = None
+    return _connect_writer(path, version is None, carry)
+
+
+def _connect_writer(path: Path, fresh: bool, carry: Path) -> tuple[sqlite3.Connection, int]:
     _create_private(path)
     conn = sqlite3.connect(path)
     try:
@@ -427,8 +473,8 @@ def _open_writer_counting(
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-65536")
-        if version is None:
-            conn.executescript(_SCHEMA)
+        if fresh:
+            conn.executescript(f"BEGIN;{_SCHEMA}COMMIT;")  # never half a schema on disk
             conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
             conn.commit()
             # Keep the recognition schema in the main file, even if a later
@@ -441,18 +487,45 @@ def _open_writer_counting(
         raise SessionIndexError(f"could not initialize the session index at {path}: {exc}") from exc
 
 
-def open_reader(path: Path | None = None) -> sqlite3.Connection:
-    """Open the index read-only. Raises :class:`IndexMissing` if unusable."""
+def open_reader(path: Path | None = None, *, allow_older: bool = False) -> sqlite3.Connection:
+    """Open the index read-only. Raises :class:`IndexMissing` if unusable.
+
+    With ``allow_older`` an index built by a version back to
+    :data:`MIN_READABLE_VERSION` is served too, so the read commands keep
+    working until a rebuild replaces it (see :func:`stale_index_note`).
+    """
     path = path or default_index_path()
     if not path.is_file():
         raise IndexMissing(f"no session index at {path}; run 'gptme-sessions index' first")
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-    if _stored_version(conn) != INDEX_VERSION:
-        conn.close()
-        raise IndexMissing(
-            "the session index is unreadable or from another version; run 'gptme-sessions index'"
-        )
-    return conn
+    version = _stored_version(conn)
+    if version == INDEX_VERSION or (
+        allow_older and version is not None and MIN_READABLE_VERSION <= version < INDEX_VERSION
+    ):
+        return conn
+    conn.close()
+    if version is None:
+        raise IndexMissing(f"the session index at {path} is unreadable; run 'gptme-sessions index'")
+    raise IndexMissing(
+        f"the session index at {path} was built by version {version}, this is {INDEX_VERSION}; "
+        "run 'gptme-sessions index' to rebuild it"
+    )
+
+
+def stale_index_note(path: Path | None = None) -> str | None:
+    """A one-line note when the index is from an older version that is still served."""
+    path = path or default_index_path()
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            version = _stored_version(conn)
+    except (OSError, sqlite3.Error):
+        return None
+    if version is None or not MIN_READABLE_VERSION <= version < INDEX_VERSION:
+        return None
+    return (
+        f"note: the session index is from version {version}, this is {INDEX_VERSION}; "
+        "answering from it until 'gptme-sessions index' has rebuilt it; turn numbers may change then"
+    )
 
 
 def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]:
@@ -497,6 +570,7 @@ def render_turn(msg: NormalizedMessage) -> str:
 _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "gptme": lambda start, end: discover_gptme_sessions(start, end),
     "claude-code": lambda start, end: discover_cc_sessions(start, end),
+    "claude-code-subagents": lambda start, end: lineage.discover_cc_subagents(start),
     "codex": lambda start, end: discover_codex_sessions(start, end),
     "copilot": lambda start, end: discover_copilot_sessions(start, end),
     "pi": lambda start, end: discover_pi_sessions(start, end),
@@ -504,89 +578,6 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "grok": lambda start, end: discover_grok_sessions(start, end),
     "gptme-extra": lambda start, end: discover_gptme_extra_sessions(start, end),
 }
-
-
-def source_fingerprint(source: Path) -> tuple[int, int]:
-    """Return ``(size, metadata_token)``, including native log companions.
-
-    The token includes timestamps and file identities; it is not an mtime.
-    Compare for equality only and retain the whole tuple as a read receipt.
-
-    Call only after authorizing the source path; companion detection may inspect
-    the source. Filesystem errors propagate to the caller.
-    """
-    return _source_fingerprint(source)
-
-
-def _source_fingerprint(source: Path) -> tuple[int, int]:
-    """Size and opaque metadata token, including atomic-replacement identity.
-
-    A native agy log is read together with its full companion, so a rewrite of
-    the companion alone must invalidate the indexed transcript.
-    """
-    stats = _source_stats(source)
-    return sum(st.st_size for st in stats), _metadata_token(stats, map(_stat_id, stats))
-
-
-def _source_stats(source: Path) -> list[os.stat_result]:
-    """Stat of the source, then of its agy companion if it has a readable one."""
-    stats = [source.stat()]
-    companion = native_full_companion(source)
-    if companion is not None:
-        try:
-            stats.append(companion.stat())
-        except OSError:
-            pass
-    return stats
-
-
-def _metadata_token(stats: Iterable[os.stat_result], ids: Iterable[str]) -> int:
-    # Keep the two-integer receipt shape, but bind it to file identity too.
-    # Otherwise an old receipt becomes valid again after an atomic rewrite and
-    # rebuild with the same size/mtime, silently changing citation coordinates.
-    return _stamp_token(":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids)))
-
-
-def _stamp_token(stamp: str) -> int:
-    return int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
-
-
-def _stat_id(st: os.stat_result) -> str:
-    return f"{st.st_dev}:{st.st_ino}"
-
-
-def _source_identity(source: Path) -> str:
-    """Device and inode of the source (and its agy companion), as ``dev:ino[|dev:ino]``.
-
-    Trajectories are appended in place, which keeps the inode, but gptme
-    rewrites conversation.jsonl on undo, edit and fork through a temp file and
-    ``os.replace``, which installs a new inode. A same-size rewrite in the same
-    timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
-    Fingerprint receipts also include this identity in their metadata token.
-    """
-    return "|".join(map(_stat_id, _source_stats(source)))
-
-
-def _only_device_changed(source: Path, stored: tuple[int, int, str | None]) -> bool:
-    """Whether a stored ``(size, token, file_id)`` differs only in device number.
-
-    Device numbers are assigned at mount time, so a reboot can renumber a whole
-    filesystem. Recomputing the token with the stored device numbers proves that
-    the size, mtime and inode still match.
-    """
-    size, token, file_id = stored
-    if file_id is None:
-        return False
-    try:
-        stats = _source_stats(source)
-    except OSError:
-        return False
-    ids = file_id.split("|")
-    return (
-        [i.rpartition(":")[2] for i in ids] == [str(st.st_ino) for st in stats]
-        and size == sum(st.st_size for st in stats)
-        and token == _metadata_token(stats, ids)
-    )
 
 
 # ``--root`` harness names that differ from their ``_DISCOVERERS`` key.
@@ -605,6 +596,7 @@ def discover_paths(
     env-configured roots, as in ``discover``/``sync``; other harnesses keep
     their defaults. Custom gptme roots also replace ``GPTME_EXTRA_LOGS_DIRS``.
     *include_evals* adds gptme's eval runs, which discovery otherwise leaves out.
+    Claude Code subagents are listed as sessions of their own.
     """
     end = date.max if days is None else date.today() + timedelta(days=1)
     start = date.min if days is None else date.today() - timedelta(days=days)
@@ -612,6 +604,8 @@ def discover_paths(
     replaced = {_ROOT_DISCOVERER_KEYS.get(h, h) for h in roots}
     if "gptme" in replaced:
         replaced.add("gptme-extra")
+    if "claude-code" in replaced:
+        replaced.add("claude-code-subagents")
     found: set[Path] = set()
     sources = [
         discover(start, end) for key, discover in _DISCOVERERS.items() if key not in replaced
@@ -620,6 +614,8 @@ def discover_paths(
         discover_harness_sessions(h, start, end, list(r), include_evals=include_evals)
         for h, r in roots.items()
     ]
+    if "claude-code" in roots:
+        sources.append(lineage.discover_cc_subagents(start, roots["claude-code"]))
     if include_evals and "gptme" not in replaced:
         sources.append(discover_harness_sessions("gptme", start, end, include_evals=True))
     for paths in sources:
@@ -653,6 +649,31 @@ _JOIN_FIELDS = (
     "cost_usd",
     "deliverables",
 )
+
+
+def _check_configured_roots(gone: Sequence[str] | None = None) -> None:
+    """Refuse to go on while a configured root is away: its sessions would look deleted.
+
+    With *gone*, the indexed files that left the disk, only roots that held one
+    of them count. A caller with its own *paths* depends on no other root.
+    """
+    try:
+        missing = load_config().missing
+    except ConfigError as exc:
+        if gone is not None:
+            return
+        raise SessionIndexError(str(exc)) from exc
+    if gone is not None:
+        missing = [
+            root
+            for root in missing
+            if any(p.startswith(os.path.join(os.path.realpath(root), "")) for p in gone)
+        ]
+    if missing:
+        raise SessionIndexError(
+            f"configured directory missing or empty: {', '.join(map(str, missing))}. "
+            f"No session was dropped. Mount it, or remove it from {config_path()}"
+        )
 
 
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
@@ -700,6 +721,12 @@ def _carried_join(
     return tuple(joined) if same else None
 
 
+# Failures to read a file at all, such as missing permission. They can go away
+# without any change to the file, so its stored size and mtime say nothing.
+_NOT_THE_FILES_FAULT = (OSError, MemoryError, DecompressorUnavailable)
+_RETRY_PREFIX = "could not read: "
+
+
 def _index_file(
     conn: sqlite3.Connection,
     path: Path,
@@ -731,6 +758,8 @@ def _index_file(
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.turns)]
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
+        if isinstance(exc, _NOT_THE_FILES_FAULT):
+            error = _RETRY_PREFIX + error
         logger.debug("cannot index %s: %s", path, exc)
 
     if transcript is not None and error is None:
@@ -744,9 +773,13 @@ def _index_file(
     # A record-less build then still has something to copy onto the next
     # successful INSERT. Only replace the row after a successful parse.
     if transcript is not None and error is None:
+        continued = (
+            continued_rows.prepare(conn, path, transcript, rendered) if data is None else None
+        )
         joined = _carried_join(conn, path, transcript, verified=data is not None)
         if (
-            joined is None
+            continued is None
+            and joined is None
             and conn.execute(
                 "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NOT NULL", (str(path),)
             ).fetchone()
@@ -756,35 +789,47 @@ def _index_file(
             # the path cannot hold both: keep them, and leave this file unread.
             logger.warning("%s is not the archived session indexed there; left unindexed", path)
             return False
-        _delete_session(conn, str(path))
-        cur = conn.execute(
-            "INSERT INTO sessions (session_id, harness, session_name, project, model,"
-            " started_at, last_activity, recency_at, path, turn_count)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (
-                citable_session_id(transcript, path),
-                transcript.harness,
-                transcript.session_name,
-                transcript.project,
-                transcript.model,
-                transcript.started_at,
-                transcript.last_activity,
-                transcript.started_at or transcript.file_modified_at,
-                str(path),
-                len(rendered),
-            ),
-        )
-        if joined:
-            conn.execute(
-                f"UPDATE sessions SET {', '.join(f'{f} = ?' for f in _JOIN_FIELDS)}"  # noqa: S608
-                " WHERE key = ?",
-                (*joined, cur.lastrowid),
+        offset = 0
+        if continued is not None:
+            key, offset, skip = continued
+            rendered = rendered[skip:]
+            refs = [r for r in refs if r.seq >= skip]
+            offset -= skip
+        else:
+            _delete_session(conn, str(path))
+            cur = conn.execute(
+                "INSERT INTO sessions (session_id, harness, session_name, project, model,"
+                " started_at, last_activity, recency_at, path, turn_count,"
+                " parent_session_id, parent_reason)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    citable_session_id(transcript, path),
+                    transcript.harness,
+                    transcript.session_name,
+                    transcript.project,
+                    transcript.model,
+                    transcript.started_at,
+                    transcript.last_activity,
+                    transcript.started_at or transcript.file_modified_at,
+                    str(path),
+                    len(rendered),
+                    transcript.parent_session_id,
+                    transcript.parent_reason,
+                ),
             )
+            assert cur.lastrowid is not None
+            key = cur.lastrowid
+            if joined:
+                conn.execute(
+                    f"UPDATE sessions SET {', '.join(f'{f} = ?' for f in _JOIN_FIELDS)}"  # noqa: S608
+                    " WHERE key = ?",
+                    (*joined, key),
+                )
         conn.executemany(
             "INSERT INTO turn_rows (session_key, seq, ts, role, tool_name, is_error, text)"
             " VALUES (?,?,?,?,?,?,?)",
             [
-                (cur.lastrowid, seq, m.timestamp, m.role, m.tool_name, int(m.is_error), text)
+                (key, seq + offset, m.timestamp, m.role, m.tool_name, int(m.is_error), text)
                 for seq, m, text in rendered
             ],
         )
@@ -795,7 +840,7 @@ def _index_file(
                 " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 [
                     (
-                        cur.lastrowid,
+                        key,
                         r.repo,
                         r.number,
                         r.branch,
@@ -803,13 +848,14 @@ def _index_file(
                         r.kind,
                         r.action,
                         r.ok,
-                        r.seq,
+                        r.seq + offset,
                         r.ts,
                     )
                     for r in refs
                 ],
             )
-    # Failures are remembered too, so a broken file is retried only when it changes.
+    # Failures are remembered too, so a broken file is retried only when it changes
+    # (see _RETRY_PREFIX for the ones that are always retried).
     conn.execute(
         "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id, refs_error)"
         " VALUES (?,?,?,?,?,?)",
@@ -836,6 +882,7 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
     key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
     wanted: dict[int, tuple[Any, ...]] = {}
     resolved: dict[str, str] = {}
+    exact: set[int] = set()
     seen = False
     for rec in records:
         if not rec.trajectory_path:
@@ -845,6 +892,12 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
         if raw not in resolved:
             resolved[raw] = raw if raw in key_by_path else os.path.realpath(raw)
         key = key_by_path.get(resolved[raw])
+        if key is not None:
+            exact.add(key)
+        else:  # Codex compressed the rollout since, or only the sealed plain one is left
+            key = key_by_path.get(other_form(resolved[raw]))
+            if key in exact:
+                continue
         if key is not None:
             wanted[key] = (
                 rec.session_id,
@@ -885,7 +938,8 @@ def build_index(
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
 
-    Only files whose size, mtime or inode changed are re-read. Sessions whose
+    Only files whose size, mtime or inode changed are re-read, and files that
+    could not be read last time. Sessions whose
     trajectory no longer exists are dropped, so the result equals a rebuild given
     the same ``records``. With ``records=None``, or a stream that yields no
     records, an incremental run keeps existing ledger fields, while a rebuild
@@ -897,7 +951,8 @@ def build_index(
     bundle cannot be verified the rows stay, marked ``unverified:<timestamp>``,
     so later builds keep them even without ``archives`` and the first build that
     can read the bundle verifies them. A session that was never sealed is
-    dropped as before.
+    dropped as before, and so is the unsealed live segment of a resumed one,
+    whose archived prefix stays.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
@@ -915,22 +970,42 @@ def build_index(
         except ArchiveError as exc:
             raise SessionIndexError(str(exc)) from exc
         unmounted = empty_dirs(archives or ())
-        conn, carried = _open_writer_counting(
-            path, rebuild, sealing=bool(archives), empty_dirs=unmounted
+        found = (
+            discover_paths(days, roots, include_evals=True)
+            if paths is None
+            else sorted({p.resolve() for p in paths})
+        )
+        if paths is None:
+            # After discovery, so that a disk that disappeared during it is noticed,
+            # and before opening the index, because a rebuild replaces the old one.
+            _check_configured_roots()
+        conn, carried, owed, publish = index_stage.open_build_writer(
+            path, rebuild, sealed, sealing=bool(archives), empty_dirs=unmounted
         )
         stack.callback(conn.close)
-        found = (
-            discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
-        )
+        found += sorted(set(owed).difference(found))
         stats.discovered = len(found)
         known = {
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
+        retry = {
+            row[0]
+            for row in conn.execute(
+                "SELECT path FROM files WHERE substr(error, 1, ?) = ?",
+                (len(_RETRY_PREFIX), _RETRY_PREFIX),
+            )
+        }
         gone = [p for p in known if not os.path.lexists(p)]
+        if gone:
+            _check_configured_roots(gone)
+        gone = archived_rows.fall_back_to_sealed(conn, gone, known, sealed)
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:
+                continue
+            if known_path in kept.prefix_only:
+                archived_rows.drop_live_suffix(conn, known_path)
                 continue
             _delete_session(conn, known_path)
             conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
@@ -964,10 +1039,11 @@ def build_index(
             except OSError:
                 file_id = None
             stored = known.get(str(source))
-            if stored == (size, mtime_ns, file_id):
+            again = str(source) in retry
+            if stored == (size, mtime_ns, file_id) and not again:
                 stats.unchanged += 1
             else:
-                if stored and file_id and _only_device_changed(source, stored):
+                if stored and file_id and not again and _only_device_changed(source, stored):
                     conn.execute(
                         "UPDATE files SET mtime_ns = ?, file_id = ? WHERE path = ?",
                         (mtime_ns, file_id, str(source)),
@@ -983,6 +1059,14 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
+        for replaced, current in archived_rows.replaced_since(conn):
+            archived_rows.hand_over(conn, replaced, current)
+            _delete_session(conn, replaced)
+            conn.execute("DELETE FROM files WHERE path = ?", (replaced,))
+            stats.removed += 1
+            stats.archived -= replaced in kept.newly
+            stats.unverified -= replaced in kept.unverified
+        lineage.label_sessions(conn)
         if records is not None:
             _join_records(conn, records)
         conn.execute(
@@ -991,6 +1075,7 @@ def build_index(
         )
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        publish()
     stats.seconds = time.monotonic() - began
     return stats
 
@@ -1001,7 +1086,8 @@ def content_digest(conn: sqlite3.Connection) -> str:
     for query in (
         "SELECT session_id, harness, session_name, project, model, started_at, last_activity,"
         " recency_at, path, turn_count, record_id, category, outcome, duration_seconds, token_count,"
-        " cost_usd, deliverables FROM sessions ORDER BY path",
+        " cost_usd, deliverables, parent_session_id, parent_reason, kind, kind_source, host"
+        " FROM sessions ORDER BY path",
         "SELECT s.path, t.seq, t.ts, t.role, t.tool_name, t.is_error, t.text FROM turn_rows t"
         " JOIN sessions s ON s.key = t.session_key ORDER BY s.path, t.seq",
         "SELECT s.path, r.seq, r.repo, r.number, r.branch, r.head_repo, r.kind, r.action, r.ok, r.ts"
@@ -1045,6 +1131,7 @@ class IndexSearch:
     partial: bool = False  # no turn matched every term; ranked by any-term match
     updated_at: str | None = None
     source_fingerprints: dict[str, tuple[int, int]] = field(default_factory=dict)
+    coverage: lineage.Coverage | None = None  # None for a search scoped to given sources
 
 
 # The caller owns authorization (logs root, harness, symlinks, test exclusions).
@@ -1073,6 +1160,14 @@ def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
                 continue
         except OSError:
             continue
+        if conn.execute(
+            "SELECT 1 FROM sessions WHERE path = ? AND archived_prefix > 0", (str(source),)
+        ).fetchone():
+            # Cached combined coordinates cannot address this live suffix's
+            # normalized transcript. Let scoped callers use their native scan.
+            raise SessionIndexError(
+                "continued archived session requires native source fallback: " + str(source)
+            )
         rows.append((str(source), *expected, file_id))
     conn.executemany("INSERT INTO allowed_sources VALUES (?, ?, ?, ?)", rows)
 
@@ -1100,6 +1195,10 @@ def _scope_fingerprint(conn: sqlite3.Connection, source: str) -> tuple[int, int]
     return expected
 
 
+def _since(days: int | None) -> str | None:
+    return None if days is None else (date.today() - timedelta(days=days)).isoformat()
+
+
 def _ranked_turns(
     conn: sqlite3.Connection,
     match: str,
@@ -1110,6 +1209,7 @@ def _ranked_turns(
     max_results: int,
     scoped: bool = False,
     exclude_roles: tuple[str, ...] = (),
+    runs: tuple[str, list[Any]] | None = None,
 ) -> list[tuple[Any, ...]]:
     """The best turns of the best sessions, ranked by each session's best turn.
 
@@ -1127,6 +1227,9 @@ def _ranked_turns(
     if exclude_roles:
         where.append("t.role NOT IN (SELECT value FROM json_each(?))")
         params.append(json.dumps(exclude_roles))
+    if runs:
+        where.append(runs[0])
+        params.extend(runs[1])
     if harness:
         where.append("s.harness = ?")
         params.append(harness)
@@ -1135,7 +1238,7 @@ def _ranked_turns(
         params.append(role)
     if days is not None:
         where.append("s.recency_at >= ?")
-        params.append((date.today() - timedelta(days=days)).isoformat())
+        params.append(_since(days))
     touched = ""
     if file_path:
         touched = (
@@ -1159,7 +1262,8 @@ def _ranked_turns(
             SELECT key FROM r WHERE n = 1{touched} ORDER BY best, path LIMIT ?
         )
         SELECT s.key, s.session_id, s.harness, s.path, s.started_at, r.seq, r.role, r.id, r.hits,
-               (SELECT count(*) FROM sessions o WHERE o.session_id = s.session_id)
+               (SELECT count(*) FROM sessions o WHERE o.session_id = s.session_id),
+               s.kind, s.parent_session_id
         FROM top JOIN r ON r.key = top.key JOIN sessions s ON s.key = top.key
         WHERE r.n <= ? ORDER BY r.best, r.path, r.n
     """  # noqa: S608 — fixed fragments, bound values
@@ -1201,6 +1305,9 @@ def search_index(
     file_path: str | None = None,
     sources: SourceScope | None = None,
     exclude_roles: tuple[str, ...] = (),
+    kinds: Sequence[str] | None = None,
+    subagents: bool = True,
+    allow_older: bool = False,
 ) -> IndexSearch:
     """Ranked full-text search, best sessions first.
 
@@ -1211,15 +1318,29 @@ def search_index(
     always cite exact source paths and include their snapshot fingerprints.
     The caller owns root/harness authorization; metadata checks are best-effort
     mutation detection, not an atomic snapshot of source files and SQLite.
+
+    ``kinds`` defaults to every kind of run but evals, and ``subagents=False``
+    leaves subagents out; ``coverage`` says what that took in. A search over
+    ``sources`` covers all of them unless ``kinds`` is given.
+
+    ``allow_older`` serves an index from an older readable version too (never
+    with ``sources``). Its turn numbers change at the rebuild, so a caller that
+    sets it should say so (see :func:`stale_index_note`); the default refuses.
     """
     terms = query_terms(query)
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older and sources is None)) as conn:
         # Ranking and follow-up lookups must see the same rows while a writer
         # replaces sessions (SQLite may reuse their integer keys).
         conn.execute("BEGIN")
         out = IndexSearch(updated_at=updated_at(conn))
         if sources is not None:
             _prepare_scope(conn, sources)
+            runs = lineage.run_filter(lineage.KINDS if kinds is None else kinds, subagents)
+        else:
+            runs = lineage.run_filter(kinds, subagents)
+            out.coverage = lineage.coverage(
+                conn, kinds, subagents, harness=harness, since=_since(days)
+            )
         if not terms:
             return out
         match = " ".join(terms)
@@ -1233,6 +1354,7 @@ def search_index(
             max_results,
             sources is not None,
             exclude_roles,
+            runs,
         )
         if not rows and len(terms) > 1:
             match = " OR ".join(terms)
@@ -1246,10 +1368,11 @@ def search_index(
                 max_results,
                 sources is not None,
                 exclude_roles,
+                runs,
             )
             out.partial = bool(rows)
         grouped: dict[int, SearchResult] = {}
-        for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id in rows:
+        for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id, *run in rows:
             result = grouped.get(key)
             if result is None:
                 started = None
@@ -1265,6 +1388,8 @@ def search_index(
                     hit_count=hits,
                     started_at=started,
                     summary=_summary(conn, key, exclude_roles),
+                    kind=run[0],
+                    parent_session_id=run[1],
                 )
             # Copies of a session share its id; only the path tells them apart.
             cited = session_id if sources is None and same_id == 1 else p
@@ -1341,6 +1466,7 @@ def read_turns(
     path: Path | None = None,
     sources: SourceScope | None = None,
     exclude_roles: tuple[str, ...] = (),
+    allow_older: bool = False,
 ) -> tuple[str, int, list[Turn]]:
     """Verbatim turns around ``seq``: (session_id, session turn count, turns).
 
@@ -1352,11 +1478,13 @@ def read_turns(
     fetching, and stale receipts fail instead of silently changing coordinates.
     ``exclude_roles`` omits roles without renumbering seq; an excluded center
     turn is refused. Unscoped CLI reads retain their cached-snapshot behavior.
+    ``allow_older`` serves an older readable index (never with ``sources``); the
+    turn numbers then change at the rebuild, as for :func:`search_index`.
     """
     session_ref, cited = parse_citation(ref)
     if sources is not None and Path(ref) in sources:
         session_ref, cited = ref, None
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older and sources is None)) as conn:
         conn.execute("BEGIN")
         if sources is not None:
             # Scoped callers must cite the exact source, never an id/prefix that
@@ -1492,13 +1620,15 @@ def run_sql(
     limit: int = 100,
     max_chars: int | None = None,
     timeout: float = SQL_TIMEOUT_SECONDS,
+    allow_older: bool = False,
 ) -> tuple[list[str], list[tuple[Any, ...]], bool]:
     """Run one read-only statement: (columns, rows, truncated).
 
     ``max_chars`` shortens long values as rows arrive, so a wide result is
-    never held in memory whole.
+    never held in memory whole. ``allow_older`` serves an older readable index,
+    whose ``turns.citation`` numbers change at the rebuild.
     """
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         conn.execute("PRAGMA query_only=ON")
         if hasattr(conn, "setlimit"):  # Python 3.11+
             conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES)
@@ -1527,10 +1657,12 @@ def run_sql(
         return columns, rows, truncated
 
 
-def describe(path: Path | None = None, samples: int = 2) -> list[dict[str, Any]]:
+def describe(
+    path: Path | None = None, samples: int = 2, *, allow_older: bool = False
+) -> list[dict[str, Any]]:
     """Tables, columns, row counts and sample rows, for writing queries."""
     out: list[dict[str, Any]] = []
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         for name in PUBLIC_TABLES:
             columns = [
                 {"name": row[1], "type": row[2] or ""}
@@ -1589,6 +1721,8 @@ class RefSessionHit:
     resume: str | None
     project: str | None = None
     path: str | None = None
+    kind: str | None = None
+    parent_session_id: str | None = None
 
 
 @dataclass
@@ -1635,6 +1769,9 @@ def refs_for(
     min_action: str | None = None,
     head_branch: str | None = None,
     head_repo: str | None = None,
+    kinds: Sequence[str] | None = None,
+    subagents: bool = True,
+    allow_older: bool = False,
 ) -> RefsForResult:
     """Find all indexed sessions that touched *ref* (``owner/repo#N`` or GitHub URL).
 
@@ -1642,6 +1779,8 @@ def refs_for(
     branch rows to the PR using any branch recorded on ``created``/``checked_out``
     rows for that ref (or *head_branch* and *head_repo* supplied by ``--gh``).
     Fork pushes match the head repository, never arbitrary same-named branches.
+    ``kinds`` and ``subagents`` choose the runs, as in :func:`search_index`, and
+    so does ``allow_older``: its citations are renumbered at the rebuild.
     """
     parsed = parse_ref(ref)
     if parsed is None:
@@ -1655,7 +1794,7 @@ def refs_for(
             raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
         min_rank = ACTION_RANK[min_action]
 
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         # Only explicit head provenance may associate a push with this PR.
         # Checkout output names a local branch, not its remote repository.
         branch_repos: set[tuple[str, str]] = set()
@@ -1679,10 +1818,14 @@ def refs_for(
         if since:
             where = f"({where}) AND julianday(COALESCE(r.ts, s.recency_at)) >= julianday(?)"
             params.append(since)
+        runs, run_params = lineage.run_filter(kinds, subagents)
+        where = f"({where}) AND {runs}"
+        params.extend(run_params)
 
         rows = conn.execute(
             "SELECT s.key, s.session_id, s.harness, s.session_name, s.project, s.path,"
-            " s.outcome, s.cost_usd, r.action, r.seq, r.ts"
+            " s.outcome, s.cost_usd, r.action, r.seq, r.ts, s.kind, s.parent_session_id,"
+            " s.parent_reason"
             " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
             f" WHERE {where}"  # noqa: S608
             " ORDER BY s.key, r.seq",
@@ -1701,6 +1844,9 @@ def refs_for(
         hits: list[RefSessionHit] = []
         for skey, srows in grouped.items():
             _, sid, harness, sname, project, spath, outcome, cost_usd = srows[0][:8]
+            kind, parent, reason = srows[0][11:]
+            # Claude Code resumes sessions, not their subagents.
+            to_resume = parent if harness == "claude-code" and reason == "subagent" else sid
             counts: dict[str, int] = {}
             strongest = "referenced"
             best_rank = -1
@@ -1731,9 +1877,11 @@ def refs_for(
                     last_ts=max(timestamps) if timestamps else None,
                     outcome=outcome,
                     cost_usd=cost_usd,
-                    resume=resume_hint(harness, sid, project, sname),
+                    resume=resume_hint(harness, to_resume, project, sname),
                     project=project,
                     path=spath,
+                    kind=kind,
+                    parent_session_id=parent,
                 )
             )
 
@@ -1758,8 +1906,13 @@ def refs_of(
     path: Path | None = None,
     min_action: str | None = None,
     since: str | None = None,
+    allow_older: bool = False,
 ) -> list[SessionRefHit]:
-    """Return every GitHub ref touched by *session* (session_id or path)."""
+    """Return every GitHub ref touched by *session* (session_id or path).
+
+    ``allow_older`` serves an older readable index; its citations are renumbered
+    at the rebuild, as for :func:`search_index`.
+    """
     min_rank = 0
     if min_action is not None:
         if min_action not in ACTION_RANK:
@@ -1767,7 +1920,7 @@ def refs_of(
             raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
         min_rank = ACTION_RANK[min_action]
 
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         skey, sid, _ = _resolve_session(conn, session)
         spath = conn.execute("SELECT path FROM sessions WHERE key = ?", (skey,)).fetchone()[0]
         prefix = _session_citation_prefix(conn, skey, sid, spath)

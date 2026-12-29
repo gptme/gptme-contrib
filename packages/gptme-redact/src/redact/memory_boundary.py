@@ -112,7 +112,9 @@ def _safe_metadata(value: str) -> str:
         or redact(view, block_severity=Severity.HIGH).blocked
         for view in dict.fromkeys((value, visible))
     ):
-        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(
+            value.encode("utf-8", errors="surrogateescape")
+        ).hexdigest()
         return f"[REDACTED:sha256:{digest}]"
     return value
 
@@ -736,38 +738,52 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    def _safe_print(text: str) -> None:
+        # Encode with the stream's encoding and replace what it cannot carry:
+        # path components may hold lone surrogates (surrogateescape), and an
+        # ASCII locale cannot encode the replacement character through print().
+        buf = getattr(sys.stdout, "buffer", None)
+        encoding = sys.stdout.encoding or "utf-8"
+        if buf is None:
+            print(text.encode(encoding, errors="replace").decode(encoding))
+            return
+        data = (text + "\n").encode(encoding, errors="replace")
+        sys.stdout.flush()
+        buf.write(data)
+        buf.flush()
+
     if args.dry_run:
         migration = preview_migration(args.root)
         if args.json:
             print(json.dumps(migration.to_dict(), indent=2))
             return 0
         for action, entries in migration.actions.items():
-            print(f"{action:<28} {len(entries)}")
+            _safe_print(f"{action:<28} {len(entries)}")
         for item in migration.requires_operator:
-            print(f"REQUIRES OPERATOR  {item['path']}: {item['reason']}")
-        print(f"safe_to_proceed: {migration.safe_to_proceed}")
+            _safe_print(f"REQUIRES OPERATOR  {item['path']}: {item['reason']}")
+        _safe_print(f"safe_to_proceed: {migration.safe_to_proceed}")
         return 0
 
     result = audit_workspace(args.root)
 
     if args.json:
-        print(json.dumps(result.to_dict(), indent=2))
+        _safe_print(json.dumps(result.to_dict(), indent=2))
         return 0
 
     for verdict in result.verdicts:
         action = verdict.migration_preview["action"]
-        print(
+        _safe_print(
             f"{verdict.classification:<24} {verdict.confidence:.2f}  "
             f"{verdict.path}  -> {action}"
         )
     for conflict in result.conflicts:
-        print(
+        _safe_print(
             f"CONFLICT name={conflict['name']} layers={conflict['layers']} "
             f"-> nearest root {conflict['resolved_layer']}"
         )
     below = result.to_dict()["summary"]["below_confidence_floor"]
     if below:
-        print(f"surfaced to operator (confidence < {CONFIDENCE_FLOOR}): {below}")
+        _safe_print(f"surfaced to operator (confidence < {CONFIDENCE_FLOOR}): {below}")
     return 0
 
 

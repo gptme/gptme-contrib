@@ -8,6 +8,7 @@ consensus responses with confidence scoring.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -76,6 +77,15 @@ class ConsortiumResult:
     agreement_score: float
 
 
+def _is_missing_api_key(error: BaseException | None) -> bool:
+    """Whether gptme raised this because a provider's API key is not set.
+
+    gptme has no exception type for this: it raises a KeyError that names the
+    environment variable.
+    """
+    return isinstance(error, KeyError) and "environment variable" in str(error).lower()
+
+
 def _retry_with_backoff(
     func,
     max_retries: int = 3,
@@ -104,9 +114,9 @@ def _retry_with_backoff(
         try:
             return func()
         except Exception as e:
-            # gptme raises KeyError for an API key that is not set: waiting
-            # will not set it.
-            if isinstance(e.__cause__, KeyError):
+            # Waiting will not set a missing API key. Any other KeyError, such as
+            # a field missing from a malformed response, may pass on a retry.
+            if _is_missing_api_key(e.__cause__):
                 raise
             last_exception = e
             error_msg = str(e).lower()
@@ -246,6 +256,17 @@ def _query_single_model(model: str, prompt: str) -> str:
         raise Exception(f"Failed to query {model}: {error_msg}") from e
 
 
+def _parse_confidence(raw: Any, default: float = 0.5) -> float:
+    """Parse confidence score from arbiter JSON, falling back to default on invalid values."""
+    if isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else default
+
+
 def _synthesize_consensus(
     question: str,
     responses: dict[str, str],
@@ -337,7 +358,7 @@ Respond in JSON format:
     if result:
         return {
             "consensus": result.get("consensus", "Unable to reach consensus"),
-            "confidence": float(result.get("confidence", 0.5)),
+            "confidence": _parse_confidence(result.get("confidence", 0.5)),
             "reasoning": result.get("reasoning", "No reasoning provided"),
         }
     else:

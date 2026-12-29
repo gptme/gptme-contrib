@@ -389,6 +389,77 @@ def test_browser_typed_message_is_capped_before_it_is_queued(
     assert queued == [{"text": "x" * 8000}]
 
 
+def test_browser_session_decision_queue_is_bounded_and_strips_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """session_decision frames are capped in flight and stripped of extra payload."""
+    monkeypatch.setattr("gptme_voice.realtime.server._MAX_PENDING_TYPED_MESSAGES", 3)
+    monkeypatch.setenv("GPTME_VOICE_OPERATOR", '{"conversation": "conv-op"}')
+    seen_decisions: list[dict] = []
+
+    class _FakeOperator:
+        conversation = "conv-op"
+
+        def __init__(self, raw: str, emit) -> None:
+            pass
+
+        async def decide(self, data: dict) -> None:
+            seen_decisions.append(data)
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(
+        "gptme_voice.realtime.session_operator.SessionOperator", _FakeOperator
+    )
+
+    async def _fake_fetch(_url: str, _key: str, _cid: str):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            loaded=True,
+            workspace=None,
+            workspace_known=True,
+            instructions="",
+            summary="",
+            messages=[],
+            recent_turns=[],
+        )
+
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.fetch_conversation_context", _fake_fetch
+    )
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = "sec"
+    server.gptme_server_url = "http://127.0.0.1:5700"
+    server.gptme_server_key = "valid-key"
+    huge = "x" * 5_000_000
+    frames = [
+        {
+            "type": "websocket.receive",
+            "text": json.dumps(
+                {
+                    "type": "session_decision",
+                    "id": f"d{i}",
+                    "approve": i == 0,
+                    "pad": huge if i == 0 else "",
+                }
+            ),
+        }
+        for i in range(10)
+    ]
+    frames.append({"type": "websocket.disconnect"})
+    websocket = _DummyBrowserWebSocket(frames)
+    websocket.query_params = {"conversation_id": "conv-op"}
+    websocket.headers = Headers({"x-gptme-voice-secret": "sec"})
+
+    _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
+
+    assert seen_decisions == [
+        {"id": "d0", "approve": True},
+        {"id": "d1", "approve": False},
+        {"id": "d2", "approve": False},
+    ]
+
+
 def test_voice_server_run_bounds_websocket_frame_size(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

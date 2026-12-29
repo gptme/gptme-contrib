@@ -5,11 +5,14 @@ must not resurrect a session's deletion, overwrite a collision, or change its
 index. No mocks, installed hooks, user config, or network remotes are involved.
 """
 
+import fcntl
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -585,3 +588,272 @@ def test_squash_reports_phantom_deletions_when_the_lock_never_clears(sandbox):
     assert "subject\t" in marker, marker
     # The path is in HEAD but absent from disk: exactly the "D " signature.
     assert not (sandbox.local / "subject").exists()
+
+
+def _signal_parent(
+    box: Sandbox, signame: str, nth: int = 1, command: str = "restore"
+) -> None:
+    """Signal the process that ran git COMMAND once its nth call has finished."""
+    real_git = shutil.which("git", path=box.env["PATH"])
+    assert real_git is not None
+    wrapper_dir = box.root / "git-wrapper"
+    wrapper_dir.mkdir()
+    wrapper = wrapper_dir / "git"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, signal, subprocess, sys\n"
+        f"rc = subprocess.run([{real_git!r}, *sys.argv[1:]]).returncode\n"
+        f"sent = pathlib.Path({str(box.root / 'signal-sent')!r})\n"
+        f"if sys.argv[1:2] == [{command!r}]:\n"
+        "    count = len(sent.read_text()) + 1 if sent.exists() else 1\n"
+        "    sent.write_text('x' * count)\n"
+        f"    if count == {nth}:\n"
+        f"        os.kill(os.getppid(), signal.{signame})\n"
+        "sys.exit(rc)\n"
+    )
+    wrapper.chmod(0o755)
+    box.env["PATH"] = f"{wrapper_dir}{os.pathsep}{box.env['PATH']}"
+
+
+def test_killed_materialization_leaves_marker_rows(sandbox):
+    """SIGKILL cannot be handled, so the rows must exist before the first restore.
+
+    ErikBjare/bob#2653: 60 of 66 files kept their old content under the new HEAD with
+    no marker, and the next commit of one of them reverted the merge.
+    """
+    _prepare(sandbox, "subject", "file", "updated")
+    _signal_parent(sandbox, "SIGKILL")
+    sandbox.publish()
+    assert (sandbox.root / "signal-sent").exists()
+    # "clean-control" sorts first and was restored; "subject" was never reached.
+    assert (sandbox.local / "clean-control").read_bytes() == b"upstream control\n"
+    assert (sandbox.local / "subject").read_bytes() == b"base\n"
+    marker = (sandbox.local / ".git" / "gsc-unreconciled.tsv").read_text()
+    assert "subject" in [line.split("\t")[0] for line in marker.splitlines()]
+
+
+@pytest.mark.parametrize("command", ["update-ref", "restore"])
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+def test_materialization_finishes_when_the_session_closes(sandbox, signame, command):
+    _prepare(sandbox, "subject", "file", "updated")
+    _signal_parent(sandbox, signame, command=command)
+    sandbox.publish()
+    assert (sandbox.root / "signal-sent").exists()
+    assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
+    assert sandbox.git(sandbox.local, "status", "--porcelain=v1", "-z") == b""
+    assert not (sandbox.local / ".git" / "gsc-unreconciled.tsv").exists()
+
+
+def test_git_restore_inherits_blocked_term_and_hup(sandbox):
+    # Git installs its own TERM/HUP handler once it holds index.lock, whatever
+    # disposition it inherited, so a group-wide signal would make `git restore` fail.
+    # Only a blocked signal survives that: it stays pending until the process exits.
+    _prepare(sandbox, "subject", "file", "updated")
+    real_git = shutil.which("git", path=sandbox.env["PATH"])
+    assert real_git is not None
+    wrapper_dir = sandbox.root / "git-wrapper"
+    wrapper_dir.mkdir()
+    wrapper = wrapper_dir / "git"
+    seen = sandbox.root / "blocked-in-restore"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, sys\n"
+        "if sys.argv[1:2] == ['restore']:\n"
+        "    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, set())\n"
+        f"    open({str(seen)!r}, 'a').write(\n"
+        "        f'{int(signal.SIGTERM in blocked)}{int(signal.SIGHUP in blocked)}\\n')\n"
+        f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n"
+    )
+    wrapper.chmod(0o755)
+    sandbox.env["PATH"] = f"{wrapper_dir}{os.pathsep}{sandbox.env['PATH']}"
+    sandbox.publish()
+    assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
+    assert seen.read_text().split() == ["11"] * len(seen.read_text().split())
+    assert seen.read_text().strip()
+
+
+def test_marker_is_written_only_under_its_own_lock(sandbox):
+    # Linked worktrees have their own push.lock and commit.lock but share the marker,
+    # so a settle in one must not read-modify-write while another publisher appends.
+    _prepare(sandbox, "subject", "file", "updated")
+    marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    attempted = sandbox.root / "marker-lock-attempted"
+    injection = sandbox.root / "injection"
+    injection.mkdir()
+    # Observe the real blocking flock call, not elapsed time before publish has
+    # even fetched. No production-only synchronization hook is needed.
+    (injection / "sitecustomize.py").write_text(
+        "import fcntl, os, pathlib\n"
+        "original_flock = fcntl.flock\n"
+        "def observed_flock(fd, operation):\n"
+        f"    lock = {str(marker) + '.lock'!r}\n"
+        "    if operation == fcntl.LOCK_EX and os.path.exists(lock):\n"
+        "        number = fd.fileno() if hasattr(fd, 'fileno') else fd\n"
+        "        actual, expected = os.fstat(number), os.stat(lock)\n"
+        "        if (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino):\n"
+        f"            pathlib.Path({str(attempted)!r}).touch()\n"
+        "    return original_flock(fd, operation)\n"
+        "fcntl.flock = observed_flock\n"
+    )
+    sandbox.env["PYTHONPATH"] = str(injection)
+    appeared = []
+    with open(str(marker) + ".lock", "ab") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+        def release_later() -> None:
+            deadline = time.monotonic() + 15
+            while not attempted.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if attempted.exists():
+                deadline = time.monotonic() + 0.2
+                while time.monotonic() < deadline:
+                    appeared.append(marker.exists())
+                    time.sleep(0.01)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+        releaser = threading.Thread(target=release_later)
+        releaser.start()
+        try:
+            sandbox.publish()
+        finally:
+            releaser.join()
+    assert attempted.exists(), "publisher never attempted the marker lock"
+    assert appeared and not any(appeared)
+    assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_ctrl_c_clears_the_rows_of_restored_files(sandbox, nth):
+    _prepare(sandbox, "subject", "file", "updated")
+    # The wrapper sends SIGINT after git restore succeeds, before Python records
+    # that success. Even this interrupted root must have its marker cleared.
+    _signal_parent(sandbox, "SIGINT", nth=nth)
+    sandbox.publish()
+    marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    if nth == 1:
+        assert marker.exists()
+        assert [line.split("\t")[0] for line in marker.read_text().splitlines()] == [
+            "subject"
+        ]
+        assert (sandbox.local / "subject").read_bytes() == b"base\n"
+    else:
+        assert not marker.exists()
+        assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
+
+
+def test_ctrl_c_stops_between_failed_index_lock_retries(sandbox):
+    """A deferred Ctrl-C must not wait out the retry budget of a failed restore.
+
+    gptme/gptme-contrib#4115: the deferral that records a successful restore before
+    honoring SIGINT enclosed the whole retry loop, so under sustained index.lock
+    contention Ctrl-C waited for GIT_SAFE_PUSH_MATERIALIZE_BUDGET_SECONDS.
+    """
+    _prepare(sandbox, "subject", "file", "updated")
+    # Signal the publisher after its first restore, which fails on the held lock.
+    _signal_parent(sandbox, "SIGINT", nth=1)
+    lock = sandbox.local / ".git" / "index.lock"
+    lock.write_bytes(b"")
+    env = {**sandbox.env, "GIT_SAFE_PUSH_MATERIALIZE_BUDGET_SECONDS": "120"}
+    started = time.monotonic()
+    try:
+        result = subprocess.run(
+            [str(SAFE_PUSH)],
+            cwd=sandbox.local,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    finally:
+        lock.unlink(missing_ok=True)
+    elapsed = time.monotonic() - started
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic  # publication itself succeeded
+    assert elapsed < 30, f"took {elapsed:.1f}s\n{diagnostic}"
+    assert "KeyboardInterrupt" in result.stderr, diagnostic
+    # Stopped before a second attempt; it did not retry until the deadline.
+    assert (sandbox.root / "signal-sent").read_text() == "x", diagnostic
+    # Neither root was restored, so both keep their unreconciled rows.
+    marker = (sandbox.local / ".git" / "gsc-unreconciled.tsv").read_text()
+    assert sorted(line.split("\t")[0] for line in marker.splitlines()) == [
+        "clean-control",
+        "subject",
+    ]
+    assert (sandbox.local / "subject").read_bytes() == b"base\n"
+
+
+@pytest.mark.parametrize("name", ["subject", "subject\nwith newline.txt"])
+def test_clean_run_keeps_only_older_marker_rows(sandbox, name):
+    _prepare(sandbox, name, "file", "updated")
+    marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    marker.write_text("elsewhere\told\tnew\n")
+    sandbox.publish()
+    assert marker.read_text() == "elsewhere\told\tnew\n"
+
+
+def test_row_of_a_skipped_name_that_ends_like_a_restored_one_survives(sandbox):
+    name = "x\nclean-control"
+    _prepare(sandbox, name, "file", "updated")
+    before = sandbox.git(sandbox.local, "rev-parse", "HEAD").decode().strip()
+    (sandbox.local / name).write_bytes(b"session edit\n")
+    sandbox.publish()
+    after = sandbox.git(sandbox.local, "rev-parse", "HEAD").decode().strip()
+    assert (sandbox.local / name).read_bytes() == b"session edit\n"
+    marker = (sandbox.local / ".git" / "gsc-unreconciled.tsv").read_text()
+    assert marker == f"{name}\t{before}\t{after}\n"
+
+
+def test_concurrent_append_survives_settlement(sandbox):
+    """Another worktree's complete block stays intact when this run settles."""
+    _prepare(sandbox, "subject", "file", "updated")
+    real_git = shutil.which("git", path=sandbox.env["PATH"])
+    assert real_git is not None
+    marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    wrapper_dir = sandbox.root / "git-wrapper"
+    wrapper_dir.mkdir()
+    wrapper = wrapper_dir / "git"
+    # A separate process appends under the shared lock after the last restore,
+    # while the materializer's original block is still pending settlement.
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import fcntl, pathlib, subprocess, sys\n"
+        f"rc = subprocess.run([{real_git!r}, *sys.argv[1:]]).returncode\n"
+        "if sys.argv[1:2] == ['restore'] and sys.argv[-1] == ':(literal)subject':\n"
+        f"    marker = pathlib.Path({str(marker)!r})\n"
+        "    with open(str(marker) + '.lock', 'ab') as lock:\n"
+        "        fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "        assert b'subject\\t' in marker.read_bytes()\n"
+        "        with marker.open('ab') as handle:\n"
+        "            handle.write(b'other-worktree\\tbefore\\tafter\\n')\n"
+        "sys.exit(rc)\n"
+    )
+    wrapper.chmod(0o755)
+    sandbox.env["PATH"] = f"{wrapper_dir}{os.pathsep}{sandbox.env['PATH']}"
+    sandbox.publish()
+    assert marker.read_bytes() == b"other-worktree\tbefore\tafter\n"
+    assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
+
+
+def test_failed_marker_replace_cleans_temporary_file(sandbox):
+    _prepare(sandbox, "subject", "file", "updated")
+    marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    marker.write_bytes(b"older\tbefore\tafter\n")
+    injection = sandbox.root / "injection"
+    injection.mkdir()
+    # Inject an actual filesystem failure into the running materializer, not a
+    # reimplementation of its marker code. Other os.replace calls are unchanged.
+    (injection / "sitecustomize.py").write_text(
+        "import os\n"
+        "original_replace = os.replace\n"
+        "def fail_marker_replace(src, dst, *args, **kwargs):\n"
+        f"    if os.path.abspath(dst) == {str(marker)!r}:\n"
+        "        raise OSError('injected marker replace failure')\n"
+        "    return original_replace(src, dst, *args, **kwargs)\n"
+        "os.replace = fail_marker_replace\n"
+    )
+    sandbox.env["PYTHONPATH"] = str(injection)
+    result = sandbox.publish()
+    assert "injected marker replace failure" in result.stderr
+    assert marker.read_bytes().startswith(b"older\tbefore\tafter\n")
+    assert not Path(str(marker) + ".tmp").exists()

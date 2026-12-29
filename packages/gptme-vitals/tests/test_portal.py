@@ -224,3 +224,16 @@ def test_envelope_page_without_data_says_so_and_unknown_slug_raises() -> None:
     assert "no data" in html and "badge-unknown" in html
     with pytest.raises(KeyError):
         render_envelope_page(GROUPED, "fleet", None)
+
+
+def test_card_and_page_show_the_page_status() -> None:
+    env = PageEnvelope(
+        slug="services",
+        status=Status.HEALTHY,
+        headline="h",
+        generated_at=NOW,
+        page_status=Status.DEGRADED,
+    )
+    degraded = f'<span class="badge {BADGE_CLASS[Status.DEGRADED]}">degraded</span>'
+    assert degraded in render_cards(REGISTRY, [env])
+    assert degraded in render_envelope_page(REGISTRY, "services", env)

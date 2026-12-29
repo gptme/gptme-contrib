@@ -22,7 +22,11 @@ def _records_dir() -> Path:
 def test_moved_set_matches_the_records_package() -> None:
     on_disk = {p.stem for p in _records_dir().glob("*.py")} - {"__init__"}
     # New records-only modules never had a gptme_sessions import path.
-    assert on_disk == set(_moved.MOVED) | {"codex_prs"}
+    assert on_disk == set(_moved.MOVED) | {
+        "behavior_counters",
+        "behavior_history",
+        "codex_prs",
+    }
     left_behind = {p.stem for p in Path(gptme_sessions.__file__).parent.glob("*.py")}
     assert not left_behind & _moved.MOVED
 

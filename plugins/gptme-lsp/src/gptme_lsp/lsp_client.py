@@ -473,9 +473,9 @@ class LSPServer:
         method = message.get("method", "")
         if method == "textDocument/publishDiagnostics":
             # Store diagnostics for later retrieval
-            params = message.get("params", {})
-            uri = params.get("uri", "")
-            raw_diagnostics = params.get("diagnostics", [])
+            params = message.get("params") or {}
+            uri = params.get("uri") or ""
+            raw_diagnostics = params.get("diagnostics") or []
             logger.debug(f"Received {len(raw_diagnostics)} diagnostics for {uri}")
 
             # Parse URI to file path
@@ -1206,7 +1206,7 @@ class LSPServer:
 
             # Parse parameters
             params: list[SignatureParameter] = []
-            for param_data in sig_data.get("parameters", []):
+            for param_data in sig_data.get("parameters") or []:
                 param_label = param_data.get("label", "")
                 if isinstance(param_label, list) and len(param_label) == 2:
                     # Label is [start, end] indices into signature label
@@ -1225,7 +1225,7 @@ class LSPServer:
 
         return SignatureInfo(
             signatures=signatures,
-            active_signature=result.get("activeSignature", 0),
+            active_signature=result.get("activeSignature") or 0,
             active_parameter=result.get("activeParameter"),
         )
 
@@ -1237,7 +1237,7 @@ class LSPServer:
         edits: list[TextEdit] = []
 
         # Handle "changes" format: { uri: TextEdit[] }
-        changes = result.get("changes", {})
+        changes = result.get("changes") or {}
         for uri, text_edits in changes.items():
             # Parse URI to file path
 
@@ -1262,7 +1262,7 @@ class LSPServer:
                 )
 
         # Handle "documentChanges" format (more complex, includes versioning)
-        doc_changes = result.get("documentChanges", [])
+        doc_changes = result.get("documentChanges") or []
         for doc_change in doc_changes:
             # TextDocumentEdit
             if "textDocument" in doc_change and "edits" in doc_change:
@@ -1374,10 +1374,10 @@ class LSPServer:
         # Parse range if present
         range_start = None
         range_end = None
-        if "range" in result:
-            r = result["range"]
-            start = r.get("start", {})
-            end = r.get("end", {})
+        r = result.get("range")
+        if isinstance(r, dict):
+            start = r.get("start") or {}
+            end = r.get("end") or {}
             range_start = (start.get("line", 0) + 1, start.get("character", 0) + 1)
             range_end = (end.get("line", 0) + 1, end.get("character", 0) + 1)
 
@@ -1578,13 +1578,13 @@ class LSPServer:
 
                 # Parse associated diagnostics
                 action_diags = None
-                if "diagnostics" in action:
+                if action.get("diagnostics") is not None:
                     action_diags = [
                         d
                         for d in diagnostics
                         if any(
                             ad.get("message") == d.message
-                            for ad in action.get("diagnostics", [])
+                            for ad in action["diagnostics"]
                         )
                     ]
 

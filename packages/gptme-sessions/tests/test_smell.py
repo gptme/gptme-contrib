@@ -437,6 +437,22 @@ def test_fence_close_must_be_the_marker_alone():
     assert _prose_blocks(text + "  \nProse after the block.") == [["Prose after the block."]]
 
 
+def test_indented_fence_ends_quote_and_heading_context():
+    """A fence cannot continue a quote or heading, so prose after it is prose."""
+    from gptme_sessions.smell import _prose_blocks
+
+    for opener in ("> note", "# Heading", "| a | b |"):
+        text = f"{opener}\n  ```\n  x\n  ```\n  Real prose here."
+        assert _prose_blocks(text) == [["Real prose here."]], opener
+    # From four columns the line may continue the quote or heading: its context
+    # is left alone, so the indented text after it is not read as prose.
+    for opener in ("> note", "# Heading"):
+        text = f"{opener}\n    ```\n    x\n    ```\n    Real prose here."
+        assert _prose_blocks(text) == [], opener
+    # A list item's own indented fence keeps the text after it inside the item.
+    assert _prose_blocks("- item\n  ```\n  x\n  ```\n  still the item") == []
+
+
 def test_list_item_paragraph_after_blank_line_is_not_prose():
     """An indented paragraph after a blank line still belongs to the list item."""
     from gptme_sessions.smell import _count_staccato_runs, _prose_blocks

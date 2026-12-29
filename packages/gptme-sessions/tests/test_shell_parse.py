@@ -557,3 +557,343 @@ class TestHasPrCreateCommandAfterGitSteps:
         from gptme_sessions.shell_parse import has_pr_create_command
 
         assert has_pr_create_command(cmd) is False
+
+    def test_comment_in_backticks_does_not_hide_a_later_pipe(self):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        # The comment ends at the closing backtick, so grep still filters the output.
+        assert has_pr_create_command("gh pr create --title `date # x`") is True
+        assert has_pr_create_command("gh pr create --title `date # x` | grep foo") is False
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "command, commits, pushes",
+    [
+        ("git commit --dry-run", False, False),
+        ("git -C /x commit -a --dry-run", False, False),
+        ("git commit --help", False, False),
+        ("git-safe-commit --help", False, False),
+        ("git push --dry-run", False, False),
+        ("git push -n origin master", False, False),
+        ("git commit -n -m x", True, False),  # --no-verify
+        ('git commit -m "support --dry-run"', True, False),
+        ("git commit -m --help", True, False),
+        ("git commit -m x -- --help", True, False),
+        ("git commit --dry-run && git commit -m x", True, False),
+        ("git commit -m x && git push --dry-run", True, False),
+        ("git commit --dry-run; git push", False, True),
+    ],
+)
+def test_previews_and_help_are_not_landings(monkeypatch, tree_sitter, command, commits, pushes):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert shell_parse.has_git_commit_command(command) is commits
+    assert shell_parse.has_git_push_command(command) is pushes
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("gh pr create --fill && gh pr checks --watch", True),
+        ("cat > b.md <<'EOF'\ntext\nEOF\ngh pr create --title t --body-file b.md", True),
+        ("bash scripts/safe-pr-create.sh --title t", True),
+        ("gh pr create --help", False),
+        ("grep -rn 'gh pr create' docs/", False),
+        ("cat > t.sh <<'EOF'\ngh pr create --fill\nEOF", False),
+    ],
+)
+def test_runs_pr_create(command, expected):
+    if not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    assert shell_parse.runs_pr_create(command) is expected
+
+
+LANDINGS = ("git commit -m x", "git push origin main", "gh pr create --fill")
+
+
+def _landings(command):
+    return (
+        shell_parse.has_git_commit_command(command),
+        shell_parse.has_git_push_command(command),
+        shell_parse.runs_pr_create(command),
+    )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("shell", ["bash", "sh -s", "sudo bash -e"])
+@pytest.mark.parametrize("landing", LANDINGS)
+def test_a_script_fed_to_a_shell_lands(monkeypatch, tree_sitter, shell, landing):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = f"{shell} <<'EOF'\nset -e\n{landing}\nEOF"
+    assert _landings(command) == tuple(landing == each for each in LANDINGS)
+
+
+@pytest.mark.parametrize("landing", LANDINGS)
+def test_a_heredoc_line_that_starts_with_the_delimiter(landing):
+    """tree-sitter-bash ends the heredoc there, so ``Erik`` ends ``<<'E'``."""
+    if not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    after = f"cat > note.md <<'E'\nErik: Safari wasn't built.\nE\n{landing}"
+    assert _landings(after) == tuple(landing == each for each in LANDINGS)
+    in_the_text = f"cat > note.md <<'E'\nEvery fork needs\n{landing}\nE\nls"
+    assert _landings(in_the_text) == (False, False, False)
+
+
+@pytest.mark.parametrize("redirect", ["2>&1 | tail -3", ">/dev/null", "2>&1"])
+def test_push_destination_is_never_a_redirect(monkeypatch, redirect):
+    import gptme_sessions.shell_parse as shell_parse
+
+    if shell_parse._TREE_SITTER_AVAILABLE:
+        assert shell_parse.git_push_destination(f"git push -q {redirect}") == ""
+        assert shell_parse.git_push_destination(f"git push -q origin main {redirect}") == "origin"
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", False)
+    assert shell_parse.git_push_destination(f"git push -q {redirect}") is None
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+@pytest.mark.parametrize(
+    "arguments, expected",
+    [
+        ("", []),
+        ("-q origin main", ["main"]),
+        ("-qu 'origin' \"main\"", ["main"]),
+        ("-fq --force-with-lease=main origin HEAD:main", ["HEAD:main"]),
+        ("-q -o ci.skip origin main", ["main"]),
+        ("-qo ci.skip origin main", ["main"]),
+        ("-qoci.skip origin main", ["main"]),
+        ("-q '--push-option' ci.skip origin main", ["main"]),
+        ("-q --push-option=ci.skip origin main", ["main"]),
+        ("-q -- origin main", ["main"]),
+        # Not a plain branch update, however it is written.
+        ("-q origin --tags", None),
+        ("-q origin '--tags'", None),
+        ('-q origin "--tags"', None),
+        ("-q origin \\--tags", None),
+        ("-q origin --tag", None),
+        ("-q origin '--delete' main", None),
+        ("-qd origin main", None),
+        ("-q origin '-d' main", None),
+        ("-q --mirror origin", None),
+        ("-q origin ':main'", None),
+    ],
+)
+def test_push_refspecs_only_for_plain_branch_updates(arguments, expected):
+    command = f"git push {arguments}"
+    assert shell_parse.git_push_refspecs(command) == expected
+    assert shell_parse.git_push_destination(command) == ("origin" if arguments else "")
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_abbreviated_preview_flags_land_nothing(monkeypatch, tree_sitter):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert not has_git_push_command("git push --dry origin main")
+    assert not has_git_commit_command("git commit --dry-r")
+    assert has_git_commit_command("git commit -m --dry")
+    assert has_git_push_command("git push --del origin old")
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh", "zsh", "dash", "/bin/ksh"])
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --fill'")
+    assert not shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --help'")
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("command", "written"),
+    [
+        # A reply that starts by quoting the reviewer (gptme/gptme-contrib#4161).
+        (
+            "gh pr comment 12 --body \"$(cat <<'EOF'\n> Should this be a list?\n\nYes.\nEOF\n)\"",
+            [],
+        ),
+        ("cat <<'EOF'\n> quoted\nEOF", []),
+        # A write inside text or a script that is only being written.
+        ("cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        ("cat > a.md <<EOF\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        ("python3 - <<'PY'\ncmd = '''cat > b.md <<X\nhi\nX'''\nPY", []),
+        # A line that only starts with the delimiter does not end the body.
+        ("cat > a.sh <<'E'\nEcho=1\ncat > b.md <<X\nhi\nX\nE", ["a.sh"]),
+        # These do run.
+        ("bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("\"bash\" <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("cat <<'EOF' | 'bash'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("cat <<'EOF' | bash\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        (
+            "tee a.sh <<'EOF' | sudo sh -s 2>&1 | tail -3\ncat > b.md <<X\nhi\nX\nEOF",
+            ["a.sh", "b.md"],
+        ),
+        ("bash -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
+        ("result=$(bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)", ["b.md"]),
+        (
+            "gh pr comment 12 --body \"$(bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"",
+            ["b.md"],
+        ),
+        (
+            "bash <<EOF\ncat > doc.md <<'DOC'\n$(tee b.md <<X\nhi\nX\n)\nDOC\nEOF",
+            ["b.md", "doc.md"],
+        ),
+        ('timeout 9 bash -e -lc "$(cat <<EOF\ncat > b.md <<X\nhi\nX\nEOF\n)"', ["b.md"]),
+        ("eval \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
+        ("git commit -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", []),
+        ("bash -eo pipefail <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("bash -n <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", []),
+        ("bash --norc <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("bash -o noexec <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", []),
+        ("cat > bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["bash"]),
+        ("time nohup /bin/bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("docker exec -i box sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("sudo bash \\\n  -e \\\n  -u <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        # The body starts after the whole command, continued lines included.
+        ("cat <<'EOF' \\\n  > notes.md\nhi\nEOF", ["notes.md"]),
+        ("cat <<'EOF' | \\\n  bash\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("tee a.md <<'EOF' \\\n  | sort \\\n  | wc -l\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        ("cat > a.sh \\\n  <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh", "b.md"]),
+        ("cat > a.sh <<'EOF' \\\n  && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh", "b.md"]),
+        ("cat \\\n  > a.sh \\\n  <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        ("bash \\\n  <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("echo 'x \\\ny'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        # A comment and an escaped backslash do not continue.
+        ("# see <<EOF \\\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ("cat > a.md <<'EOF' \\\\\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        # A shell that is only mentioned runs nothing.
+        (
+            'gh pr comment 1 --title "Fix bash completion" --body "$(cat <<\'EOF\'\n'
+            'cat > b.md <<X\nhi\nX\nEOF\n)"',
+            [],
+        ),
+        (
+            'gh pr comment 5 \\\n  --title "bash fix" \\\n  --body "$(cat <<\'EOF\'\n'
+            'cat > b.md <<X\nhi\nX\nEOF\n)"',
+            [],
+        ),
+        ("cat > a.md <<'EOF'  # for zsh users\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        # A later shell may read the written script, but an unrelated one does not.
+        ("cat > a.sh <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh", "b.md"]),
+        ("cat > a.sh <<'EOF'; echo ls | bash\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        ("cat > a.md <<EOF\n$(tee b.md <<X\nhi\nX\n)\nEOF", ["a.md", "b.md"]),
+        ("cat > a.md <<'A'\nx\nA\ncat > b.md <<'B'\ny\nB", ["a.md", "b.md"]),
+        ("cat <<A > a.md; cat <<B > b.md\nx\nA\ny\nB", ["a.md", "b.md"]),
+        # `<<EOF` in a comment or a quoted string opens nothing.
+        ("# write it with <<EOF\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ("echo 'x <<EOF'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ("echo 'x\ny <<EOF'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ('echo "x <<EOF"\ncat > b.md <<EOF\nhi\nEOF', ["b.md"]),
+        # Nor does a left shift.
+        ("echo $((1<<2))\ncat > b.md <<EOF\nitems:\n2\nEOF", ["b.md"]),
+        ("(( x = 1 << n ))\ncat > b.md <<EOF\nn\nEOF", ["b.md"]),
+        ("echo $((1<<2)); cat > b.md <<EOF\n2\nEOF", ["b.md"]),
+        # No closing line: not taken for a here-document.
+        ("echo '1 << n'\ncat > b.md <<X\nhi\nX", ["b.md"]),
+    ],
+)
+def test_only_heredocs_that_run_write_files(monkeypatch, tree_sitter, command, written):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert sorted(bash_heredoc_write_paths(command)) == written
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("header", "tail", "runs"),
+    [
+        (" && bash a.sh", "", True),
+        ("; /bin/sh ./a.sh", "", True),
+        ("", "\nbash -e -o pipefail a.sh", True),
+        ("", "\ncommand bash -- a.sh", True),
+        ("", "\nresult=$(bash a.sh)", True),
+        ("", '\nresult="$(echo "$(bash a.sh)")"', True),
+        ("", "\nresult=`bash a.sh`", True),
+        ("", "\n. ./a.sh", True),
+        ("", "\nsource a.sh", True),
+        ("", "\nchmod +x a.sh && ./a.sh", True),
+        ("", "\nbash < a.sh", True),
+        ("", "\nbash -e <'./a.sh' > log.txt", True),
+        (" && sh <a.sh", "", True),
+        ("", "\ncat a.sh | bash", True),
+        # Copied, moved or passed on first, it still runs.
+        ("", "\ncat a.sh | tee log | bash", True),
+        ("", "\ncp a.sh run.sh && bash run.sh", True),
+        ("", "\nmv a.sh run.sh; sh ./run.sh; cp run.sh a.sh", True),
+        ("", "\nmkdir bin; cp a.sh bin/ && bash bin/a.sh", True),
+        ("", "\ncat a.sh | tee log | wc -l", False),
+        ("", "\ncp a.sh run.sh; cat run.sh", False),
+        ("", "\necho 'exit 0' > c.sh; bash c.sh < a.sh", False),
+        ("", "\nbash -c 'bash a.sh'", True),
+        ("", "\ntimeout 9 bash -ec 'cd . && sh < a.sh'", True),
+        ("", "\neval 'bash a.sh'", True),
+        ("", "\nbash -c 'cat a.sh'", False),
+        ("", "\nbash -c true a.sh", False),
+        ("", "\nbash -nc 'bash a.sh'", False),
+        ("", "\nbash -n < a.sh", False),
+        ("", "\ncat a.sh | wc -l", False),
+        ("", "\nwc -l < a.sh", False),
+        ("", "\nbash -n a.sh", False),
+        ("", "\ncat a.sh", False),
+        ("", "\necho 'bash a.sh'", False),
+        ("", "\ncat > doc.txt <<'DOC'\nbash a.sh\nDOC", False),
+    ],
+)
+def test_written_script_executed_in_same_command(
+    tmp_path, monkeypatch, tree_sitter, header, tail, runs
+):
+    """Use Bash's actual files as the oracle, including the consensus-gate input."""
+    import shutil
+    import subprocess
+
+    from gptme_sessions.signals import extract_signals_cc
+
+    if not shutil.which("bash"):
+        pytest.skip("Bash is required for the execution oracle")
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = f"cat > a.sh <<'EOF'{header}\ncat > b.md <<X\nhi\nX\nEOF{tail}"
+    subprocess.run(["bash", "-c", command], cwd=tmp_path, check=True, capture_output=True)
+    assert (tmp_path / "b.md").exists() is runs
+    expected = ["a.sh", "b.md"] if runs else ["a.sh"]
+    if "doc.txt" in tail:
+        expected.append("doc.txt")
+    assert sorted(bash_heredoc_write_paths(command)) == expected
+    messages = [
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}],
+            },
+        }
+    ]
+    assert sorted(extract_signals_cc(messages)["file_writes"]) == expected
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_other_script_on_same_header_does_not_run_data(monkeypatch, tree_sitter):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = (
+        "cat > a.md <<'A'; cat > run.sh <<'B'\ncat > c.md <<X\nhi\nX\nA\necho hi\nB\nbash run.sh"
+    )
+    assert sorted(bash_heredoc_write_paths(command)) == ["a.md", "run.sh"]
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("mention", ["bash a.sh", "$(bash a.sh)"])
+def test_sibling_heredoc_mentions_do_not_execute_script(monkeypatch, tree_sitter, mention):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = f"cat > a.sh <<'A'; cat > doc.md <<'B'\ncat > c.md <<X\nhi\nX\nA\n{mention}\nB"
+    assert sorted(bash_heredoc_write_paths(command)) == ["a.sh", "doc.md"]

@@ -15,13 +15,19 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from gptme_sessions.codex_results import CodexResult, decode_codex_result
-from gptme_sessions.shell_parse import command_repo_dir
+from gptme_sessions.shell_parse import (
+    command_repo_dir,
+    git_push_destination,
+    git_push_refspecs,
+    has_pr_create_command,
+)
 from gptme_sessions.transcript import parse_gptme_toolcalls
 from gptme_sessions.transcript_source import gptme_parts
 
@@ -33,6 +39,8 @@ _COMMIT_LINE_RE = re.compile(r"^\[[^\]\n]*?\b([0-9a-f]{7,40})\]", re.MULTILINE)
 # `git push` reports each updated ref as `old..new` (or `old...new` when forced).
 _PUSH_RANGE_RE = re.compile(r"^\s*\+?\s*[0-9a-f]{7,40}\.\.\.?([0-9a-f]{7,40})\s", re.MULTILINE)
 _PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+")
+# `gh pr create` for a branch that has a PR: it opens nothing, and prints that PR's URL.
+_PR_EXISTS_RE = re.compile(r"^a pull request for branch .* already exists:", re.MULTILINE)
 
 
 def github_slug(directory: str) -> str | None:
@@ -72,8 +80,10 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
     """Public-linkable facts about a landed commit/push/PR: repo slug, sha, url."""
     detail: dict[str, str] = {}
     if kind == "pr_open":
+        # Even a single URL may come from an earlier lookup rather than the
+        # create. Link only output that can be attributed to creation.
         m = _PR_URL_RE.search(output)
-        if m:
+        if m and has_pr_create_command(command or ""):
             detail = {"repo": m.group(1), "url": m.group(0)}
         return detail
     directory = command_repo_dir(command or "", cwd)
@@ -122,6 +132,24 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
                 elif refs is not None:
                     # Space-separated: git ref names cannot contain spaces.
                     detail["refs"] = " ".join(refs)
+        elif not updates and directory:
+            # `git push -q` prints no section; the command still says where to.
+            remote = _push_remote(directory, git_push_destination(command or ""))
+            if remote and not _updates_branches_only(directory, command or ""):
+                remote = None  # tags and deletions leave no reflog entry to pair with
+            if remote:
+                refs = _quiet_push_refs(directory, remote, git_push_refspecs(command or ""))
+                if refs is None:
+                    detail["remote"] = remote  # branch unknown: pair by remote
+                elif len(refs) == 1:
+                    detail["ref"] = refs[0]
+                elif refs:
+                    detail["refs"] = " ".join(refs)
+                else:
+                    detail["ref"] = ""  # no tracking ref moves, so no reflog to pair with
+            elif remote is not None:
+                moved = _refs_moved_by_url_push(directory, command or "")
+                detail["refs" if len(moved) > 1 else "ref"] = " ".join(moved)
     return detail
 
 
@@ -155,6 +183,200 @@ def _push_refs(directory: str, destination: str, branch: str) -> list[str] | Non
         return sorted(f"{remote}/{branch}" for remote in matches)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _updates_branches_only(directory: str, command: str) -> bool:
+    """Whether the quiet push can only have moved ``refs/remotes`` branches."""
+    specs = git_push_refspecs(command)
+    if specs is None:
+        return False
+
+    def exists(ref: str) -> bool:
+        run = subprocess.run(
+            ["git", "-C", directory, "rev-parse", "-q", "--verify", ref],
+            capture_output=True,
+            timeout=5,
+        )
+        return run.returncode == 0
+
+    try:
+        for spec in specs:
+            src = spec.lstrip("+").split(":", 1)[0]
+            if exists(f"refs/tags/{src}") and not exists(f"refs/heads/{src}"):
+                return False  # a tag push writes no refs/remotes reflog entry
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> list[str] | None:
+    """The remote-tracking refs a quiet push to ``remote`` moves.
+
+    Only a ref that the remote's fetch refspec maps gets updated (and logged):
+    a single-branch clone tracks one branch, so pushing another leaves no
+    receipt and the result is empty. None when the branches cannot be told.
+    """
+    git = ["git", "-C", directory]
+    run = partial(subprocess.run, capture_output=True, text=True, timeout=5)
+    try:
+        configured = run([*git, "config", "--get-all", f"remote.{remote}.push"])
+        if configured.returncode not in (0, 1):
+            return None
+        if not specs:
+            specs = configured.stdout.splitlines()
+            if not specs:
+                # @{push} needs an existing tracking ref. Configuration describes
+                # the destination even on a first push or a single-branch clone.
+                current = run([*git, "symbolic-ref", "-q", "HEAD"])
+                name = current.stdout.strip().removeprefix("refs/heads/")
+                mode = _push_config(directory, "push.default") or "simple"
+                if (
+                    current.returncode
+                    or not name
+                    or mode not in ("current", "simple", "upstream", "tracking")
+                ):
+                    return None
+                upstream_remote = _push_config(directory, f"branch.{name}.remote")
+                destination = name
+                if mode in ("upstream", "tracking") or (
+                    mode == "simple" and upstream_remote == remote
+                ):
+                    destination = _push_config(directory, f"branch.{name}.merge")
+                    if not destination:
+                        return None
+                specs = [f"{name}:{destination}"]
+        branches = []
+        for spec in specs:
+            src, _, dst = spec.lstrip("+").partition(":")
+            branch = (dst or src).removeprefix("refs/heads/")
+            if src == "HEAD" and not dst:
+                head = run([*git, "symbolic-ref", "-q", "HEAD"])
+                branch = (
+                    head.stdout.strip().removeprefix("refs/heads/") if head.returncode == 0 else ""
+                )
+            elif not dst:
+                # Git also accepts abbreviated sources such as heads/main;
+                # their destination is the resolved branch, not that spelling.
+                source = run([*git, "rev-parse", "--symbolic-full-name", "--verify", src])
+                full = source.stdout.strip()
+                if source.returncode == 0 and full.startswith("refs/heads/"):
+                    destination = _refspec_destination(configured.stdout.splitlines(), full) or full
+                    branch = destination.removeprefix("refs/heads/")
+            if not branch or branch.startswith("refs/") or "*" in branch:
+                return None
+            branches.append(branch)
+        # Exit 1 is "no such key": a remote without fetch refspecs tracks nothing.
+        fetch = run([*git, "config", "--get-all", f"remote.{remote}.fetch"])
+        if fetch.returncode not in (0, 1):
+            return None
+        refs = {
+            ref
+            for branch in branches
+            if (ref := _tracking_ref(fetch.stdout.splitlines(), f"refs/heads/{branch}"))
+        }
+        return sorted(refs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _refs_moved_by_url_push(directory: str, command: str) -> list[str]:
+    """The tracking refs a quiet push to a URL moved.
+
+    Git 2.43 moves none, even for the URL of a configured remote; 2.56 does. So
+    look: the ref's last reflog entry is a push, and it is at what was pushed.
+    """
+    url, specs = git_push_destination(command), git_push_refspecs(command)
+    if not url or not specs or len(specs) != 1 or not _updates_branches_only(directory, command):
+        return []
+    source = specs[0].lstrip("+").split(":", 1)[0]
+    run = partial(subprocess.run, capture_output=True, text=True, timeout=5, check=True)
+    git = ["git", "-C", directory]
+    moved = []
+    try:
+        tip = run([*git, "rev-parse", "--verify", f"{source}^{{commit}}"]).stdout.strip()
+        for remote in run([*git, "remote"]).stdout.split():
+            urls = run([*git, "remote", "get-url", "--push", "--all", remote]).stdout.splitlines()
+            if url not in urls:
+                continue
+            for ref in _quiet_push_refs(directory, remote, specs) or []:
+                last = run(
+                    [*git, "log", "-g", "-1", "--format=%H %gs", f"refs/remotes/{ref}"], check=False
+                )
+                if last.stdout.strip() == f"{tip} update by push":
+                    moved.append(ref)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return moved
+
+
+def _tracking_ref(fetch_specs: list[str], head: str) -> str | None:
+    """Where the first fetch refspec matching ``head`` stores it, under refs/remotes/."""
+    dst = _refspec_destination(fetch_specs, head)
+    return dst.removeprefix("refs/remotes/") if dst and dst.startswith("refs/remotes/") else None
+
+
+def _refspec_destination(specs: list[str], head: str) -> str | None:
+    """The first exact or wildcard refspec destination matching a full ref."""
+    for spec in specs:
+        src, _, dst = spec.lstrip("+").partition(":")
+        if not dst:
+            continue
+        before, star, after = src.partition("*")
+        if star:
+            if not (head.startswith(before) and head.endswith(after)):
+                continue
+            if len(head) < len(before) + len(after):
+                continue
+            dst = dst.replace("*", head[len(before) : len(head) - len(after)], 1)
+        elif src != head:
+            continue
+        return dst
+    return None
+
+
+def _push_config(directory: str, key: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", directory, "config", "--get", key],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.stdout.strip()
+
+
+def _push_remote(directory: str, destination: str | None) -> str | None:
+    """The configured remote a push named ("" for git's default) went to.
+
+    Empty when it is a URL or path; None when unknown.
+    """
+    if destination is None:
+        return None
+    git = ["git", "-C", directory]
+    try:
+        run = partial(subprocess.run, capture_output=True, text=True, timeout=5, check=True)
+        remotes = run([*git, "remote"]).stdout.split()
+        if destination in remotes:
+            return destination
+        if not destination:
+            # Preserve the unknown destination for an unborn checkout.
+            run([*git, "rev-parse", "--verify", "HEAD"])
+            branch = (
+                run([*git, "symbolic-ref", "-q", "HEAD"], check=False)
+                .stdout.strip()
+                .removeprefix("refs/heads/")
+            )
+            target = (
+                _push_config(directory, f"branch.{branch}.pushRemote")
+                or _push_config(directory, "remote.pushDefault")
+                or _push_config(directory, f"branch.{branch}.remote")
+                or (remotes[0] if len(remotes) == 1 else "origin")
+            )
+            return target if target in remotes else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return ""  # a URL or path: see _refs_moved_by_url_push
 
 
 def _without_userinfo(url: str) -> str:
@@ -244,6 +466,7 @@ class Extractor:
         return [
             self._ev(k, ts, tool=name, detail=landing_detail(k, command, cwd, output), **kw)
             for k in kinds
+            if not (k == "pr_open" and _PR_EXISTS_RE.search(output))
         ]
 
     def _result(
@@ -255,6 +478,11 @@ class Extractor:
         if failed:
             return [self._ev("error", ts, tool=name, **kw)]
         return self._landed(ts, name, kinds, command, cwd, output, **kw)
+
+
+# What Claude Code returns for a command it leaves running: started in the
+# background, or moved there by a timeout or an incoming message.
+_CLAUDE_BACKGROUND_RE = re.compile(r"Command [^\n]{0,90}\bbackground (?:with |\()ID: \w")
 
 
 class ClaudeCodeExtractor(Extractor):
@@ -315,11 +543,15 @@ class ClaudeCodeExtractor(Extractor):
         else:
             for block in blocks:
                 if block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                    text = result_text(block.get("content"))
+                    if _CLAUDE_BACKGROUND_RE.match(text):
+                        self._pending.pop(block["tool_use_id"], None)
+                        continue  # still running: nothing has landed or failed yet
                     out += self._result(
                         ts,
                         block["tool_use_id"],
                         bool(block.get("is_error")),
-                        result_text(block.get("content")),
+                        text,
                         **sub,
                     )
         return out
@@ -330,7 +562,13 @@ class ClaudeCodeExtractor(Extractor):
 # there keeps a line like "error: ..." printed by a hook during a successful
 # commit from turning the commit into an error.
 _GPTME_FENCED_RE = re.compile(r"^```.*?^```[ \t]*$", re.MULTILINE | re.DOTALL)
-_GPTME_STATUS_RE = re.compile(r"^(?:Return code: -?[1-9]\d*|Process interrupted\b)", re.MULTILINE)
+# A command stopped by the timeout or the output cap has no return code line.
+_GPTME_STATUS_RE = re.compile(
+    r"^(?:Return code: -?[1-9]\d*|Process interrupted\b"
+    r"|Command timed out \(after |Command killed \(output exceeded )",
+    re.MULTILINE,
+)
+_GPTME_BACKGROUND_RE = re.compile(r"(?:Promoted to|Started) background shell job #\d+")
 
 
 def gptme_result_failed(content: str) -> bool:
@@ -352,6 +590,9 @@ class GptmeExtractor(Extractor):
         if role == "system":
             call_id = rec.get("call_id")
             if isinstance(call_id, str):
+                if _GPTME_BACKGROUND_RE.match(content):
+                    self._pending.pop(call_id, None)
+                    return []  # still running: nothing has landed or failed yet
                 failed = gptme_result_failed(content)
                 return self._result(ts, call_id, failed, content)
             return []
@@ -370,7 +611,8 @@ class GptmeExtractor(Extractor):
                 # Markdown and XML results carry no call id to pair with, so
                 # report landings when the call is made.
                 out += self._landed(ts, name, kinds, command, self.cwd, "")
-        if not calls:
+        # `complete` is how an autonomous session says it is done.
+        if not calls or any(name == "complete" for name, *_ in calls):
             out.append(self._ev("turn_end", ts))
         return out
 
@@ -398,6 +640,10 @@ _CODEX_WORKDIR_KEY_RE = re.compile(r"""\bworkdir["']?\s*(?=:|[,}])""")
 _CODEX_WORKDIR_RE = re.compile(
     r"""\bworkdir["']?\s*:\s*(["'])((?:\\.|(?!\1).)*)\1\s*(?=[,}])""", re.DOTALL
 )
+_JS_ESCAPE_RE = re.compile(
+    r"\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(\r\n|.))", re.DOTALL
+)
+_JS_CONTROL = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 # A continuation poll names the handle it resumes: write_stdin(session_id) or wait(cell_id).
 _CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?([\w.-]+)""")
 # A yielded command that is never polled again (abandoned session, interrupted
@@ -405,6 +651,22 @@ _CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?([\w.-]+)"
 # follower can evict the extractor instead of retaining it indefinitely.
 _YIELDED_TTL_S = 30 * 60
 _SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash"}
+
+
+def _js_string(body: str) -> str:
+    """The value of a JavaScript string literal, given the text between its quotes."""
+
+    def char(m: re.Match[str]) -> str:
+        if code := m[1] or m[2] or m[3]:
+            return chr(int(code, 16)) if int(code, 16) <= sys.maxunicode else m[0]
+        # A backslash at the end of a line joins it with the next one.
+        return (
+            "" if m[4] in ("\n", "\r\n", "\r", "\u2028", "\u2029") else _JS_CONTROL.get(m[4], m[4])
+        )
+
+    # An emoji may be written as two \\u escapes, which are one character together.
+    text = _JS_ESCAPE_RE.sub(char, body)
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def _codex_status(result: CodexResult) -> int | None:
@@ -577,7 +839,7 @@ class CodexExtractor(Extractor):
                 return " ".join(argv)
             if isinstance(cmd, str):
                 return cmd
-        found = [m.group(2) for m in _CODEX_CMD_RE.finditer(text)]
+        found = [_js_string(m.group(2)) for m in _CODEX_CMD_RE.finditer(text)]
         return "\n".join(found) if found else None
 
     @staticmethod
@@ -590,7 +852,6 @@ class CodexExtractor(Extractor):
         if isinstance(args, dict):
             wd = args.get("workdir", args.get("working_directory"))
             return wd if isinstance(wd, str) and wd else None
-        found = set()
         commands = list(_CODEX_CMD_RE.finditer(text))
         # Workdir-looking shell text is not a JS argument. Remove command
         # spans before scanning, but count the original commands for safety.
@@ -603,16 +864,7 @@ class CodexExtractor(Extractor):
         # treat an explicit but undecodable workdir as the session default.
         if len(matches) != len(keys) or len(matches) != len(commands):
             return ""
-        for m in matches:
-            try:
-                wd = (
-                    json.loads('"' + m.group(2) + '"')
-                    if m.group(1) == '"'
-                    else re.sub(r"\\(['\\])", r"\1", m.group(2))
-                )
-            except ValueError:
-                return ""
-            found.add(wd)
+        found = {_js_string(m.group(2)) for m in matches}
         if found == {""}:
             return None  # An empty workdir uses the default, as in JSON args.
         return found.pop() if len(found) == 1 else ""

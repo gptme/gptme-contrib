@@ -49,6 +49,7 @@ async def test_named_cue_replaces_legacy_callbacks_once_per_attempt(name):
     expected = {
         "workspace_search": "read",
         "workspace_read": "read",
+        "web_search": "read",
         "look": "camera",
     }.get(name, "action")
     named.assert_awaited_once_with(expected)

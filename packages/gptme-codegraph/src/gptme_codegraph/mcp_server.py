@@ -279,9 +279,9 @@ def codegraph_def(
         symbols = extract_symbols(fp)
         matches = find_symbols(symbols, name)
         if matches:
-            s = matches[0]
-            result = {
+            result: dict[str, object] = {
                 "found": True,
+                "definitions": len(matches),
                 "matches": [
                     {
                         "name": s.name,
@@ -292,6 +292,7 @@ def codegraph_def(
                         "parent_class": s.parent_class,
                         "docstring": s.docstring[:200] if s.docstring else None,
                     }
+                    for s in matches[:20]
                 ],
             }
             # Cross-file fallback

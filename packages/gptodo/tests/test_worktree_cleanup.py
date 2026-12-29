@@ -115,3 +115,37 @@ def test_recently_active_merged_worktree_is_preserved(tmp_path: Path) -> None:
 
     assert cleanup_merged_worktrees(repo, base_branch="master", idle_days=7) == 0
     assert wt.exists()
+
+
+def test_sibling_worktree_with_shared_prefix_is_preserved(tmp_path: Path) -> None:
+    """Worktrees in sibling directories like .worktrees-other/ must not be deleted."""
+    repo = _make_repo(tmp_path)
+    sibling = repo / ".worktrees-other" / "stale"
+    sibling.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "worktree", "add", str(sibling), "-b", "sibling-branch", "master")
+    _age_tracked_files(sibling, days=30)
+
+    assert cleanup_merged_worktrees(repo, base_branch="master", idle_days=7) == 0
+    assert sibling.exists()
+    assert "sibling-branch" in _git(repo, "branch", "--list", "sibling-branch")
+
+
+def test_symlinked_workspace_cleans_only_own_worktrees(tmp_path: Path) -> None:
+    """Resolving paths handles symlinked workspaces without touching sibling worktrees."""
+    repo = _make_repo(tmp_path)
+    wt = _add_worktree(repo, "stale", "feature")
+    _age_tracked_files(wt, days=30)
+
+    sibling = repo / ".worktrees-extra" / "other"
+    sibling.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "worktree", "add", str(sibling), "-b", "other-branch", "master")
+    _age_tracked_files(sibling, days=30)
+
+    link = tmp_path / "repo-link"
+    link.symlink_to(repo)
+
+    assert cleanup_merged_worktrees(link, base_branch="master", idle_days=7) == 1
+    assert not wt.exists()
+    assert "feature" not in _git(repo, "branch", "--list", "feature")
+    assert sibling.exists()
+    assert "other-branch" in _git(repo, "branch", "--list", "other-branch")

@@ -95,6 +95,111 @@ def test_injected_transport_failure_is_a_reviewer_result():
     assert result.row()["outcome"] == "failed"
 
 
+NO_FINDINGS_KEY = json.dumps({"summary": "Reviewed.", "files": []})
+
+
+def scripted(answers, *, seconds=0.0, monkeypatch=None):
+    """A transport that plays *answers* in order, each taking *seconds*."""
+    calls = []
+    clock = [100.0]
+    if monkeypatch is not None:
+        monkeypatch.setattr(panel.time, "monotonic", lambda: clock[0])
+
+    def transport(reviewer, prompt, timeout):
+        calls.append(timeout)
+        clock[0] += seconds
+        answer = answers[len(calls) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer, {"input_tokens": 1000, "output_tokens": 100}, None
+
+    return {"host": transport}, calls
+
+
+def test_answer_without_findings_is_asked_for_once_more(monkeypatch):
+    good = json.dumps({"summary": "S.", "files": [], "findings": [finding()]})
+    transports, calls = scripted(
+        [NO_FINDINGS_KEY, good], seconds=40, monkeypatch=monkeypatch
+    )
+    result = panel.run_reviewer(
+        FIRST, "P", timeout=100, prices=PRICES, transports=transports
+    )
+    assert result.ok and len(result.findings) == 1
+    assert calls == [100, 60]  # the second call only gets the time that is left
+    row = result.row()
+    assert row["attempts"] == 2
+    assert row["tokens"] == {"input_tokens": 2000, "output_tokens": 200}
+    assert row["list_price_usd"] == pytest.approx(0.006)
+
+
+def test_two_unreadable_answers_fail_and_are_still_counted():
+    transports, calls = scripted([NO_FINDINGS_KEY, NO_FINDINGS_KEY])
+    result = panel.run_reviewer(FIRST, "P", prices=PRICES, transports=transports)
+    assert not result.ok and "unparseable" in result.error
+    assert len(calls) == 2
+    assert result.row()["tokens"]["input_tokens"] == 2000
+    assert result.list_price_usd == pytest.approx(0.006)
+
+
+def test_no_second_try_without_time_for_it(monkeypatch):
+    transports, calls = scripted(
+        [NO_FINDINGS_KEY, review_text()], seconds=60, monkeypatch=monkeypatch
+    )
+    result = panel.run_reviewer(FIRST, "P", timeout=100, transports=transports)
+    assert not result.ok and "unparseable" in result.error
+    assert calls == [100]
+
+
+def test_transport_failure_is_not_retried():
+    transports, calls = scripted([ReviewError("504"), review_text()])
+    result = panel.run_reviewer(FIRST, "P", transports=transports)
+    assert not result.ok and len(calls) == 1
+    assert result.list_price_usd is None
+
+
+def test_unknown_token_counts_do_not_lose_the_review():
+    """copilot reports None when its checkpoint has no token details."""
+
+    def transport(reviewer, prompt, timeout):
+        return review_text(), {"input_tokens": None, "output_tokens": 100}, None
+
+    result = panel.run_reviewer(FIRST, "P", transports={"host": transport})
+    assert result.ok, result.error
+    assert result.tokens == {"input_tokens": None, "output_tokens": 100}
+
+
+@pytest.mark.parametrize("counts", [(None, 30000), (30000, None)])
+def test_a_count_unknown_in_one_call_stays_unknown(counts):
+    answers = iter(zip([NO_FINDINGS_KEY, review_text()], counts, strict=True))
+
+    def transport(reviewer, prompt, timeout):
+        text, count = next(answers)
+        return text, {"input_tokens": count}, None
+
+    result = panel.run_reviewer(FIRST, "P", transports={"host": transport})
+    assert result.ok and result.tokens == {"input_tokens": None}
+
+
+@pytest.mark.parametrize(
+    ("second", "reported"),
+    [
+        ("host timed out after 60s", "no second answer in the time left"),
+        ("host HTTP 429 usage limit", "HTTP 429 usage limit"),
+    ],
+)
+def test_failed_second_call_reports_both_faults(second, reported):
+    """Quota errors stay visible; timeout text would trip the breaker."""
+    transports, calls = scripted([NO_FINDINGS_KEY, ReviewError(second)])
+    result = panel.run_reviewer(FIRST, "P", prices=PRICES, transports=transports)
+    assert not result.ok and len(calls) == 2
+    row = result.row()
+    assert reported in row["error"] and "unparseable" in row["error"]
+    assert "timed out" not in row["error"]
+    assert row["attempts"] == 2
+    assert row["tokens"]["input_tokens"] == 1000
+    assert row["list_price_usd"] == pytest.approx(0.003)
+
+
 def test_runner_forwards_inputs_and_preserves_consensus_accounting(monkeypatch):
     calls = []
 

@@ -42,9 +42,10 @@ test-integration:  ## Run integration tests (git hooks, etc.)
 
 test-unit:  ## Run unit tests (tests/ excluding tests/integration/)
 	@echo "Running unit tests..."
-	uv run --with pytest --with pytest-xdist --with rich --with ./packages/gptmail pytest tests/ \
-		--ignore=tests/integration/ \
-		-n auto \
+	uv run --with pytest --with pytest-xdist --with rich --with ./packages/gptmail \
+		--with feedparser --with beautifulsoup4 --with python-dotenv --with requests --with pyyaml --with click \
+		pytest $(if $(strip $(UNIT_TESTS)),$(UNIT_TESTS),tests/ --ignore=tests/integration/) \
+		-n auto --dist worksteal \
 		-v
 
 typecheck: typecheck-packages typecheck-scripts typecheck-plugins  ## Run all type checks

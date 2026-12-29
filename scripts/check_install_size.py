@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Iterator, Literal
+from typing import Iterator, Literal, Sequence
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -586,13 +586,16 @@ def print_failure_summary(result: CheckResult) -> None:
 
 
 def check_packages(
-    packages_dir: Path, verbose: bool = False, only: str | None = None
+    packages_dir: Path,
+    verbose: bool = False,
+    only: str | Sequence[str] | None = None,
 ) -> CheckResult:
     """Check all packages in packages/ directory.
 
     Args:
-        only: If set, check just this one package (measuring every package
-            builds a venv each, so local runs want a single target).
+        only: If set, check only this package (or sequence of package names).
+            Measuring every package builds a venv each, so local and scoped CI
+            runs can pass one or more targets.
 
     Returns:
         :class:`CheckResult` with counts for each failure class.
@@ -609,10 +612,15 @@ def check_packages(
         [p for p in packages_dir.iterdir() if p.is_dir() and not p.name.startswith(".")]
     )
     if only:
-        package_paths = [p for p in package_paths if p.name == only]
-        if not package_paths:
-            print(f"❌ No package named {only!r} in {packages_dir}")
+        requested = [only] if isinstance(only, str) else list(only)
+        requested_set = set(requested)
+        found_names = {p.name for p in package_paths}
+        missing = sorted(requested_set - found_names)
+        if missing:
+            for name in missing:
+                print(f"❌ No package named {name!r} in {packages_dir}")
             return CheckResult(False, 0, 0, 0)
+        package_paths = [p for p in package_paths if p.name in requested_set]
 
     for package_path in package_paths:
         # Skip symlinks (they point to gptme-contrib submodule)
@@ -682,7 +690,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument(
-        "--package", help="Check only this package (default: all packages)"
+        "--package",
+        action="append",
+        help="Check only this package (repeatable; default: all packages)",
     )
     args = parser.parse_args()
 
@@ -696,7 +706,10 @@ if __name__ == "__main__":
     print("Checking package install sizes...")
     print()
 
-    result = check_packages(packages_dir, args.verbose, args.package)
+    selected: str | list[str] | None = None
+    if args.package:
+        selected = args.package[0] if len(args.package) == 1 else args.package
+    result = check_packages(packages_dir, args.verbose, selected)
 
     if result:
         print()

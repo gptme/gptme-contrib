@@ -43,6 +43,31 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-29 - `gptme-sessions prune` also removes eval and subagent transcripts
+
+- **Action:** recommended
+- **Do:** if you run `gptme-sessions prune --apply`, on a schedule say, check that you can do without the raw
+  transcripts of eval runs (`gptme-evals-*`) and Claude Code subagents. Since the index covers them
+  (2026-12-27), `prune` deletes the ones that are in the bundle or receipt you give it. Before, it left them
+  on disk. Run it without `--apply` first to see what would go. To keep them, copy them elsewhere before you
+  prune by bundle (`seal` always packs them), or leave them out of the receipt.
+
+## 2026-12-27 - gptme-sessions reads extra log roots from a config file
+
+- **Action:** optional
+- **Do:** if you pass the same `--root` or `--archive` to `gptme-sessions` every time, or set
+  `GPTME_CC_EXTRA_PROJECTS_DIRS` or `GPTME_EXTRA_LOGS_DIRS`, you can list those directories in
+  `~/.config/gptme-sessions/config.toml` instead. See "Extra roots" in `packages/gptme-sessions/README.md`.
+  The variables keep working.
+
+## 2026-12-27 - The session index covers subagents and evals
+
+- **Action:** recommended
+- **Do:** run `gptme-sessions index` once; it rebuilds the whole index. Counts over `sessions` in
+  `gptme-sessions sql` go up. For the rows it held before, add `WHERE session_id NOT LIKE '%gptme-evals-%'
+  AND NOT (harness = 'claude-code' AND parent_reason IS 'subagent')`. `search` and `refs` leave out
+  evals unless you pass `--kind`; subagents appear with their parent, and `--no-subagents` drops them.
+
 ## 2026-12-26 - Codex signals use the shared result decoder
 
 - **Action:** recommended

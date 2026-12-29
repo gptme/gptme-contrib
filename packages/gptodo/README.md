@@ -57,10 +57,11 @@ Start in any git repository. The first `add` creates the `tasks/` directory.
 ```bash
 gptodo add "Write the landing page" --priority high
 echo "Run lint and tests on every push." | gptodo add "Set up CI"   # piped text is the body
+gptodo add "Fix the signup form" --next-action "Reproduce it on a phone"
 
 gptodo next       # the one to start with
 gptodo ready      # everything that can be started
-gptodo status     # everything, by state
+gptodo status     # open work, by state; --full includes all task states
 ```
 
 The file name is the task's ID, made from the title: `tasks/write-the-landing-page.md`.
@@ -117,7 +118,7 @@ gptodo import --source github --repo owner/repo --limit 10
 |---------|---------|
 | A task is missing from `ready` | `gptodo explain <id>` names the reason. |
 | You renamed or deleted a task file | `gptodo check` lists tasks that still require the old ID, and tasks that wait for each other. |
-| `Error reading tasks/x.md`, or a task is gone from `status` | `gptodo lint` names the file and the line. YAML allows no tabs. |
+| `Error reading tasks/x.md`, or a task is gone from `status --full` | `gptodo lint` names the file and the line. YAML allows no tabs. |
 | `Task not found` | Use the file name, not the title. `gptodo list` shows them. |
 
 ### Details of `add`
@@ -198,9 +199,10 @@ Behaviour attached to particular fields:
   Completed checklist items reopen for the next cycle; fenced examples and documented
   skips remain intact. Cycle-specific skip decisions must be revisited manually. Cron
   expressions are accepted but not evaluated, so such a task closes normally.
-- **Auto-unblock.** Marking a task `done` updates the tasks that depend on it. If the
-  `HOOK_TASK_DONE` environment variable names an executable, it is run as
-  `$HOOK_TASK_DONE <task-id> <task-name> <repo-root>` for every completed task.
+- **Auto-unblock.** Marking a task `done` or `cancelled` updates the tasks that depend on
+  it. If the `HOOK_TASK_DONE` environment variable names an executable, it is run as
+  `$HOOK_TASK_DONE <task-id> <task-name> <repo-root>` for every task marked `done`, not
+  for a cancelled one.
 
 ## Task states
 
@@ -245,7 +247,7 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 
 | Command | What it does |
 |---------|--------------|
-| `status [--compact] [--summary] [--issues] [--json] [--github]` | Overview grouped by state. `--compact` shows only backlog/todo/active/ready_for_review. `--type` / `--all` also cover the `tweets` and `email` directory types. |
+| `status [--compact\|--full] [--summary] [--issues] [--json] [--github]` | Overview grouped by state. Tasks default to `--compact` (backlog/todo/active/ready_for_review); `--full` includes all task states. Both retain the five-item backlog preview and any pool filters. Use `list --limit 0` or `status --json` to enumerate every matching task. Other types (`--type` / `--all`, including `tweets` and `email`) default to full output. `--json` always includes every state. |
 | `list [--sort state\|date\|name\|completion] [--active-only] [--context @tag] [--json\|--jsonl]` | Table of tasks. |
 | `ready [--state ...] [--json\|--jsonl] [--skip-claimed] [--use-cache]` | All unblocked tasks. `--state` takes `backlog`, `todo`, `active`, `ready_for_review`, `someday`, `draft`, `both` (the default: backlog+todo+active) or `actionable`. |
 | `next [--limit N] [--order priority\|unblock] [--json]` | The highest-priority ready task, or a simulated sequence of N tasks (see [more pages](#more-pages)). |

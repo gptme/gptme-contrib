@@ -388,6 +388,24 @@ class PostSessionResult:
     cache_creation_1h_tokens: int | None = None
 
 
+def _write_behavior_row(store: SessionStore, record: SessionRecord) -> None:
+    """One row of behavior counters for the session; never fails the hook."""
+    from gptme_sessions.config import load_config
+
+    from .behavior_history import count_record
+
+    try:
+        # A mistake in the file raises: rows under the wrong phrases, or against
+        # `enabled = false`, are worse than rows that a backfill adds later.
+        if not load_config().behavior.enabled:
+            return
+        row = count_record(record)
+        if row is not None:
+            store.behavior_history().add([row])
+    except Exception as exc:
+        logger.warning("behavior counters not written (non-fatal): %s", exc)
+
+
 def post_session(
     *,
     store: SessionStore,
@@ -683,11 +701,13 @@ def post_session(
     # --- Extract signals from trajectory ---
     if trajectory_path is not None and trajectory_path.is_file():
         try:
+            # Read before the extract and stamped after it succeeds, like
+            # gptme-sessions sync: later syncs skip an unchanged file, but not
+            # lines the session wrote while this one was being extracted.
+            source_revision = trajectory_revision_for(trajectory_path)
             result = extract_from_path(trajectory_path)
             signals = result
-            # Stamp after a successful extract so later syncs can skip
-            # unchanged files. Same contract as gptme-sessions sync.
-            trajectory_revision = trajectory_revision_for(trajectory_path)
+            trajectory_revision = source_revision
             grade = result.get("grade")
             traj_productive = result.get("productive")
             usage = result.get("usage")
@@ -1587,8 +1607,10 @@ def post_session(
         if estimated is not None:
             record.cost_usd = estimated
             cost_usd = estimated
+    if signals is not None:
+        record.record_transcript_grade(signals, transcript_revision=trajectory_revision)
     if grade is not None:
-        record.set_productivity_grade(grade)
+        record.set_productivity_grade(grade, transcript_revision=trajectory_revision)
         if bookkeeping_reclassified:
             record.grade_reasons["productivity"] = (
                 f"bookkeeping_commits_as_writes:n={bookkeeping_reclassified}"
@@ -1620,6 +1642,7 @@ def post_session(
         except Exception as e:
             logger.warning("Duplicate journal_path check failed (non-fatal): %s", e)
     store.append(record)
+    _write_behavior_row(store, record)
 
     return PostSessionResult(
         record=record,

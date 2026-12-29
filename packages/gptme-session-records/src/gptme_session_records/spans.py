@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from gptme_sessions.cc_usage import CCUsage
+from gptme_sessions.gptme_fences import OUT, fence_roles
 
 from .gptme_tool_calls import message_calls, result_call_index
 
@@ -28,6 +29,16 @@ if TYPE_CHECKING:
     pass  # avoid circular import; subagent_record_files imported lazily
 
 _EXIT_CODE_RE = re.compile(r"(?:Exit code|exit code):\s*(\d+)")
+
+# gptme's shell tool ends the result of a failed command with a line
+# "Return code: N" (it writes none for 0; older results say "Exit code: N"),
+# after the closing fence of the command's last output block and before an
+# optional note on redacted secret values. Only that position is read: a line
+# the command printed is always followed by gptme's closing fence, however
+# unbalanced the markdown inside the output is.
+_GPTME_TRAILER_RE = re.compile(r"(?:Return code|Exit code|exit code): ?(-?\d+)")
+_GPTME_REDACTION_NOTE_PREFIX = "Redacted secret values on "
+
 
 # codex exec_command annotates the subprocess exit in its plaintext output as
 # "Process exited with code N".
@@ -94,6 +105,35 @@ def _exit_code(content: object) -> int | None:
     text = _output_text(content)
     m = _EXIT_CODE_RE.search(text)
     return int(m.group(1)) if m else None
+
+
+def _gptme_trailer_exit_code(lines: list[str]) -> int | None:
+    """Code on gptme's status line at the end of a shell result, if there is one."""
+    i = len(lines) - 1
+    while i >= 0 and not lines[i].strip():
+        i -= 1
+    if i >= 0 and lines[i].startswith(_GPTME_REDACTION_NOTE_PREFIX):
+        i -= 1
+        while i >= 0 and not lines[i].strip():
+            i -= 1
+    m = _GPTME_TRAILER_RE.fullmatch(lines[i].rstrip()) if i >= 0 else None
+    return int(m.group(1)) if m else None
+
+
+def _gptme_exit_code(content: str) -> int | None:
+    """Exit code of a gptme shell result: its status trailer, else ``_exit_code``.
+
+    The trailer is found by position, not by fence parsing, so unbalanced
+    markdown in stdout/stderr cannot hide it (gptme-contrib#4203). Other
+    gptme-authored codes, such as a job's ``Finished (exit code: N)``
+    header, are still read from outside the fenced output.
+    """
+    lines = content.split("\n")
+    trailer = _gptme_trailer_exit_code(lines)
+    if trailer is not None:
+        return trailer
+    outside = "\n".join(line for line, (role, _) in zip(lines, fence_roles(lines)) if role == OUT)
+    return _exit_code(outside)
 
 
 def _as_int(value: object) -> int | None:
@@ -679,7 +719,7 @@ def extract_spans_from_gptme_jsonl(
                 except TypeError:
                     pass  # mixed tz-aware/naive timestamps – leave sentinel
 
-            exit_code = _exit_code(content) if tool_name == "shell" else None
+            exit_code = _gptme_exit_code(content) if tool_name == "shell" else None
             # Shell success: explicit nonzero exit code overrides text heuristic;
             # missing exit code means "successful exit 0" (gptme only annotates nonzero)
             if tool_name == "shell" and exit_code is not None:
