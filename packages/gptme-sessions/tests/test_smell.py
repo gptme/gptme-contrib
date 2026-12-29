@@ -444,6 +444,11 @@ def test_indented_fence_ends_quote_and_heading_context():
     for opener in ("> note", "# Heading", "| a | b |"):
         text = f"{opener}\n  ```\n  x\n  ```\n  Real prose here."
         assert _prose_blocks(text) == [["Real prose here."]], opener
+    # From four columns a fence is not a fence in CommonMark: it continues the
+    # quote or heading, and so does the text after it.
+    for opener in ("> note", "# Heading"):
+        text = f"{opener}\n    ```\n    x\n    ```\n    Real prose here."
+        assert _prose_blocks(text) == [], opener
     # A list item's own indented fence keeps the text after it inside the item.
     assert _prose_blocks("- item\n  ```\n  x\n  ```\n  still the item") == []
 
