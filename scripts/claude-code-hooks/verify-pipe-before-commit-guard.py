@@ -398,6 +398,7 @@ _POLICY_NAMES_RE = re.compile(
 )
 _OPERATOR_RE = re.compile(r"\|\||&&|\||[;\n(){}]|(?<![<>&])&(?![>&])")
 _HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"])(\w+)\1")
+_HEREDOC_TEXT_READERS = {"cat", "tee", "git", "gh", "python", "python3"}
 # Commands whose path arguments are data, not a script they run.
 _PATH_READERS = _BENIGN_PRODUCERS | {
     "git", "gh", "sed", "awk", "jq", "find", "stat", "du", "curl", "cd",
@@ -414,8 +415,8 @@ _SHARED_FLAG = "--shared-engine"
 _SHARED_TIMEOUT = 3  # seconds
 
 
-def _without_quoted_heredocs(command: str) -> str:
-    """*command* without the bodies of quoted heredocs, which are plain text."""
+def _without_text_heredocs(command: str) -> str:
+    """*command* without quoted heredoc bodies that are data, not shell to run."""
     kept: list[str] = []
     end: str | None = None
     for line in command.split("\n"):
@@ -424,8 +425,11 @@ def _without_quoted_heredocs(command: str) -> str:
                 end = None
             continue
         kept.append(line)
-        if match := _HEREDOC_RE.search(line):
-            end = match.group(2)
+        match = _HEREDOC_RE.search(line)
+        if match and "|" not in line[match.end() :]:
+            reader = _OPERATOR_RE.split(line[: match.start()])[-1].split()
+            if reader and reader[0] in _HEREDOC_TEXT_READERS:
+                end = match.group(2)
     return "\n".join(kept)
 
 
@@ -459,7 +463,7 @@ def _pipes_script_before_publication(command: str) -> bool:
     project's own check script. Only the order counts, since the pipe may follow
     a group or `fi` around the script.
     """
-    text = _normalized(_without_quoted_heredocs(command))
+    text = _normalized(_without_text_heredocs(command))
     script = piped = False
     start = 0
     for operator in _OPERATOR_RE.finditer(text):
