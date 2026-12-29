@@ -43,6 +43,15 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-29 - `gptme-sessions prune` also removes eval and subagent transcripts
+
+- **Action:** recommended
+- **Do:** if you run `gptme-sessions prune --apply`, on a schedule say, check that you can do without the raw
+  transcripts of eval runs (`gptme-evals-*`) and Claude Code subagents. Since the index covers them
+  (2026-12-27), `prune` deletes the ones that are in the bundle or receipt you give it. Before, it left them
+  on disk. Run it without `--apply` first to see what would go. To keep them, copy them elsewhere before you
+  prune by bundle (`seal` always packs them), or leave them out of the receipt.
+
 ## 2026-12-27 - gptme-sessions reads extra log roots from a config file
 
 - **Action:** optional
