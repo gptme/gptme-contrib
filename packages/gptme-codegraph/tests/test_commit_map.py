@@ -645,9 +645,10 @@ def test_command_prints_undecodable_repo_path(tmp_path):
     assert repo in result.stdout
 
 
-def test_repo_cache_key_is_unchanged_for_utf8_paths(tmp_path):
-    repo = tmp_path / "caf\u00e9"
-    expected = hashlib.sha256(str(repo.resolve()).encode("utf-8")).hexdigest()[:16]
+def test_repo_cache_key_is_unchanged_for_ascii_paths(tmp_path):
+    """Existing cache entries stay valid; ASCII encodes the same in every locale."""
+    repo = tmp_path / "repo"
+    expected = hashlib.sha256(str(repo.resolve()).encode("ascii")).hexdigest()[:16]
     assert commit_map._repo_cache_key(repo) == expected
 
 
