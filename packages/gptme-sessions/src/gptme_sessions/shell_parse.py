@@ -483,16 +483,16 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
         i += 1
         if "<<" not in line:
             continue
-        # Quoted text and comments are masked, going by all the lines so far.
-        masked = _mask_quoted("\n".join(out))[-len(line) :]
-        first = len(out) - 1
-        while first and out[first - 1].endswith("\\"):
-            first -= 1
-        continued = " ".join(part[:-1] for part in out[first:-1])
+        # Quoted text and comments are masked and continued lines joined, going by
+        # all the lines so far.
+        masked = _mask_quoted("\n".join(out))
+        start = len(masked) - len(line)
         for m in _HEREDOC_OP_RE.finditer(line):
-            if masked[m.start()] != "<" or line[: m.start()].endswith("<"):  # <<< is a here-string
+            if masked[start + m.start()] != "<" or line[: m.start()].endswith(
+                "<"
+            ):  # <<< is a here-string
                 continue
-            opened = masked[: m.start()]
+            opened = masked[: start + m.start()]
             if opened.rfind("((") > opened.rfind("))"):  # a left shift: $((1<<2))
                 continue
             word = next(g for g in (m.group(2), m.group(3), m.group(5)) if g is not None)
@@ -504,7 +504,7 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             else:
                 continue
             body = "\n".join(lines[i:end])
-            before = _split_shell_segments(f"{continued} {masked[: m.start()]}")[-1]
+            before = _split_shell_segments(opened)[-1]
             after = _HEREDOC_OP_RE.sub(" ", line[m.end() :])
             # Any shell in the pipeline counts, whatever its options and wrappers:
             # a body kept for nothing is only searched, a dropped one is lost.
