@@ -98,6 +98,8 @@ if argv[0] == "api" and len(argv) > 1:
     jq = argv[argv.index("--jq") + 1] if "--jq" in argv else ""
     # Permission probe: `gh api repos/<repo> --jq '.permissions | ...'`
     if path == "repos/" + repo and "permissions" in jq:
+        if can_merge == "error":
+            sys.exit(1)
         print(can_merge)
         sys.exit(0)
     if "/reviews" in path:
@@ -956,3 +958,59 @@ def test_failed_refresh_does_not_arm_cooldown(tmp_path: Path) -> None:
     log = marker.read_text()
     assert log.startswith("patch:9001\n"), log
     assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
+
+
+def _gate_note(head: str) -> dict:
+    """The gate's own note, as posted for a head that Greptile had scored."""
+    return {
+        "id": 9001,
+        "user": {"login": "test-author", "type": "User"},
+        "created_at": "2026-12-29T01:00:00Z",
+        "body": (
+            "CI-green and mergeable (Greptile 5/5) — **waiting only on a maintainer click**.\n\n"
+            "This PR is ready to merge, but the bot has pull-only access to this repo and "
+            "can't self-merge.\n\n"
+            f"<!-- bob-pm-human-merge-required head={head} -->"
+        ),
+    }
+
+
+def test_refreshed_note_does_not_carry_claims_about_the_old_head(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[_gate_note(HEAD_A)],
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    log = marker.read_text()
+    assert log.startswith("patch:9001\n"), log
+    assert "Greptile" not in log, log
+    assert "waiting only on a maintainer click" in log, log
+    assert log.count(f"bob-pm-human-merge-required head={HEAD_B}") == 1, log
+
+
+def test_failed_permission_check_does_not_arm_cooldown(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    for can_merge in ("error", "false"):
+        assert not marker.exists()
+        result = _run_gate(
+            tmp_path,
+            state_dir,
+            can_merge=can_merge,
+            marker=marker,
+            comments=[_gate_note(HEAD_A)],
+            head_sha=HEAD_B,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        assert "merge_ready" not in result.stdout
+    assert marker.read_text().startswith("patch:9001\n")

@@ -7,7 +7,7 @@
 # shellcheck shell=bash
 
 refresh_maintainer_waiting_comment_marker() {
-    local repo=$1 number=$2 head_sha=${3:-}
+    local repo=$1 number=$2 head_sha=${3:-} current_note=${4:-}
     printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$' || return 0
 
     local bot="${BOT_USERNAME:-$AUTHOR}"
@@ -63,7 +63,10 @@ refresh_maintainer_waiting_comment_marker() {
     esac
 
     local new_body
-    if printf '%s' "$old_body" | grep -Eq "<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[[:space:]]+head=[0-9a-f]+[[:space:]]*-->"; then
+    if [ -n "$current_note" ] && [[ "$old_body" == *"but the bot has pull-only access to this repo"* ]]; then
+        # The gate's own note: its CI and score claims are about the old head.
+        new_body=$current_note
+    elif printf '%s' "$old_body" | grep -Eq "<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[[:space:]]+head=[0-9a-f]+[[:space:]]*-->"; then
         new_body=$(printf '%s' "$old_body" | sed -E "s|<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[[:space:]]+head=[0-9a-f]+[[:space:]]*-->|${marker_tag}|g")
     else
         new_body="${old_body}
