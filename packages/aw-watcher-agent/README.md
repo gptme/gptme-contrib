@@ -32,9 +32,20 @@ This is the controller use case behind
 ```bash
 pipx install aw-watcher-agent   # or: pip install aw-watcher-agent / uv tool install aw-watcher-agent
 # latest unreleased master:
-pip install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/aw-watcher-agent"
+uv tool install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/aw-watcher-agent"
 # or, from a gptme-contrib checkout:
-pip install -e packages/aw-watcher-agent
+uv pip install -e packages/aw-watcher-agent
+```
+
+On master, aw-watcher-agent depends on `gptme-sessions`, which is not on PyPI
+yet. uv takes it from the same repository, but plain `pip` looks for it on
+PyPI and fails with "No matching distribution found for gptme-sessions". To
+use pip, name both packages in one command:
+
+```bash
+pip install \
+  "gptme-sessions @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-sessions" \
+  "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/aw-watcher-agent"
 ```
 
 This installs the `aw-watcher-agent` command. You need a running aw-server
