@@ -66,6 +66,23 @@ def test_heredoc_body_in_a_shell_script_argument_links() -> None:
     assert refs(command) == [("o/r", 12, "linked", None)]
 
 
+def test_stdin_heredoc_in_a_subshell_links() -> None:
+    command = f"(cd wt && gh pr create -R o/r --title x -F - <<'EOF'\n{TEXT}EOF\n)"
+    assert refs(command) == [("o/r", 12, "linked", None)]
+
+
+def test_equal_commands_keep_their_own_stdin_heredoc() -> None:
+    comment = "gh pr comment 5 -R o/r -F - <<'EOF'\nFixes #{}\nEOF\n"
+    rows = refs(comment.format(1) + comment.format(2), "")
+    assert [r[:2] for r in rows if r[2] == "linked"] == [("o/r", 1), ("o/r", 2)]
+
+
+def test_heredoc_before_the_arguments_does_not_hide_them() -> None:
+    assert refs("gh api --input - <<'EOF' repos/o/r/pulls/5/comments\n{}\nEOF", "") == [
+        ("o/r", 5, "commented", 1)
+    ]
+
+
 def test_commands_named_in_a_heredoc_body_are_not_actions() -> None:
     body = "It's ready:\n1) then run\ngh pr merge 5 -R o/r\n"
     command = f"gh pr comment 102 -R o/r --body \"$(cat <<'EOF'\n{body}EOF\n)\""
@@ -133,6 +150,9 @@ def test_a_variable_repo_is_not_replaced_by_the_checkout(tmp_path: Path) -> None
         ("R=o/r; (gh pr view 12 -R $R)", "o/r"),
         ("R=o/r; echo $(gh pr view 12 -R $R)", "o/r"),
         ("R=o/r\nfor n in 1 2; do gh pr view 12 -R $R; done # for all of R", "o/r"),
+        ("gh pr view 12 -R $R; R=o/r; gh pr view 13 -R $R", None),
+        ("(gh pr view 12 -R $R); R=o/r", None),
+        ("R=o/r; (R=$X; gh pr view 12 -R $R)", None),
         ("R=o/r; R=x/y; gh pr view 12 -R $R", None),
         ("R=o/r; for R in a/b c/d; do gh pr view 12 -R $R; done", None),
         ("R=o/r; read -r R < f; gh pr view 12 -R $R", None),

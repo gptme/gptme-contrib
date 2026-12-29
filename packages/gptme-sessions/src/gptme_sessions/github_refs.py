@@ -22,6 +22,7 @@ from .shell_parse import (
     _gh_api_args,
     _gh_api_endpoint,
     _gh_api_writes,
+    _mask_substitutions,
     _shell_tokens,
     _split_shell_segments,
     _strip_heredoc_bodies,
@@ -349,28 +350,23 @@ def _repo_flag_slug(value: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
-def _literal_repos(cmd: str) -> dict[str, str]:
-    """Variables that *cmd* sets once, to a plain ``owner/repo``.
+def _times_set(cmd: str, name: str) -> int:
+    """How often *cmd* sets a variable; a loop or ``read`` counts as many times."""
+    if re.search(rf"\b(?:(?:for|select)\s+|(?:read|mapfile|printf)\b[^;|&\n]*\s){name}\b", cmd):
+        return 2
+    return len(re.findall(rf"(?<![\w$-]){name}\+?=", cmd))
 
-    A name that is set twice, or by a loop or ``read``, has no single value.
-    """
-    repos: dict[str, str] = {}
-    if not _REPO_ASSIGNMENT_RE.search(cmd):
-        return repos
-    for seg in _split_shell_segments(cmd):
-        if _command_words(seg):
-            continue  # `R=o/r gh ...` sets R for that command only
-        for token in _shell_tokens(seg):
-            name, eq, value = token.partition("=")
-            if not eq or not name.isidentifier() or not _repo_flag_slug(value):
-                continue
-            sets = re.findall(rf"(?<![\w$-]){name}\+?=", cmd)
-            others = re.search(
-                rf"\b(?:(?:for|select)\s+|(?:read|mapfile|printf)\b[^;|&\n]*\s){name}\b", cmd
-            )
-            if len(sets) == 1 and not others:
-                repos[name] = value
-    return repos
+
+def _assigned_repos(segment: str, cmd: str) -> dict[str, str]:
+    """Variables that *segment* sets to a plain ``owner/repo``, their only value in *cmd*."""
+    if not _REPO_ASSIGNMENT_RE.search(segment) or _command_words(segment):
+        return {}  # `R=o/r gh ...` sets R for that command only
+    pairs = (token.partition("=") for token in _shell_tokens(segment))
+    return {
+        name: value
+        for name, _, value in pairs
+        if name.isidentifier() and _repo_flag_slug(value) and _times_set(cmd, name) == 1
+    }
 
 
 def _expand_repos(text: str, repos: dict[str, str]) -> str:
@@ -614,10 +610,9 @@ def _extract_from_shell(
 ) -> list[RefEvent]:
     """Extract RefEvents from one shell tool call."""
     # Preserve raw heredoc text only for linked-issue extraction on create/comment/edit.
-    stdin_texts: list[tuple[str, str]] = []
     heredocs = {} if heredocs is None else heredocs
-    stripped = _strip_heredoc_bodies(_lift_cat_heredocs(cmd, heredocs), stdin_texts)
-    repos = {**(repos or {}), **_literal_repos(stripped)}
+    stripped = _strip_heredoc_bodies(_lift_cat_heredocs(cmd, heredocs), heredocs)
+    repos = {n: v for n, v in (repos or {}).items() if not _times_set(stripped, n)}
     # Keep parenthesized shell groups intact so their cwd/branch changes cannot
     # escape into later commands. Nested groups are handled by recursion.
     spans = _subshell_spans(stripped)
@@ -663,6 +658,10 @@ def _extract_from_shell(
     cur_cwd = cwd
 
     for seg in segments:
+        stdin_markers = re.findall(r"__REFS_STDIN_\d+__", _mask_substitutions(seg))
+        for marker in stdin_markers:
+            seg = seg.replace(marker, "")
+        repos.update(_assigned_repos(seg, stripped))
         tokens = _shell_tokens(seg)
         command_words = _command_words(seg, keep_interpreter=True)
         if not tokens:
@@ -832,7 +831,7 @@ def _extract_from_shell(
                     else resolve_repo_from_dir(cur_cwd, repo_cache)
                 )
                 if _reads_body_from_stdin(rest):
-                    bodies += [t for reader, t in stdin_texts if reader.strip() == seg.strip()]
+                    bodies += [heredocs[marker] for marker in stdin_markers]
                 bodies = [
                     re.sub(r"__REFS_HEREDOC_\d+__", lambda m: heredocs.get(m[0], m[0]), body)
                     for body in bodies
