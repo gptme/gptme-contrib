@@ -513,6 +513,11 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
         # Quoted text and comments are masked and continued lines joined, going by
         # all the lines so far.
         masked = _mask_quoted("\n".join(out))
+        # The body starts after the whole command: join lines that end in a backslash.
+        while masked.endswith("\\") and i < len(lines):
+            line = out[-1] = line[:-1] + lines[i]
+            i += 1
+            masked = _mask_quoted("\n".join(out))
         start = len(masked) - len(line)
         for m in _HEREDOC_OP_RE.finditer(line):
             if masked[start + m.start()] != "<" or line[: m.start()].endswith(

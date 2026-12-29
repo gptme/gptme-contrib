@@ -738,6 +738,13 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
         ("time nohup /bin/bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("docker exec -i box sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("sudo bash \\\n  -e \\\n  -u <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        # The body starts after the whole command, continued lines included.
+        ("cat <<'EOF' \\\n  > notes.md\nhi\nEOF", ["notes.md"]),
+        ("cat <<'EOF' | \\\n  bash\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("tee a.md <<'EOF' \\\n  | sort \\\n  | wc -l\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        # A comment and an escaped backslash do not continue.
+        ("# see <<EOF \\\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ("cat > a.md <<'EOF' \\\\\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
         # A shell that is only mentioned runs nothing.
         (
             'gh pr comment 1 --title "Fix bash completion" --body "$(cat <<\'EOF\'\n'
