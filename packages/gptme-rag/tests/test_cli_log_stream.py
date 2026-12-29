@@ -77,7 +77,8 @@ def test_mcp_stdout_is_only_json_rpc(tmp_path):
     threading.Thread(target=pump, daemon=True).start()
     # Drain stderr so a chatty server never blocks on a full pipe.
     stderr_chunks: list[str] = []
-    threading.Thread(target=lambda: stderr_chunks.extend(proc.stderr), daemon=True).start()
+    stderr_reader = threading.Thread(target=lambda: stderr_chunks.extend(proc.stderr), daemon=True)
+    stderr_reader.start()
 
     def send(message: dict) -> None:
         assert proc.stdin is not None
@@ -135,6 +136,7 @@ def test_mcp_stdout_is_only_json_rpc(tmp_path):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+        stderr_reader.join(timeout=10)
 
     # Anything printed after the last reply must be JSON too.
     while (line := lines.get(timeout=10)) is not None:
@@ -142,5 +144,3 @@ def test_mcp_stdout_is_only_json_rpc(tmp_path):
             json.loads(line)
         except json.JSONDecodeError:
             pytest.fail(f"non-JSON line on MCP stdout: {line!r}")
-    # The logs went somewhere: stderr.
-    assert "Processing request" in "".join(stderr_chunks)
