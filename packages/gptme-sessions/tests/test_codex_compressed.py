@@ -636,6 +636,50 @@ def test_compressed_rollout_that_vanishes_unsealed_falls_back_to_the_sealed_plai
     assert _citations(index) == before
 
 
+@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("damage", ["missing", "garbage"])
+def test_unverified_compressed_rollout_does_not_fall_back_to_older_plain_archive(
+    tmp_path: Path, rebuild: bool, damage: str
+) -> None:
+    """A partial --archive list must not discard the only readable newer turns."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    lines = _codex_rollout_text().splitlines(keepends=True)
+    _write_zst(compressed, "".join([*lines, lines[-1]]))
+    build_index(index, paths=[compressed], archives=[bundles])
+    assert _indexed(index) == [(".zst", False)]  # replaced_since removed the old plain row
+    before = _citations(index)
+    assert len(before) == 2
+    fingerprint = _sql(index, "SELECT path, size, mtime_ns, file_id FROM files")
+    other = tmp_path / "compressed-bundles"
+    assert archive.seal([compressed], other, older_than_days=0).sealed == 1
+    compressed.unlink()
+    (bundle,) = other.glob("*.tar.xz")
+    good = bundle.read_bytes()
+    bundle.unlink()
+    if damage == "garbage":
+        bundle.write_bytes(b"not an xz stream")
+
+    stats = build_index(index, paths=[], archives=[bundles, other])
+    assert (stats.unverified, stats.removed) == (1, 0)
+    assert _sql(index, "SELECT archived_at LIKE 'unverified:%' FROM sessions") == [(1,)]
+
+    for _ in range(2):
+        stats = build_index(index, paths=[], archives=[bundles], rebuild=rebuild)
+        assert (stats.archived, stats.unverified, stats.removed) == (0, 1, 0)
+        assert _indexed(index) == [(".zst", True)]
+        assert _citations(index) == before
+        assert _sql(index, "SELECT path, size, mtime_ns, file_id FROM files") == fingerprint
+    build_index(index, paths=[])  # plain cron index keeps the rows too
+    assert _citations(index) == before
+
+    bundle.write_bytes(good)
+    stats = build_index(index, paths=[], archives=[bundles, other])
+    assert (stats.archived, stats.unverified, stats.removed) == (1, 0, 0)
+    assert _indexed(index) == [(".zst", True)]
+    assert _citations(index) == before
+    assert _sql(index, "SELECT archived_at LIKE 'unverified:%' FROM sessions") == [(0,)]
+
+
 def test_fallback_shows_what_the_bundle_holds(tmp_path: Path) -> None:
     """Resumed after sealing, then compressed and deleted: the later turns have no source left."""
     index, bundles, compressed = _sealed_then_compressed(tmp_path)
