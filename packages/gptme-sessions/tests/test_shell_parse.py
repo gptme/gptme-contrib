@@ -724,6 +724,10 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
             "tee a.sh <<'EOF' | sudo sh -s 2>&1 | tail -3\ncat > b.md <<X\nhi\nX\nEOF",
             ["a.sh", "b.md"],
         ),
+        ("bash -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
+        ('timeout 9 bash -e -lc "$(cat <<EOF\ncat > b.md <<X\nhi\nX\nEOF\n)"', ["b.md"]),
+        ("eval \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
+        ("git commit -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", []),
         # The shell after `&&` or `;` does not read the body.
         ("cat > a.sh <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
         ("cat > a.sh <<'EOF'; echo ls | bash\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),

@@ -459,6 +459,12 @@ def _mask_quoted(cmd: str) -> str:
     return _mask_quoted_with_status(cmd)[0]
 
 
+# `bash -c "$(cat <<EOF` and `eval "$(cat <<EOF`: the body runs as an argument.
+_RUNS_SUBSTITUTION_RE = re.compile(
+    r"""\b(?:eval|(?:ba|z|da|k)?sh(?:[ \t]+-[\w-]+)*?[ \t]+-\w*c)[ \t]+"?\$\([^()]*$"""
+)
+
+
 def _drop_unrun_heredoc_bodies(cmd: str) -> str:
     """Drop the lines of here-documents that are data, keeping ``<<EOF`` and ``EOF``.
 
@@ -498,7 +504,9 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             # The shell may come later in the pipeline: `cat <<EOF | bash`.
             pipeline = re.split(r";|&&|\|\|", _mask_quoted(after))[0]
             readers = _split_shell_segments(f"{before} {after[: len(pipeline)]}")
-            if any(_shell_reads_stdin(reader) for reader in readers):
+            if _RUNS_SUBSTITUTION_RE.search(line[: m.start()]) or any(
+                _shell_reads_stdin(reader) for reader in readers
+            ):
                 out.append(_drop_unrun_heredoc_bodies(body))
             elif m.group(5) is not None and not m.group(4):
                 out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
