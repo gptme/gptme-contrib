@@ -1446,3 +1446,24 @@ def test_discord_fallback_does_not_promise_nonexistent_reply(tmp_path, monkeypat
     assert ra._main(args, rel) == 0
     assert "in the reply" not in sent[0]
     assert rel["url"] in sent[0]
+
+
+def test_summary_refused_prints_retry_hint_and_is_documented(
+    tmp_path, monkeypatch, capsys
+):
+    from types import SimpleNamespace
+
+    state_file = tmp_path / "state.json"
+    monkeypatch.setattr(ra, "STATE_FILE", state_file)
+    ra.save_state({"gptme/gptme#v0.40.0": {"summary_refused": "403 Forbidden"}})
+    args = SimpleNamespace(repo="gptme/gptme", dry_run=False)
+    rel = {"tagName": "v0.40.0", "body": NOTES}
+    copy = SimpleNamespace(summary="New release summary.")
+
+    assert ra._add_summary(args, rel, copy) is True
+    out = capsys.readouterr().out
+    assert "summary not tried again, refused: 403 Forbidden" in out
+    assert "delete summary_refused from the state file to retry" in out
+    assert ra.__doc__ is not None
+    assert "``summary_refused``" in ra.__doc__
+    assert "``copy_trouble``" in ra.__doc__
