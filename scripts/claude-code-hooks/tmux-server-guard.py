@@ -478,9 +478,10 @@ def _delegate_to_gptme_util(raw: str) -> str | None:
             input=raw,
             capture_output=True,
             text=True,
+            timeout=2,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return None
     if proc.returncode != 0:
         return None

@@ -191,7 +191,15 @@ def test_check_emits_deny() -> None:
     )
 
 
-def test_main_subprocess() -> None:
+def test_main_subprocess(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A globally installed delegate must not replace this local-check test.
+    installed_bin = tmp_path / "installed"
+    installed_bin.mkdir()
+    fake_bin = installed_bin / "gptme-util"
+    fake_bin.write_text("#!/bin/sh\nprintf 'unexpected installed delegate'\n")
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", str(installed_bin))
+    local_env = {"PATH": str(tmp_path)}
     payload = json.dumps(
         {"tool_name": "Bash", "tool_input": {"command": "tmux kill-server"}}
     )
@@ -200,6 +208,7 @@ def test_main_subprocess() -> None:
         input=payload,
         capture_output=True,
         text=True,
+        env=local_env,
         check=True,
     )
     assert json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -208,6 +217,7 @@ def test_main_subprocess() -> None:
         input="not json",
         capture_output=True,
         text=True,
+        env=local_env,
         check=True,
     )
     assert proc.stdout == ""
@@ -320,3 +330,41 @@ def test_main_falls_back_when_gptme_util_missing(tmp_path: Path) -> None:
         check=True,
     )
     assert json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "delegate_body",
+    [
+        "import time; time.sleep(30)",
+        "import os; os.write(1, b'\\xff')",
+        "import os; os.write(2, b'\\xff')",
+    ],
+    ids=["timeout", "invalid-stdout", "invalid-stderr"],
+)
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [("tmux kill-server", True), ("tmux -L test kill-server", False)],
+    ids=["deny", "allow"],
+)
+def test_main_falls_back_when_delegate_times_out_or_cannot_decode(
+    tmp_path: Path, delegate_body: str, command: str, denied: bool
+) -> None:
+    fake_bin = tmp_path / "gptme-util"
+    fake_bin.write_text(f"#!{sys.executable}\n{delegate_body}\n")
+    fake_bin.chmod(0o755)
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env={"PATH": str(tmp_path), "PYTHONUTF8": "1"},
+        timeout=5,
+        check=True,
+    )
+    assert proc.stderr == ""
+    if denied:
+        out = json.loads(proc.stdout)
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    else:
+        assert proc.stdout == ""
