@@ -458,6 +458,17 @@ def _names_policy(command: str) -> bool:
     reordered = _REORDERING_RE.search(text) is not None
     # Keep `${GIT} push` in one piece, and read backticks as a substitution.
     text = text.translate({ord("{"): " ", ord("}"): " ", ord("`"): " $("})
+    # Once more with `$(which git) push` in one piece.
+    whole = text
+    for _ in range(3):  # innermost first, for nested substitutions
+        whole = re.sub(r"\$\([^()]*\)", "$", whole)
+    return _pipes_into_publication(text, reordered) or (
+        whole != text and _pipes_into_publication(whole, reordered)
+    )
+
+
+def _pipes_into_publication(text: str, reordered: bool) -> bool:
+    """Whether a pipe after anything but a plain producer precedes a publication."""
     start = 0
     checked = piped = published = False
     for end in [*_SEGMENT_END_RE.finditer(text), None]:

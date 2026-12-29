@@ -232,6 +232,10 @@ def engine() -> None:
         ("(./check || true) && (git push)", False),
         ("ls a 2>&1 | head && (git push)", False),
         ("./check 2>&1 | head && (git push)", True),
+        ("(./check | tail) && $(which git) push", True),
+        ('(./check | tail) && "$(command -v git)" push', True),
+        ("(./check | tail) && $(command -v gh) pr create", True),
+        ("(ls | tail) && $(which git) push", False),
         # Documented false positives of the local checker, gone with the engine.
         ("grep -rn eval src | head -5 && git commit -m x", False),
         ("git -C repo status | cat && git push", False),
