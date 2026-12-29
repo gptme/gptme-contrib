@@ -83,6 +83,15 @@ def test_heredoc_before_the_arguments_does_not_hide_them() -> None:
     ]
 
 
+def test_a_quoted_heredoc_example_swallows_no_commands() -> None:
+    command = (
+        "# e.g. gh pr create --body \"$(cat <<'EOF'\n"
+        "gh pr merge 5 -R o/r\n"
+        "gh pr create -R o/r --title x --body \"$(cat <<'EOF'\nCloses #12\nEOF\n)\""
+    )
+    assert refs(command) == [("o/r", 5, "merged", None), ("o/r", 12, "linked", None)]
+
+
 def test_commands_named_in_a_heredoc_body_are_not_actions() -> None:
     body = "It's ready:\n1) then run\ngh pr merge 5 -R o/r\n"
     command = f"gh pr comment 102 -R o/r --body \"$(cat <<'EOF'\n{body}EOF\n)\""
@@ -150,6 +159,14 @@ def test_a_variable_repo_is_not_replaced_by_the_checkout(tmp_path: Path) -> None
         ("R=o/r; (gh pr view 12 -R $R)", "o/r"),
         ("R=o/r; echo $(gh pr view 12 -R $R)", "o/r"),
         ("R=o/r\nfor n in 1 2; do gh pr view 12 -R $R; done # for all of R", "o/r"),
+        ("cd /x || exit 1\nR=o/r\ngh pr view 12 -R $R", "o/r"),
+        ("if true; then echo; fi; R=o/r; gh pr view 12 -R $R", "o/r"),
+        ('if [ -n "$F" ]; then R=o/r; fi; gh pr view 12 -R $R', None),
+        ('if [ -n "$F" ]; then\n  R=o/r\nfi\ngh pr view 12 -R $R', None),
+        ('[ -n "$R" ] || R=o/r; gh pr view 12 -R $R', None),
+        ('[ -n "$F" ] && R=o/r; gh pr view 12 -R $R', None),
+        ("f() { R=o/r; }; gh pr view 12 -R $R", None),
+        ("R=o/r; unset R; gh pr view 12 -R $R", None),
         ("gh pr view 12 -R $R; R=o/r; gh pr view 13 -R $R", None),
         ("(gh pr view 12 -R $R); R=o/r", None),
         ("R=o/r; (R=$X; gh pr view 12 -R $R)", None),

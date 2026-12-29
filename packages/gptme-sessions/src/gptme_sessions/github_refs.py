@@ -351,22 +351,44 @@ def _repo_flag_slug(value: str) -> str | None:
 
 
 def _times_set(cmd: str, name: str) -> int:
-    """How often *cmd* sets a variable; a loop or ``read`` counts as many times."""
-    if re.search(rf"\b(?:(?:for|select)\s+|(?:read|mapfile|printf)\b[^;|&\n]*\s){name}\b", cmd):
+    """How often *cmd* sets a variable; a loop, ``read`` or ``unset`` counts as many times."""
+    if re.search(
+        rf"\b(?:(?:for|select)\s+|(?:read|mapfile|printf|unset)\b[^;|&\n]*\s){name}\b", cmd
+    ):
         return 2
     return len(re.findall(rf"(?<![\w$-]){name}\+?=", cmd))
 
 
-def _assigned_repos(segment: str, cmd: str) -> dict[str, str]:
-    """Variables that *segment* sets to a plain ``owner/repo``, their only value in *cmd*."""
-    if not _REPO_ASSIGNMENT_RE.search(segment) or _command_words(segment):
-        return {}  # `R=o/r gh ...` sets R for that command only
-    pairs = (token.partition("=") for token in _shell_tokens(segment))
-    return {
-        name: value
-        for name, _, value in pairs
-        if name.isidentifier() and _repo_flag_slug(value) and _times_set(cmd, name) == 1
-    }
+def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
+    """Per segment, the variables it is certain to set to a plain ``owner/repo``.
+
+    Only the one assignment of a name in *cmd* counts, and not one that may be
+    skipped: in an ``if``, loop, ``case`` or function, after ``||``, or after
+    ``&&`` unless that follows a ``cd``.
+    """
+    found: list[dict[str, str]] = []
+    depth = end = 0
+    previous: list[str] = []
+    for segment in segments:
+        start = cmd.find(segment, end)
+        operator = cmd[end:start].strip() if start >= 0 else "||"
+        end = max(end, start + len(segment))
+        tokens = _shell_tokens(segment)
+        depth += tokens[:1] in (["if"], ["for"], ["select"], ["while"], ["until"], ["case"])
+        depth += "{" in tokens
+        depth -= tokens[:1] in (["fi"], ["done"], ["esac"], ["}"])
+        words = _command_words(segment)
+        skippable = depth > 0 or operator == "||" or (operator == "&&" and previous[:1] != ["cd"])
+        previous = words
+        repos: dict[str, str] = {}
+        # With command words, `R=o/r gh ...` sets R for that command only.
+        if not words and not skippable and _REPO_ASSIGNMENT_RE.search(segment):
+            for token in tokens:
+                name, _, value = token.partition("=")
+                if name.isidentifier() and _repo_flag_slug(value) and _times_set(cmd, name) == 1:
+                    repos[name] = value
+        found.append(repos)
+    return found
 
 
 def _expand_repos(text: str, repos: dict[str, str]) -> str:
@@ -391,7 +413,10 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
         delimiter = re.compile(rf"^{tabs}{re.escape(m.group(3))}\n\s*\)", re.MULTILINE)
         end = delimiter.search(cmd, pos)
         text = cmd[pos : end.start()] if end else ""
-        if end is None or (not m.group(2) and _command_substitutions(text, heredoc=True)):
+        # A second heredoc with this delimiter owns the end that was found: this
+        # one is only quoted, in a comment or another text.
+        nested = re.search(rf"<<-?[ \t]*['\"\\]?{re.escape(m.group(3))}(?![\w.-])", text)
+        if end is None or nested or (not m.group(2) and _command_substitutions(text, heredoc=True)):
             out.append(m.group(0))
             continue
         marker = f"__REFS_HEREDOC_{len(texts)}__"
@@ -657,11 +682,16 @@ def _extract_from_shell(
     # Track effective cwd across segments (handles `cd /path && gh pr view 12`).
     cur_cwd = cwd
 
-    for seg in segments:
+    certain_repos = (
+        _certain_repos(segments, stripped)
+        if _REPO_ASSIGNMENT_RE.search(stripped)
+        else [{} for _ in segments]
+    )
+    for seg, assigned in zip(segments, certain_repos):
         stdin_markers = re.findall(r"__REFS_STDIN_\d+__", _mask_substitutions(seg))
         for marker in stdin_markers:
             seg = seg.replace(marker, "")
-        repos.update(_assigned_repos(seg, stripped))
+        repos.update(assigned)
         tokens = _shell_tokens(seg)
         command_words = _command_words(seg, keep_interpreter=True)
         if not tokens:
