@@ -14,9 +14,10 @@ refresh_maintainer_waiting_comment_marker() {
     local author="${AUTHOR:-$bot}"
     local marker_tag="<!-- ${PM_HUMAN_MERGE_MARKER} head=${head_sha} -->"
 
-    local match_json
-    match_json=$(gh api "repos/$repo/issues/$number/comments?per_page=100" \
-        --jq '
+    local comments_json match_json
+    comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 0
+    match_json=$(printf '%s' "$comments_json" | jq -c \
+        --arg bot "$bot" --arg author "$author" --arg marker "$PM_HUMAN_MERGE_MARKER" '
             def is_self($b; $a):
                 ((.user.login // "" | ascii_downcase) == ($b | ascii_downcase))
                 or ((.user.login // "" | ascii_downcase) == ($a | ascii_downcase));
@@ -32,11 +33,11 @@ refresh_maintainer_waiting_comment_marker() {
                 and (is_self($b; $a) | not)
                 and (((.user.login // "" | ascii_downcase) | endswith("[bot]")) | not);
             . as $all
-            | [range(0; length) | select($all[.] | (is_self("'"$bot"'"; "'"$author"'") and is_handoff("'"$PM_HUMAN_MERGE_MARKER"'")))]
+            | [range(0; length) | select($all[.] | (is_self($bot; $author) and is_handoff($marker)))]
             | if length == 0 then empty
               else
                 last as $idx
-                | if ([$all[$idx + 1:][] | select(is_human("'"$bot"'"; "'"$author"'"))] | length) > 0 then empty
+                | if ([$all[$idx + 1:][] | select(is_human($bot; $author))] | length) > 0 then empty
                   else {id: $all[$idx].id, body: ($all[$idx].body // "")}
                   end
               end

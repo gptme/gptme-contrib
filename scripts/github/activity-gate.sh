@@ -2091,9 +2091,14 @@ has_maintainer_waiting_comment() {
     # handoff comment and re-posts it every cooldown cycle.
     local author="${AUTHOR:-$bot}"
 
-    local bot_comments
-    bot_comments=$(gh api "repos/$repo/issues/$number/comments?per_page=100" \
-        --jq "[.[] | select((.user.login // \"\" | ascii_downcase) == (\"$bot\" | ascii_downcase) or (.user.login // \"\" | ascii_downcase) == (\"$author\" | ascii_downcase)) | .body] | join(\"\n\")" 2>/dev/null) || return 1
+    local comments_json bot_comments
+    comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 1
+    bot_comments=$(printf '%s' "$comments_json" | jq -r \
+        --arg bot "$bot" --arg author "$author" '
+        [.[] | select(
+            (.user.login // "" | ascii_downcase) == ($bot | ascii_downcase)
+            or (.user.login // "" | ascii_downcase) == ($author | ascii_downcase)
+        ) | .body] | join("\n")' 2>/dev/null) || return 1
 
     [ -n "$bot_comments" ] || return 1
 
@@ -2522,7 +2527,12 @@ check_merge_ready() {
         # refreshed into a different status).
         if has_maintainer_waiting_comment "$repo" "$pr_number"; then
             if [ "$FORMAT" = "jsonl" ]; then
-                refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha"
+                if [ -z "$bot_lacks_merge" ]; then
+                    if bot_can_merge "$repo"; then bot_lacks_merge="0"; else bot_lacks_merge="1"; fi
+                fi
+                if [ "$bot_lacks_merge" = "1" ]; then
+                    refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha"
+                fi
             fi
             echo "${head_sha}:${now}" > "$state_file"
             continue

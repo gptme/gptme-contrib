@@ -105,7 +105,16 @@ if argv[0] == "api" and len(argv) > 1:
         comments = os.environ.get("TEST_COMMENTS_JSON")
         if comments is None:
             sys.exit(0)
-        r = subprocess.run(["jq", "-r", jq], input=comments, capture_output=True, text=True)
+        # GitHub returns the oldest page unless pagination was requested.
+        comments = json.loads(comments)
+        pages = [comments[i:i + 100] for i in range(0, len(comments), 100)] or [[]]
+        if "--paginate" not in argv:
+            pages = pages[:1]
+        if not jq:
+            for page in pages:
+                print(json.dumps(page))
+            sys.exit(0)
+        r = subprocess.run(["jq", "-r", jq], input=json.dumps(pages[0]), capture_output=True, text=True)
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
         sys.exit(1 if r.returncode else 0)
@@ -586,5 +595,129 @@ def test_handoff_without_marker_gets_marker_appended_in_place(tmp_path: Path) ->
     assert marker.exists(), "expected PATCH to append marker"
     log = marker.read_text()
     assert log.startswith("patch:9003\n"), log
+    assert "comment:" not in log, log
+    assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
+
+
+@pytest.mark.parametrize("handoff_index", [89, 129])
+def test_paginated_handoff_refresh_respects_later_human(
+    tmp_path: Path, handoff_index: int
+) -> None:
+    """The actual gate must see a maintainer reply on page two in either case."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    comments = [
+        {"id": i, "user": {"login": "codecov[bot]", "type": "Bot"}, "body": "CI"}
+        for i in range(140)
+    ]
+    comments[handoff_index] = {
+        "id": 9001,
+        "user": {"login": "test-author", "type": "User"},
+        "body": (
+            "CI-green and mergeable — waiting only on a maintainer click.\n\n"
+            f"<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+        ),
+    }
+    comments[139] = {
+        "id": 9002,
+        "user": {"login": "ErikBjare", "type": "User"},
+        "body": "Please also update the changelog.",
+    }
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert not marker.exists(), marker.read_text()
+
+
+def test_handoff_on_second_page_is_refreshed_without_duplicate(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    comments = [
+        {"id": i, "user": {"login": "codecov[bot]", "type": "Bot"}, "body": "CI"}
+        for i in range(100)
+    ] + [
+        {
+            "id": 9001,
+            "user": {"login": "test-author", "type": "User"},
+            "body": "CI-green and mergeable — waiting only on a maintainer click.",
+        }
+    ]
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    log = marker.read_text()
+    assert log.startswith("patch:9001\n"), log
+    assert "comment:" not in log, log
+    assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
+
+
+@pytest.mark.parametrize("existing_marker", [False, True])
+def test_merge_permission_does_not_stamp_terminal_handoff(
+    tmp_path: Path, existing_marker: bool
+) -> None:
+    """A phrase or old marker does not classify the new head as human-only."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    body = "CI-green and mergeable — ready to merge when convenient."
+    if existing_marker:
+        body += f"\n\n<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="true",
+        marker=marker,
+        comments=[
+            {
+                "id": 9001,
+                "user": {"login": "test-author", "type": "User"},
+                "body": body,
+            }
+        ],
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert not marker.exists(), marker.read_text()
+
+
+@pytest.mark.parametrize("bot_username", ['bot"name', r"bot\name"])
+def test_refresh_treats_configured_identity_as_literal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bot_username: str
+) -> None:
+    monkeypatch.setenv("BOT_USERNAME", bot_username)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[
+            {
+                "id": 9001,
+                "user": {"login": "test-author", "type": "User"},
+                "body": "CI-green and mergeable — waiting only on a maintainer click.",
+            }
+        ],
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    log = marker.read_text()
+    assert log.startswith("patch:9001\n"), log
     assert "comment:" not in log, log
     assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
