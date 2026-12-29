@@ -198,6 +198,11 @@ _PLAIN_SHELL_RE = re.compile(
 )
 
 
+# ``gh`` commands that treat their arguments as data. Others may run them:
+# ``alias set --shell``, ``codespace ssh``, or an alias or extension.
+_GH_DATA_COMMANDS = {"api", "issue", "pr", "release", "run", "search"}
+
+
 def _is_single_quoted_gh_backtick(
     text: str,
     pos: int,
@@ -219,7 +224,11 @@ def _is_single_quoted_gh_backtick(
     words = text[cmd_start:pos].split()
     while words and (assign_re.match(words[0]) or words[0] in wrappers):
         words.pop(0)
-    return bool(words) and os.path.basename(words[0]) == "gh"
+    return (
+        len(words) > 1
+        and os.path.basename(words[0]) == "gh"
+        and words[1] in _GH_DATA_COMMANDS
+    )
 
 
 def _quote_walk(text: str, ambient: str = "", cut: bool = True) -> tuple[int, str]:
