@@ -5,9 +5,14 @@ It must NOT hide todo/ready_for_review tasks (regression from the original
 ["backlog", "active"]-only filter).
 """
 
+import json
+import os
+import subprocess
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import _note_compact_default, cli
@@ -172,6 +177,80 @@ def test_status_note_goes_to_stderr(capsys) -> None:
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.startswith("1 more task(s) not listed")
+
+
+@pytest.mark.parametrize("all_types", [False, True])
+@pytest.mark.parametrize(
+    "filters, hidden",
+    [
+        ([], 3),
+        (["--pool", "frontier"], 2),
+        (["--exclude-pool", "general"], 2),
+        (["--pool", "general"], 1),
+        (["--exclude-pool", "frontier"], 1),
+        (["--pool", "missing"], 0),
+        (["--pool", "frontier", "--exclude-pool", "frontier"], 0),
+    ],
+)
+def test_status_note_matches_full_view_after_pool_filters(
+    tmp_path: Path, monkeypatch, all_types: bool, filters: list[str], hidden: int
+) -> None:
+    _mixed_tasks(tmp_path)
+    for state in ("waiting", "someday"):
+        write_task(
+            tmp_path / "tasks",
+            f"{state}-task",
+            state=state,
+            pool="frontier",
+            created="2026-01-01T00:00:00",
+        )
+    tweets = tmp_path / "tweets"
+    tweets.mkdir()
+    write_task(tweets, "queued-tweet", state="queued", created="2026-01-01T00:00:00")
+    args = [*(["--all"] if all_types else []), *filters]
+    default = _status(tmp_path, monkeypatch, *args).output
+    full = _status(tmp_path, monkeypatch, "--full", *args).output
+    newly_listed = sum(
+        f"{state}-task" in full and f"{state}-task" not in default
+        for state in ("active", "waiting", "someday", "done")
+    )
+    assert newly_listed == hidden
+    if hidden:
+        assert f"{hidden} more task(s) not listed; use --full" in default
+    else:
+        assert "not listed" not in default
+    assert "not listed" not in full
+    if all_types and not filters:
+        assert "queued-tweet" in default
+        assert "queued-tweet" in full
+
+
+@pytest.mark.parametrize(
+    "args", [[], ["--all"], ["--issues"], ["--full"], ["--compact"], ["--summary"], ["--json"]]
+)
+def test_status_process_keeps_note_off_stdout(tmp_path: Path, args: list[str]) -> None:
+    """Use actual process streams, independent of Click's mixed Result.output."""
+    _mixed_tasks(tmp_path)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    result = subprocess.run(
+        [sys.executable, "-m", "gptodo", "status", *args],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "not listed" not in result.stdout
+    if args in ([], ["--all"], ["--issues"]):
+        assert result.stderr == "3 more task(s) not listed; use --full for every task.\n"
+        assert "active-task" in result.stdout
+        assert "waiting-task" not in result.stdout
+    else:
+        assert result.stderr == ""
+    if args == ["--json"]:
+        assert len(json.loads(result.stdout)["tasks"]) == 4
 
 
 def test_status_full_lists_every_task_without_a_note(tmp_path: Path, monkeypatch) -> None:

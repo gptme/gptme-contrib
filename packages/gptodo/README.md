@@ -246,7 +246,7 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 
 | Command | What it does |
 |---------|--------------|
-| `status [--compact] [--summary] [--issues] [--json] [--github]` | Overview grouped by state. `--compact` shows only backlog/todo/active/ready_for_review. `--type` / `--all` also cover the `tweets` and `email` directory types. |
+| `status [--compact\|--full] [--summary] [--issues] [--json] [--github]` | Overview grouped by state. Tasks default to `--compact` (backlog/todo/active/ready_for_review); `--full` lists every task. Other types (`--type` / `--all`, including `tweets` and `email`) default to full output. `--json` always includes every state. |
 | `list [--sort state\|date\|name\|completion] [--active-only] [--context @tag] [--json\|--jsonl]` | Table of tasks. |
 | `ready [--state ...] [--json\|--jsonl] [--skip-claimed] [--use-cache]` | All unblocked tasks. `--state` takes `backlog`, `todo`, `active`, `ready_for_review`, `someday`, `draft`, `both` (the default: backlog+todo+active) or `actionable`. |
 | `next [--limit N] [--order priority\|unblock] [--json]` | The highest-priority ready task, or a simulated sequence of N tasks (see [more pages](#more-pages)). |
