@@ -744,6 +744,19 @@ def _cc_queued_message(record: dict, ts: str | None) -> NormalizedMessage | None
     )
 
 
+def _cc_block_text(block: object) -> str:
+    """Text of one block of a tool result; an image or document is only named."""
+    if not isinstance(block, dict):
+        return str(block)
+    if "text" in block:
+        return str(block["text"])
+    source = block.get("source")
+    if isinstance(source, dict):
+        kind = source.get("media_type") or source.get("type") or "unknown type"
+        return f"[{block.get('type') or 'data'}: {kind}]"
+    return str(block)
+
+
 def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[NormalizedMessage]:
     """Normalize Claude Code .jsonl messages.
 
@@ -932,10 +945,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 if item.get("type") == "tool_result":
                     result_content = item.get("content", "")
                     if isinstance(result_content, list):
-                        result_str = " ".join(
-                            c.get("text", str(c)) if isinstance(c, dict) else str(c)
-                            for c in result_content
-                        )
+                        result_str = " ".join(_cc_block_text(c) for c in result_content)
                     else:
                         result_str = str(result_content) if result_content else ""
                     normalized.append(
@@ -1739,6 +1749,21 @@ def normalize_letta(
 # ---------------------------------------------------------------------------
 
 
+def _encodable(value: Any) -> Any:
+    """*value* with half an emoji (a lone surrogate) in its strings replaced by ``?``.
+
+    JSON can carry one, for example when a harness cuts output in the middle of
+    an emoji, but it can be neither printed nor stored. The index does the same.
+    """
+    if isinstance(value, str):
+        return value if value.isascii() else value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_encodable(k): _encodable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_encodable(v) for v in value]
+    return value
+
+
 def read_transcript(
     path: Path,
     *,
@@ -1803,6 +1828,11 @@ def read_transcript(
         norm_msgs = normalize_cursor(msgs)
     else:
         norm_msgs = _normalize_gptme(msgs, include_reasoning=include_reasoning)
+
+    for nm in norm_msgs:
+        nm.content = _encodable(nm.content)
+        nm.tool_result = _encodable(nm.tool_result)
+        nm.tool_input = _encodable(nm.tool_input)
 
     # Extract timestamps for started_at / last_activity
     timestamps: list[datetime] = []

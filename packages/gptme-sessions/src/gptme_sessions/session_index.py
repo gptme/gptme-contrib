@@ -98,7 +98,8 @@ class IndexRecord(Protocol):
 # 14: parent, kind of run and host on sessions; Claude Code subagents and gptme evals are indexed.
 # 15: messages that reached Claude Code mid-turn are turns.
 # 16: Copilot messages have their text, so its prompts and replies are turns.
-INDEX_VERSION = 16
+# 18: an image in a Claude Code tool result is named, not stored as base64 (17: #4174).
+INDEX_VERSION = 18
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
 # and 16 renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
