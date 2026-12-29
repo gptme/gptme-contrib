@@ -48,6 +48,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -459,9 +461,42 @@ def check(payload: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def main() -> int:
+def _delegate_to_gptme_util(raw: str) -> str | None:
+    """Delegate to ``gptme-util guard check --format claude --only tmux-server``.
+
+    Returns the subprocess stdout when ``gptme-util`` exits 0, or ``None`` on
+    any failure (missing binary, pre-0.41 gptme without ``guard``, or unknown
+    rule exit 1) so the caller falls back to the local check instead of letting
+    a non-zero exit (e.g. exit 2) be read as a hook block.
+    """
+    exe = shutil.which("gptme-util")
+    if not exe:
+        return None
     try:
-        payload = json.load(sys.stdin)
+        proc = subprocess.run(
+            [exe, "guard", "check", "--format", "claude", "--only", "tmux-server"],
+            input=raw,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def main() -> int:
+    raw = sys.stdin.read()
+    delegated = _delegate_to_gptme_util(raw)
+    if delegated is not None:
+        if delegated:
+            sys.stdout.write(delegated)
+        return 0
+    try:
+        payload = json.loads(raw)
     except (json.JSONDecodeError, ValueError):
         return 0  # never break the Bash tool on malformed hook input
     if not isinstance(payload, dict):
