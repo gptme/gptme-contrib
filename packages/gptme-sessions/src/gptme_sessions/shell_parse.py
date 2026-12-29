@@ -708,6 +708,10 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
 
 def _segment_mentions_path(segment: str, paths: set[str]) -> bool:
     """True if any token or redirect target in *segment* normalizes to *paths*."""
+    # Preserve quoted/escaped path words, including filenames with spaces.
+    if any(os.path.normpath(word) in paths for word in _shell_tokens(segment)):
+        return True
+    # Also inspect tokens inside substitutions opaque to the shell word lexer.
     for tok in re.findall(r"[^\s<>&|;()'\"`]+", segment):
         if os.path.normpath(tok) in paths:
             return True

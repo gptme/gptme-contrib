@@ -58,6 +58,23 @@ def test_redirected_script_copies(tmp_path, monkeypatch, tree_sitter, later, run
     )
 
 
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "later",
+    [
+        "bash 'a b.sh'",
+        'bash "a b.sh"',
+        r"bash a\ b.sh",
+        "cat 'a b.sh' > 'run script.sh'; bash 'run script.sh'",
+        "mv 'a b.sh' 'run script.sh'; bash 'run script.sh'",
+        "cat 'a b.sh' | tee 'run script.sh'; echo copied; bash 'run script.sh'",
+    ],
+)
+def test_quoted_script_path(tmp_path, monkeypatch, tree_sitter, later):
+    command = "cat > 'a b.sh' <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n" + later
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a b.sh", "b.md"])
+
+
 def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
     if not shutil.which("bash"):
         pytest.skip("Bash is required for the execution oracle")
