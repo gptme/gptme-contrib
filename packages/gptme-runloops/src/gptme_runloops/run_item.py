@@ -3948,7 +3948,9 @@ def run_work_file(
                         item.number,
                         resolve_slot_key(config, item, fallback=slot_key),
                         attempts_kind=mail_kind,
-                        owns_number_state=mail_kind is None,
+                        # Denied means another worker owns this repo#number,
+                        # grouped item included: only our own stamp may move.
+                        owns_number_state=False,
                     )
                 continue
 
