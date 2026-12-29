@@ -558,6 +558,13 @@ class TestHasPrCreateCommandAfterGitSteps:
 
         assert has_pr_create_command(cmd) is False
 
+    def test_comment_in_backticks_does_not_hide_a_later_pipe(self):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        # The comment ends at the closing backtick, so grep still filters the output.
+        assert has_pr_create_command("gh pr create --title `date # x`") is True
+        assert has_pr_create_command("gh pr create --title `date # x` | grep foo") is False
+
 
 @pytest.mark.parametrize("tree_sitter", [True, False])
 @pytest.mark.parametrize(

@@ -492,6 +492,17 @@ def test_comment_in_backticks_does_not_hide_a_printing_step(
     assert result["git_commits"] == []
 
 
+@pytest.mark.parametrize("substitution", ["`date # x`", "`# x`"])
+def test_comment_in_backticks_does_not_hide_a_heredoc(tmp_path: Path, substitution: str) -> None:
+    # Missing the `<<` left the body in, and its lines then counted as steps.
+    command = f"V={substitution}; cat > /tmp/msg <<'EOF'\nfix: a; b\nEOF\ngit commit -F /tmp/msg"
+    assert [s.strip() for s in _steps(command)] == [
+        f"V={substitution}",
+        "cat > /tmp/msg",
+        "git commit -F /tmp/msg",
+    ]
+
+
 def test_comment_after_backticks_still_runs_to_the_newline() -> None:
     command = "V=`date # now` # don't; `x`; y\ngit commit -m 'fix: y'"
     assert _steps(command)[-1] == "git commit -m 'fix: y'"
