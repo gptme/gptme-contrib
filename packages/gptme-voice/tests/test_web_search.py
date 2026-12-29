@@ -115,6 +115,39 @@ async def test_a_raising_backend_never_logs_or_returns_the_query(
 
 
 @pytest.mark.asyncio
+async def test_gptme_search_itself_never_logs_the_query(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The real ``search()`` logs the query, and a failure logs the search URL."""
+    from urllib.parse import quote_plus
+
+    from gptme.tools import browser
+
+    spoken = "what's new in the openpilot release"
+    reached: list[str] = []
+
+    def failing_engine(query: str, engine: str) -> str:
+        reached.append(engine)
+        raise RuntimeError(f"lynx --dump https://ddg.example/?q={quote_plus(query)}")
+
+    monkeypatch.setattr(
+        browser, "_available_search_engines", lambda: ["perplexity", "duckduckgo"]
+    )
+    monkeypatch.setattr(browser, "_search_with_engine", failing_engine)
+    with caplog.at_level("DEBUG"):
+        result = await run_web_search(spoken)
+        browser.logger.info("another browser user")
+
+    assert reached == ["perplexity", "duckduckgo"]
+    assert result["status"] == "failed"
+    assert "openpilot" not in caplog.text
+    assert "openpilot" not in repr(result)
+    # Still diagnosable, and only the lookup's own records are dropped.
+    assert "web_search backend duckduckgo error" in caplog.text
+    assert "another browser user" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_every_backend_failing_reports_each_attempt() -> None:
     def search(query: str, backend: str) -> str:
         if backend == "perplexity":
