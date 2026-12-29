@@ -364,10 +364,12 @@ def test_find_task_file_does_not_keep_an_index_built_during_a_change(tmp_path: P
     from gptodo.gate_watch import find_task_file
 
     tasks = tmp_path / "tasks"
-    _write_task(tasks, "here")  # just written: tree is not quiet
+    _write_task(tasks / "archive", "here")  # just written: tree is not quiet
+    archive = tasks / "archive"
+    before = archive.stat().st_mtime_ns
     assert find_task_file(tasks, "later") is None
-    added = _write_task(tasks, "later")
-    os.utime(tasks, ns=(0, 0))  # even a directory mtime that did not move
+    added = _write_task(archive, "later")  # not top level, so only the index can find it
+    os.utime(archive, ns=(before, before))  # a change inside the same mtime tick
     assert find_task_file(tasks, "later") == added
 
 
