@@ -41,6 +41,8 @@ class BehaviorConfig:
     deadline_pattern: str | None = None
     # A command that looks at the agent's task queue.
     queue_pattern: str | None = None
+    # One group: the minutes a session has, where the prompt names no clock time.
+    duration_pattern: str | None = None
 
 
 @dataclass(frozen=True)
@@ -125,11 +127,16 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
 def _behavior(data: object, path: Path) -> BehaviorConfig:
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: behavior must be written as a [behavior] table")
-    if unknown := sorted(data.keys() - {"enabled", "deadline_pattern", "queue_pattern"}):
+    groups_needed = {
+        "deadline_pattern": (2, "2 groups: hour and minute"),
+        "queue_pattern": (0, ""),
+        "duration_pattern": (1, "a group: the minutes"),
+    }
+    if unknown := sorted(data.keys() - {"enabled", *groups_needed}):
         raise ConfigError(f"{path}: unknown key in [behavior]: {', '.join(unknown)}")
     if not isinstance(data.get("enabled", True), bool):
         raise ConfigError(f"{path}: behavior.enabled must be true or false")
-    for key, groups in (("deadline_pattern", 2), ("queue_pattern", 0)):
+    for key, (groups, what) in groups_needed.items():
         if (value := data.get(key)) is None:
             continue
         try:
@@ -137,7 +144,7 @@ def _behavior(data: object, path: Path) -> BehaviorConfig:
         except (re.error, TypeError, OverflowError) as exc:
             raise ConfigError(f"{path}: behavior.{key} is not a pattern: {exc}") from exc
         if found < groups:
-            raise ConfigError(f"{path}: behavior.{key} needs {groups} groups: hour and minute")
+            raise ConfigError(f"{path}: behavior.{key} needs {what}")
     return BehaviorConfig(**data)
 
 

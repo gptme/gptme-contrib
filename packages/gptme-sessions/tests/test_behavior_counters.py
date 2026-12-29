@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -385,6 +386,38 @@ def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
         config.write_text(text + "[behavior]\nenabled = false\n")
         _write_behavior_row(store, record)
         assert not store.behavior_history().path.exists()
+
+
+def test_a_prompt_that_gives_a_duration_counts_from_that_prompt() -> None:
+    def left(prompt: str, end: str, settings: BehaviorSettings) -> dict:
+        messages = [
+            NormalizedMessage(role="user", content=prompt, timestamp="2026-12-01T23:40:00Z"),
+            NormalizedMessage(role="user", content="You have 5 minutes", timestamp=end),
+        ]
+        return minutes_left(messages, settings)
+
+    own = BehaviorSettings(duration_pattern=re.compile(r"You have ~?(\d+) minutes"))
+    early = left("You have ~50 minutes.", "2026-12-02T00:10:00Z", own)
+    assert (early["minutes"], early["stopped_early"]) == (20, True)  # past midnight, first phrase
+    late = left("You have 50 minutes", "2026-12-02T00:40:00Z", own)
+    assert (late["minutes"], late["stopped_early"]) == (-10, False)
+    both = left("You have 50 minutes. Soft deadline: **00:20 UTC", "2026-12-02T00:10:00Z", own)
+    assert both["minutes"] == 10  # the clock time wins
+    unset = left("You have 50 minutes", "2026-12-02T00:10:00Z", BehaviorSettings())
+    assert unset["minutes"] is None and unset["stopped_early"] is None
+    assert own.fingerprint() and BehaviorSettings().fingerprint() is None
+
+    def resumed(prompt_at: str | None) -> float | None:
+        messages = [
+            NormalizedMessage(role="user", content="Hello", timestamp="2026-11-30T10:00:00Z"),
+            NormalizedMessage(role="user", content="You have 50 minutes", timestamp=prompt_at),
+            NormalizedMessage(role="assistant", content="Ok", timestamp="2026-12-01T10:01:00Z"),
+            NormalizedMessage(role="assistant", content="Done", timestamp="2026-12-01T10:40:00Z"),
+        ]
+        return minutes_left(messages, own)["minutes"]
+
+    assert resumed("2026-12-01T10:00:00Z") == 10  # not from the day before
+    assert resumed(None) == 11  # no time of its own: from the next message
 
 
 @pytest.mark.parametrize("caller", ["count_record", "backfill"])

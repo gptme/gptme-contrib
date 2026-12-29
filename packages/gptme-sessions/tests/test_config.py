@@ -238,6 +238,7 @@ def test_configured_archives_reach_index(
         ("[behavior]\nqueue_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
         ("[behavior]\ndeadline_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
         ("[behavior]\ndeadline_pattern = 'by (.*)'\n", "hour and minute"),
+        ("[behavior]\nduration_pattern = 'You have 50 minutes'\n", "the minutes"),
     ],
 )
 def test_invalid_config_is_an_error(write_config, text: str, message: str) -> None:
