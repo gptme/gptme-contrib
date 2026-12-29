@@ -365,12 +365,17 @@ def test_crash_after_unlink_still_recognizes_the_next_segment(
     assert [text for _, text in _turns(index)[3:]] == ["find the otter"]
 
 
+@pytest.mark.parametrize("stamped", [True, False])
 @pytest.mark.parametrize("rebuild", [False, True])
 def test_append_after_a_prune_killed_before_unlink_duplicates_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuild: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuild: bool, stamped: bool
 ) -> None:
     path, index, bundles = _pruned(tmp_path)
     _write(path, "find the walrus", 2)
+    if not stamped:
+        _restamp(path, None)
+        old = time.time() - 30 * 86400
+        os.utime(path, (old, old))
     session_index.build_index(index, paths=[path], archives=[bundles])
     before = _turns(index)
     (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
