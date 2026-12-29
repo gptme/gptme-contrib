@@ -277,6 +277,7 @@ async def _handle_browser_call(
     typed_lock = asyncio.Lock()
     typed_tasks: set[asyncio.Task[None]] = set()
     typed_text_tasks: set[asyncio.Task[None]] = set()  # waiting/delivering typed text
+    decision_tasks: set[asyncio.Task[None]] = set()  # pending session_decision frames
     unknown_workspace: str | None = None  # private dir when the workspace is unknown
     same_workspace = True
     lookup_runner: ConversationLookup | CallScopedLookup | None = None
@@ -568,9 +569,26 @@ async def _handle_browser_call(
             if data.get("type") == "commit":
                 await realtime_client.commit_audio()
             elif operator and data.get("type") == "session_decision":
-                task = asyncio.create_task(operator.decide(data))
+                if len(decision_tasks) >= _srv._MAX_PENDING_TYPED_MESSAGES:
+                    _srv.logger.warning(
+                        "Browser websocket: dropping session_decision, %d already pending",
+                        len(decision_tasks),
+                    )
+                    continue
+                decision_id = data.get("id")
+                decision: dict[str, object] = {
+                    "id": (
+                        decision_id
+                        if isinstance(decision_id, str) and len(decision_id) <= 128
+                        else None
+                    ),
+                    "approve": data.get("approve") is True,
+                }
+                task = asyncio.create_task(operator.decide(decision))
                 typed_tasks.add(task)
                 task.add_done_callback(typed_tasks.discard)
+                decision_tasks.add(task)
+                task.add_done_callback(decision_tasks.discard)
             elif data.get("type") == "text":
                 # Queue only the capped text, not the frame: a waiting task
                 # must not keep a whole oversized payload alive.
