@@ -409,7 +409,7 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
   `index_upgrade.UPGRADES`. Then `index` reads just those sessions again, in the
   live index, and needs no second file. A run that stops part-way is continued, also when a further
   version arrives in between. Until it is done the index counts as one of the older version. A
-  transcript that cannot be opened keeps its old turns and is tried again by every later run.
+  transcript that cannot be read keeps its old turns, as in any `index` run.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.

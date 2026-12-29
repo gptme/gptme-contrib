@@ -50,7 +50,7 @@ def _steps(version: int | None, target: int | None) -> set[str] | None:
 
 
 def needs_rebuild(path: Path) -> bool:
-    """Whether the next ``index`` run builds a second index beside the one at *path*."""
+    """Whether the index at *path* cannot reach the current version in place."""
     if not path.exists():
         return False
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
@@ -83,7 +83,8 @@ def due_share(path: Path) -> float | None:
     """
     if not path.exists():
         return 0.0
-    if needs_rebuild(path):
+    # An unfinished rebuild is continued or started over, whatever the versions say.
+    if path.with_name(path.name + session_index.STAGE_SUFFIX).exists() or needs_rebuild(path):
         return None
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
         harnesses = _steps(session_index._stored_version(conn), _target(conn)) or set()

@@ -214,6 +214,10 @@ def test_due_share_is_what_the_next_run_reads_again(env: Env) -> None:
         index_upgrade.done(conn, str(env.cc[0]))
         conn.commit()
     assert index_upgrade.due_share(env.index) == 0.25
+    stage = env.index.with_name(env.index.name + session_index.STAGE_SUFFIX)
+    stage.touch()  # an unfinished rebuild goes on in a second index
+    assert index_upgrade.due_share(env.index) is None
+    stage.unlink()
     env.deploy(V + 2)
     assert index_upgrade.due_share(env.index) is None
 
