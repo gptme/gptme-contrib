@@ -151,7 +151,15 @@ def reader_content(
     content = b""
     for word in reader_sources(words):
         path = os.path.normpath(word)
-        piece = stdin if word == "-" else known.get(path, None if path in scripts else UNKNOWN)
+        # An unresolved spelling may alias the script, rather than just add unrelated
+        # text of unknown length. Do not retain a short bound for such a copy.
+        unresolved = (
+            path in scripts
+            or os.path.isabs(word)
+            or re.search(r"[$`*?\[]", word)
+            or "SUBST" in word  # _command_words masks command substitutions with this word.
+        )
+        piece = stdin if word == "-" else known.get(path, None if unresolved else UNKNOWN)
         if piece is None:
             return None
         content += piece

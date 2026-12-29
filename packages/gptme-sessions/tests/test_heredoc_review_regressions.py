@@ -302,6 +302,22 @@ def test_concatenated_copy_after_a_short_prefix(tmp_path, monkeypatch, tree_sitt
 
 
 @pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "operand",
+    ['"$PWD/a.sh"', '"${PWD}/a.sh"', "a.s?", "a.[s]h", '"$(pwd)/a.sh"', '"`pwd`/a.sh"', "absolute"],
+)
+def test_concatenated_alias_after_a_short_prefix(tmp_path, monkeypatch, tree_sitter, operand):
+    if operand == "absolute":
+        operand = f"'{tmp_path}/a.sh'"
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee short.sh; "
+        f"cat short.sh {operand} > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
 @pytest.mark.parametrize("option", ["-s", "-us", "--squeeze-blank"])
 def test_head_after_squeezed_blank_lines(tmp_path, monkeypatch, tree_sitter, option):
     command = (
