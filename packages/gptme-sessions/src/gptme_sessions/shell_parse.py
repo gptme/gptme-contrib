@@ -37,10 +37,12 @@ from .gh_api_args import _gh_api_parse as _gh_api_parse
 from .gh_api_args import _gh_api_writes as _gh_api_writes
 from .shell_readers import _shell_tokens as _shell_tokens
 from .shell_readers import (
-    cat_first_source,
-    head_prefix,
+    UNKNOWN,
     is_syntax_only_shell,
-    tee_appends,
+    reader_content,
+    reader_copy_paths,
+    reader_sources,
+    script_prefix_length,
 )
 
 # ---------------------------------------------------------------------------
@@ -747,44 +749,19 @@ def _segment_mentions_path(segment: str, paths: set[str]) -> bool:
     return False
 
 
-def _reader_copy_paths(
-    segment: str, words: list[str], *, truncating_only: bool = False
-) -> set[str]:
-    """Destinations of a cat/tee reading a known script (including redirects)."""
-    if not words or words[0].rsplit("/", 1)[-1] not in ("cat", "tee"):
-        return set()
-    paths: set[str] = set()
-    # Match stdout operators on masked text, but read their quoted targets
-    # from the original segment at the same offsets.
-    redir_re = r"(?<![<>\d])(?:1)?>(?![>&])" if truncating_only else r"(?<![<>\d])(?:1)?>>?(?![>&])"
-    for redirect in re.finditer(redir_re, _mask_quoted(segment)):
-        targets = _shell_tokens(segment[redirect.end() :])
-        if targets:
-            paths.add(os.path.normpath(targets[0]))
-    if words[0].rsplit("/", 1)[-1] == "tee" and not (truncating_only and tee_appends(words)):
-        paths.update(
-            os.path.normpath(word)
-            for i, word in enumerate(words[1:], 1)
-            if not word.startswith("-")
-            and word not in ("<", ">", ">>", "<<", "<<-")
-            and words[i - 1] not in ("<", ">", ">>", "<<", "<<-")
-        )
-    return paths
-
-
 def _written_script_prefix(header: str, later: str, body: str, *, literal: bool = True) -> int:
     """Longest executed byte prefix; unknown consumers conservatively keep the body."""
     source = (body + "\n").encode()
     paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
-    prefixes: dict[str, int] = {}
+    contents: dict[str, bytes] = {}  # What each copy of the script holds.
     # Include destinations missed by the legacy regex (quotes/redirect order).
     for segment in _split_shell_segments(header):
         words = _command_words(segment, keep_interpreter=True)
-        paths |= _reader_copy_paths(segment, words)
+        masked = _mask_quoted(segment)
+        paths |= reader_copy_paths(segment, masked, words)
         if literal:
-            prefixes.update(
-                dict.fromkeys(_reader_copy_paths(segment, words, truncating_only=True), len(source))
-            )
+            truncated = reader_copy_paths(segment, masked, words, truncating_only=True)
+            contents.update(dict.fromkeys(truncated, source))
     later = _strip_heredoc_bodies(later)
     if not paths or not _segment_mentions_path(later, paths):
         return 0
@@ -796,50 +773,59 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         default=0,
     )
     fed: str | None = None
-    fed_count: int | None = None  # None means the stream has unknown preceding content.
+    fed_content: bytes | None = None  # None means the stream has unknown preceding content.
     for segment, separator in _split_shell_segments_with_separators(later):
         words = _command_words(segment, keep_interpreter=True)
         name = words[0].rsplit("/", 1)[-1] if words else ""
         piped, fed = fed, None
-        piped_count, fed_count = fed_count, None
-        for dest in _reader_copy_paths(segment, words):  # Copies/appends invalidate older bounds.
-            prefixes.pop(dest, None)
-        if name == "cat" and separator == "|" and not _reader_copy_paths(segment, words):
-            fed = next((word for word in words[1:] if os.path.normpath(word) in paths), None)
-            first_src = cat_first_source(words)
-            fed_count = prefixes.get(os.path.normpath(first_src)) if first_src is not None else None
-        if piped and os.path.normpath(piped) in paths:
+        piped_content, fed_content = fed_content, None
+        masked = _mask_quoted(segment)
+        copies = reader_copy_paths(segment, masked, words)
+        truncated = reader_copy_paths(segment, masked, words, truncating_only=True)
+        # What an append adds to; a truncated copy starts empty.
+        before = {
+            dest: b""
+            if dest in truncated
+            else contents.get(dest, None if dest in paths else UNKNOWN)
+            for dest in copies
+        }
+        for dest in copies:
+            contents.pop(dest, None)
+        from_pipe = piped is not None and os.path.normpath(piped) in paths
+        content = piped_content
+        if name in ("cat", "head"):
+            content = reader_content(
+                words, contents, paths, piped_content if from_pipe else UNKNOWN, source
+            )
+            inputs = reader_sources(words)
+            from_pipe = from_pipe and ("-" in inputs or not inputs)
+            # What an unknown head keeps may not include the script.
+            if separator == "|" and not copies and (name == "cat" or content is not None):
+                fed = next((word for word in inputs if os.path.normpath(word) in paths), None)
+                fed = fed or (piped if from_pipe else None)
+                fed_content = content if fed else None
+        if from_pipe:
             if (name in _SHELLS and _shell_reads_stdin(segment)) or (
                 name not in _SHELLS and name not in _DATA_FILE_READERS
             ):
-                executed = max(executed, len(source) if piped_count is None else piped_count)
-            paths |= _reader_copy_paths(segment, words)
-            if piped_count is not None:
-                prefixes.update(
-                    dict.fromkeys(
-                        _reader_copy_paths(segment, words, truncating_only=True), piped_count
-                    )
+                ran = source if content is None else content
+                executed = max(executed, script_prefix_length(ran, source))
+            paths |= copies
+            if content is not None:
+                contents.update(
+                    {dest: old + content for dest, old in before.items() if old is not None}
                 )
-            if separator == "|":
-                if name == "tee" or (name == "cat" and words[1:] in ([], ["-"])):
-                    fed, fed_count = piped, piped_count
-                elif piped_count is not None:
-                    retained = head_prefix(words, source[:piped_count])
-                    if retained is not None:
-                        fed, fed_count = piped, len(retained)
+            if separator == "|" and name == "tee":
+                fed, fed_content = piped, content
         if not _segment_mentions_path(segment, paths):
             continue
         if not words:
             return len(source)
         if name in _DATA_FILE_READERS:
-            paths |= _reader_copy_paths(segment, words)
-            first_src = cat_first_source(words)
-            if first_src is not None and os.path.normpath(first_src) in prefixes:
-                prefixes.update(
-                    dict.fromkeys(
-                        _reader_copy_paths(segment, words, truncating_only=True),
-                        prefixes[os.path.normpath(first_src)],
-                    )
+            paths |= copies
+            if name in ("cat", "head") and content is not None:
+                contents.update(
+                    {dest: old + content for dest, old in before.items() if old is not None}
                 )
             sources = {os.path.normpath(word) for word in words[1:-1]} & paths
             if name in ("cp", "mv") and sources:
@@ -851,8 +837,12 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
                     ),
                 }
                 paths |= dests
-                if sources <= prefixes.keys():
-                    prefixes.update(dict.fromkeys(dests, max(prefixes[src] for src in sources)))
+                if sources <= contents.keys():
+                    most = max(
+                        (contents[src] for src in sources),
+                        key=lambda copied: script_prefix_length(copied, source),
+                    )
+                    contents.update(dict.fromkeys(dests, most))
             continue
         if is_syntax_only_shell(words, _SHELLS):
             continue
@@ -876,7 +866,11 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
                 continue
         mentioned = {path for path in paths if _segment_mentions_path(segment, {path})}
         executed = max(
-            executed, max((prefixes.get(path, len(source)) for path in mentioned), default=0)
+            executed,
+            max(
+                (script_prefix_length(contents.get(path, source), source) for path in mentioned),
+                default=0,
+            ),
         )
     return executed
 

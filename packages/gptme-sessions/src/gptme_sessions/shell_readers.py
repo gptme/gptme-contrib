@@ -1,8 +1,9 @@
 """Bounded data-reader recognition for transcript write-signal extraction."""
 
+import os
 import re
 import shlex
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 
 
 def _shell_tokens(segment: str) -> list[str]:
@@ -43,47 +44,126 @@ def is_syntax_only_shell(words: list[str], shells: Collection[str]) -> bool:
     return False
 
 
-def head_prefix(words: list[str], body: bytes) -> bytes | None:
-    """Retained stdin bytes for bounded head forms; None for unknown forms."""
-    if not words or words[0].rsplit("/", 1)[-1] != "head":
-        return None
-    unit, count = "n", 10
-    if words[1:]:
-        match = re.fullmatch(r"-(n|c)\s*(\d+)", " ".join(words[1:]))
-        if match is None:
-            return None
-        unit, number = match.groups()
-        count = int(number)
-    if unit == "c":
-        return body[:count]
-    # head counts LF bytes, not Python's broader splitlines boundaries.
-    return b"\n".join(body.split(b"\n")[:count]) + (
-        b"\n" if count and body.count(b"\n") >= count else b""
-    )
-
-
-def cat_first_source(words: list[str]) -> str | None:
-    """Return the first input file operand of a cat invocation, if any."""
-    if not words or words[0].rsplit("/", 1)[-1] != "cat":
-        return None
-    skip_next = False
-    after_double_dash = False
-    for word in words[1:]:
-        if skip_next:
-            skip_next = False
-            continue
-        if not after_double_dash and word == "--":
-            after_double_dash = True
-            continue
-        if word in (">", ">>", "<<", "<<-"):
-            skip_next = True
-            continue
+def _without_redirects(words: list[str]) -> list[str]:
+    """Drop output redirects and here-documents; a ``<`` input file stays as an operand."""
+    kept: list[str] = []
+    i = 0
+    while i < len(words):
+        word = words[i]
         if word == "<":
-            continue
-        if not after_double_dash and word.startswith("-") and word != "-":
-            continue
-        return word
-    return None
+            i += 1
+        elif word[:1] in ("<", ">", "&") and set(word) <= set("<>|&"):
+            i += 2
+        elif (
+            word.isdigit()
+            and words[i + 1 : i + 2]
+            and words[i + 1][0] == ">"
+            and words[i - 1] not in ("-n", "-c")  # The count in ``head -n 1 > run.sh``.
+        ):
+            i += 1  # A file descriptor: ``1> run.sh``.
+        else:
+            kept.append(word)
+            i += 1
+    return kept
+
+
+def _head_args(words: list[str]) -> tuple[str, int, str] | None:
+    """Unit, count and input (``-`` is stdin) of a bounded head; None for other forms."""
+    args = _without_redirects(words)[1:]
+    unit, count = "n", 10
+    if args and (match := re.fullmatch(r"-([nc]?)(\d+)", args[0])):
+        unit, count = match.group(1) or "n", int(match.group(2))
+        args = args[1:]
+    elif args and args[0] in ("-n", "-c"):
+        if not args[1:] or not re.fullmatch(r"\d+", args[1]):
+            return None
+        unit, count = args[0][1], int(args[1])
+        args = args[2:]
+    if len(args) > 1 or (args and args[0].startswith("-") and args[0] != "-"):
+        return None
+    return unit, count, args[0] if args else "-"
+
+
+def _head_content(args: tuple[str, int, str], body: bytes, source: bytes) -> bytes | None:
+    """What a bounded head keeps of *body*; None if that depends on an unknown stretch."""
+    unit, count, _ = args
+    # head counts LF bytes, not Python's broader splitlines boundaries.
+    kept = (
+        body[:count]
+        if unit == "c"
+        else b"\n".join(body.split(b"\n")[:count])
+        + (b"\n" if count and body.count(b"\n") >= count else b"")
+    )
+    if UNKNOWN not in kept:
+        return kept
+    lead = body.partition(UNKNOWN)[0]
+    more = script_prefix_length(body, source) > script_prefix_length(lead, source)
+    return None if more else lead
+
+
+# Stands for text of unknown length in tracked contents; a shell script holds no NUL.
+UNKNOWN = b"\0"
+# Repeated ``cat x x > y`` doubles what is tracked; give up on it past this size.
+_MAX_CONTENT = 1 << 20
+
+
+def _cat_sources(words: list[str]) -> list[str]:
+    """Input files of a cat invocation in order; ``-`` is stdin, also when it has no operand."""
+    args = _without_redirects(words)[1:]
+    sources: list[str] = []
+    if "--" in args:
+        split = args.index("--")
+        args, sources = args[:split], args[split + 1 :]
+    return [word for word in args if word == "-" or not word.startswith("-")] + sources or ["-"]
+
+
+def reader_sources(words: list[str]) -> list[str]:
+    """Inputs of a cat or a bounded head; empty for a head form that is not understood."""
+    if words[0].rsplit("/", 1)[-1] == "cat":
+        return _cat_sources(words)
+    parsed = _head_args(words)
+    return [parsed[2]] if parsed else []
+
+
+def reader_content(
+    words: list[str],
+    known: Mapping[str, bytes],
+    scripts: Collection[str],
+    stdin: bytes | None,
+    source: bytes,
+) -> bytes | None:
+    """What cat or head prints, with UNKNOWN for other files; None if it can't be told.
+
+    *source* is the script: once all of it is in, what follows does not change
+    which part of it can run.
+    """
+    content = b""
+    for word in reader_sources(words):
+        path = os.path.normpath(word)
+        piece = stdin if word == "-" else known.get(path, None if path in scripts else UNKNOWN)
+        if piece is None:
+            return None
+        content += piece
+        if source in content:
+            break
+        if len(content) > _MAX_CONTENT:
+            return None
+    if words[0].rsplit("/", 1)[-1] == "cat":
+        return content
+    args = _head_args(words)
+    return _head_content(args, content, source) if args else None
+
+
+def script_prefix_length(content: bytes, source: bytes) -> int:
+    """Length of the longest prefix of *source* found in *content*."""
+    low, high = 0, len(source)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if source[:middle] in content:
+            low = middle
+        else:
+            high = middle - 1
+    return low
 
 
 def tee_appends(words: list[str]) -> bool:
@@ -98,3 +178,31 @@ def tee_appends(words: list[str]) -> bool:
         if word.startswith("-") and not word.startswith("--") and "a" in word[1:]:
             return True
     return False
+
+
+def reader_copy_paths(
+    segment: str, masked: str, words: list[str], *, truncating_only: bool = False
+) -> set[str]:
+    """Destinations of a cat/head/tee reading a known script (including redirects).
+
+    *masked* is *segment* with quoted text masked, at the same offsets.
+    """
+    if not words or words[0].rsplit("/", 1)[-1] not in ("cat", "head", "tee"):
+        return set()
+    paths: set[str] = set()
+    # Match stdout operators on masked text, but read their quoted targets
+    # from the original segment at the same offsets.
+    redir_re = r"(?<![<>\d])(?:1)?>(?![>&])" if truncating_only else r"(?<![<>\d])(?:1)?>>?(?![>&])"
+    for redirect in re.finditer(redir_re, masked):
+        targets = _shell_tokens(segment[redirect.end() :])
+        if targets:
+            paths.add(os.path.normpath(targets[0]))
+    if words[0].rsplit("/", 1)[-1] == "tee" and not (truncating_only and tee_appends(words)):
+        paths.update(
+            os.path.normpath(word)
+            for i, word in enumerate(words[1:], 1)
+            if not word.startswith("-")
+            and word not in ("<", ">", ">>", "<<", "<<-")
+            and words[i - 1] not in ("<", ">", ">>", "<<", "<<-")
+        )
+    return paths

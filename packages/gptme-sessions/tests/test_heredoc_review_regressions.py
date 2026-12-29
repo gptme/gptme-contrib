@@ -238,6 +238,53 @@ def test_appending_invalidates_a_short_copy_bound(tmp_path, monkeypatch, tree_si
 
 
 @pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("later", "runs"),
+    [
+        ("cat short.sh a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh a.sh | bash", True),
+        ("cat short.sh a.sh | tee run.sh; bash run.sh", True),
+        ("cat short.sh x.sh a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh - < a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh | cat - a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh | cat - a.sh | bash", True),
+        ("cat a.sh | cat short.sh - | bash", True),
+        ("cat short.sh | cat - x.sh 1> run.sh; bash run.sh", False),
+        ("cat short.sh a.sh > run.sh; cat run.sh | head -n 5 | bash", True),
+        ("cat short.sh a.sh > run.sh; cat run.sh | head -n 2 | bash", False),
+        ("cat short.sh a.sh > run.sh; cp run.sh copy.sh; bash copy.sh", True),
+        ("cat short.sh x.sh > run.sh; bash run.sh", False),
+        ("cat short.sh short.sh > run.sh; bash run.sh", False),
+        ("cat short.sh | cat x.sh > run.sh; bash run.sh", False),
+        ("cat short.sh | cat 1> run.sh; bash run.sh", False),
+        ("cat a.sh | cat 1> run.sh; bash run.sh", True),
+        ("cat a.sh x.sh a.sh > run.sh; cat run.sh | head -n 4 | bash", True),
+        ("cat a.sh | head -n 6 > run.sh; bash run.sh", True),
+        ("cat a.sh | head -n 1 > run.sh; bash run.sh", False),
+        ("cat a.sh | head -n 6 >> run.sh; bash run.sh", True),
+        ("head -n 6 a.sh > run.sh; bash run.sh", True),
+        ("head -6 < a.sh | bash", True),
+        ("head -c 8 a.sh > run.sh; bash run.sh", False),
+        ("head -n 1 a.sh | bash", False),
+        ("head -n -1 a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh >> run.sh; bash run.sh", False),
+        ("cat short.sh > run.sh; cat a.sh >> run.sh; bash run.sh", True),
+        ("cat x.sh short.sh > run.sh; bash run.sh", False),
+        ("cat short.sh | cat x.sh - | bash", False),
+        ("cat a.sh | cat x.sh - | bash", True),
+    ],
+)
+def test_concatenated_copy_after_a_short_prefix(tmp_path, monkeypatch, tree_sitter, later, runs):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "echo true > x.sh; cat a.sh | head -n 1 | tee short.sh; " + later
+    )
+    _check_execution(
+        tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"] if runs else ["a.sh"]
+    )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
 def test_head_retains_only_first_write(tmp_path, monkeypatch, tree_sitter):
     command = (
         "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\ncat > c.md <<Y\nbye\nY\nEOF\n"
