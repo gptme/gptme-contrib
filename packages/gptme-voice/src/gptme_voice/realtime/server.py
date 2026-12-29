@@ -2099,6 +2099,7 @@ class VoiceServer:
         """
         self._evict_stale_prewarms()
         client: OpenAIRealtimeClient | None = None
+        prepared_at = time.time()
         try:
             bootstrap = await self._build_session_bootstrap(
                 caller_id=from_number,
@@ -2118,6 +2119,7 @@ class VoiceServer:
                 context_sources=bootstrap.context_sources,
             )
             client = self._make_client(session_cfg, hold_initial_response=True)
+            client.resume_as_of = prepared_at  # type: ignore[attr-defined]
             await client.connect()
             self._prewarm_sessions[from_number] = (client, time.monotonic())
             # Guarantee eviction even if no further call ever arrives
@@ -2298,7 +2300,11 @@ class VoiceServer:
             self._active_call_group_legs.pop(group, None)
 
     async def _consume_recent_call(
-        self, caller_id: str | None, *, consume: bool = True
+        self,
+        caller_id: str | None,
+        *,
+        consume: bool = True,
+        as_of: float | None = None,
     ) -> RecentCallRecord | None:
         """Load the most recent call record for *caller_id*.
 
@@ -2307,6 +2313,9 @@ class VoiceServer:
         are restored.  Pass ``consume=False`` to peek at the record without
         side effects — useful when building bootstrap instructions before a
         connect() that may fail, to avoid losing resume context.
+
+        *as_of* is when a pre-warm peeked. Its prompt already resumes the call
+        or not, so the window is judged at that time, not when it is accepted.
         """
         if not caller_id:
             return None
@@ -2315,7 +2324,8 @@ class VoiceServer:
         if not recent_call:
             return None
 
-        age_seconds = time.time() - recent_call.ended_at
+        now = time.time() if as_of is None else as_of
+        age_seconds = now - recent_call.ended_at
         if age_seconds > self.resume_window_seconds:
             group = self._pending_call_groups.get(caller_id)
             if consume and not (group and self._active_call_group_legs.get(group)):
@@ -3234,7 +3244,10 @@ class VoiceServer:
                         realtime_client = prewarm_client
                         # The pre-warm only peeked at the resume record its
                         # prompt was built from. It is in use now: consume it.
-                        await self._consume_recent_call(from_number)
+                        await self._consume_recent_call(
+                            from_number,
+                            as_of=getattr(prewarm_client, "resume_as_of", None),
+                        )
                         realtime_client.on_audio = on_audio
                         realtime_client.on_ai_transcript = on_ai_transcript
                         realtime_client.on_user_transcript = on_user_transcript

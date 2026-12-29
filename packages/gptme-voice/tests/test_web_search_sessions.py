@@ -515,6 +515,51 @@ def test_accepted_prewarm_consumes_the_resume_record(
     assert "Hello again" in configs[0].instructions
 
 
+@pytest.mark.parametrize(("age_at_ring", "resumed"), [(290, True), (310, False)])
+def test_resume_window_is_judged_when_the_prewarm_was_built(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, age_at_ring: int, resumed: bool
+) -> None:
+    """The 300 s window may end between the ring and the stream's start.
+
+    What happens to the record must match the prompt the session already has.
+    """
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    _hermetic_web_search_config(monkeypatch, enabled=False)
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+    configs: list = []
+    cancelled: list = []
+
+    async def exercise() -> None:
+        server = VoiceServer(workspace=str(tmp_path))
+        server.resume_window_seconds = 300
+        monkeypatch.setattr(server, "_on_call_end", AsyncMock())
+        monkeypatch.setattr(server, "_cancel_post_call_schedule", cancelled.append)
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge
+        )
+        resume_path = _save_resume_record(server, tmp_path)
+        server._pending_post_calls["+15551212"] = "post-call-unit"
+        client = _FakeRealtimeClient()
+
+        def make_client(config, **kwargs):
+            configs.append(config)
+            return client
+
+        monkeypatch.setattr(server, "_make_client", make_client)
+        real_time, offset = time.time, age_at_ring
+        monkeypatch.setattr(time, "time", lambda: real_time() + offset)
+        await server._prewarm_for_inbound("+15551212")
+        offset += 20
+        await server.handle_twilio_websocket(_twilio_start_without_grant())
+        assert client.activate_session_count == 1
+        assert resume_path.exists() is not resumed
+
+    asyncio.run(exercise())
+    assert ("Hello again" in configs[0].instructions) is resumed
+    assert cancelled == (["post-call-unit"] if resumed else [])
+
+
 def test_failed_resume_consume_still_closes_the_claimed_prewarm(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
