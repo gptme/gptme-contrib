@@ -209,3 +209,28 @@ def test_install_size_step_scopes_to_changed_packages_and_handles_all(
     # Schedule / push always runs full check
     push_run = run_case("schedule", "", "false")
     assert push_run == ["scripts/check_install_size.py --verbose"]
+
+
+def test_makefile_test_unit_handles_empty_unit_tests_env():
+    """An empty UNIT_TESTS env var must not make pytest collect the whole repo."""
+    import os
+    import subprocess
+
+    result = subprocess.run(
+        ["make", "-n", "test-unit"],
+        cwd=REPO_ROOT,
+        env={**os.environ, "UNIT_TESTS": ""},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "pytest tests/ --ignore=tests/integration/" in result.stdout
+
+    scoped = subprocess.run(
+        ["make", "-n", "test-unit", "UNIT_TESTS=tests/test_select_root_tests.py"],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "pytest tests/test_select_root_tests.py " in scoped.stdout

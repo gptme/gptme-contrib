@@ -40,13 +40,11 @@ test-integration:  ## Run integration tests (git hooks, etc.)
 	@echo "Running integration tests..."
 	uv run --with pytest pytest tests/integration/ -v
 
-UNIT_TESTS ?= tests/ --ignore=tests/integration/
-
 test-unit:  ## Run unit tests (tests/ excluding tests/integration/)
 	@echo "Running unit tests..."
 	uv run --with pytest --with pytest-xdist --with rich --with ./packages/gptmail \
 		--with feedparser --with beautifulsoup4 --with python-dotenv --with requests --with pyyaml --with click \
-		pytest $(UNIT_TESTS) \
+		pytest $(if $(strip $(UNIT_TESTS)),$(UNIT_TESTS),tests/ --ignore=tests/integration/) \
 		-n auto --dist worksteal \
 		-v
 

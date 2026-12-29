@@ -161,10 +161,10 @@ jobs:
         if: steps.select.outputs.mode == 'all' || steps.select.outputs.unit_tests != ''
         env:
           MODE: ${{ steps.select.outputs.mode }}
-          UNIT_TESTS: ${{ steps.select.outputs.unit_tests }}
+          SELECTED_UNIT_TESTS: ${{ steps.select.outputs.unit_tests }}
         run: |
           if [[ "$MODE" == "all" ]]; then
             make test-unit
           else
-            make test-unit UNIT_TESTS="$UNIT_TESTS"
+            make test-unit UNIT_TESTS="$SELECTED_UNIT_TESTS"
           fi
