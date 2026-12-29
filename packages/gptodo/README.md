@@ -201,7 +201,8 @@ Behaviour attached to particular fields:
   expressions are accepted but not evaluated, so such a task closes normally.
 - **Auto-unblock.** Marking a task `done` or `cancelled` updates the tasks that depend on
   it. If the `HOOK_TASK_DONE` environment variable names an executable, it is run as
-  `$HOOK_TASK_DONE <task-id> <task-name> <repo-root>` for every completed task.
+  `$HOOK_TASK_DONE <task-id> <task-name> <repo-root>` for every task marked `done`, not
+  for a cancelled one.
 
 ## Task states
 
