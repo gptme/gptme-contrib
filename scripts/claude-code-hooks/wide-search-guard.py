@@ -196,7 +196,7 @@ def _plain(text: str, bodies: list[str]) -> str:
                 inner = f"$\x04{len(bodies) - 1}\x04"
                 quoted = quoted[:at] + inner + quoted[end + 1 :]
                 at += len(inner)
-            mark = quoted[:1] in ("<", ">") or set(quoted) <= set(_BREAKS)
+            mark = _REDIRECT_RE.match(quoted) or set(quoted) <= set(_BREAKS)
             out.append(f"{c}{_QUOTED if mark else ''}{quoted}{c}")
         elif c == "#" and (not start or text[start - 1] in " \t\n;&|("):
             i = text.find("\n", i) if "\n" in text[i:] else len(text)
@@ -456,7 +456,9 @@ def _find_wide(
             at = next(
                 (i for i, a in enumerate(rest) if re.fullmatch(r"-[a-z]*c", a)), None
             )
-            script = fed if at is None else "".join(rest[at + 1 : at + 2])
+            script = fed
+            if at is not None:
+                script = _INNER_RE.sub("$_", "".join(rest[at + 1 : at + 2]))
             if script and (
                 hit := _find_wide(script, cwd, home, bodies, limit, level + 1)
             ):
@@ -465,7 +467,7 @@ def _find_wide(
             i = 0
             while i < len(rest) and rest[i].startswith("-"):
                 i += 2 if rest[i] in _VALUES["ssh"] else 1
-            remote = " ".join(rest[i + 1 :])
+            remote = _INNER_RE.sub("$_", " ".join(rest[i + 1 :]))  # those ran here
             run, _ = _unwrap(remote.split())
             there = posixpath.basename(run[0]) if run else "sh"
             if fed and there in _SHELLS and "-c" not in run:
