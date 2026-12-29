@@ -2091,9 +2091,14 @@ has_maintainer_waiting_comment() {
     # handoff comment and re-posts it every cooldown cycle.
     local author="${AUTHOR:-$bot}"
 
-    local bot_comments
-    bot_comments=$(gh api "repos/$repo/issues/$number/comments?per_page=100" \
-        --jq "[.[] | select((.user.login // \"\" | ascii_downcase) == (\"$bot\" | ascii_downcase) or (.user.login // \"\" | ascii_downcase) == (\"$author\" | ascii_downcase)) | .body] | join(\"\n\")" 2>/dev/null) || return 1
+    local comments_json bot_comments
+    comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 1
+    bot_comments=$(printf '%s' "$comments_json" | jq -r \
+        --arg bot "$bot" --arg author "$author" '
+        [.[] | select(
+            (.user.login // "" | ascii_downcase) == ($bot | ascii_downcase)
+            or (.user.login // "" | ascii_downcase) == ($author | ascii_downcase)
+        ) | .body] | join("\n")' 2>/dev/null) || return 1
 
     [ -n "$bot_comments" ] || return 1
 
@@ -2316,7 +2321,8 @@ pr_has_unresolved_human_thread() {
     return 0
 }
 
-# Return 0 if the bot account has merge permission on $repo, 1 if it does not.
+# Print whether the bot account lacks merge permission on $repo: "0" (it can
+# merge), "1" (it cannot) or "unknown" (the call failed). Always exits 0.
 #
 # A bot contributing to an external/upstream repo via a fork typically has
 # pull-only access — it can open PRs but can NEVER self-merge. Dispatching a
@@ -2324,18 +2330,19 @@ pr_has_unresolved_human_thread() {
 # session can't merge and has nothing else to do), so merge_ready should be
 # suppressed there and handed to a maintainer instead.
 #
-# FAIL-OPEN: on any API error or unexpected output we return 0 (assume the bot
-# can merge), so an API failure doesn't silently suppress a genuinely mergeable
-# PR. Stderr is swallowed intentionally — API blips are transient, and noise on
-# every cycle is worse than a missed permission downgrade (the next cycle retries).
+# FAIL-OPEN: the caller emits on "unknown", so an API failure doesn't silently
+# suppress a genuinely mergeable PR. It must not take it as proof that a handoff
+# note needs no refresh. Stderr is swallowed intentionally — API blips are
+# transient, and noise on every cycle is worse than a missed permission downgrade
+# (the next cycle retries).
 # Cost: one bounded gh call per repo per cycle (cached by the caller).
-bot_can_merge() {
+bot_lacks_merge_permission() {
     local repo=$1
     local can
     can=$(gh api "repos/$repo" \
         --jq '.permissions | ((.push // false) or (.maintain // false) or (.admin // false))' \
-        2>/dev/null) || return 0
-    [ "$can" = "true" ]
+        2>/dev/null) || { echo unknown; return 0; }
+    if [ "$can" = "true" ]; then echo 0; else echo 1; fi
 }
 
 # Post a one-time "waiting only on a maintainer click" status comment on a
@@ -2353,8 +2360,16 @@ bot_can_merge() {
 #      ActivityWatch handoffs lacked the marker).
 # Best-effort: a failed comment post is non-fatal (the next cycle retries).
 post_maintainer_waiting_comment() {
-    local repo=$1 number=$2 score=$3 ready=${4:-CI-green and mergeable}
-    local head_sha=${5:-}
+    local repo=$1 number=$2 body
+    shift 2
+    body=$(maintainer_waiting_body "$@")
+    gh pr comment "$number" --repo "$repo" --body "$body" >/dev/null 2>&1 || true
+}
+
+# The note's text, also used to rewrite it for a new head: what it says about CI
+# and the review score holds only for the head it was written for.
+maintainer_waiting_body() {
+    local score=$1 ready=${2:-CI-green and mergeable} head_sha=${3:-}
     local mention=""
     [ -n "${MAINTAINER_HANDLE:-}" ] && mention="@${MAINTAINER_HANDLE} "
     local greptile_note=""
@@ -2365,12 +2380,13 @@ post_maintainer_waiting_comment() {
 
 <!-- ${PM_HUMAN_MERGE_MARKER} head=${head_sha} -->"
     fi
-    local body
-    body="${ready}${greptile_note} — **waiting only on a maintainer click**.
+    printf '%s' "${ready}${greptile_note} — **waiting only on a maintainer click**.
 
 ${mention}This PR is ready to merge, but the bot has pull-only access to this repo and can't self-merge — surfacing it here so it isn't lost. The monitoring loop will stop re-flagging it now that this note is posted.${marker}"
-    gh pr comment "$number" --repo "$repo" --body "$body" >/dev/null 2>&1 || true
 }
+
+# shellcheck source=activity-gate-handoff-refresh.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-handoff-refresh.sh"
 
 # Find PRs that are ready to merge: CI green, no conflicts, and Greptile score
 # is acceptable (>= 5/5, or no Greptile review at all for simple PRs).
@@ -2416,7 +2432,7 @@ check_merge_ready() {
     # never self-merge, so their ready PRs are handed to a maintainer instead of
     # dispatched as NOOP sessions. Computed lazily below on first candidate so a
     # repo with zero merge-ready PRs pays no permission-check cost.
-    local bot_lacks_merge=""  # "": unknown, "0": can merge, "1": cannot
+    local bot_lacks_merge=""  # "": not asked yet, else bot_lacks_merge_permission
 
     # Filter to PRs with CLEAN merge state and MERGEABLE status
     echo "$prs" | jq -c '.[] | select(.mergeStateStatus == "CLEAN" and .mergeable == "MERGEABLE")' | while read -r pr_data; do
@@ -2512,13 +2528,34 @@ check_merge_ready() {
             continue
         fi
 
+        local ready="CI-green and mergeable" detail="CI green, mergeable"
+        if [ "$ci_reported" != "true" ]; then
+            ready="Mergeable, with no Actions run or commit status on this head"
+            detail="mergeable, no CI reported"
+        fi
+
         # Suppress re-emits when the bot already signalled it is waiting only on
         # a maintainer merge click. The state file is still updated so we stay
         # on the normal cooldown schedule once the situation changes (new HEAD,
         # new review, CI change that forces the "waiting" comment to be
         # refreshed into a different status).
         if has_maintainer_waiting_comment "$repo" "$pr_number"; then
-            echo "${head_sha}:${now}" > "$state_file"
+            if [ "$FORMAT" = "jsonl" ]; then
+                if [ -z "$bot_lacks_merge" ]; then
+                    bot_lacks_merge=$(bot_lacks_merge_permission "$repo")
+                fi
+                if [ "$bot_lacks_merge" = "1" ]; then
+                    # Only arm cooldown once the marker is current or refresh was
+                    # intentionally skipped; a transient API/PATCH failure retries
+                    # on the next cycle instead of locking out for 12 hours.
+                    if refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha" \
+                        "$(maintainer_waiting_body "$greptile_score" "$ready" "$head_sha")"; then
+                        echo "${head_sha}:${now}" > "$state_file"
+                    fi
+                elif [ "$bot_lacks_merge" = "0" ]; then
+                    echo "${head_sha}:${now}" > "$state_file"
+                fi
+            fi
             continue
         fi
 
@@ -2528,12 +2565,7 @@ check_merge_ready() {
         # suppression above for future cycles), then skip the emit. Permission is
         # per-repo, so resolve it lazily on the first candidate and reuse.
         if [ -z "$bot_lacks_merge" ]; then
-            if bot_can_merge "$repo"; then bot_lacks_merge="0"; else bot_lacks_merge="1"; fi
-        fi
-        local ready="CI-green and mergeable" detail="CI green, mergeable"
-        if [ "$ci_reported" != "true" ]; then
-            ready="Mergeable, with no Actions run or commit status on this head"
-            detail="mergeable, no CI reported"
+            bot_lacks_merge=$(bot_lacks_merge_permission "$repo")
         fi
         if [ "$bot_lacks_merge" = "1" ]; then
             # Only post from a real (jsonl) dispatch pass, not a markdown preview.
@@ -2541,7 +2573,13 @@ check_merge_ready() {
             # markdown mode we skip without writing, so the next jsonl run still
             # sees this PR as fresh and can post the maintainer-waiting comment.
             if [ "$FORMAT" = "jsonl" ]; then
-                post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready" "$head_sha"
+                # A note with only the marker is no handoff once its head is old,
+                # so it gets here: edit it instead of adding a second one.
+                refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha" \
+                    "$(maintainer_waiting_body "$greptile_score" "$ready" "$head_sha")" || continue
+                if [ "$HANDOFF_NOTE_CURRENT" = "0" ]; then
+                    post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready" "$head_sha"
+                fi
                 echo "${head_sha}:${now}" > "$state_file"
             fi
             continue
