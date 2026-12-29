@@ -30,7 +30,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Detect which paths changed to skip expensive jobs on unrelated PRs
+  # Detect changed paths and discover/shard the package matrix in one job,
+  # avoiding an extra serial runner wait between path detection and discovery.
   changes:
     name: Packages / detect changes
     # Every other PR job needs this one, so a draft runs only `required`.
@@ -46,8 +47,16 @@ jobs:
       queue_passed: ${{ steps.queue.outputs.passed }}
       packages: ${{ steps.filter.outputs.packages }}
       rag: ${{ steps.filter.outputs.rag }}
+      discovered_packages: ${{ steps.discover.outputs.packages }}
+      typecheck_packages: ${{ steps.discover.outputs.typecheck_packages }}
+      install_size_all: ${{ steps.discover.outputs.install_size_all }}
+      shards: ${{ steps.shard.outputs.shards }}
+      coverage_shards: ${{ steps.coverage-shard.outputs.coverage_shards }}
     steps:
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0  # Needed for git diff against the base on PRs, merge groups and pushes
+
     - uses: dorny/paths-filter@v3
       id: filter
       with:
@@ -82,235 +91,230 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: echo "passed=$(scripts/github/push-passed-in-queue.sh test-packages.yml)" >> "$GITHUB_OUTPUT"
 
-  # Discovery job - outputs package matrix dynamically using Makefile (single source of truth)
-  # On PRs, test changed packages plus a small smoke set for shared changes.
-  discover:
-    needs: changes
-    # Always run on push to master; on PRs and in the merge queue, only when
-    # package code changed
-    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.packages == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      packages: ${{ steps.discover.outputs.packages }}
-      typecheck_packages: ${{ steps.discover.outputs.typecheck_packages }}
-      shards: ${{ steps.shard.outputs.shards }}
-      coverage_shards: ${{ steps.coverage-shard.outputs.coverage_shards }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # Needed for git diff against the base on PRs and merge groups
+    - name: Discover packages
+      id: discover
+      if: >-
+        steps.queue.outputs.passed != 'true' &&
+        ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || steps.filter.outputs.packages == 'true')
+      env:
+        BASE_REF: ${{ github.base_ref }}
+        BEFORE: ${{ github.event.before }}
+        MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # Get all packages from Makefile (single source of truth)
+        make --no-print-directory ci-list-packages-json > /tmp/all_packages_raw.txt
+        # make can emit directory chatter; the JSON array is the line starting with '['
+        grep -E '^\[' /tmp/all_packages_raw.txt | tail -1 > /tmp/all_packages.json
 
-      - name: Discover packages
-        id: discover
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE: ${{ github.event.before }}
-          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Get all packages from Makefile (single source of truth)
-          make --no-print-directory ci-list-packages-json > /tmp/all_packages_raw.txt
-          # make can emit directory chatter; the JSON array is the line starting with '['
-          grep -E '^\[' /tmp/all_packages_raw.txt | tail -1 > /tmp/all_packages.json
+        # Surface packages excluded from the matrix, so a coverage loss is
+        # visible in the log instead of silently disappearing.
+        echo "Packages excluded from the CI matrix:"
+        make --no-print-directory ci-list-excluded-packages
 
-          # Surface packages excluded from the matrix, so a coverage loss is
-          # visible in the log instead of silently disappearing.
-          echo "Packages excluded from the CI matrix:"
-          make --no-print-directory ci-list-excluded-packages
-
-          # Only success establishes coverage: a failed or in-progress run may
-          # never reach its test matrix. Filter server-side so queued/cancelled
-          # bursts cannot crowd the baseline out of the response. If the lookup
-          # fails, is empty, or finds a non-ancestor, clear BEFORE to run fully;
-          # event.before alone would omit changes from replaced runs.
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            BEFORE=""
-            covered=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/test-packages.yml/runs?branch=${GITHUB_REF_NAME}&event=push&status=success&per_page=50" \
-              --jq '[.workflow_runs[] | select(.id < (env.GITHUB_RUN_ID | tonumber) and .status == "completed" and .conclusion == "success")][0].head_sha // empty' \
-              2>/dev/null || true)
-            if [[ -n "$covered" ]] \
-                && git cat-file -e "${covered}^{commit}" 2>/dev/null \
-                && git merge-base --is-ancestor "$covered" HEAD; then
-              echo "Diffing from $covered, the last successful run of this workflow"
-              BEFORE="$covered"
-            else
-              echo "No successful ancestor baseline; running all packages"
-            fi
-          fi
-
-          # Files changed by this PR, by this merge queue group (queued merge
-          # commit vs the base it was built on), or by this push to master.
-          # Schedule/dispatch runs (and pushes or groups we can't diff, e.g. a
-          # new branch or a force-push past the old head) test everything.
-          changed=""
-          deleted=""
-          full=1
-          # "all", or the changed packages. Unlike the test list, this keeps
-          # packages that have no tests/ directory.
-          typecheck_packages=all
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
-            deleted=$(git diff --name-only --no-renames --diff-filter=D "origin/${BASE_REF}...HEAD")
-            full=0
-          elif [[ "$GITHUB_EVENT_NAME" == "merge_group" && -n "$MERGE_GROUP_BASE" ]] \
-              && git cat-file -e "${MERGE_GROUP_BASE}^{commit}" 2>/dev/null; then
-            changed=$(git diff --name-only "$MERGE_GROUP_BASE" HEAD)
-            deleted=$(git diff --name-only --no-renames --diff-filter=D "$MERGE_GROUP_BASE" HEAD)
-            full=0
-          elif [[ "$GITHUB_EVENT_NAME" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] \
-              && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            changed=$(git diff --name-only "$BEFORE" HEAD)
-            deleted=$(git diff --name-only --no-renames --diff-filter=D "$BEFORE" HEAD)
-            full=0
-          fi
-
-          if [[ "$full" == "0" ]]; then
-            shared=0
-            if grep -qE '^(Makefile|conftest\.py|pyproject\.toml|uv\.lock|\.github/workflows/test-packages\.yml|packages/[^/]+)$' <<< "$changed"; then
-              shared=1
-            fi
-
-            if [[ "$shared" == "1" && "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
-              echo "Shared config changed, running all packages"
-              packages=$(cat /tmp/all_packages.json)
-            else
-              affected=$(sed -n 's|^packages/\([^/]*\)/.*|\1|p' <<< "$changed")
-              if [[ "$shared" == "1" ]]; then
-                # Shared library, CLI and retrieval package exercise different
-                # parts of the workspace on PRs. Push/merge queue still run
-                # all packages for shared changes, and nightly always does.
-                echo "Shared config changed, adding PR smoke packages"
-                affected+=$'\ngptme-contrib-lib\ngptodo\ngptme-rag'
-              fi
-              # A removed module no longer shows which package owned it, so its
-              # importers can't be found: check everything then. A shared config
-              # change (uv.lock, pyproject.toml, the workflow itself) can break
-              # any package and leaves no import edge at all, so it typechecks
-              # everything on PRs too; the tests still use the smoke set.
-              if [[ "$shared" == "1" ]] || grep -qE '^packages/[^/]+/src/' <<< "$deleted"; then
-                typecheck_packages=all
-              else
-                typecheck_packages=$(sort -u <<< "$affected" | xargs)
-              fi
-              # Keep Makefile ordering; set membership deduplicates packages
-              # selected both through their paths and through the smoke set.
-              packages=$(echo "$affected" | python3 -c "import json,sys; all_pkgs=json.load(open('/tmp/all_packages.json')); affected=set(sys.stdin.read().splitlines()); print(json.dumps([p for p in all_pkgs if p in affected]))")
-            fi
+        # Only success establishes coverage: a failed or in-progress run may
+        # never reach its test matrix. Filter server-side so queued/cancelled
+        # bursts cannot crowd the baseline out of the response. If the lookup
+        # fails, is empty, or finds a non-ancestor, clear BEFORE to run fully;
+        # event.before alone would omit changes from replaced runs.
+        if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+          BEFORE=""
+          covered=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/test-packages.yml/runs?branch=${GITHUB_REF_NAME}&event=push&status=success&per_page=50" \
+            --jq '[.workflow_runs[] | select(.id < (env.GITHUB_RUN_ID | tonumber) and .status == "completed" and .conclusion == "success")][0].head_sha // empty' \
+            2>/dev/null || true)
+          if [[ -n "$covered" ]] \
+              && git cat-file -e "${covered}^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "$covered" HEAD; then
+            echo "Diffing from $covered, the last successful run of this workflow"
+            BEFORE="$covered"
           else
-            packages=$(cat /tmp/all_packages.json)
+            echo "No successful ancestor baseline; running all packages"
+          fi
+        fi
+
+        # Files changed by this PR, by this merge queue group (queued merge
+        # commit vs the base it was built on), or by this push to master.
+        # Schedule/dispatch runs (and pushes or groups we can't diff, e.g. a
+        # new branch or a force-push past the old head) test everything.
+        changed=""
+        deleted=""
+        full=1
+        # "all", or the changed packages. Unlike the test list, this keeps
+        # packages that have no tests/ directory.
+        typecheck_packages=all
+        install_size_all=true
+        if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+          changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          deleted=$(git diff --name-only --no-renames --diff-filter=D "origin/${BASE_REF}...HEAD")
+          full=0
+        elif [[ "$GITHUB_EVENT_NAME" == "merge_group" && -n "$MERGE_GROUP_BASE" ]] \
+            && git cat-file -e "${MERGE_GROUP_BASE}^{commit}" 2>/dev/null; then
+          changed=$(git diff --name-only "$MERGE_GROUP_BASE" HEAD)
+          deleted=$(git diff --name-only --no-renames --diff-filter=D "$MERGE_GROUP_BASE" HEAD)
+          full=0
+        elif [[ "$GITHUB_EVENT_NAME" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] \
+            && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+          changed=$(git diff --name-only "$BEFORE" HEAD)
+          deleted=$(git diff --name-only --no-renames --diff-filter=D "$BEFORE" HEAD)
+          full=0
+        fi
+
+        if [[ "$full" == "0" ]]; then
+          shared=0
+          if grep -qE '^(Makefile|conftest\.py|pyproject\.toml|uv\.lock|\.github/workflows/test-packages\.yml|packages/[^/]+)$' <<< "$changed"; then
+            shared=1
           fi
 
-          echo "packages=$packages" >> $GITHUB_OUTPUT
-          echo "typecheck_packages=$typecheck_packages" >> $GITHUB_OUTPUT
-          echo "Discovered packages: $packages"
+          if [[ "$shared" == "1" && "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+            echo "Shared config changed, running all packages"
+            packages=$(cat /tmp/all_packages.json)
+          else
+            affected=$(sed -n 's|^packages/\([^/]*\)/.*|\1|p' <<< "$changed")
+            if [[ "$shared" == "1" ]]; then
+              # Shared library, CLI and retrieval package exercise different
+              # parts of the workspace on PRs. Push/merge queue still run
+              # all packages for shared changes, and nightly always does.
+              echo "Shared config changed, adding PR smoke packages"
+              affected+=$'\ngptme-contrib-lib\ngptodo\ngptme-rag'
+            fi
+            # A removed module no longer shows which package owned it, so its
+            # importers can't be found: check everything then. A shared config
+            # change (uv.lock, pyproject.toml, the workflow itself) can break
+            # any package and leaves no import edge at all, so it typechecks
+            # everything on PRs too; the tests still use the smoke set.
+            if [[ "$shared" == "1" ]] || grep -qE '^packages/[^/]+/src/' <<< "$deleted"; then
+              typecheck_packages=all
+            else
+              typecheck_packages=$(sort -u <<< "$affected" | xargs)
+            fi
+            if [[ "$shared" == "1" ]] || [[ "$typecheck_packages" == "all" ]] || grep -qE '^scripts/check_install_size\.py$' <<< "$changed"; then
+              install_size_all=true
+            else
+              install_size_all=false
+            fi
+            # Keep Makefile ordering; set membership deduplicates packages
+            # selected both through their paths and through the smoke set.
+            packages=$(echo "$affected" | python3 -c "import json,sys; all_pkgs=json.load(open('/tmp/all_packages.json')); affected=set(sys.stdin.read().splitlines()); print(json.dumps([p for p in all_pkgs if p in affected]))")
+          fi
+        else
+          packages=$(cat /tmp/all_packages.json)
+        fi
 
-      # Bundle the packages into a few shards for the test matrix. A package's
-      # tests take ~0.5 min, while each job pays its own runner provisioning,
-      # checkout and uv/Python setup and holds one of the org's 20 shared
-      # concurrent job slots, so one job per package mostly queued overhead.
-      # Shards: min(5, ceil(n/8)); round-robin over the sorted list so a
-      # package keeps its shard between runs. Timeout: ~1.5 min per package
-      # plus setup, capped at 25.
-      - name: Shard packages
-        id: shard
-        env:
-          ITEMS: ${{ steps.discover.outputs.packages }}
-        run: |
-          python3 - <<'PY'
-          import json, math, os
-          items = sorted(json.loads(os.environ["ITEMS"]))
-          count = min(5, math.ceil(len(items) / 8))
-          shards = []
-          for i in range(count):
-              members = items[i::count]
-              shards.append({
-                  "id": i + 1,
-                  "of": count,
-                  "packages": " ".join(members),
-                  "timeout": min(25, 10 + math.ceil(1.5 * len(members))),
-              })
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"shards={json.dumps(shards)}\n")
-          for shard in shards:
-              print(f"shard {shard['id']}/{shard['of']}: {shard['packages']}")
-          PY
+        echo "packages=$packages" >> $GITHUB_OUTPUT
+        echo "typecheck_packages=$typecheck_packages" >> $GITHUB_OUTPUT
+        echo "install_size_all=$install_size_all" >> $GITHUB_OUTPUT
+        echo "Discovered packages: $packages"
 
-      # Shard coverage packages separately from test shards: PRs cover only the
-      # discovered PR packages (typically 1 shard), while push/schedule/dispatch
-      # cover every package with both tests/ and src/ across up to 4 shards,
-      # balanced by test count so heavy suites don't pile onto one runner.
-      - name: Shard coverage packages
-        id: coverage-shard
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_PACKAGES: ${{ steps.discover.outputs.packages }}
-        run: |
-          python3 - <<'PY'
-          import json, math, os
-          from pathlib import Path
+    # Bundle the packages into a few shards for the test matrix. A package's
+    # tests take ~0.5 min, while each job pays its own runner provisioning,
+    # checkout and uv/Python setup and holds one of the org's 20 shared
+    # concurrent job slots, so one job per package mostly queued overhead.
+    # Shards: min(5, ceil(n/8)); round-robin over the sorted list so a
+    # package keeps its shard between runs. Timeout: ~1.5 min per package
+    # plus setup, capped at 25.
+    - name: Shard packages
+      id: shard
+      if: >-
+        steps.queue.outputs.passed != 'true' &&
+        ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || steps.filter.outputs.packages == 'true')
+      env:
+        ITEMS: ${{ steps.discover.outputs.packages }}
+      run: |
+        python3 - <<'PY'
+        import json, math, os
+        items = sorted(json.loads(os.environ["ITEMS"]))
+        count = min(5, math.ceil(len(items) / 8))
+        shards = []
+        for i in range(count):
+            members = items[i::count]
+            shards.append({
+                "id": i + 1,
+                "of": count,
+                "packages": " ".join(members),
+                "timeout": min(25, 10 + math.ceil(1.5 * len(members))),
+            })
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            out.write(f"shards={json.dumps(shards)}\n")
+        for shard in shards:
+            print(f"shard {shard['id']}/{shard['of']}: {shard['packages']}")
+        PY
 
-          packages_dir = Path("packages")
-          eligible = sorted(
-              d.name
-              for d in packages_dir.iterdir()
-              if d.is_dir()
-              and not d.is_symlink()
-              and d.name != "__pycache__"
-              and (d / "tests").is_dir()
-              and (d / "src").is_dir()
-          )
-          if os.environ.get("EVENT_NAME") == "pull_request":
-              pr_pkgs = set(json.loads(os.environ.get("PR_PACKAGES") or "[]"))
-              items = [p for p in eligible if p in pr_pkgs]
-          else:
-              items = eligible
+    # Shard coverage packages separately from test shards: PRs cover only the
+    # discovered PR packages (typically 1 shard), while schedule/dispatch
+    # cover every package with both tests/ and src/ across up to 4 shards,
+    # balanced by test count so heavy suites don't pile onto one runner.
+    - name: Shard coverage packages
+      id: coverage-shard
+      if: >-
+        github.event_name != 'merge_group' &&
+        github.event_name != 'push' &&
+        (github.event_name != 'pull_request' || steps.filter.outputs.packages == 'true')
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_PACKAGES: ${{ steps.discover.outputs.packages }}
+      run: |
+        python3 - <<'PY'
+        import json, math, os
+        from pathlib import Path
 
-          if not items:
-              shards = []
-          else:
-              count = min(4, math.ceil(len(items) / 8))
+        packages_dir = Path("packages")
+        eligible = sorted(
+            d.name
+            for d in packages_dir.iterdir()
+            if d.is_dir()
+            and not d.is_symlink()
+            and d.name != "__pycache__"
+            and (d / "tests").is_dir()
+            and (d / "src").is_dir()
+        )
+        if os.environ.get("EVENT_NAME") == "pull_request":
+            pr_pkgs = set(json.loads(os.environ.get("PR_PACKAGES") or "[]"))
+            items = [p for p in eligible if p in pr_pkgs]
+        else:
+            items = eligible
 
-              def weight(pkg: str) -> int:
-                  tests_dir = packages_dir / pkg / "tests"
-                  if not tests_dir.is_dir():
-                      return 1
-                  n = sum(
-                      line.lstrip().startswith(("def test_", "async def test_"))
-                      for f in tests_dir.rglob("test_*.py")
-                      for line in f.read_text(errors="ignore").splitlines()
-                  )
-                  return max(1, n)
+        if not items:
+            shards = []
+        else:
+            count = min(4, math.ceil(len(items) / 8))
 
-              bins = [(0, []) for _ in range(count)]
-              for pkg in sorted(items, key=lambda p: (-weight(p), p)):
-                  idx = min(range(count), key=lambda i: bins[i][0])
-                  bins[idx] = (bins[idx][0] + weight(pkg), bins[idx][1] + [pkg])
+            def weight(pkg: str) -> int:
+                tests_dir = packages_dir / pkg / "tests"
+                if not tests_dir.is_dir():
+                    return 1
+                n = sum(
+                    line.lstrip().startswith(("def test_", "async def test_"))
+                    for f in tests_dir.rglob("test_*.py")
+                    for line in f.read_text(errors="ignore").splitlines()
+                )
+                return max(1, n)
 
-              non_empty = [members for _, members in bins if members]
-              shards = [
-                  {
-                      "id": i + 1,
-                      "of": len(non_empty),
-                      "packages": " ".join(sorted(members)),
-                  }
-                  for i, members in enumerate(non_empty)
-              ]
+            bins = [(0, []) for _ in range(count)]
+            for pkg in sorted(items, key=lambda p: (-weight(p), p)):
+                idx = min(range(count), key=lambda i: bins[i][0])
+                bins[idx] = (bins[idx][0] + weight(pkg), bins[idx][1] + [pkg])
 
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"coverage_shards={json.dumps(shards)}\n")
-          for shard in shards:
-              print(f"coverage shard {shard['id']}/{shard['of']}: {shard['packages']}")
-          PY
+            non_empty = [members for _, members in bins if members]
+            shards = [
+                {
+                    "id": i + 1,
+                    "of": len(non_empty),
+                    "packages": " ".join(sorted(members)),
+                }
+                for i, members in enumerate(non_empty)
+            ]
 
-  # Test the packages in a few shards (see "Shard packages" in discover)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            out.write(f"coverage_shards={json.dumps(shards)}\n")
+        for shard in shards:
+            print(f"coverage shard {shard['id']}/{shard['of']}: {shard['packages']}")
+        PY
+
+  # Test the packages in a few shards (see "Shard packages" in changes)
   test:
     name: test (${{ matrix.python-version }}, shard ${{ matrix.shard.id }}/${{ matrix.shard.of }})
-    needs: [changes, discover]
-    if: needs.changes.outputs.queue_passed != 'true' && needs.discover.result == 'success' && needs.discover.outputs.packages != '[]'
+    needs: changes
+    if: needs.changes.outputs.queue_passed != 'true' && needs.changes.outputs.discovered_packages != '' && needs.changes.outputs.discovered_packages != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.shard.timeout }}
     strategy:
@@ -325,7 +329,7 @@ jobs:
         # dispatch keep the full matrix, so 3.12-only breaks surface on
         # master or in the nightly run.
         python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.11"]') || fromJSON('["3.11", "3.12"]') }}
-        shard: ${{ fromJson(needs.discover.outputs.shards) }}
+        shard: ${{ fromJson(needs.changes.outputs.shards) }}
     env:
       CI_EXPECTED_PYTHON: ${{ matrix.python-version }}
       UV_PYTHON_DOWNLOADS: never
@@ -411,27 +415,25 @@ jobs:
       - name: Verify minimal dependencies and real lesson emission
         run: /tmp/rag-lightweight/bin/python -I packages/gptme-rag/tests/smoke_lightweight_install.py
 
-  # Coverage report (sharded across up to 4 runners on full runs; 1 shard on typical PRs)
+  # Coverage report (sharded across up to 4 runners on nightly/dispatch runs;
+  # 1 shard on typical PRs). Skipped on merge_group and push: metric-only
+  # (never gates), and repeating 4 full shards across all 32 packages on every
+  # master push burned ~13 runner minutes per push when the nightly schedule
+  # already refreshes the full master baseline.
   coverage:
     name: coverage (shard ${{ matrix.shard.id }}/${{ matrix.shard.of }})
-    needs: [changes, discover]
-    # Push, schedule and dispatch cover every package across balanced shards.
-    # On PRs, cover only the packages discover selected for the test matrix:
-    # Codecov's patch coverage needs only the changed lines. This job cannot
-    # fail a PR (each package run ends in `|| true`), so it gates nothing.
-    # Skipped in the merge queue: it gates nothing, and a Codecov upload for a
-    # temporary gh-readonly-queue/* branch is noise.
+    needs: changes
     if: >-
-      ${{ !cancelled() && github.event_name != 'merge_group' &&
+      ${{ !cancelled() && github.event_name != 'merge_group' && github.event_name != 'push' &&
       needs.changes.result == 'success' &&
-      needs.discover.result == 'success' &&
-      needs.discover.outputs.coverage_shards != '[]' }}
+      needs.changes.outputs.coverage_shards != '' &&
+      needs.changes.outputs.coverage_shards != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJson(needs.discover.outputs.coverage_shards) }}
+        shard: ${{ fromJson(needs.changes.outputs.coverage_shards) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -548,7 +550,7 @@ jobs:
 
   # Typecheck all packages (single job, not parallelized per-package)
   typecheck:
-    needs: [changes, discover]
+    needs: changes
     # Always run on push to master; on PRs and in the merge queue, only when
     # package code changed
     if: needs.changes.outputs.queue_passed != 'true' && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.packages == 'true')
@@ -572,7 +574,7 @@ jobs:
       - name: Run typecheck
         env:
           EVENT_NAME: ${{ github.event_name }}
-          CHANGED_PACKAGES: ${{ needs.discover.outputs.typecheck_packages }}
+          CHANGED_PACKAGES: ${{ needs.changes.outputs.typecheck_packages }}
         run: |
           if [[ "$CHANGED_PACKAGES" != "all" ]] \
               && [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "merge_group" ]]; then
@@ -590,23 +592,14 @@ jobs:
           fi
           make typecheck-scripts
 
-  # Metric only (see `make typecheck-coverage`), so it stays out of the typecheck
-  # job: as a step there it held `Packages / required` back by about a minute.
-  # `needs: typecheck` with the default success() condition on purpose: a
-  # typecheck failure must not publish a report from that commit, or the Codecov
-  # baseline for subsequent PRs would move to a broken tree. Job-level
-  # `continue-on-error` keeps a broken metric (a mypy crash that writes no
-  # report, or a failed checkout/uv sync) a loud warning instead of a red check
-  # and a failed run: `discover` only takes push baselines from successful runs.
-  # Skipped in the merge queue (metric only; the queue branch is temporary).
+  # Metric only (see `make typecheck-coverage` — whole-repo trend, not a PR
+  # gate). Runs nightly on schedule and on manual dispatch after `typecheck`
+  # succeeds, avoiding an extra full-repo mypy runner on every PR and push.
   type-coverage:
     needs: [typecheck, changes]
-    # Same gate as `typecheck`, so the metric does not run on PRs that changed no
-    # package code. !failure(), not success(): on master it also runs when
-    # `typecheck` was skipped because the merge queue had passed it.
     if: >-
-      ${{ !cancelled() && !failure() && github.event_name != 'merge_group' &&
-      (github.event_name != 'pull_request' || needs.changes.outputs.packages == 'true') }}
+      ${{ !cancelled() && !failure() &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
@@ -660,11 +653,38 @@ jobs:
 
       - name: Run script tests
         run: |
-          uv run --with pytest --with pyyaml pytest tests/test_check_install_size.py tests/test_ci_python_runtime.py tests/test_ci_test_shards.py tests/test_ci_coalesced_push.py tests/test_ci_push_passed_in_queue.py -v
+          uv run --with pytest --with pyyaml pytest tests/test_check_install_size.py tests/test_ci_python_runtime.py tests/test_ci_test_shards.py tests/test_ci_coalesced_push.py tests/test_ci_push_passed_in_queue.py tests/test_select_root_tests.py -v
 
       - name: Run install-size check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGED_PACKAGES: ${{ needs.changes.outputs.typecheck_packages }}
+          INSTALL_SIZE_ALL: ${{ needs.changes.outputs.install_size_all }}
         run: |
-          python3 scripts/check_install_size.py --verbose
+          if [[ "$INSTALL_SIZE_ALL" != "true" && "$CHANGED_PACKAGES" != "all" ]] \
+              && [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "merge_group" ]]; then
+            if [[ -n "$CHANGED_PACKAGES" ]]; then
+              # A dependency added to one package also grows packages that
+              # depend on it; include reverse importers via typecheck_dependents.
+              # shellcheck disable=SC2086
+              pkgs=$(python3 scripts/typecheck_dependents.py $CHANGED_PACKAGES)
+              pkg_args=()
+              for pkg in $pkgs; do
+                if [[ -d "packages/$pkg" && ! -L "packages/$pkg" && -f "packages/$pkg/pyproject.toml" ]]; then
+                  pkg_args+=(--package "$pkg")
+                fi
+              done
+              if (( ${#pkg_args[@]} > 0 )); then
+                python3 scripts/check_install_size.py --verbose "${pkg_args[@]}"
+              else
+                echo "No install-size-eligible packages affected; skipping check"
+              fi
+            else
+              echo "No packages affected; skipping install-size check"
+            fi
+          else
+            python3 scripts/check_install_size.py --verbose
+          fi
 
   # Stable required check for the merge queue / branch ruleset. Matrix job
   # names vary per PR, so they can't be required directly. Skipped jobs pass
@@ -674,7 +694,7 @@ jobs:
   # coverage and type-coverage are left out on purpose: metric-only, never gate.
   required:
     name: Packages / required
-    needs: [changes, discover, test, rag-lightweight, typecheck, install-size]
+    needs: [changes, test, rag-lightweight, typecheck, install-size]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

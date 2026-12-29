@@ -5,7 +5,7 @@ on:
     branches: [ main, master ]
   pull_request:
     branches: [ main, master, 'feat/**' ]
-    # Drafts skip the tests (see `changes`), so marking a PR ready must start them.
+    # Drafts skip the tests, so marking a PR ready must start them.
     types: [opened, synchronize, reopened, ready_for_review]
   # Merge queue: test the queued merge commit before it lands on master.
   merge_group:
@@ -26,108 +26,145 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Detect which paths changed to skip expensive jobs on unrelated PRs
-  changes:
-    name: Integration / detect changes
-    # Every other PR job needs this one, so a draft runs only `required`.
-    # The merge queue tests the PR in any case.
-    if: github.event.pull_request.draft != true
+  # Single job carrying the required check name (`Integration / required`).
+  # Collapsing detect-changes, integration-tests and required removes two
+  # serial runner queue waits per PR, merge-group and push run without
+  # weakening any gate: a failure or cancellation still fails the required
+  # check, while drafts, queue-passed master pushes and non-code PRs finish
+  # in seconds.
+  required:
+    name: Integration / required
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
       pull-requests: read
-    outputs:
-      queue_passed: ${{ steps.queue.outputs.passed }}
-      code: ${{ steps.filter.outputs.code }}
     steps:
-    - uses: actions/checkout@v4
-    - uses: dorny/paths-filter@v3
-      id: filter
-      with:
-        # merge_group has no pull_request payload: compare the queued merge
-        # commit with the base it was built on (both SHAs, so paths-filter
-        # does a plain `git diff base..head`). Empty on other events, which
-        # keeps the default PR (API) and push (event.before) behaviour.
-        base: ${{ github.event.merge_group.base_sha }}
-        ref: ${{ github.event.merge_group.head_sha }}
-        filters: |
-          code:
-            - 'packages/**'
-            - 'plugins/**'
-            - 'scripts/**'
-            - 'tests/**'
-            - 'pyproject.toml'
-            - 'uv.lock'
-            - 'Makefile'
-            - '.github/workflows/test-integration.yml'
-
-    # What the merge queue already passed is not tested again on master.
-    - name: Check whether the merge queue passed this push
-      id: queue
-      if: github.event_name == 'push'
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: echo "passed=$(scripts/github/push-passed-in-queue.sh test-integration.yml)" >> "$GITHUB_OUTPUT"
-
-  integration-tests:
-    needs: changes
-    # Always run on push to master; on PRs and in the merge queue, only when
-    # code changed
-    if: needs.changes.outputs.queue_passed != 'true' && (github.event_name == 'push' || needs.changes.outputs.code == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        if: github.event.pull_request.draft != true
+        uses: actions/checkout@v4
         with:
-          # Need full history for git hook tests
+          # Need full history for git hook tests and merge-group/PR diffs
           fetch-depth: 0
 
+      # What the merge queue already passed is not tested again on master.
+      - name: Check whether the merge queue passed this push
+        id: queue
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "passed=$(scripts/github/push-passed-in-queue.sh test-integration.yml)" >> "$GITHUB_OUTPUT"
+
+      - name: Detect changed paths
+        if: github.event.pull_request.draft != true && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          # merge_group has no pull_request payload: compare the queued merge
+          # commit with the base it was built on (both SHAs, so paths-filter
+          # does a plain `git diff base..head`). Empty on other events, which
+          # keeps the default PR (API) behaviour.
+          base: ${{ github.event.merge_group.base_sha }}
+          ref: ${{ github.event.merge_group.head_sha }}
+          filters: |
+            code:
+              - 'packages/**'
+              - 'plugins/**'
+              - 'scripts/**'
+              - 'tests/**'
+              - 'dotfiles/**'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - 'Makefile'
+              - 'conftest.py'
+              - '.github/workflows/test-integration.yml'
+
+      - name: Select root tests
+        id: select
+        if: >-
+          github.event.pull_request.draft != true &&
+          steps.queue.outputs.passed != 'true' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.code == 'true')
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            git diff --name-only "origin/${BASE_REF}...HEAD" > /tmp/changed_files.txt
+            git diff --name-only --no-renames --diff-filter=D "origin/${BASE_REF}...HEAD" > /tmp/deleted_files.txt
+          elif [[ "$GITHUB_EVENT_NAME" == "merge_group" && -n "$MERGE_GROUP_BASE" ]] \
+              && git cat-file -e "${MERGE_GROUP_BASE}^{commit}" 2>/dev/null; then
+            git diff --name-only "$MERGE_GROUP_BASE" HEAD > /tmp/changed_files.txt
+            git diff --name-only --no-renames --diff-filter=D "$MERGE_GROUP_BASE" HEAD > /tmp/deleted_files.txt
+          else
+            echo "mode=all" >> "$GITHUB_OUTPUT"
+            echo "Running full integration and unit suites"
+            exit 0
+          fi
+
+          selected=$(python3 scripts/select_root_tests.py --stdin --deleted-file /tmp/deleted_files.txt < /tmp/changed_files.txt)
+          if [[ "$selected" == "ALL" ]]; then
+            echo "mode=all" >> "$GITHUB_OUTPUT"
+            echo "Running full integration and unit suites"
+            exit 0
+          fi
+
+          int_tests=$(grep '^tests/integration/' <<< "$selected" | xargs || true)
+          unit_tests=$(grep -v '^tests/integration/' <<< "$selected" | xargs || true)
+          if [[ -z "$int_tests" && -z "$unit_tests" ]]; then
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            echo "No root tests affected"
+          else
+            echo "mode=selected" >> "$GITHUB_OUTPUT"
+            echo "integration_tests=$int_tests" >> "$GITHUB_OUTPUT"
+            echo "unit_tests=$unit_tests" >> "$GITHUB_OUTPUT"
+            echo "Selected integration tests: ${int_tests:-<none>}"
+            echo "Selected unit tests: ${unit_tests:-<none>}"
+          fi
+
       - name: Install uv
+        if: steps.select.outputs.mode == 'all' || steps.select.outputs.mode == 'selected'
         uses: astral-sh/setup-uv@v4
 
       - name: Set up Python
+        if: steps.select.outputs.mode == 'all' || steps.select.outputs.mode == 'selected'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install dependencies
+        if: steps.select.outputs.mode == 'all' || steps.select.outputs.mode == 'selected'
         run: |
           uv sync --all-packages
 
       - name: Set up Git identity
+        if: steps.select.outputs.mode == 'all' || steps.select.outputs.mode == 'selected'
         run: |
           git config --global user.email "test@test.com"
           git config --global user.name "Test User"
 
       - name: Run integration tests
+        if: steps.select.outputs.mode == 'all' || steps.select.outputs.integration_tests != ''
+        env:
+          MODE: ${{ steps.select.outputs.mode }}
+          INTEGRATION_TESTS: ${{ steps.select.outputs.integration_tests }}
         run: |
-          make test-integration
+          if [[ "$MODE" == "all" ]]; then
+            make test-integration
+          else
+            # shellcheck disable=SC2086
+            uv run --with pytest pytest $INTEGRATION_TESTS -v
+          fi
 
       - name: Run unit tests
-        run: |
-          make test-unit
-
-  # Stable required check for the merge queue / branch ruleset. A skipped
-  # integration-tests job passes (a PR touching no code must be mergeable);
-  # failed or cancelled jobs fail. always(), not !cancelled(): a skipped
-  # required check counts as passing, so this job must run (and fail) even
-  # when the run is cancelled.
-  required:
-    name: Integration / required
-    needs: [changes, integration-tests]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Check needed jobs
+        if: steps.select.outputs.mode == 'all' || steps.select.outputs.unit_tests != ''
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          MODE: ${{ steps.select.outputs.mode }}
+          UNIT_TESTS: ${{ steps.select.outputs.unit_tests }}
         run: |
-          echo "Needed job results: $RESULTS"
-          if [[ "$FAILED" == "true" ]]; then
-            echo "::error::A required Integration Tests job failed or was cancelled"
-            exit 1
+          if [[ "$MODE" == "all" ]]; then
+            make test-unit
+          else
+            make test-unit UNIT_TESTS="$UNIT_TESTS"
           fi

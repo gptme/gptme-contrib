@@ -30,36 +30,64 @@ jobs:
     name: pre-commit
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
           # The file-size ratchet's growth budget compares against the merge
           # commit's first parent (the base branch tip), which depth 1 omits.
           fetch-depth: 2
+          persist-credentials: false
+
+      # What the merge queue already passed is not tested again on master.
+      - name: Check whether the merge queue passed this push
+        id: queue
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "passed=$(scripts/github/push-passed-in-queue.sh pre-commit.yml)" >> "$GITHUB_OUTPUT"
+
       - name: Set up Python
+        if: steps.queue.outputs.passed != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Install apt dependencies
+        if: steps.queue.outputs.passed != 'true'
         run: |
           if ! command -v shellcheck >/dev/null; then
             sudo apt-get update && sudo apt-get install -y shellcheck
           fi
       - name: Install uv
+        if: steps.queue.outputs.passed != 'true'
         uses: astral-sh/setup-uv@v4
+      # High-severity GitHub Actions findings (template injection, dangerous
+      # triggers, app-token scope, cache poisoning). Folded into pre-commit so
+      # an ~8s check doesn't consume a separate runner slot and queue wait on
+      # every PR, merge-group and push. Each accepted finding carries an inline
+      # `# zizmor: ignore[rule]` with its reason.
+      - name: zizmor (high severity)
+        if: steps.queue.outputs.passed != 'true'
+        run: uvx zizmor@1.33.1 --offline --min-severity high --config .github/zizmor.yml .github
       - name: Set up Node.js
+        if: steps.queue.outputs.passed != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '20'
       - name: Install pre-commit
+        if: steps.queue.outputs.passed != 'true'
         run: |
           pipx install pre-commit
       - name: Cache pre-commit environments
+        if: steps.queue.outputs.passed != 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-py311-${{ hashFiles('.pre-commit-config.yaml') }}
       - name: Cache mypy
+        if: steps.queue.outputs.passed != 'true'
         uses: actions/cache@v4
         with:
           path: .mypy_cache
@@ -68,6 +96,7 @@ jobs:
             pre-commit-mypy-${{ runner.os }}-py311-${{ hashFiles('.pre-commit-config.yaml', 'mypy.ini', 'uv.lock') }}-
             pre-commit-mypy-${{ runner.os }}-py311-
       - name: Verify remote Python hook installation
+        if: steps.queue.outputs.passed != 'true'
         shell: bash
         run: |
           consumer="$(mktemp -d)"
@@ -83,12 +112,14 @@ jobs:
           pre-commit try-repo "$GITHUB_WORKSPACE" \
             validate-root-structure --all-files
       - name: Create virtual environment
+        if: steps.queue.outputs.passed != 'true'
         # --locked fails if uv.lock is stale vs any pyproject.toml (e.g. a
         # version bump without `uv lock`), which otherwise dirties every
         # consumer's submodule on their next `uv sync`.
         run: |
           uv sync --all-packages --locked
       - name: Run pre-commit
+        if: steps.queue.outputs.passed != 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
           # Per-change growth for the file-size ratchet. On pull_request and
@@ -121,22 +152,3 @@ jobs:
           else
             pre-commit run --all-files
           fi
-
-  # High-severity GitHub Actions findings (template injection, dangerous
-  # triggers, app-token scope, cache poisoning). Each accepted finding carries
-  # an inline `# zizmor: ignore[rule]` with its reason.
-  zizmor:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
-        with:
-          enable-cache: false
-      - name: zizmor (high severity)
-        run: uvx zizmor@1.33.1 --offline --min-severity high --config .github/zizmor.yml .github

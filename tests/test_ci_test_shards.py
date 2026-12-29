@@ -31,7 +31,7 @@ def _workflow(name: str) -> dict:
 
 
 def _shard_script(name: str) -> str:
-    steps = _workflow(name)["jobs"]["discover"]["steps"]
+    steps = _workflow(name)["jobs"]["changes"]["steps"]
     step = next(step for step in steps if step.get("id") == "shard")
     script: str = step["run"]
     return script
@@ -58,15 +58,15 @@ def _run_shard_step(name: str, items: list[str], tmp_path: Path) -> list[dict]:
 def test_test_matrix_is_shard_based(name):
     workflow = _workflow(name)
     kind = WORKFLOWS[name]
-    discover = workflow["jobs"]["discover"]
-    assert discover["outputs"]["shards"] == "${{ steps.shard.outputs.shards }}"
+    changes = workflow["jobs"]["changes"]
+    assert changes["outputs"]["shards"] == "${{ steps.shard.outputs.shards }}"
     test = workflow["jobs"]["test"]
     matrix = test["strategy"]["matrix"]
     assert set(matrix) == {"python-version", "shard"}, (
         "the test matrix must be python-version x shard, not one job per "
         f"{kind[:-1]}: {sorted(matrix)}"
     )
-    assert matrix["shard"] == "${{ fromJson(needs.discover.outputs.shards) }}"
+    assert matrix["shard"] == "${{ fromJson(needs.changes.outputs.shards) }}"
     assert test["strategy"]["fail-fast"] is False
     assert test["timeout-minutes"] == "${{ matrix.shard.timeout }}"
     assert "shard ${{ matrix.shard.id }}/${{ matrix.shard.of }}" in test["name"]
@@ -148,7 +148,7 @@ def test_package_shard_keeps_going_and_names_failures(tmp_path):
 def _run_coverage_shard_step(
     cwd: Path, event_name: str, pr_packages: list[str], tmp_path: Path
 ) -> list[dict]:
-    steps = _workflow("test-packages.yml")["jobs"]["discover"]["steps"]
+    steps = _workflow("test-packages.yml")["jobs"]["changes"]["steps"]
     step = next(s for s in steps if s.get("id") == "coverage-shard")
     script: str = step["run"]
     assert "${{" not in script, "coverage-shard script expands an expression inline"
@@ -176,16 +176,16 @@ def _run_coverage_shard_step(
 
 def test_coverage_job_is_sharded_and_avoids_quadratic_reporting():
     workflow = _workflow("test-packages.yml")
-    discover = workflow["jobs"]["discover"]
+    changes = workflow["jobs"]["changes"]
     assert (
-        discover["outputs"]["coverage_shards"]
+        changes["outputs"]["coverage_shards"]
         == "${{ steps.coverage-shard.outputs.coverage_shards }}"
     )
     cov = workflow["jobs"]["coverage"]
     assert cov["strategy"]["fail-fast"] is False
     assert (
         cov["strategy"]["matrix"]["shard"]
-        == "${{ fromJson(needs.discover.outputs.coverage_shards) }}"
+        == "${{ fromJson(needs.changes.outputs.coverage_shards) }}"
     )
     assert "shard ${{ matrix.shard.id }}/${{ matrix.shard.of }}" in cov["name"]
     run_step = next(
