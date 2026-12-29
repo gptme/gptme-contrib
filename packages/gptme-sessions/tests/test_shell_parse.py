@@ -730,6 +730,11 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
         ("cat > a.md <<EOF\n$(tee b.md <<X\nhi\nX\n)\nEOF", ["a.md", "b.md"]),
         ("cat > a.md <<'A'\nx\nA\ncat > b.md <<'B'\ny\nB", ["a.md", "b.md"]),
         ("cat <<A > a.md; cat <<B > b.md\nx\nA\ny\nB", ["a.md", "b.md"]),
+        # `<<EOF` in a comment or a quoted string opens nothing.
+        ("# write it with <<EOF\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ("echo 'x <<EOF'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ("echo 'x\ny <<EOF'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ('echo "x <<EOF"\ncat > b.md <<EOF\nhi\nEOF', ["b.md"]),
         # No closing line: not taken for a here-document.
         ("echo '1 << n'\ncat > b.md <<X\nhi\nX", ["b.md"]),
     ],

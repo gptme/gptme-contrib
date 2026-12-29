@@ -467,8 +467,8 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
     so do the substitutions in an unquoted one, so those are kept.
 
     Unlike ``_strip_heredoc_bodies`` this looks inside double quotes, where
-    ``--body "$(cat <<'EOF'`` has its body. A ``<<word`` without a closing line
-    is taken for text.
+    ``--body "$(cat <<'EOF'`` has its body. A ``<<word`` in quotes or a
+    comment, or without a closing line, is text.
     """
     lines = cmd.split("\n")
     out: list[str] = []
@@ -477,8 +477,12 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
         line = lines[i]
         out.append(line)
         i += 1
+        if "<<" not in line:
+            continue
+        # Quoted text and comments are masked, going by all the lines so far.
+        masked = _mask_quoted("\n".join(out))[-len(line) :]
         for m in _HEREDOC_OP_RE.finditer(line):
-            if line[: m.start()].endswith("<"):  # <<< is a here-string
+            if masked[m.start()] != "<" or line[: m.start()].endswith("<"):  # <<< is a here-string
                 continue
             word = next(g for g in (m.group(2), m.group(3), m.group(5)) if g is not None)
             end = i
