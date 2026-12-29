@@ -199,9 +199,10 @@ Behaviour attached to particular fields:
   Completed checklist items reopen for the next cycle; fenced examples and documented
   skips remain intact. Cycle-specific skip decisions must be revisited manually. Cron
   expressions are accepted but not evaluated, so such a task closes normally.
-- **Auto-unblock.** Marking a task `done` updates the tasks that depend on it. If the
-  `HOOK_TASK_DONE` environment variable names an executable, it is run as
-  `$HOOK_TASK_DONE <task-id> <task-name> <repo-root>` for every completed task.
+- **Auto-unblock.** Marking a task `done` or `cancelled` updates the tasks that depend on
+  it. If the `HOOK_TASK_DONE` environment variable names an executable, it is run as
+  `$HOOK_TASK_DONE <task-id> <task-name> <repo-root>` for every task marked `done`, not
+  for a cancelled one.
 
 ## Task states
 

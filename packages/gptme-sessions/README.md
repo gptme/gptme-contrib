@@ -380,6 +380,16 @@ transcripts on disk, so a pruned session's rows live only in the index. `--rebui
 loses them, even when a bundle still holds the bytes. After `prune --receipt` there may be no local copy at all.
 It also indexes Claude Code subagents and gptme eval runs, which `discover` and `sync` leave out.
 
+If a Claude Code UUID session continues after `prune`, its recreated file holds only the
+new segment. The index keeps the sealed prefix and numbers the live turns after it; later
+edits replace only that live suffix. Rebuilds carry both segments across, and another prune
+makes the suffix part of the retained prefix. Deleting the recreated file yourself drops its
+turns from the index unless a bundle given with `--archive` holds them; the sealed prefix stays.
+A restored complete transcript replaces the
+combined row normally. A combined prefix is retained as last-good indexed text: no single
+sealed member holds all of it, so it is not re-normalized from just one bundle. Deleting the
+index still loses it. Date/title-named gptme paths do not get this UUID continuation rule.
+
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
   is 0600 and is refused inside a git work tree, because it holds full transcript text.
   Existing non-index files are never overwritten, even with `--rebuild`. An unrecognizable
@@ -446,10 +456,19 @@ When a transcript has left the disk but a sealed bundle holds the exact file the
 size, mtime and inode, and the member's sha256 still verifies), `index --archive` keeps the
 session's turns, refs and citations and sets `sessions.archived_at`. `search`, `read` and `sql`
 work on it as before. A session with no such bundle is dropped, as it always was. A transcript that
-reappears on disk is re-read and is no longer archived. The same goes for a sealed Codex rollout
+reappears on disk is re-read and is no longer archived; when an unchanged copy restored from
+the bundle is deleted again, the next `index --archive` marks it archived again. The same goes for a sealed Codex rollout
 that Codex later compresses to `.jsonl.zst`, or back when it is resumed: it stays one session. An unreadable manifest is an error rather
 than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
-damaged file) the rows stay and the next run checks again.
+damaged file) the rows stay and the next run checks again. For a restored copy whose identity
+cannot yet be checked, its indexed fingerprint stays unchanged until the bundle is readable.
+The next `index --archive` checks identity before accepting the sealed member: a restored session
+is archived, and an unrelated session at the same path is dropped without mixing their rows.
+A restored native agy session is re-read from both verified sealed members, including
+fields restored from its full companion; equal-length edits to either copy do not survive
+as archived text. Fallback pairs come from one sealing, not a mix of different bundles.
+Until the bundle that could not be read is readable again, a run that names other directories
+keeps the session too.
 
 An `--archive` directory with no manifest (an unmounted drive, or a `seal --out` directory that has
 sealed nothing yet) cannot vouch for anything. While any indexed session has no transcript on disk
@@ -523,6 +542,11 @@ building this allowlist. It is not safe to filter just the top search results.
 Scoped search applies the source/fingerprint and role predicates **before ranked
 session selection and LIMIT**, including partial-match fallback. A temporary
 SQLite relation supports large allowlists without one SQL placeholder per path.
+A continued archived session has combined turn coordinates that differ from its
+live file. Scoped calls raise `SessionIndexError` for these sources so the caller
+can use its native-scan fallback; unscoped cached search/read still includes the
+archived prefix and uses combined citations.
+
 Scoped snippets always cite `<exact_source_path>:<normalized_seq>`, even for a
 currently unique session ID. `IndexSearch.source_fingerprints` carries the indexed
 fingerprint for each returned source. This does not convert normalized seq into

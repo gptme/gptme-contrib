@@ -1197,11 +1197,20 @@ def test_failed_permission_check_does_not_arm_cooldown(tmp_path: Path) -> None:
     assert marker.read_text().startswith("patch:9001\n")
 
 
-def test_note_that_only_mentions_the_maintainer_gets_the_marker(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "line",
+    [
+        "CI green, ready to merge @maintainer",
+        "CI-green and mergeable — ready to merge when convenient.",
+        "CI-green and mergeable — waiting only on a maintainer merge click.",
+        "CI-green and mergeable — blocked by missing MergePullRequest permission.",
+    ],
+)
+def test_one_line_note_is_replaced_for_the_new_head(tmp_path: Path, line: str) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     marker = tmp_path / "comment_marker"
-    note = _gate_note(HEAD_A) | {"body": "CI green, ready to merge @maintainer"}
+    note = _gate_note(HEAD_A) | {"body": line}
     result = _run_gate(
         tmp_path,
         state_dir,
@@ -1213,8 +1222,57 @@ def test_note_that_only_mentions_the_maintainer_gets_the_marker(tmp_path: Path) 
     assert result.returncode in (0, 1), result.stderr
     log = marker.read_text()
     assert log.startswith("patch:9001\nMergeable, with no Actions run"), log
-    assert "CI green" not in log, log
+    assert line not in log, log
     assert f"bob-pm-human-merge-required head={HEAD_B}" in log, log
+
+
+def test_status_reply_that_reads_as_a_handoff_keeps_its_text(tmp_path: Path) -> None:
+    """Only the gate's own note is replaced; a reply that says more is stamped."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    reply = (
+        "CI green ✅ — addressed the review: switched X to Y, dropped Z. "
+        "Ready to merge @ErikBjare"
+    )
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[_gate_note(HEAD_A) | {"body": reply}],
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    log = marker.read_text()
+    assert log.startswith(f"patch:9001\n{reply}"), log
+    assert f"bob-pm-human-merge-required head={HEAD_B}" in log, log
+
+
+def test_human_reply_to_a_current_note_still_arms_the_cooldown(tmp_path: Path) -> None:
+    """A note for this head is finished; re-reading the PR every cycle is waste."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    reply = {
+        "id": 9002,
+        "user": {"login": "ErikBjare", "type": "User"},
+        "created_at": "2026-12-29T02:00:00Z",
+        "body": "Thanks, will merge tomorrow.",
+    }
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[_gate_note(HEAD_B), reply],
+        head_sha=HEAD_B,
+        fail_inline=True,  # proves the inline comments are not read at all
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert not marker.exists(), marker.read_text()
+    [state] = state_dir.glob("*-merge-ready.state")
+    assert state.read_text().startswith(f"{HEAD_B}:")
 
 
 @pytest.mark.parametrize("fail_patch", [False, True])

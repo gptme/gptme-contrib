@@ -191,7 +191,15 @@ def test_check_emits_deny() -> None:
     )
 
 
-def test_main_subprocess() -> None:
+def test_main_subprocess(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A globally installed delegate must not replace this local-check test.
+    installed_bin = tmp_path / "installed"
+    installed_bin.mkdir()
+    fake_bin = installed_bin / "gptme-util"
+    fake_bin.write_text("#!/bin/sh\nprintf 'unexpected installed delegate'\n")
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", str(installed_bin))
+    local_env = {"PATH": str(tmp_path)}
     payload = json.dumps(
         {"tool_name": "Bash", "tool_input": {"command": "tmux kill-server"}}
     )
@@ -200,6 +208,7 @@ def test_main_subprocess() -> None:
         input=payload,
         capture_output=True,
         text=True,
+        env=local_env,
         check=True,
     )
     assert json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -208,6 +217,7 @@ def test_main_subprocess() -> None:
         input="not json",
         capture_output=True,
         text=True,
+        env=local_env,
         check=True,
     )
     assert proc.stdout == ""
@@ -241,3 +251,120 @@ def test_own_tmux_socket_in_fallback_path() -> None:
 
 def test_non_dict_tool_input_is_ignored() -> None:
     assert guard.check({"tool_name": "Bash", "tool_input": "tmux"}) is None
+
+
+def test_main_delegates_to_gptme_util_when_exit_zero(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "gptme-util"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "guard" ] && [ "$2" = "check" ] && [ "$3" = "--format" ] '
+        '&& [ "$4" = "claude" ] && [ "$5" = "--only" ] && [ "$6" = "tmux-server" ]; then\n'
+        '  printf \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"from-gptme-util"}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 2\n"
+    )
+    fake_bin.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "tmux -L safe kill-server"}}
+    )
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    out = json.loads(proc.stdout)
+    assert out["hookSpecificOutput"]["permissionDecisionReason"] == "from-gptme-util"
+
+
+@pytest.mark.parametrize("exit_code", [1, 2])
+def test_main_falls_back_on_nonzero_gptme_util_exit(
+    tmp_path: Path, exit_code: int
+) -> None:
+    fake_bin = tmp_path / "gptme-util"
+    fake_bin.write_text(f"#!/bin/sh\nexit {exit_code}\n")
+    fake_bin.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    deny_payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "tmux kill-server"}}
+    )
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=deny_payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    allow_payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "tmux -L test kill-server"}}
+    )
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=allow_payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert proc.stdout == ""
+
+
+def test_main_falls_back_when_gptme_util_missing(tmp_path: Path) -> None:
+    env = {"PATH": str(tmp_path)}
+    payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "tmux kill-server"}}
+    )
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "delegate_body",
+    [
+        "import time; time.sleep(30)",
+        "import os; os.write(1, b'\\xff')",
+        "import os; os.write(2, b'\\xff')",
+    ],
+    ids=["timeout", "invalid-stdout", "invalid-stderr"],
+)
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [("tmux kill-server", True), ("tmux -L test kill-server", False)],
+    ids=["deny", "allow"],
+)
+def test_main_falls_back_when_delegate_times_out_or_cannot_decode(
+    tmp_path: Path, delegate_body: str, command: str, denied: bool
+) -> None:
+    fake_bin = tmp_path / "gptme-util"
+    fake_bin.write_text(f"#!{sys.executable}\n{delegate_body}\n")
+    fake_bin.chmod(0o755)
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env={"PATH": str(tmp_path), "PYTHONUTF8": "1"},
+        timeout=5,
+        check=True,
+    )
+    assert proc.stderr == ""
+    if denied:
+        out = json.loads(proc.stdout)
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    else:
+        assert proc.stdout == ""

@@ -36,7 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows, index_stage, lineage
+from . import archived_rows, continued_rows, index_stage, lineage
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .compressed import DecompressorUnavailable, other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -98,7 +98,9 @@ class IndexRecord(Protocol):
 # 14: parent, kind of run and host on sessions; Claude Code subagents and gptme evals are indexed.
 # 15: messages that reached Claude Code mid-turn are turns.
 # 16: Copilot messages have their text, so its prompts and replies are turns.
-INDEX_VERSION = 16
+# 18: an image in a Claude Code tool result is named, not stored as base64 (17: #4174).
+# 19: retain the archived prefix when a pruned UUID session continues.
+INDEX_VERSION = 19
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
 # and 16 renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
@@ -140,6 +142,10 @@ CREATE TABLE sessions (
     -- Set when the transcript left the disk but a verified sealed bundle holds
     -- it: the rows stay, so search and read keep working.
     archived_at TEXT,
+    -- Immutable turns preceding the live file of a resumed, pruned session.
+    archived_prefix INTEGER NOT NULL DEFAULT 0,
+    -- Durable intent while prune is between its verified plan and unlink.
+    prune_prefix INTEGER,
     -- Who started it, for a subagent or a fork; reason is 'subagent' or 'fork'.
     parent_session_id TEXT,
     parent_reason TEXT,
@@ -767,9 +773,13 @@ def _index_file(
     # A record-less build then still has something to copy onto the next
     # successful INSERT. Only replace the row after a successful parse.
     if transcript is not None and error is None:
+        continued = (
+            continued_rows.prepare(conn, path, transcript, rendered) if data is None else None
+        )
         joined = _carried_join(conn, path, transcript, verified=data is not None)
         if (
-            joined is None
+            continued is None
+            and joined is None
             and conn.execute(
                 "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NOT NULL", (str(path),)
             ).fetchone()
@@ -779,38 +789,47 @@ def _index_file(
             # the path cannot hold both: keep them, and leave this file unread.
             logger.warning("%s is not the archived session indexed there; left unindexed", path)
             return False
-        _delete_session(conn, str(path))
-        cur = conn.execute(
-            "INSERT INTO sessions (session_id, harness, session_name, project, model,"
-            " started_at, last_activity, recency_at, path, turn_count,"
-            " parent_session_id, parent_reason)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                citable_session_id(transcript, path),
-                transcript.harness,
-                transcript.session_name,
-                transcript.project,
-                transcript.model,
-                transcript.started_at,
-                transcript.last_activity,
-                transcript.started_at or transcript.file_modified_at,
-                str(path),
-                len(rendered),
-                transcript.parent_session_id,
-                transcript.parent_reason,
-            ),
-        )
-        if joined:
-            conn.execute(
-                f"UPDATE sessions SET {', '.join(f'{f} = ?' for f in _JOIN_FIELDS)}"  # noqa: S608
-                " WHERE key = ?",
-                (*joined, cur.lastrowid),
+        offset = 0
+        if continued is not None:
+            key, offset, skip = continued
+            rendered = rendered[skip:]
+            refs = [r for r in refs if r.seq >= skip]
+            offset -= skip
+        else:
+            _delete_session(conn, str(path))
+            cur = conn.execute(
+                "INSERT INTO sessions (session_id, harness, session_name, project, model,"
+                " started_at, last_activity, recency_at, path, turn_count,"
+                " parent_session_id, parent_reason)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    citable_session_id(transcript, path),
+                    transcript.harness,
+                    transcript.session_name,
+                    transcript.project,
+                    transcript.model,
+                    transcript.started_at,
+                    transcript.last_activity,
+                    transcript.started_at or transcript.file_modified_at,
+                    str(path),
+                    len(rendered),
+                    transcript.parent_session_id,
+                    transcript.parent_reason,
+                ),
             )
+            assert cur.lastrowid is not None
+            key = cur.lastrowid
+            if joined:
+                conn.execute(
+                    f"UPDATE sessions SET {', '.join(f'{f} = ?' for f in _JOIN_FIELDS)}"  # noqa: S608
+                    " WHERE key = ?",
+                    (*joined, key),
+                )
         conn.executemany(
             "INSERT INTO turn_rows (session_key, seq, ts, role, tool_name, is_error, text)"
             " VALUES (?,?,?,?,?,?,?)",
             [
-                (cur.lastrowid, seq, m.timestamp, m.role, m.tool_name, int(m.is_error), text)
+                (key, seq + offset, m.timestamp, m.role, m.tool_name, int(m.is_error), text)
                 for seq, m, text in rendered
             ],
         )
@@ -821,7 +840,7 @@ def _index_file(
                 " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 [
                     (
-                        cur.lastrowid,
+                        key,
                         r.repo,
                         r.number,
                         r.branch,
@@ -829,7 +848,7 @@ def _index_file(
                         r.kind,
                         r.action,
                         r.ok,
-                        r.seq,
+                        r.seq + offset,
                         r.ts,
                     )
                     for r in refs
@@ -932,7 +951,8 @@ def build_index(
     bundle cannot be verified the rows stay, marked ``unverified:<timestamp>``,
     so later builds keep them even without ``archives`` and the first build that
     can read the bundle verifies them. A session that was never sealed is
-    dropped as before.
+    dropped as before, and so is the unsealed live segment of a resumed one,
+    whose archived prefix stays.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
@@ -979,10 +999,13 @@ def build_index(
         gone = [p for p in known if not os.path.lexists(p)]
         if gone:
             _check_configured_roots(gone)
-        gone = archived_rows.fall_back_to_plain(conn, gone, known, sealed)
+        gone = archived_rows.fall_back_to_sealed(conn, gone, known, sealed)
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:
+                continue
+            if known_path in kept.prefix_only:
+                archived_rows.drop_live_suffix(conn, known_path)
                 continue
             _delete_session(conn, known_path)
             conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
@@ -1137,6 +1160,14 @@ def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
                 continue
         except OSError:
             continue
+        if conn.execute(
+            "SELECT 1 FROM sessions WHERE path = ? AND archived_prefix > 0", (str(source),)
+        ).fetchone():
+            # Cached combined coordinates cannot address this live suffix's
+            # normalized transcript. Let scoped callers use their native scan.
+            raise SessionIndexError(
+                "continued archived session requires native source fallback: " + str(source)
+            )
         rows.append((str(source), *expected, file_id))
     conn.executemany("INSERT INTO allowed_sources VALUES (?, ?, ?, ?)", rows)
 

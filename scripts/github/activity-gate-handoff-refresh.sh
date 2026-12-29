@@ -4,7 +4,9 @@
 # "waiting only on a maintainer click" comment in place (PATCH, no second
 # comment) when the PR is ready at a newer head and no human has commented or
 # submitted a review or inline reply after the note. API failures are non-fatal.
-# HANDOFF_NOTE_CURRENT tells the caller that a note for this head exists.
+# HANDOFF_NOTE_CURRENT tells the caller that a note for this head exists. Such a
+# note is finished: a later human reply does not reopen it, so the caller arms the
+# cooldown instead of repeating the review and inline-comment reads every cycle.
 # Returns 0 on success/absence, 1 on failure, or 2 when human activity blocks
 # the handoff. Nonzero results must not post a new note or arm the cooldown.
 # shellcheck shell=bash
@@ -20,6 +22,14 @@ refresh_maintainer_waiting_comment_marker() {
 
     local comments_json reviews_json inline_json match_json
     comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 1
+    # Already stamped for this head: nothing to edit, and no more reads needed.
+    if printf '%s' "$comments_json" | jq -e --arg bot "$bot" --arg author "$author" --arg tag "$marker_tag" '
+            any(.[]; (.user.login // "" | ascii_downcase) as $login
+                | ($login == ($bot | ascii_downcase) or $login == ($author | ascii_downcase))
+                and (.body // "" | contains($tag)))' >/dev/null 2>&1; then
+        HANDOFF_NOTE_CURRENT=1
+        return 0
+    fi
     reviews_json=$(fetch_pr_reviews_json "$repo" "$number") || return 1
     # Replies to an existing review do not advance its submitted_at timestamp.
     inline_json=$(gh api "repos/$repo/pulls/$number/comments?per_page=100" --paginate 2>/dev/null) || return 1
@@ -76,15 +86,16 @@ refresh_maintainer_waiting_comment_marker() {
     [ -n "$comment_id" ] || return 0
     old_body=$(printf '%s' "$match_json" | jq -r '.body // ""' 2>/dev/null) || return 1
 
-    # Already stamped for this head — nothing to edit.
-    case "$old_body" in
-        *"$marker_tag"*) HANDOFF_NOTE_CURRENT=1; return 0 ;;
-    esac
+    # Only a note with nothing else in it may be replaced: the gate's own text, or
+    # the older one-line form without the pull-only footer. Their CI and score
+    # claims are about the old head. Any other bot comment that reads as a handoff
+    # may explain what changed, so it keeps its text and only gets the marker.
+    local visible own_line
+    visible=$(printf '%s' "$old_body" | sed -E "s|<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[^>]*-->||g" | tr -d '\r' | sed '/^[[:space:]]*$/d')
+    own_line='^ci[- ]green( and mergeable)?( \(greptile [0-9]+/5\))?(,| —| -) (\*\*)?(waiting only on a maintainer (merge )?click|ready to merge when convenient|blocked by missing mergepullrequest permission|ready (to|for) merge @[a-z0-9_-]+)(\*\*)?\.?[[:space:]]*$'
 
     local new_body
-    if [ -n "$current_note" ] && [[ "$old_body" == *"but the bot has pull-only access to this repo"* || "${old_body,,}" == ci-green* || "${old_body,,}" == "ci green"* ]]; then
-        # Include legacy gate notes without the pull-only footer: their CI and
-        # score claims are about the old head too.
+    if [ -n "$current_note" ] && [[ "$old_body" == *"but the bot has pull-only access to this repo"* || "${visible,,}" =~ $own_line ]]; then
         new_body=$current_note
     elif printf '%s' "$old_body" | grep -Eq "<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[[:space:]]+head=[0-9a-f]+[[:space:]]*-->"; then
         new_body=$(printf '%s' "$old_body" | sed -E "s|<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[[:space:]]+head=[0-9a-f]+[[:space:]]*-->|${marker_tag}|g")

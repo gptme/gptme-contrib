@@ -3195,7 +3195,11 @@ def edit(
                     task_id=task.name,
                     click_error=bool(subtask_edits),
                 )
-            if result.requested_state == "done" and result.effective_state == "done":
+            # Same states as mutate_task: a cancelled task releases its dependents too.
+            if result.requested_state in ("done", "cancelled") and result.effective_state in (
+                "done",
+                "cancelled",
+            ):
                 completion_paths.append(task.path)
             if output_json:
                 task_result: dict = {

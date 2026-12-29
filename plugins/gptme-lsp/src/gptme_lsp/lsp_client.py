@@ -1374,10 +1374,10 @@ class LSPServer:
         # Parse range if present
         range_start = None
         range_end = None
-        if "range" in result:
-            r = result["range"]
-            start = r.get("start", {})
-            end = r.get("end", {})
+        r = result.get("range")
+        if isinstance(r, dict):
+            start = r.get("start") or {}
+            end = r.get("end") or {}
             range_start = (start.get("line", 0) + 1, start.get("character", 0) + 1)
             range_end = (end.get("line", 0) + 1, end.get("character", 0) + 1)
 

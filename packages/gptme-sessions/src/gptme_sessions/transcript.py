@@ -713,6 +713,31 @@ def _cc_queued_message(record: dict, ts: str | None) -> NormalizedMessage | None
     )
 
 
+def _cc_block_text(block: object) -> str:
+    """Text of one block of a tool result; an image or a binary document is only named."""
+    if not isinstance(block, dict):
+        return str(block)
+    if "text" in block:
+        return str(block["text"])
+    source = block.get("source")
+    if isinstance(source, dict):
+        # A document can also carry its text, as a string or as blocks.
+        if source.get("type") == "text":
+            return str(source.get("data") or "")
+        if source.get("type") == "content":
+            inner = source.get("content")
+            return " ".join(
+                map(_cc_block_text, inner if isinstance(inner, list) else [inner or ""])
+            )
+        # A reference keeps its address; a data: URL is binary data again.
+        ref = str(source.get("url") or source.get("file_id") or "")
+        if ref.startswith("data:"):
+            ref = ref[5:].partition(",")[0].partition(";")[0]
+        kind = ref or source.get("media_type") or source.get("type") or "unknown type"
+        return f"[{block.get('type') or 'data'}: {kind}]"
+    return str(block)
+
+
 def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[NormalizedMessage]:
     """Normalize Claude Code .jsonl messages.
 
@@ -914,10 +939,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 if item.get("type") == "tool_result":
                     result_content = item.get("content", "")
                     if isinstance(result_content, list):
-                        result_str = " ".join(
-                            c.get("text", str(c)) if isinstance(c, dict) else str(c)
-                            for c in result_content
-                        )
+                        result_str = " ".join(_cc_block_text(c) for c in result_content)
                     else:
                         result_str = str(result_content) if result_content else ""
                     normalized.append(
@@ -1713,7 +1735,7 @@ def normalize_letta(
             if content:
                 messages.append(NormalizedMessage(role=role, content=content, timestamp=ts))
 
-    return SessionTranscript(
+    transcript = SessionTranscript(
         schema_version=TRANSCRIPT_SCHEMA_VERSION,
         session_id=session_id or "letta-ingest",
         harness=harness,
@@ -1725,11 +1747,40 @@ def normalize_letta(
         capabilities=["view_transcript"] if messages else [],
         messages=messages,
     )
+    return _with_clean_text(transcript)
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+
+def _encodable(value: Any) -> Any:
+    """*value* with half an emoji (a lone surrogate) in its strings replaced by ``?``.
+
+    JSON can carry one, for example when a harness cuts output in the middle of
+    an emoji, but it can be neither printed nor stored. The index does the same.
+    """
+    if isinstance(value, str):
+        return value if value.isascii() else value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_encodable(k): _encodable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_encodable(v) for v in value]
+    return value
+
+
+def _with_clean_text(transcript: SessionTranscript) -> SessionTranscript:
+    """*transcript* with every text in it and its messages made ``_encodable``.
+
+    Not the names that can come from a file or directory: they must keep matching it.
+    """
+    names = ("session_id", "session_name", "project", "trajectory_path")
+    for part in (transcript, *transcript.messages):
+        for name, value in vars(part).items():
+            if value and name != "messages" and name not in names:
+                setattr(part, name, _encodable(value))
+    return transcript
 
 
 def read_transcript(
@@ -1830,7 +1881,7 @@ def read_transcript(
         project = str(header.get("cwd")) if header.get("cwd") else None
         for entry in pi_active_records:
             if entry.get("type") == "session_info" and isinstance(entry.get("name"), str):
-                session_name = entry["name"]
+                session_name = _encodable(entry["name"])
         pi_usage = extract_usage_pi(msgs)
         raw_provider = pi_usage.get("provider")
         provider = str(raw_provider) if raw_provider else None
@@ -1872,7 +1923,7 @@ def read_transcript(
 
     parent_session_id, parent_reason = parent_session(fmt, msgs, path)
 
-    return SessionTranscript(
+    transcript = SessionTranscript(
         schema_version=TRANSCRIPT_SCHEMA_VERSION,
         session_id=session_id,
         harness=harness,
@@ -1896,6 +1947,7 @@ def read_transcript(
         **(cc_session_metadata(msgs) if fmt == "claude_code" else {}),
         **(cursor_title(msgs) if fmt == "cursor" else {}),
     )
+    return _with_clean_text(transcript)
 
 
 # ---------------------------------------------------------------------------
