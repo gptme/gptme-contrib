@@ -1401,7 +1401,7 @@ def _note_compact_default(results: Dict[str, List[TaskInfo]]) -> None:
         if state not in COMPACT_STATES
     )
     if hidden:
-        click.echo(f"{hidden} more task(s) not listed; use --full for every task.", err=True)
+        click.echo(f"{hidden} more task(s) not listed; use --full for all task states.", err=True)
 
 
 def check_directory(
@@ -1685,8 +1685,9 @@ def _last_committed_author(path: Path, repo_root: Path) -> str:
     "--compact/--full",
     "compact",
     default=None,
-    help="List only open work (backlog, todo, active, ready_for_review), or every item. "
-    "Default: --compact for tasks, --full for other types.",
+    help="List only open work (backlog, todo, active, ready_for_review), or all states. "
+    "Default: --compact for tasks, --full for other types. "
+    "Backlog retains its five-item preview; use list --limit 0 to enumerate every task.",
 )
 @click.option("--summary", is_flag=True, help="Only show summary")
 @click.option("--issues", is_flag=True, help="Only show items with issues")

@@ -61,7 +61,7 @@ gptodo add "Fix the signup form" --next-action "Reproduce it on a phone"
 
 gptodo next       # the one to start with
 gptodo ready      # everything that can be started
-gptodo status     # open work, by state; --full lists every task
+gptodo status     # open work, by state; --full includes all task states
 ```
 
 The file name is the task's ID, made from the title: `tasks/write-the-landing-page.md`.
@@ -246,7 +246,7 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 
 | Command | What it does |
 |---------|--------------|
-| `status [--compact\|--full] [--summary] [--issues] [--json] [--github]` | Overview grouped by state. Tasks default to `--compact` (backlog/todo/active/ready_for_review); `--full` lists every task. Other types (`--type` / `--all`, including `tweets` and `email`) default to full output. `--json` always includes every state. |
+| `status [--compact\|--full] [--summary] [--issues] [--json] [--github]` | Overview grouped by state. Tasks default to `--compact` (backlog/todo/active/ready_for_review); `--full` includes all task states. Both retain the five-item backlog preview and any pool filters. Use `list --limit 0` or `status --json` to enumerate every matching task. Other types (`--type` / `--all`, including `tweets` and `email`) default to full output. `--json` always includes every state. |
 | `list [--sort state\|date\|name\|completion] [--active-only] [--context @tag] [--json\|--jsonl]` | Table of tasks. |
 | `ready [--state ...] [--json\|--jsonl] [--skip-claimed] [--use-cache]` | All unblocked tasks. `--state` takes `backlog`, `todo`, `active`, `ready_for_review`, `someday`, `draft`, `both` (the default: backlog+todo+active) or `actionable`. |
 | `next [--limit N] [--order priority\|unblock] [--json]` | The highest-priority ready task, or a simulated sequence of N tasks (see [more pages](#more-pages)). |

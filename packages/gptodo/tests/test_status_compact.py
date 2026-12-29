@@ -228,11 +228,19 @@ def test_status_note_matches_full_view_after_pool_filters(
 @pytest.mark.parametrize(
     "args", [[], ["--all"], ["--issues"], ["--full"], ["--compact"], ["--summary"], ["--json"]]
 )
-def test_status_process_keeps_note_off_stdout(tmp_path: Path, args: list[str]) -> None:
+def test_status_process_keeps_note_off_stdout(tmp_path: Path, monkeypatch, args: list[str]) -> None:
     """Use actual process streams, independent of Click's mixed Result.output."""
     _mixed_tasks(tmp_path)
+    foreign = tmp_path / "foreign" / "tasks"
+    foreign.mkdir(parents=True)
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(foreign))
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"external={foreign}")
+    monkeypatch.setenv("TASKS_REPO_ROOT", str(foreign.parent))
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    for key in ("GPTODO_TASKS_DIR", "GPTODO_TASKS_PATH", "TASKS_REPO_ROOT"):
+        env.pop(key, None)
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, env.get("PYTHONPATH"))))
     result = subprocess.run(
         [sys.executable, "-m", "gptodo", "status", *args],
         cwd=tmp_path,
@@ -244,13 +252,27 @@ def test_status_process_keeps_note_off_stdout(tmp_path: Path, args: list[str]) -
     assert result.returncode == 0, result.stderr
     assert "not listed" not in result.stdout
     if args in ([], ["--all"], ["--issues"]):
-        assert result.stderr == "3 more task(s) not listed; use --full for every task.\n"
+        assert result.stderr == "3 more task(s) not listed; use --full for all task states.\n"
         assert "active-task" in result.stdout
         assert "waiting-task" not in result.stdout
     else:
         assert result.stderr == ""
     if args == ["--json"]:
         assert len(json.loads(result.stdout)["tasks"]) == 4
+
+
+@pytest.mark.parametrize("args", [[], ["--compact"], ["--full"]])
+def test_status_retains_backlog_preview(tmp_path: Path, monkeypatch, args: list[str]) -> None:
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    for i in range(6):
+        write_task(tasks, f"backlog-{i}", state="backlog", created="2026-01-01T00:00:00")
+    result = _status(tmp_path, monkeypatch, *args)
+    assert sum(f"backlog-{i}" in result.output for i in range(6)) == 5
+    assert "... and 1 more" in result.output
+    listing = CliRunner().invoke(cli, ["list", "--limit", "0"])
+    assert listing.exit_code == 0, listing.output
+    assert all(f"backlog-{i}" in listing.output for i in range(6))
 
 
 def test_status_full_lists_every_task_without_a_note(tmp_path: Path, monkeypatch) -> None:
