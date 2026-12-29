@@ -387,29 +387,35 @@ def replaced_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     ).fetchall()
 
 
-def fall_back_to_plain(
+def fall_back_to_sealed(
     conn: sqlite3.Connection,
     gone: Sequence[str],
     known: dict[str, Fingerprint],
     sealed: Sealed,
 ) -> list[str]:
-    """Undo ``replaced_since`` for a compressed file that left the disk unsealed.
+    """Point the rows of a file that left the disk at a sealed member that is not
+    the exact file indexed, so ``archive_gone`` can verify and keep them.
 
-    If a bundle holds the plain rollout, the rows go back to that path, so
-    ``archive_gone`` can verify and keep them. The compressed file may have held
-    more turns than were sealed, so the sessions are also marked for a re-read:
-    the index must show what the bundle holds, as a rebuild would. Updates
-    *known* and returns the gone paths under their new names.
+    Two cases. A copy restored from a bundle has the size of its member, but its
+    own inode and mtime, and indexing it cleared the archived mark. And a
+    compressed rollout that was never sealed itself goes back to the path of the
+    plain one, which undoes ``replaced_since``.
+
+    The file may have held other turns than were sealed, so the sessions are also
+    marked for a re-read: the index must show what the bundle holds, as a rebuild
+    would. Updates *known* and returns the gone paths under their new names.
     """
     paths = []
     restored = set()
     for path in gone:
+        target = path
+        found = [m.member for m in sealed.get(path, ()) if m.member.size == known[path][0]]
         plain = path.removesuffix(COMPRESSED_SUFFIX)
+        if not found and plain not in known and not os.path.lexists(plain):
+            target = plain
+            found = [m.member for m in sealed.get(plain, ())]
         if (
-            plain == path
-            or plain not in sealed
-            or plain in known
-            or os.path.lexists(plain)
+            not found
             or sealed_as(path, known[path], sealed)
             or not conn.execute(
                 "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NULL", (path,)
@@ -417,18 +423,18 @@ def fall_back_to_plain(
         ):
             paths.append(path)
             continue
-        member = max((m.member for m in sealed[plain]), key=lambda m: m.mtime_ns)
+        member = max(found, key=lambda m: m.mtime_ns)
         file_id = f"0:{member.ino}"  # the device is not recorded, and not compared
         token = session_index._stamp_token(f"{member.mtime_ns}:{file_id}")
-        conn.execute("UPDATE sessions SET path = ? WHERE path = ?", (plain, path))
+        conn.execute("UPDATE sessions SET path = ? WHERE path = ?", (target, path))
         conn.execute(
             "UPDATE files SET path = ?, size = ?, mtime_ns = ?, file_id = ? WHERE path = ?",
-            (plain, member.size, token, file_id, path),
+            (target, member.size, token, file_id, path),
         )
         del known[path]
-        known[plain] = (member.size, token, file_id)
-        paths.append(plain)
-        restored.add(plain)
+        known[target] = (member.size, token, file_id)
+        paths.append(target)
+        restored.add(target)
     if restored:
         pending, only = take_reparse_pending(conn)
         if not pending or only is not None:  # None: every session is already due

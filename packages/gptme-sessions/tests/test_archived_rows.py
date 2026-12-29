@@ -549,6 +549,28 @@ def test_reappearing_transcript_wins_over_the_archived_row(env: dict) -> None:
     assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(0,)]
 
 
+@pytest.mark.parametrize("same_text", [True, False])
+def test_restored_copy_that_is_deleted_again_stays_searchable(env: dict, same_text: bool) -> None:
+    """The copy has its own inode and mtime, so no sealed member matches it exactly."""
+    index, victim = env["index"], env["paths"][0]
+    original = victim.read_text()
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    victim.unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    victim.write_text(original if same_text else original.replace("zebra", "okapi"))
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    assert bool(_citations(index, "zebra")) is same_text
+
+    victim.unlink()
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")  # what the bundle holds, also after an edit
+    assert not _citations(index, "okapi")
+    build_index(index, paths=env["paths"][1:])  # the mark holds without --archive
+    assert _citations(index, "zebra")
+
+
 def test_unrelated_transcript_at_an_archived_path_does_not_take_its_rows(env: dict) -> None:
     """gptme names conversations by date and title: a new one can reuse the path."""
     index, victim = env["index"], env["paths"][0]

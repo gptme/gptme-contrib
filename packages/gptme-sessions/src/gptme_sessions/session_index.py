@@ -961,7 +961,7 @@ def build_index(
         gone = [p for p in known if not os.path.lexists(p)]
         if gone:
             _check_configured_roots(gone)
-        gone = archived_rows.fall_back_to_plain(conn, gone, known, sealed)
+        gone = archived_rows.fall_back_to_sealed(conn, gone, known, sealed)
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:
