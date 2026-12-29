@@ -459,8 +459,33 @@ def _mask_quoted(cmd: str) -> str:
     return _mask_quoted_with_status(cmd)[0]
 
 
-# A command that may run a here-document: a shell by name or path, or `eval`.
-_MAY_RUN_BODY_RE = re.compile(r"(?<![\w.-])(?:eval|(?:ba|z|da|k)?sh)(?![\w./-])")
+def _may_run_body(command: str) -> bool:
+    """Find shell commands, not shell names in arguments or redirect targets."""
+    for segment in _split_shell_segments(command):
+        words = _command_words(segment, keep_interpreter=True)
+        if not words:
+            continue
+        name = words[0].rsplit("/", 1)[-1]
+        if name in {"docker", "podman"} and words[1:2] == ["exec"]:
+            i = 2
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in {"-e", "--env", "-u", "--user", "-w", "--workdir"} else 1
+            words = words[i + 1 :]  # Skip the container, then inspect its command.
+            if not words:
+                continue
+            name = words[0].rsplit("/", 1)[-1]
+        if name == "eval":
+            return True
+        if name not in _SHELLS:
+            continue
+        options: list[str] = []
+        for word in words[1:]:
+            if not word.startswith("-") or word == "--":
+                break
+            options.append(word)
+        if not any("n" in opt[1:] for opt in options) and "noexec" not in words:
+            return True
+    return False
 
 
 def _drop_unrun_heredoc_bodies(cmd: str) -> str:
@@ -506,10 +531,10 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             body = "\n".join(lines[i:end])
             before = _split_shell_segments(opened)[-1]
             after = _HEREDOC_OP_RE.sub(" ", line[m.end() :])
-            # Any shell in the pipeline counts, whatever its options and wrappers:
-            # a body kept for nothing is only searched, a dropped one is lost.
+            # A runnable shell in the pipeline may consume this body. Also keep
+            # scripts written here and executed later in this command.
             pipeline = re.split(r";|&&|\|\|", _mask_quoted(after))[0]
-            later = after + "\n" + "\n".join(lines[end + 1 :])
+            later = line[m.end() :] + "\n" + "\n".join(lines[end + 1 :])
             # Associate this body with its own command, not other writes on the
             # same line. Preserve quotes in the redirect's target.
             suffix = line[m.end() :]
@@ -519,9 +544,7 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
                 + m.group()
                 + suffix[: stop.start() if stop else len(suffix)]
             )
-            if _MAY_RUN_BODY_RE.search(f"{before} {pipeline}") or _written_script_runs(
-                header, later
-            ):
+            if _may_run_body(f"{before} {pipeline}") or _written_script_runs(header, later):
                 out.append(_drop_unrun_heredoc_bodies(body))
             elif m.group(5) is not None and not m.group(4):
                 out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))

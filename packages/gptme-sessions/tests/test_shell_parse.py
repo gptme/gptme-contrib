@@ -729,6 +729,8 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
         ("eval \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
         ("git commit -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", []),
         ("bash -eo pipefail <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("bash -n <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", []),
+        ("cat > bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["bash"]),
         ("time nohup /bin/bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("docker exec -i box sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("sudo bash \\\n  -e \\\n  -u <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
@@ -825,8 +827,20 @@ def test_written_script_executed_in_same_command(
 
 @pytest.mark.parametrize("tree_sitter", [True, False])
 def test_other_script_on_same_header_does_not_run_data(monkeypatch, tree_sitter):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
     monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
     command = (
         "cat > a.md <<'A'; cat > run.sh <<'B'\ncat > c.md <<X\nhi\nX\nA\necho hi\nB\nbash run.sh"
     )
     assert sorted(bash_heredoc_write_paths(command)) == ["a.md", "run.sh"]
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("mention", ["bash a.sh", "$(bash a.sh)"])
+def test_sibling_heredoc_mentions_do_not_execute_script(monkeypatch, tree_sitter, mention):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = f"cat > a.sh <<'A'; cat > doc.md <<'B'\ncat > c.md <<X\nhi\nX\nA\n{mention}\nB"
+    assert sorted(bash_heredoc_write_paths(command)) == ["a.sh", "doc.md"]
