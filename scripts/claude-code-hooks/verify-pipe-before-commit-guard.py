@@ -143,9 +143,12 @@ UNSUPPORTED_REASON = (
 )
 
 
+def _normalized(command: str) -> str:
+    return command.replace("\\\n", "").translate(str.maketrans("", "", "'\"\\"))
+
+
 def _could_be_relevant(command: str) -> bool:
-    normalized = command.replace("\\\n", "").translate(str.maketrans("", "", "'\"\\"))
-    return _RELEVANT_RE.search(normalized) is not None
+    return _RELEVANT_RE.search(_normalized(command)) is not None
 
 
 def _has_pipe(command: str) -> bool:
@@ -392,16 +395,16 @@ _POLICY_NAMES_RE = re.compile(
     r"(?<![\w.\-])(?:work-claim|git-safe-commit|git-safe-push-master"
     r"|claim-cascade-task\.py|claim-github-issue\.py|seed-idea-backlog\.py)(?![\w\-])"
 )
-_POLICY_NOTE = (
+_CLAIM_NOTE = (
     " A denied work claim must stop every later command in the same way, so run "
     "the claim in its own Bash call."
 )
 _SHARED_FLAG = "--shared-engine"
+_SHARED_TIMEOUT = 3  # seconds
 
 
 def _names_policy(command: str) -> bool:
-    normalized = command.replace("\\\n", "").translate(str.maketrans("", "", "'\"\\"))
-    return _POLICY_NAMES_RE.search(normalized) is not None
+    return _POLICY_NAMES_RE.search(_normalized(command)) is not None
 
 
 def _shared_main() -> int:
@@ -419,8 +422,8 @@ def _shared_main() -> int:
     )
     command = sys.stdin.read()
     reason = verify_pipe.evaluate(command, policy=policy)
-    if reason is not None and _names_policy(command):
-        reason += _POLICY_NOTE
+    if reason is not None and "claim" in _normalized(command):
+        reason += _CLAIM_NOTE
     json.dump({"reason": reason}, sys.stdout)
     return 0
 
@@ -438,7 +441,7 @@ def _shared_evaluate(command: str) -> tuple[bool, str | None]:
             input=command,
             capture_output=True,
             text=True,
-            timeout=3,
+            timeout=_SHARED_TIMEOUT,
             check=False,
         )
         if proc.returncode != 0:

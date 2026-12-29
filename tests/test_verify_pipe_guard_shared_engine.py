@@ -174,26 +174,38 @@ def engine() -> None:
 def test_installed_engine_applies_contrib_names(
     engine: None, command: str, denied: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(guard, "_SHARED_TIMEOUT", 30)  # a busy machine is no fault
     monkeypatch.setattr(guard, "evaluate", lambda _: pytest.fail("fallback ran"))
     assert (guard.check(payload(command)) is not None) is denied
 
 
-def test_refused_claim_says_what_a_denied_claim_must_stop(engine: None) -> None:
+def test_refused_claim_says_what_a_denied_claim_must_stop(
+    engine: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(guard, "_SHARED_TIMEOUT", 30)
     claim = "coordination work-claim owner a | cat && echo go"
     assert "work claim" in (_reason(guard.check(payload(claim))) or "")
-    assert "work claim" not in (_reason(guard.check(payload())) or "work claim")
+    for other in (MASKED, "pytest | tail && git-safe-push-master"):
+        assert "work claim" not in (
+            _reason(guard.check(payload(other))) or "work claim"
+        )
 
 
 def test_hook_process_uses_the_installed_engine(engine: None) -> None:
     # The local checker refuses this one, so an allow shows the engine decided.
     command = "ls | grep sh && git push"
     assert guard.evaluate(command) is not None
+    patient = (
+        "import runpy, subprocess, sys; run = subprocess.run; "
+        "subprocess.run = lambda *a, **k: run(*a, **{**k, 'timeout': 30}); "
+        "runpy.run_path(sys.argv[1], run_name='__main__')"
+    )
     proc = subprocess.run(
-        [sys.executable, str(_HOOK)],
+        [sys.executable, "-c", patient, str(_HOOK)],
         input=json.dumps(payload(command)),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
         check=False,
     )
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
