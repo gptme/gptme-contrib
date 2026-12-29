@@ -23,6 +23,7 @@ from .shell_parse import (
     _gh_api_args,
     _gh_api_endpoint,
     _gh_api_writes,
+    _mask_quoted,
     _mask_substitutions,
     _shell_tokens,
     _split_shell_segments,
@@ -394,7 +395,7 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
     compound = False
     previous: list[str] = []
     for i, segment in enumerate(segments):
-        tokens = _shell_tokens(segment)
+        tokens = _shell_tokens(_mask_substitutions(segment))
         compound = compound or not _COMPOUND_WORDS.isdisjoint(tokens)
         words = _command_words(segment)
         after_and = operators[i].startswith("&&")
@@ -453,9 +454,13 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
     """
     out: list[str] = []
     pos = 0
+    executable = _mask_quoted(cmd)
     while m := _CAT_HEREDOC_RE.search(cmd, pos):
         out.append(cmd[pos : m.start()])
         pos = m.end()
+        if executable[m.start() : m.start() + 2] != "$(":
+            out.append(m.group(0))
+            continue
         tabs = r"\t*" if m.group(1) else ""
         delimiter = re.compile(rf"^{tabs}{re.escape(m.group(3))}\n\s*\)", re.MULTILINE)
         end = delimiter.search(cmd, pos)
@@ -735,8 +740,9 @@ def _extract_from_shell(
         else [{} for _ in segments]
     )
     for seg, assigned in zip(segments, certain_repos):
-        stdin_markers = re.findall(r"__REFS_STDIN_\d+__", _mask_substitutions(seg))
-        for marker in stdin_markers:
+        all_markers = re.findall(r"__REFS_(?:STDIN|FD)_\d+__", _mask_substitutions(seg))
+        stdin_markers = [marker for marker in all_markers if marker.startswith("__REFS_STDIN_")]
+        for marker in all_markers:
             seg = seg.replace(marker, "")
         tokens = _shell_tokens(seg)
         command_words = _command_words(seg, keep_interpreter=True)
@@ -915,7 +921,7 @@ def _extract_from_shell(
                     else resolve_repo_from_dir(cur_cwd, repo_cache)
                 )
                 if _reads_body_from_stdin(rest):
-                    bodies += [heredocs[marker] for marker in stdin_markers]
+                    bodies += [heredocs[marker] for marker in stdin_markers[-1:]]
                 bodies = [
                     re.sub(r"__REFS_HEREDOC_\d+__", lambda m: heredocs.get(m[0], m[0]), body)
                     for body in bodies

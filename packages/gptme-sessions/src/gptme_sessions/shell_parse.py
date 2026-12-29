@@ -1670,10 +1670,11 @@ def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
 
     With *stdin*, a dropped body is stored there and its ``<<EOF`` becomes the
     key, ``__REFS_STDIN_<n>__``, so the caller sees which command reads it.
+    Heredocs on other descriptors use ``__REFS_FD_<n>__`` instead.
     """
     out: list[str] = []
-    # delimiter, quoted, strip_tabs, header_start, index of the operator in out
-    pending: list[tuple[str, bool, bool, int, int]] = []
+    # delimiter, quoted, strip_tabs, header_start, operator index in out, reads stdin
+    pending: list[tuple[str, bool, bool, int, int, bool]] = []
     quote: str | None = None
     in_backticks = False
     i, n = 0, len(cmd)
@@ -1714,8 +1715,17 @@ def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
                 quoted = bare is None or bool(m.group(4))
                 header = "".join(out)
                 start = len(header) - len(_split_shell_segments(header)[-1])
+                descriptor = re.search(r"(?:^|[\s;|&()])(\d+)$", cmd[:i])
+                reads_stdin = descriptor is None or int(descriptor[1]) == 0
                 pending.append(
-                    (bare if word is None else word, quoted, bool(m.group(1)), start, len(out))
+                    (
+                        bare if word is None else word,
+                        quoted,
+                        bool(m.group(1)),
+                        start,
+                        len(out),
+                        reads_stdin,
+                    )
                 )
                 out.append(" ")
                 i = m.end()
@@ -1724,7 +1734,7 @@ def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
             header = "".join(out)
             out.append(c)
             i += 1
-            for word, quoted, strip_tabs, start, operator in pending:
+            for word, quoted, strip_tabs, start, operator, reads_stdin in pending:
                 script = _shell_reads_stdin(_split_shell_segments(header[start:])[0])
                 body: list[str] = []
                 while i < n:
@@ -1736,7 +1746,7 @@ def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
                         break
                     body.append(line.lstrip("\t") if strip_tabs else line)
                 if stdin is not None and not script:
-                    marker = f"__REFS_STDIN_{len(stdin)}__"
+                    marker = f"__REFS_{'STDIN' if reads_stdin else 'FD'}_{len(stdin)}__"
                     stdin[marker] = "\n".join(body)
                     out[operator] = f" {marker} "
                 if script:

@@ -200,6 +200,31 @@ def test_a_repo_variable_set_once_in_the_command_is_resolved(
     assert [(r[0], r[2]) for r in refs(command) if r[1] == 12] == [(repo, "viewed")]
 
 
+@pytest.mark.parametrize("assignment", ["OUT=$(R=o/r)", "OUT=`R=o/r`", 'OUT="$(R=o/r)"'])
+def test_a_substitution_assignment_cannot_escape_to_the_parent(assignment: str) -> None:
+    assert refs(f'{assignment}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+def test_a_cat_heredoc_example_in_a_subshell_comment_hides_no_command() -> None:
+    command = "(\n# example $(cat <<'true'\ngh pr merge 5 -R o/r\ntrue\n)"
+    assert refs(command) == [("o/r", 5, "merged", None)]
+
+
+@pytest.mark.parametrize(
+    "redirects, expected",
+    [
+        ("<<'A' <<'B'", [("o/r", 2, "linked", 1)]),
+        ("3<<'A' <<'B'", [("o/r", 2, "linked", 1)]),
+        ("<<'A' 3<<'B'", [("o/r", 1, "linked", 1)]),
+        ("0<<'A' 3<<'B'", [("o/r", 1, "linked", 1)]),
+        ("3<<'A' 4<<'B'", []),
+    ],
+)
+def test_only_the_last_stdin_heredoc_is_a_comment_body(redirects: str, expected: list) -> None:
+    command = f"gh pr comment 5 -R o/r -F - {redirects}\nCloses #1\nA\nCloses #2\nB\n"
+    assert refs(command, "") == [("o/r", 5, "commented", 1)] + expected
+
+
 @pytest.mark.parametrize("builtin", ["readarray -t R < repos.txt", "getopts ab R -a"])
 def test_builtin_writes_invalidate_a_repo_variable(builtin: str) -> None:
     assert refs(f'R=o/r; {builtin}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
