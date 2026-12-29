@@ -344,7 +344,8 @@ def test_unreadable_repository_is_still_watched_once_it_can_be_read(repo):
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs file permissions")
-def test_unreadable_repository_does_not_make_cold_branches_tracked(repo, tmp_path):
+@pytest.mark.parametrize("unreadable", [".", ".git/refs/remotes/origin"])
+def test_unreadable_directory_does_not_make_cold_branches_tracked(repo, tmp_path, unreadable):
     remote = tmp_path / "remote.git"
     git("init", "-q", "--bare", str(remote), cwd=tmp_path)
     git("remote", "set-url", "origin", str(remote), cwd=repo)
@@ -358,13 +359,15 @@ def test_unreadable_repository_does_not_make_cold_branches_tracked(repo, tmp_pat
     w.poll()
     cold = repo / ".git" / "logs" / "refs" / "remotes" / "origin" / "cold" / "branch"
     assert cold.exists() and cold not in w._logs
-    mode = repo.stat().st_mode
-    repo.chmod(0)
+    blocked = repo / unreadable
+    mode = blocked.stat().st_mode
+    blocked.chmod(0)
     try:
         w.poll(rediscover=True)
         w.poll()
     finally:
-        repo.chmod(mode)
+        blocked.chmod(mode)
+    os.utime(refs)  # another remote appeared
     w.poll()
     assert cold not in w._logs
 

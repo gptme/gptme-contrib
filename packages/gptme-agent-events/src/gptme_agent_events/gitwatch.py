@@ -201,10 +201,9 @@ class GitWatcher:
                     dirs[Path(root)] = Path(root).stat().st_mtime_ns
                 except OSError:
                     continue
-            if not dirs and not _is_gone(refs_root):
-                # Unreadable for now. Forgetting the directories would make the
-                # next hot poll take every one of them, and its logs, for new.
-                dirs.update(known)
+            # Keep what is only unreadable for now. A forgotten directory would
+            # look new to a later hot poll, and so would all of its logs.
+            dirs.update({d: m for d, m in known.items() if d not in dirs and not _is_gone(d)})
             if first:
                 changed = [d for d, m in dirs.items() if m >= (since - self.slack) * 1e9]
             else:
