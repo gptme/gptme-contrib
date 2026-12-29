@@ -380,6 +380,14 @@ transcripts on disk, so a pruned session's rows live only in the index. `--rebui
 loses them, even when a bundle still holds the bytes. After `prune --receipt` there may be no local copy at all.
 It also indexes Claude Code subagents and gptme eval runs, which `discover` and `sync` leave out.
 
+If a Claude Code UUID session continues after `prune`, its recreated file holds only the
+new segment. The index keeps the sealed prefix and numbers the live turns after it; later
+edits replace only that live suffix. Rebuilds carry both segments across, and another prune
+makes the suffix part of the retained prefix. A restored complete transcript replaces the
+combined row normally. A combined prefix is retained as last-good indexed text: no single
+sealed member holds all of it, so it is not re-normalized from just one bundle. Deleting the
+index still loses it. Date/title-named gptme paths do not get this UUID continuation rule.
+
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
   is 0600 and is refused inside a git work tree, because it holds full transcript text.
   Existing non-index files are never overwritten, even with `--rebuild`. An unrecognizable

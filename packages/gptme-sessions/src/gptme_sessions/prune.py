@@ -487,8 +487,17 @@ def _prune(
             conn.execute("PRAGMA synchronous=FULL")
             _mark_gone(conn, [Path(u.path) for u in todo.units if not u.is_session])
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            previous = {
+                p: conn.execute(
+                    "SELECT archived_at, archived_prefix, prune_prefix FROM sessions WHERE path = ?",
+                    (p,),
+                ).fetchone()
+                for p in sessions
+            }
             conn.executemany(
-                "UPDATE sessions SET archived_at = ? WHERE path = ? AND archived_at IS NULL",
+                "UPDATE sessions SET archived_at = COALESCE(archived_at, ?),"
+                " prune_prefix = CASE WHEN archived_prefix > 0 THEN turn_count ELSE NULL END"
+                " WHERE path = ?",
                 [(now, p) for p in sessions],
             )
             conn.commit()
@@ -496,8 +505,14 @@ def _prune(
             _remove(todo, result)
             _restore_manifests(retired)
             conn.executemany(
-                "UPDATE sessions SET archived_at = NULL WHERE path = ?",
-                [(p,) for p in sessions if os.path.lexists(p)],
+                "UPDATE sessions SET archived_prefix = turn_count, prune_prefix = NULL WHERE path = ?"
+                " AND archived_prefix > 0",
+                [(p,) for p in sessions if not os.path.lexists(p)],
+            )
+            conn.executemany(
+                "UPDATE sessions SET archived_at = ?, archived_prefix = ?, prune_prefix = ?"
+                " WHERE path = ?",
+                [(*previous[p], p) for p in sessions if os.path.lexists(p)],
             )
             conn.commit()
     _count(result, [u for u in todo.units if not os.path.lexists(u.path)])

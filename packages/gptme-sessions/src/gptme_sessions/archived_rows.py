@@ -46,6 +46,22 @@ def _gone(paths: Iterable[str]) -> list[str]:
     return [p for p in paths if not os.path.lexists(p)]
 
 
+def _retained_paths(conn: sqlite3.Connection, schema: str = "main") -> list[str]:
+    """Also carry a resumed session: its live file lacks its sealed prefix."""
+    columns = {r[1] for r in conn.execute(f"PRAGMA {schema}.table_info(sessions)")}
+    prefix = "archived_prefix" if "archived_prefix" in columns else "0"
+    mark = "archived_at" if "archived_at" in columns else "NULL"
+    return [
+        path
+        for path, count, archived in conn.execute(  # noqa: S608
+            f"SELECT path, {prefix}, {mark} FROM {schema}.sessions"
+        )
+        # On an upgrade the old schema has no boundary yet, but an archived
+        # row beside a recreated file is exactly the history we must preserve.
+        if count or archived is not None or not os.path.lexists(path)
+    ]
+
+
 def _unmounted(empty_dirs: Sequence[Path], count: int) -> session_index.SessionIndexError:
     return session_index.SessionIndexError(
         f"no sealed manifests found in {', '.join(map(str, empty_dirs))}, and {count} "
@@ -112,7 +128,7 @@ def park(
             # sealed and lost its transcript since the last run.
             mark = "archived_at" if "archived_at" in columns else "NULL"
             rows = old.execute(f"SELECT path, {mark} FROM sessions").fetchall()  # noqa: S608
-            gone_paths = set(_gone(p for p, _ in rows))
+            gone_paths = set(_retained_paths(old))
             unmarked = [p for p, mark in rows if mark is None and p in gone_paths]
             if empty_dirs and unmarked:
                 raise _unmounted(empty_dirs, len(unmarked))
@@ -181,7 +197,7 @@ def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
     if conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is None:
         conn.execute("ATTACH DATABASE ? AS old", (str(carry),))
         try:
-            gone = _gone(p for (p,) in conn.execute("SELECT path FROM old.sessions"))
+            gone = _retained_paths(conn, "old")
             # One statement per session: ``turn_rows`` has an insert trigger, so
             # SQLite first collects all rows of an INSERT ... SELECT in a temp
             # table, and the writer keeps those in memory. In a single statement
@@ -203,6 +219,12 @@ def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
                         f" WHERE {where[table]}",
                         [(p,) for p in gone],
                     )
+                # The prefix has no complete live source, but the suffix does.
+                # Re-read it after a rebuild even if its file stat is unchanged.
+                conn.executemany(
+                    "UPDATE files SET mtime_ns = -1 WHERE path = ?",
+                    [(p,) for p in gone if os.path.lexists(p)],
+                )
                 # In the same transaction: a run killed before the re-read is done
                 # no longer has the parked index to tell it that one is due.
                 if gone:
@@ -321,11 +343,20 @@ def archive_gone(
     # session, and an unrelated one at the same path must not take the rows.
     marked = conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL").fetchall()
     conn.executemany(
-        "UPDATE sessions SET archived_at = NULL WHERE path = ?",
+        "UPDATE sessions SET archived_at = NULL WHERE path = ? AND archived_prefix = 0",
         [row for row in marked if os.path.lexists(row[0]) and _is_indexed_file(row[0], known)],
     )
     if not gone:
         return kept
+    # If the suffix also left the disk, it joins the immutable prefix. The next
+    # recreation must append after it rather than replace the previous segment.
+    conn.executemany(
+        "UPDATE sessions SET archived_at = CASE WHEN prune_prefix IS NOT NULL"
+        " OR archived_at LIKE 'unverified:%' THEN archived_at ELSE 'unverified:' || archived_at END,"
+        " archived_prefix = turn_count, prune_prefix = NULL"
+        " WHERE path = ? AND archived_prefix > 0 AND archived_prefix < turn_count",
+        [(p,) for p in gone],
+    )
     indexed = dict(conn.execute("SELECT path, archived_at FROM sessions"))
     members: dict[str, tuple[SealedMember, ...]] = {}
     wanted: dict[Path, dict[str, str]] = {}  # bundle -> {arcname: sha256}
@@ -473,10 +504,14 @@ def reparse(
     by_member: dict[tuple[Path, str], tuple[str, str, SealedMember]] = {}
     unreadable: set[str] = set()
     for path, archived_at in conn.execute(
-        "SELECT path, archived_at FROM sessions WHERE archived_at IS NOT NULL"
+        # A continued session spans multiple segments. No single sealed member
+        # can replace it; keep its last-good prefix rather than lose history.
+        "SELECT path, archived_at FROM sessions WHERE archived_at IS NOT NULL AND archived_prefix = 0"
     ).fetchall():
         if only is not None and path not in only:
             continue
+        if os.path.lexists(path):
+            continue  # the normal indexing pass reads the present source
         found = sealed_as(path, known[path], sealed) if path in known else None
         if found and len(found) == 1:
             (entry,) = found

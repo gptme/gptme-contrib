@@ -1,0 +1,101 @@
+"""Keep the sealed prefix when a UUID session resumes after pruning its file."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Sequence
+from pathlib import Path
+from uuid import UUID
+
+from .search import citable_session_id
+from .transcript import NormalizedMessage, SessionTranscript
+
+
+def prepare(
+    conn: sqlite3.Connection,
+    path: Path,
+    transcript: SessionTranscript,
+    rendered: Sequence[tuple[int, NormalizedMessage, str]],
+) -> tuple[int, int, int] | None:
+    """Return (session key, live offset, turns already in the sealed prefix).
+
+    This is limited to Claude Code UUIDs: date/title-named gptme paths can be
+    reused by an unrelated chat. Keep an explicit boundary so editing the live
+    suffix cannot shrink the immutable prefix. A restored complete transcript
+    still takes the ordinary replacement path.
+    """
+    if transcript.harness != "claude-code":
+        return None
+    session_id = citable_session_id(transcript, path)
+    try:
+        UUID(session_id)
+    except ValueError:
+        return None
+    row = conn.execute(
+        "SELECT key, session_id, harness, archived_at, archived_prefix, turn_count, prune_prefix"
+        " FROM sessions WHERE path = ?",
+        (str(path),),
+    ).fetchone()
+    if row is None:
+        return None
+    key, old_id, harness, archived_at, prefix, count, pending = row
+    if (old_id, harness) != (session_id, transcript.harness) or archived_at is None:
+        return None
+    stored = conn.execute(
+        "SELECT seq, ts, role, tool_name, text FROM turn_rows WHERE session_key = ? ORDER BY seq",
+        (key,),
+    ).fetchall()
+    before = {ts for seq, ts, *_ in stored if seq < (prefix or count) and ts}
+    turns = transcript.turns
+    after = {m.timestamp for m in turns if m.timestamp}
+    skip = 0
+    if before & after:
+        if not prefix:
+            return None  # original file restored, before any continuation
+        # Locate this segment using any timestamped turn, including when its
+        # first turn has no timestamp. A shorter restored segment must not erase
+        # the archived turns that follow it.
+        positions: dict[tuple[str | None, str, str | None, str], int] = {}
+        for seq, ts, role, tool, text in stored[:prefix]:
+            positions.setdefault((ts, role, tool, text), seq)
+        identities = [(m.timestamp, m.role, m.tool_name, text) for _, m, text in rendered]
+        start = next(
+            (
+                positions[identity] - i
+                for i, identity in enumerate(identities)
+                if identity in positions
+            ),
+            0,
+        )
+        if len(identities) >= prefix and identities[:prefix] == [
+            (ts, role, tool, text) for _, ts, role, tool, text in stored[:prefix]
+        ]:
+            return None  # complete original prefix restored
+        skip = min(len(turns), max(0, prefix - start))
+    else:
+        if not prefix:
+            if not before or not after or min(after) <= max(before):
+                return None  # not enough evidence of a new, later segment
+            prefix = count
+        elif pending and after and min(after) > max((ts for _, ts, *_ in stored if ts), default=""):
+            # Prune verified this segment and durably recorded intent before
+            # unlink. If it stopped there, wholly later turns are the next
+            # segment, even when the filesystem reuses the deleted inode.
+            prefix = pending
+    conn.execute("DELETE FROM turn_rows WHERE session_key = ? AND seq >= ?", (key, prefix))
+    conn.execute("DELETE FROM session_refs WHERE session_key = ? AND seq >= ?", (key, prefix))
+    activity = before | after
+    if transcript.last_activity:
+        activity.add(transcript.last_activity)
+    conn.execute(
+        "UPDATE sessions SET archived_prefix = ?, turn_count = ?, prune_prefix = NULL,"
+        " last_activity = COALESCE(?, last_activity), model = COALESCE(?, model) WHERE key = ?",
+        (
+            prefix,
+            prefix + len(turns) - skip,
+            max(activity) if activity else None,
+            transcript.model,
+            key,
+        ),
+    )
+    return key, prefix, skip
