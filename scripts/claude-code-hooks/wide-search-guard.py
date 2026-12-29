@@ -126,7 +126,7 @@ _WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
 _KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{"})
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _BREAKS = ";&|()"  # what ends a simple command
-_REDIRECT_RE = re.compile(r"^\d*(?:>>?|<)")
+_REDIRECT_RE = re.compile(r"^\d*(?:<<<|<>|>>?|<)")
 _HEREDOC_RE = re.compile(
     r"^(?P<before>.*)(?<!<)<<(?!<)-?\s*\\?(?P<q>['\"]?)(?P<end>[\w.+/-]+)(?P=q)"
     r"(?P<after>.*)\n(?P<body>(?:.*\n)*?)\s*(?P=end)$",
@@ -207,6 +207,8 @@ def _plain(text: str, bodies: list[str]) -> str:
             text[i : i + 1] == ">" or text[start - 1 : start] in tuple("<>")
         ):
             pass  # part of a redirection: 2>&1, &>file
+        elif c == "|" and text[start - 1 : start] == ">":
+            pass  # >|file
         elif c == "`" or (c in "<>$" and text[i : i + 1] == "("):
             i += c != "`"
             end = _close(text, i, "`" if c == "`" else ")")
@@ -462,7 +464,9 @@ def _find_wide(
             continue
         head = posixpath.basename(args[0])
         prog, rest = _NAMES.get(head, head), args[1:]
-        if prog == "cd":
+        if prog == "popd":
+            folders[shell] = None
+        elif prog in ("cd", "pushd"):
             where = [a for a in rest if not a.startswith("-") or a == "-"]
             cwd = (
                 None
