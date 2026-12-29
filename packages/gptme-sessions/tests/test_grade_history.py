@@ -498,6 +498,10 @@ def test_regrade_that_loses_a_race_does_not_become_the_current_row(
     # own_verdict True: this run rewrites the record. False: its verdict equals
     # the value it read, so only the history is appended to.
     store = _seed(tmp_path, 1)
+    [seeded] = store.load_all()
+    # Nothing left to backfill, or the record is rewritten in both cases.
+    seeded.category, seeded.duration_seconds = "code", 10
+    store.rewrite([seeded])
     other = "failed" if own_verdict else "productive"
 
     def _extract_while_another_writes(path):
