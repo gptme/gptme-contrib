@@ -35,6 +35,20 @@ from typing import Any
 from .gh_api_args import _gh_api_endpoint as _gh_api_endpoint
 from .gh_api_args import _gh_api_parse as _gh_api_parse
 from .gh_api_args import _gh_api_writes as _gh_api_writes
+from .shell_readers import _shell_tokens as _shell_tokens
+from .shell_readers import (
+    UNKNOWN,
+    executed_text,
+    heredoc_contents,
+    is_syntax_only_shell,
+    reader_content,
+    reader_copy_paths,
+    reader_sources,
+    redirect_targets,
+    script_prefix_length,
+    tee_content,
+    track_copies,
+)
 
 # ---------------------------------------------------------------------------
 # Optional tree-sitter-bash parser
@@ -550,23 +564,6 @@ _DATA_FILE_READERS = frozenset(
 )
 
 
-def _is_syntax_only_shell(words: list[str]) -> bool:
-    """True when *words* is a shell invoked with ``-n`` or ``-o noexec``."""
-    if not words:
-        return False
-    name = words[0].rsplit("/", 1)[-1]
-    if name not in _SHELLS:
-        return False
-    options: list[str] = []
-    for word in words[1:]:
-        if not word.startswith("-") or word == "--":
-            break
-        options.append(word)
-    if any(not opt.startswith("--") and "n" in opt[1:] for opt in options):
-        return True
-    return any(words[i : i + 2] == ["-o", "noexec"] for i in range(len(words)))
-
-
 def _unclosed_cmd_sub_index(masked: str) -> int | None:
     """Return the index of the innermost unclosed ``$(`` in *masked*, or None."""
     stack: list[int] = []
@@ -623,7 +620,7 @@ def _all_segments_are_data(command: str, body: str | None = None) -> bool:
             continue
         if name in _DATA_HEREDOC_COMMANDS:
             continue
-        if _is_syntax_only_shell(words):
+        if is_syntax_only_shell(words, _SHELLS):
             continue
         return False
     return True
@@ -648,7 +645,7 @@ def _is_clearly_data_consumer(before: str, pipeline: str, body: str) -> bool:
     return _all_segments_are_data(f"{before} {pipeline}", body)
 
 
-def _drop_unrun_heredoc_bodies(cmd: str) -> str:
+def _drop_unrun_heredoc_bodies(cmd: str, later_context: str = "") -> str:
     """Drop the lines of here-documents that are clearly data, keeping ``<<EOF`` and ``EOF``.
 
     A comment or a script that is only being written can contain a line such as
@@ -703,7 +700,7 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             # scripts written here and executed later in this command.
             pipeline_stop = re.search(r";|&&|\|\|", _mask_quoted(after))
             pipeline = after[: pipeline_stop.start() if pipeline_stop else len(after)]
-            later = line[m.end() :] + "\n" + "\n".join(lines[end + 1 :])
+            later = line[m.end() :] + "\n" + "\n".join(lines[end + 1 :]) + "\n" + later_context
             # Associate this body with its own command, not other writes on the
             # same line. Preserve quotes in the redirect's target.
             suffix = line[m.end() :]
@@ -714,18 +711,28 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
                 + suffix[: stop.start() if stop else len(suffix)]
             )
             unquoted = m.group(5) is not None and not m.group(4)
-            if not _is_clearly_data_consumer(before, pipeline, body) or _written_script_may_run(
-                header, later
-            ):
+            literal_body = (
+                "\n".join(part.lstrip("\t") for part in body.split("\n")) if m.group(1) else body
+            )
+            executed = (
+                len((literal_body + "\n").encode())
+                if not _is_clearly_data_consumer(before, pipeline, body)
+                else _written_script_prefix(header, later, literal_body, literal=not unquoted)
+            )
+            if executed:
+                body = executed_text((literal_body + "\n").encode(), executed)
                 if unquoted:
                     # An unquoted outer heredoc expands ``$(...)`` before the
                     # consumer runs, even inside inner quoted heredocs. Keep the
                     # body verbatim so nested substitutions are not stripped.
                     out.append(body)
                 else:
-                    out.append(_drop_unrun_heredoc_bodies(body))
+                    out.append(_drop_unrun_heredoc_bodies(body, later))
             elif unquoted:
-                out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
+                out.extend(
+                    f"$({_drop_unrun_heredoc_bodies(sub, later)})"
+                    for sub in _command_substitutions(body, heredoc=True)
+                )
             out.append(lines[end])
             i = end + 1
     return "\n".join(out)
@@ -747,78 +754,89 @@ def _segment_mentions_path(segment: str, paths: set[str]) -> bool:
     return False
 
 
-def _reader_copy_paths(segment: str, words: list[str]) -> set[str]:
-    """Destinations of a cat/tee reading a known script (including redirects)."""
-    if not words or words[0].rsplit("/", 1)[-1] not in ("cat", "tee"):
-        return set()
-    paths: set[str] = set()
-    # Match stdout operators on masked text, but read their quoted targets
-    # from the original segment at the same offsets.
-    for redirect in re.finditer(r"(?<![<>\d])(?:1)?>>?(?![>&])", _mask_quoted(segment)):
-        targets = _shell_tokens(segment[redirect.end() :])
-        if targets:
-            paths.add(os.path.normpath(targets[0]))
-    if words[0].rsplit("/", 1)[-1] == "tee":
-        paths.update(
-            os.path.normpath(word)
-            for i, word in enumerate(words[1:], 1)
-            if not word.startswith("-")
-            and word not in ("<", ">", ">>", "<<", "<<-")
-            and words[i - 1] not in ("<", ">", ">>", "<<", "<<-")
-        )
-    return paths
-
-
-def _written_script_may_run(header: str, later: str) -> bool:
-    """Keep a written script's body unless later references are clearly read-only."""
+def _written_script_prefix(header: str, later: str, body: str, *, literal: bool = True) -> int:
+    """Longest executed byte prefix; unknown consumers conservatively keep the body."""
+    source = (body + "\n").encode()
     paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
-    # The body filter must also know destinations that the AST extractor sees
-    # but the legacy regex misses (quoted words and alternate redirect order).
+    contents: dict[str, bytes] = {}  # What each copy of the script holds.
+    # Include destinations missed by the legacy regex (quotes/redirect order).
     for segment in _split_shell_segments(header):
-        paths |= _reader_copy_paths(segment, _command_words(segment, keep_interpreter=True))
-    if not paths:
-        return False
-    # Text in another here-document is not a later invocation of this script.
+        words = _command_words(segment, keep_interpreter=True)
+        masked = _mask_quoted(segment)
+        copies = reader_copy_paths(segment, masked, words)
+        paths |= copies
+        if literal:
+            truncated = reader_copy_paths(segment, masked, words, truncating_only=True)
+            contents.update(heredoc_contents(words, segment, source, copies, truncated))
     later = _strip_heredoc_bodies(later)
-    if not _segment_mentions_path(later, paths):
-        return False
-    if any(_written_script_may_run(header, sub) for sub in _command_substitutions(later)):
-        return True
-    fed: str | None = None  # What `cat FILE |` hands to the next command, also through tee
+    if not paths or not _segment_mentions_path(later, paths):
+        return 0
+    if re.search(r"(?:&&|\|\|)[\s\S]*?(?:>|\b(?:tee|cp|mv)\b)", later):
+        return len(source)
+    executed = max(
+        (
+            _written_script_prefix(header, sub, body, literal=literal)
+            for sub in _command_substitutions(later)
+        ),
+        default=0,
+    )
+    fed: str | None = None
+    fed_content: bytes | None = None  # None: can't be told, so assume the whole script.
     for segment, separator in _split_shell_segments_with_separators(later):
         words = _command_words(segment, keep_interpreter=True)
         name = words[0].rsplit("/", 1)[-1] if words else ""
         piped, fed = fed, None
-        if name == "cat" and separator == "|" and not _reader_copy_paths(segment, words):
-            fed = next((word for word in words[1:] if os.path.normpath(word) in paths), None)
-        if piped and os.path.normpath(piped) in paths:
-            # A piped script is safe only if the consumer is a known reader or
-            # syntax-only shell.
-            name = words[0].rsplit("/", 1)[-1] if words else ""
-            if name in _SHELLS:
-                if _shell_reads_stdin(segment):
-                    return True
-            elif name not in _DATA_FILE_READERS:
-                return True
-            paths |= _reader_copy_paths(segment, words)
-            if separator == "|" and (name == "tee" or (name == "cat" and words[1:] in ([], ["-"]))):
-                fed = piped
+        piped_content, fed_content = fed_content, None
+        masked = _mask_quoted(segment)
+        copies = reader_copy_paths(segment, masked, words)
+        truncated = reader_copy_paths(segment, masked, words, truncating_only=True)
+        # What an append adds to; a truncated copy starts empty.
+        before = {
+            dest: b""
+            if dest in truncated
+            else contents.get(dest, None if dest in paths else UNKNOWN)
+            for dest in copies
+        }
+        for dest in copies | redirect_targets(segment, masked):
+            contents.pop(dest, None)
+        from_pipe = piped is not None and os.path.normpath(piped) in paths
+        content = tee_content(words, contents, piped_content) if name == "tee" else piped_content
+        if name in ("cat", "head"):
+            content = reader_content(words, contents, piped_content, source, segment)
+            inputs = reader_sources(words)
+            from_pipe = from_pipe and ("-" in inputs or not inputs)
+            if separator == "|" and not copies:
+                fed = next(
+                    (word for word in inputs or words[1:] if os.path.normpath(word) in paths), None
+                )
+                fed = fed or (piped if from_pipe else None)
+                fed_content = content if fed else None
+        held = {
+            dest: old + content
+            for dest, old in before.items()
+            if old is not None and content is not None
+        }
+        if from_pipe:
+            if (name in _SHELLS and _shell_reads_stdin(segment)) or (
+                name not in _SHELLS and name not in _DATA_FILE_READERS
+            ):
+                executed = max(executed, script_prefix_length(content, source))
+            paths |= copies
+            contents.update(held)
+            if separator == "|" and name == "tee":
+                fed, fed_content = piped, content
+        if name in ("cp", "mv") and len(words) > 2:
+            track_copies(words, paths, contents, segment)
+            continue
         if not _segment_mentions_path(segment, paths):
             continue
         if not words:
-            return True
-        name = words[0].rsplit("/", 1)[-1]
+            return len(source)
         if name in _DATA_FILE_READERS:
-            paths |= _reader_copy_paths(segment, words)
-            sources = {os.path.normpath(word) for word in words[1:-1]} & paths
-            if name in ("cp", "mv") and sources:  # The copy may run instead.
-                paths.add(os.path.normpath(words[-1]))
-                paths |= {
-                    os.path.normpath(os.path.join(words[-1], os.path.basename(source)))
-                    for source in sources
-                }
+            paths |= copies
+            contents.update(held)
             continue
-        if _is_syntax_only_shell(words):
+        if is_syntax_only_shell(words, _SHELLS):
             continue
         if name in _SHELLS:
             script_words = _command_words(segment)
@@ -826,8 +844,9 @@ def _written_script_may_run(header: str, later: str) -> bool:
             if script_words and any(
                 opt.startswith("-") and not opt.startswith("--") and "c" in opt for opt in options
             ):
-                if _written_script_may_run(header, script_words[0]):
-                    return True
+                executed = max(
+                    executed, _written_script_prefix(header, script_words[0], body, literal=literal)
+                )
                 continue
             # Shell with a different script operand (e.g. ``bash c.sh < a.sh``)
             # does not execute ``a.sh``; ``bash < a.sh`` reads stdin and does.
@@ -837,9 +856,15 @@ def _written_script_may_run(header: str, later: str) -> bool:
                 and os.path.normpath(script_words[0]) not in paths
             ):
                 continue
-            return True
-        return True
-    return False
+        mentioned = {path for path in paths if _segment_mentions_path(segment, {path})}
+        executed = max(
+            executed,
+            max(
+                (script_prefix_length(contents.get(path), source) for path in mentioned),
+                default=0,
+            ),
+        )
+    return executed
 
 
 def _re_heredoc_write_paths(cmd: str) -> list[str]:
@@ -855,6 +880,14 @@ def _re_heredoc_write_paths(cmd: str) -> list[str]:
                 path = m.group(1).strip()
             if path and path not in paths:
                 paths.append(path)
+    for segment in _split_shell_segments(cmd):
+        words = _command_words(segment, keep_interpreter=True)
+        if (
+            words
+            and words[0].rsplit("/", 1)[-1] == "head"
+            and _strip_heredoc_bodies(segment) != segment
+        ):
+            paths.extend(redirect_targets(segment, _mask_quoted(segment), normalize=False))
     return paths
 
 
@@ -1421,24 +1454,6 @@ def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
             continue
         i += 1
     return bodies
-
-
-def _shell_tokens(segment: str) -> list[str]:
-    """Shell words of a segment, with unquoted grouping/redirect punctuation
-    split into tokens of its own (``(gh ... -X GET)`` -> ``GET``, ``)``).
-
-    shlex's own comment handling is disabled: it treats a mid-word ``#`` as a
-    comment (``-H X-Issue:#5 -f body=x`` would lose ``-f``), whereas bash
-    only starts a comment at a word boundary. Segments come from
-    ``_split_shell_segments``, which already drops real comments.
-    """
-    lexer = shlex.shlex(segment, posix=True, punctuation_chars="();<>|&")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        return list(lexer)
-    except ValueError:
-        return segment.split()
 
 
 def _mask_substitutions(segment: str) -> str:
