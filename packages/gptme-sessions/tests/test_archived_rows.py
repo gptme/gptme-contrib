@@ -589,6 +589,48 @@ def test_unrelated_transcript_of_the_same_size_does_not_pass_for_the_sealed_one(
     assert not _citations(index, "llama") and not _citations(index, "zebra")
 
 
+@pytest.mark.parametrize("damage", ["none", "matching", "unrelated", "both"])
+def test_restored_copy_checks_older_sealed_identities(env: dict, damage: str) -> None:
+    """The newest member at a reused path need not hold the restored session."""
+    index, victim, bundles = env["index"], env["paths"][0], env["bundles"]
+    original = victim.read_text()
+    (older,) = bundles.glob(f"*{archive.BUNDLE_SUFFIX}")
+    victim.unlink()
+    victim.write_text(original.replace("zebra", "llama").replace("2026-03-01", "2026-06-01"))
+    old = time.time() - 20 * DAY
+    os.utime(victim, (old, old))
+    assert archive.seal([victim], bundles, older_than_days=7).sealed == 1
+    (newer,) = set(bundles.glob(f"*{archive.BUNDLE_SUFFIX}")) - {older}
+    victim.unlink()
+    victim.write_text(original)
+    build_index(index, paths=env["paths"])
+    fingerprint = _rows(index, "SELECT size, mtime_ns, file_id FROM files ORDER BY path")
+    victim.unlink()
+    good = {bundle: bundle.read_bytes() for bundle in (older, newer)}
+    for bundle, label in ((older, "matching"), (newer, "unrelated")):
+        if damage in (label, "both"):
+            bundle.unlink()
+            bundle.write_bytes(b"not an xz stream")
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[bundles])
+
+    unknown = damage in ("matching", "both")
+    assert (stats.archived, stats.unverified, stats.removed) == (
+        (0, 1, 0) if unknown else (1, 0, 0)
+    )
+    assert _citations(index, "zebra") and not _citations(index, "llama")
+    if unknown:
+        assert (
+            _rows(index, "SELECT size, mtime_ns, file_id FROM files ORDER BY path") == fingerprint
+        )
+    for bundle, data in good.items():
+        bundle.chmod(0o644)
+        bundle.write_bytes(data)
+    stats = build_index(index, paths=env["paths"][1:], archives=[bundles])
+    assert (stats.archived, stats.unverified, stats.removed) == (int(unknown), 0, 0)
+    assert _citations(index, "zebra") and not _citations(index, "llama")
+
+
 @pytest.mark.parametrize("related", [True, False])
 @pytest.mark.parametrize("damage", ["missing", "garbage", "truncated", "parse"])
 def test_restored_copy_identity_is_retried_after_bundle_recovery(

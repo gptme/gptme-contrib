@@ -446,7 +446,14 @@ def fall_back_to_sealed(
             continue
         newest = max(found, key=lambda m: m.member.mtime_ns)
         if target == path:
-            same = _is_sealed_session(conn, path, newest)
+            same: bool | None = False
+            for candidate in sorted(found, key=lambda m: m.member.mtime_ns, reverse=True):
+                match = _is_sealed_session(conn, path, candidate)
+                if match:
+                    newest, same = candidate, True
+                    break
+                if match is None:
+                    same = None  # an unreadable candidate may still hold this session
             if same is None:
                 # The rows may be the last readable copy. Mark them for keeping,
                 # not as a match: the original fingerprint forces a fresh check.
