@@ -196,18 +196,34 @@ fetch_trunk_once() {
     return 1
 }
 
+# From the ref move until the files are updated, HEAD is new and the disk is old: a
+# commit based on one of those files reverts upstream. Do not let the TERM or HUP of
+# a closing session stop the script in between. Child processes inherit this.
+ignore_hangup() { trap '' TERM HUP; }
+
 # Bring the index and worktree from BEFORE's tree to AFTER's tree after a ref move.
 # Every local ref move that changes the tree must go through this: moving the ref
 # alone leaves the old tree in the index, whose staged diff is the inverse of the
 # upstream commits (and a later scoped commit then publishes that revert).
+# The caller runs ignore_hangup before it moves the ref.
 materialize_local() {
     local before="$1" after="$2"
 if ! python3 - "$before" "$after" <<'PY'
+import atexit
+import contextlib
+import fcntl
 import os
+import signal
 import stat
 import subprocess
 import sys
 import time
+
+# The caller ignores TERM and HUP, but git does not keep an ignored signal ignored: once
+# it takes index.lock it installs its own handler, which deletes the lock and fails the
+# restore when the signal reaches the whole process group. A blocked signal stays
+# blocked through exec, so git never sees it.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP})
 
 
 def git(*args, **kwargs):
@@ -253,16 +269,88 @@ def restore_root(after, root, can_restore):
         time.sleep(0.1)
 
 
+def marker_path():
+    return os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir")[:-1]),
+                        "gsc-unreconciled.tsv")
+
+
+@contextlib.contextmanager
+def marker_locked(marker):
+    """Serialize read-modify-write of the marker across worktrees.
+
+    push.lock and commit.lock live in each worktree's own git dir, but the marker is
+    shared by all worktrees of the repository, so it needs a lock of its own.
+    """
+    with open(marker + ".lock", "ab") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def record_marker(entries, before, after):
     """Append root TAB before TAB after lines to the durable marker file."""
-    marker = os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir")[:-1]),
-                          "gsc-unreconciled.tsv")
+    marker = marker_path()
     try:
-        with open(marker, "ab") as handle:
+        with marker_locked(marker), open(marker, "ab") as handle:
             for root in entries:
                 handle.write(root + b"\t" + before.encode() + b"\t" + after.encode() + b"\n")
     except OSError as error:
         print(f"warning: could not record unreconciled paths: {error}", file=sys.stderr)
+
+
+def settle_marker(roots, restored, before, after):
+    """Shrink the block of rows this run wrote for ROOTS to the unrestored ones.
+
+    The block is replaced as a whole: a file name may contain a newline, so one row
+    can look like the end of another.
+    """
+    marker = marker_path()
+    suffix = b"\t" + before.encode() + b"\t" + after.encode() + b"\n"
+    block = b"".join(root + suffix for root in roots)
+    left = b"".join(root + suffix for root in roots if root not in restored)
+    try:
+        with marker_locked(marker):
+            with open(marker, "rb") as handle:
+                head, found, tail = handle.read().rpartition(block)
+            if not found:
+                return
+            if not head + left + tail:
+                os.unlink(marker)
+                return
+            temporary = marker + ".tmp"
+            try:
+                with open(temporary, "wb") as handle:
+                    handle.write(head + left + tail)
+                os.replace(temporary, marker)
+            finally:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+    except OSError as error:
+        print(f"warning: could not clear reconciled paths: {error}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def finish_root_before_interrupt():
+    """Record a successful restore before honoring a parent-only Ctrl-C.
+
+    Git children still receive SIGINT normally. If git itself is interrupted,
+    restore_root fails and its row stays pending; if it succeeds, we must append
+    to restored before KeyboardInterrupt can run the atexit settlement.
+    """
+    interrupted = False
+
+    def defer(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, defer)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if interrupted:
+            raise KeyboardInterrupt
 
 
 def phantom_deletions(old, new):
@@ -332,8 +420,14 @@ def main():
             return False
         return all(disk_matches(path + b"/" + child, expected) for child in children)
 
+    # Record every root up front, so that a SIGKILL between here and the end leaves
+    # the rows the commit guard reads. Skipped, failed and unattempted roots keep
+    # theirs. Settled at exit, so that Ctrl-C clears the rows of finished roots too.
+    pending, restored = sorted(roots), []
+    if pending:
+        record_marker(pending, before, after)
+        atexit.register(settle_marker, pending, restored, before, after)
     materialized = skipped = failed = 0
-    unreconciled = []
     for root in sorted(roots):
         expected = {path: entry for path, entry in old.items() if within(path, root)}
         expected_index = {path: [(mode, oid, b"0")]
@@ -368,30 +462,25 @@ def main():
                         or not ancestors_clean or not disk_matches(root, expected))
 
         try:
-            # Literal root includes all leaves of a type transition. Unlike
-            # checkout, restore also handles paths deleted from the source tree.
-            if restore_root(after, root, can_restore):
-                materialized += 1
-            else:
-                skipped += 1
-                unreconciled.append(root)
+            with finish_root_before_interrupt():
+                # Literal root includes all leaves of a type transition. Unlike
+                # checkout, restore also handles paths deleted from the source tree.
+                if restore_root(after, root, can_restore):
+                    materialized += 1
+                    restored.append(root)
+                else:
+                    # Keeps its marker row: the pre-update base is still on disk, and
+                    # committing that file would publish a revert of what upstream just
+                    # landed (the journal line alone never reaches the editing session).
+                    skipped += 1
         except (OSError, subprocess.CalledProcessError) as error:
             failed += 1
             detail = (getattr(error, "stderr", b"") or b"").decode(errors="replace").strip()
             print(f"warning: materialization failed/potentially partial for "
                   f"{os.fsdecode(root)!r}: {error} {detail}; stopping further restores",
                   file=sys.stderr)
-            # Stderr dies with the calling session; leave a durable record of the
-            # failed root and every root left unattempted.
-            record_marker([root] + [r for r in sorted(roots) if r > root], before, after)
             break
     unattempted = len(roots) - materialized - skipped - failed
-    if unreconciled:
-        # A skipped path keeps the pre-update base on disk. Leave a marker the
-        # editing session's next commit can read: committing that file would
-        # publish a revert of what upstream just landed (the journal line alone
-        # never reaches that session). Format: root TAB before TAB after.
-        record_marker(unreconciled, before, after)
     phantoms = phantom_deletions(old, new)
     if phantoms:
         print(f"ERROR: {len(phantoms)} file(s) published to HEAD are missing from both the "
@@ -492,6 +581,7 @@ if [ "$LOCAL_COMMIT_COUNT" -eq 0 ]; then
         exit 0
     fi
     # Only merge commits locally — accumulated from previous failed pushes; discard them
+    ignore_hangup
     if git update-ref -m "git-safe-push-master: discard local-only merge commits" \
         "refs/heads/$TRUNK" "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
         echo "✓ Discarded local-only merge commits; reset to $REMOTE/$TRUNK"
@@ -642,6 +732,7 @@ exit_if_already_published() {
         exit 2
     }
     [ "$remaining" -eq 0 ] || return 0
+    ignore_hangup
     if git update-ref -m "git-safe-push-master: commits already published by sibling" \
         "refs/heads/$TRUNK" "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
         materialize_local "$LOCAL_SHA" "$REMOTE_SHA"
@@ -882,6 +973,7 @@ while [ "$PUSH_ATTEMPT" -lt "$MAX_PUSH_RETRIES" ]; do
 done
 
 # Push succeeded: update the local trunk to the squash commit (removes accumulated merge commits)
+ignore_hangup
 if ! git update-ref -m "git-safe-push-master: publish $PUBLISH_MODE" \
     "refs/heads/$TRUNK" "$SQUASH_COMMIT" "$LOCAL_SHA" 2>/dev/null; then
     echo "warning: pushed OK but failed to update local $TRUNK (concurrent commit?)" >&2

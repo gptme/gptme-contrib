@@ -106,6 +106,13 @@ ancestors and disk against the old commit. A sibling change during contention
 skips that group and records it in `gsc-unreconciled.tsv`; a prior clean check
 does not authorize overwriting later work.
 
+Every changed group is recorded in `gsc-unreconciled.tsv` before the first
+restore, and its row is removed once it is restored. A killed run therefore
+leaves rows for the files it did not reach. SIGTERM and SIGHUP are ignored from the
+ref move until the restores are done, and blocked for the materializer's git
+children, because git replaces an ignored signal with its own handler once it holds
+`index.lock`.
+
 Checks intentionally use raw bytes without clean filters. A file that Git
 considers clean only after normalization/filtering may therefore be skipped.
 This is conservative preservation, not a promise to materialize every Git-clean
