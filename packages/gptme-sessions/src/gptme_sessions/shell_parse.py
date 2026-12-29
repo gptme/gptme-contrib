@@ -384,6 +384,8 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
     # A substitution closes a word, unlike a subshell's closing operator.
     word_parens: list[bool] = []
     parameter_parens: list[int] = []
+    # Inside `...`: the surrounding context, restored at the closing backtick.
+    outside_backticks: tuple[list[bool], list[int]] | None = None
     i = 0
     while i < len(cmd):
         ch = cmd[i]
@@ -394,10 +396,29 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
                 out.append(ch)
                 i += 1
                 while i < len(cmd) and cmd[i] != "\n":
+                    if outside_backticks is not None:
+                        # Bash finds the closing backtick before it reads the body,
+                        # so that backtick also ends a comment.
+                        if cmd[i] == "`":
+                            break
+                        if cmd[i] == "\\" and cmd[i + 1 : i + 2] not in ("", "\n"):
+                            out.append("x")
+                            i += 1
                     out.append("x")
                     i += 1
                 continue
             out.append(ch)
+            if ch == "`":
+                if outside_backticks is None:
+                    outside_backticks = (word_parens, parameter_parens)
+                    word_parens, parameter_parens = [], []
+                    prev = "\n"
+                else:
+                    word_parens, parameter_parens = outside_backticks
+                    outside_backticks = None
+                    prev = "x"
+                i += 1
+                continue
             if ch == "{" and prev == "$":
                 # Spaces in ${x:- #} do not start a shell comment. A nested
                 # command substitution can still contain real comments.
