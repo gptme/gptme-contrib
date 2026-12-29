@@ -137,6 +137,7 @@ _BODY = "<<\x02"  # with its number: where a heredoc body was
 _TEXT_RE = re.compile(
     r"\\.|\"(?:\\.|[^\"\\])*\"|'[^']*'|(?:^|(?<=[\s;&|(]))#[^\n]*|\n", re.S
 )
+_QUOTED = "\x03"  # marks a quoted or escaped "|" and the like as a word
 _LITERAL = "\x01("  # a "$(" in single quotes, which this shell does not run
 _SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
@@ -157,6 +158,9 @@ def _simple_commands(
         return f"{m['before']} {_BODY}{len(bodies) - 1} {m['after']}"
 
     def plain(m: re.Match[str]) -> str:
+        inner = m[0][1:].rstrip(m[0][0])
+        if m[0][0] in "\\\"'" and inner and set(inner) <= set(_BREAKS):
+            return f"'{_QUOTED}{inner}'"
         if m[0][0] == "'":
             return m[0].replace("$(", _LITERAL)
         return {"\n": " ; ", "#": ""}.get(m[0][0], m[0])
@@ -173,7 +177,7 @@ def _simple_commands(
     piped, opened = False, 0
     for token in lexer:
         if not token or set(token) - set(_BREAKS):
-            words.append(token)
+            words.append(token.replace(_QUOTED, ""))
             continue
         if words:
             commands.append((shell, piped, words))
@@ -182,8 +186,11 @@ def _simple_commands(
             if ch == "(":
                 opened += 1
                 shell += (opened,)
-            elif ch == ")":
+            elif ch == ")" or (ch == "`" and shell and shell[-1] < 0):
                 shell = shell[:-1]
+            elif ch == "`":  # negative: the next one closes it
+                opened += 1
+                shell += (-opened,)
     if words:
         commands.append((shell, piped, words))
     return commands
