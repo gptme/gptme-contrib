@@ -70,17 +70,18 @@ URLs into the same output and are conservatively excluded.
 
 Read-only `gh pr view` calls, push invitations (`/pull/new/branch`), dry runs,
 unmatched results, and explicitly failed commands are not credited as PR creation.
-Existing records need a forced signal refresh; `sync --signals` alone may skip
-records that already have an outcome:
+Records from before this was credited can be backfilled if they have no deliverables
+yet; `sync --signals` alone may skip records that already have an outcome:
 
 ```bash
 gptme-sessions regrade --harness gptme --outcome all --since 7d
 gptme-sessions regrade --harness codex --outcome all --since 7d
 ```
 
-`regrade` also refreshes other extractor-owned fields and outcomes, while preserving
-manual annotations and process-level failures. Back up the store before a broad
-historical refresh.
+`regrade` does not add to a list that already has entries: a record that holds a commit
+does not gain the PR. It also updates the outcome and fills in other missing fields,
+while preserving manual annotations and process-level failures. Back up the store
+before a broad historical refresh.
 
 ## Codex signal semantics (2026-12-26)
 
@@ -373,10 +374,10 @@ gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 ```
 
 `index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
-FTS5 database, one row per turn. It is a cache of the transcripts on disk: delete it, or pass
-`--rebuild`, at any time, until you `prune`. `index` reads only transcripts on disk, so a pruned
-session's rows live only in the index. `--rebuild` carries them across, but deleting the file loses
-them, even when a bundle still holds the bytes. After `prune --receipt` there may be no local copy at all.
+FTS5 database, one row per turn. It is a cache of the transcripts on disk. `--rebuild`
+is safe at any time; deleting the file is safe only if you have never run `prune`. `index` reads only
+transcripts on disk, so a pruned session's rows live only in the index. `--rebuild` carries them across, but deleting the file
+loses them, even when a bundle still holds the bytes. After `prune --receipt` there may be no local copy at all.
 It also indexes Claude Code subagents and gptme eval runs, which `discover` and `sync` leave out.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
@@ -799,7 +800,7 @@ adapters:
   `cost`, `attribution`, `blame`) and agent run-loop helpers (`post_session`, `journal_path`,
   `dispatch_cause`, `thompson_sampling`, `lesson_events`). Every command that writes lives
   here except the transcript layer's `index`, `seal` and `prune`, which only touch the index,
-  bundles and transcripts. The ledger writers are `post-session`, `sync`, `annotate`,
+  bundles, their manifests and transcripts. The ledger writers are `post-session`, `sync`, `annotate`,
   `append`, `regrade`, `repair-grades`, `rotate`, `dedup`, `stamp-attempt-kind`, `auto-tag`,
   `judge --update-store` and `classify --update-store`. Commands that only write an output file (`export --output`,
   `cost-attribution --output-jsonl/--output-markdown`) are reports, not ledger writers.
