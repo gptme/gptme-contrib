@@ -898,8 +898,8 @@ def _extract_from_shell(
         # Unknown commands may be shell functions; source/eval can also change
         # variables without a visible assignment. Keep inference only across
         # standard builtins whose parent-shell variable effects are known here.
-        if (
-            command_words
+        forgets_repos = (
+            bool(command_words)
             and not assigned
             and Path(command_words[0]).name != "gh"
             and command_words[0]
@@ -925,10 +925,12 @@ def _extract_from_shell(
                 ":",
                 "exit",
             }
-        ):
-            repos.clear()
+        )
         repos.update(assigned)
         expanded_seg = _expand_repos(_mask_substitutions(seg, placeholder="$?"), repos)
+        # The shell expands a command's own arguments before it runs.
+        if forgets_repos:
+            repos.clear()
         command_words = _command_words(expanded_seg, keep_interpreter=True)
 
         # Only an executed cd changes the shell directory for later segments.

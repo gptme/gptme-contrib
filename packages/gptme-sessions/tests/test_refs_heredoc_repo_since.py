@@ -706,3 +706,13 @@ def test_substitution_placeholder_cannot_expand_as_a_known_repo_variable() -> No
 )
 def test_unknown_builtin_destination_invalidates_a_repository(write: str) -> None:
     assert refs(f'R=o/r; D=R; {write}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("runner", ["bash -c", "timeout 540 bash -c", "sh -c"])
+def test_a_shell_script_argument_gets_the_repo_of_its_parent(runner: str) -> None:
+    script = "until ! gh pr view 12 -R $R | grep -q pending; do sleep 15; done"
+    assert [r[:2] for r in refs(f'R=o/r; {runner} "{script}"')] == [("o/r", 12)]
+    # Single quotes hand the script a literal $R, which is not exported.
+    assert [r[:2] for r in refs(f"R=o/r; {runner} '{script}'")] == [(None, 12)]
+    # What ran in between may still have changed the variable.
+    assert [r[:2] for r in refs(f'R=o/r; {runner} "true"; gh pr view 12 -R $R')] == [(None, 12)]
