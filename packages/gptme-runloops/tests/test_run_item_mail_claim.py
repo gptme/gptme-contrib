@@ -153,8 +153,11 @@ def test_a_pr_numbered_agent_mail_does_not_spend_the_pr_items_retry_budget(
     )
 
 
+@pytest.mark.parametrize(
+    "types", [["agent_msg_reply"], ["agent_msg_reply", "pr_update"]]
+)
 def test_a_denied_claim_leaves_the_prs_pending_notification_state(
-    tmp_path: Path, cooldown_dir: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, cooldown_dir: Path, monkeypatch: pytest.MonkeyPatch, types
 ) -> None:
     """The mail owns no repo#number state; purging it would consume the PR's event.
 
@@ -176,7 +179,7 @@ def test_a_denied_claim_leaves_the_prs_pending_notification_state(
     run_cmd = FakeRunCmd()
     run_cmd.on("work-claim", returncode=1)
     rc = run_work_file(
-        _write_work_file(tmp_path, make_item(types=["agent_msg_reply"])),
+        _write_work_file(tmp_path, make_item(types=types)),
         config,
         make_hooks(run_cmd=run_cmd, claim_tool=["fake-coordination"]),
         backend="claude-code",
@@ -188,6 +191,10 @@ def test_a_denied_claim_leaves_the_prs_pending_notification_state(
 
     # Promotion is the same collision in the other direction: a mail that
     # delivered something must not promote the PR's pending event either.
+    mail_counter = cooldown_dir / (
+        "redeliver-gptme-gptme-contrib-1234-agent-mail.attempts"
+    )
+    mail_counter.write_text("1")
     promote_item_state(
         config,
         "gptme/gptme-contrib",
@@ -196,6 +203,8 @@ def test_a_denied_claim_leaves_the_prs_pending_notification_state(
         owns_number_state=False,
     )
     assert not (config.state_dir / "notif-9.map").exists()
+    assert (pending / "notif-9.state").exists()
+    assert not mail_counter.exists()  # but it restores the mail's own budget
 
 
 @pytest.mark.parametrize(
