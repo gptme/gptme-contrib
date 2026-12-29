@@ -738,22 +738,22 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    def _safe_print(text: str) -> None:
+        print(text.encode("utf-8", errors="replace").decode("utf-8"))
+
     if args.dry_run:
         migration = preview_migration(args.root)
         if args.json:
             print(json.dumps(migration.to_dict(), indent=2))
             return 0
         for action, entries in migration.actions.items():
-            print(f"{action:<28} {len(entries)}")
+            _safe_print(f"{action:<28} {len(entries)}")
         for item in migration.requires_operator:
-            print(f"REQUIRES OPERATOR  {item['path']}: {item['reason']}")
-        print(f"safe_to_proceed: {migration.safe_to_proceed}")
+            _safe_print(f"REQUIRES OPERATOR  {item['path']}: {item['reason']}")
+        _safe_print(f"safe_to_proceed: {migration.safe_to_proceed}")
         return 0
 
     result = audit_workspace(args.root)
-
-    def _safe_print(text: str) -> None:
-        print(text.encode("utf-8", errors="replace").decode("utf-8"))
 
     if args.json:
         _safe_print(json.dumps(result.to_dict(), indent=2))

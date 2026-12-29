@@ -254,12 +254,28 @@ def _main_redact(argv: list[str] | None = None) -> int:
         else:
             out_buf = getattr(sys.stdout, "buffer", None)
             if out_buf is not None:
-                out_buf.write(out.encode("utf-8"))
+                out_buf.write(_encode_output(out))
                 out_buf.flush()
             else:
                 sys.stdout.write(out)
 
     return 2 if result.blocked else 0
+
+
+def _encode_output(text: str) -> bytes:
+    """Bytes for *text* on the inherited stdout stream.
+
+    Symmetric with ``_read_input``: keep the stream's declared encoding so a
+    clean artifact round-trips unchanged (``PYTHONIOENCODING=latin-1`` must not
+    transcode ``0xE9`` to UTF-8), and fall back to UTF-8 only when that
+    encoding cannot represent the redacted text (e.g. an ASCII locale receiving
+    non-ASCII input).
+    """
+    encoding = sys.stdout.encoding or "utf-8"
+    try:
+        return text.encode(encoding)
+    except UnicodeEncodeError:
+        return text.encode("utf-8")
 
 
 def _stream_fd(path: Path) -> int | None:
@@ -296,6 +312,9 @@ def _write_in_place(path: Path, data: bytes) -> None:
     Used when mkstemp or os.replace cannot run (read-only directory, sticky
     dir holding another user's file). ``open(path, "wb")`` truncates first, so
     a later write error would destroy the original; keep a copy and restore it.
+    When the file is write-only (``0200``) the pre-image cannot be read, so no
+    restore is possible: the alternative is refusing to redact at all, which is
+    worse for a write-only artifact. The trade-off is deliberate.
     """
     try:
         original: bytes | None = path.read_bytes()

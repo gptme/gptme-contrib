@@ -1719,7 +1719,7 @@ def trufflehog_scan(text: str) -> list[Finding]:
                 text=True,
                 timeout=60,
             )
-    except (subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
+    except (subprocess.TimeoutExpired, OSError, UnicodeError):
         # Do not echo exceptions/stdout/stderr: scanner diagnostics may
         # contain the input secrets we are trying to protect.
         raise RuntimeError("TruffleHog scan could not complete") from None

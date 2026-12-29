@@ -124,3 +124,50 @@ def test_scan_prompt_injection_canonicalize_uses_upgraded_severity_for_preview()
     assert findings
     assert findings[0].severity == redact.Severity.CRITICAL
     assert findings[0].preview == "****"
+
+
+def test_cli_stdout_preserves_stream_encoding() -> None:
+    """P2: `redact - < in > out` must not transcode a locale-encoded stream.
+
+    Under PYTHONIOENCODING=latin-1 byte 0xE9 decodes as 'é'; the redacted
+    output must be 0xE9 again, not its UTF-8 expansion.
+    """
+    env = {**os.environ, "PYTHONIOENCODING": "latin-1"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "redact.cli", "--no-env", "-"],
+        input=b"caf\xe9\n",
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == b"caf\xe9\n"
+
+
+def test_memory_boundary_dry_run_prints_surrogateescape_filename(
+    tmp_path: Path,
+) -> None:
+    """P2: `--dry-run` text output must not crash on the #4101 fixture."""
+    bad_name = os.fsdecode(b"notes_\xff.md")
+    (tmp_path / bad_name).write_text("hello world\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "redact.memory_boundary", str(tmp_path), "--dry-run"],
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8:strict"},
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert b"notes_" in proc.stdout
+
+
+def test_trufflehog_scan_lone_surrogate_raises_runtime_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Advisory: a lone surrogate must hit the fail-closed RuntimeError contract."""
+    fake_th = tmp_path / "trufflehog"
+    fake_th.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_th.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    with pytest.raises(RuntimeError, match="TruffleHog scan could not complete"):
+        redact.trufflehog_scan("secret\udcff")
