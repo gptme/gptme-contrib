@@ -778,6 +778,9 @@ def test_only_heredocs_that_run_write_files(monkeypatch, tree_sitter, command, w
         ("; /bin/sh ./a.sh", "", True),
         ("", "\nbash -e -o pipefail a.sh", True),
         ("", "\ncommand bash -- a.sh", True),
+        ("", "\nresult=$(bash a.sh)", True),
+        ("", '\nresult="$(echo "$(bash a.sh)")"', True),
+        ("", "\nresult=`bash a.sh`", True),
         ("", "\n. ./a.sh", True),
         ("", "\nsource a.sh", True),
         ("", "\nchmod +x a.sh && ./a.sh", True),
@@ -791,10 +794,13 @@ def test_written_script_executed_in_same_command(
     tmp_path, monkeypatch, tree_sitter, header, tail, runs
 ):
     """Use Bash's actual files as the oracle, including the consensus-gate input."""
+    import shutil
     import subprocess
 
     from gptme_sessions.signals import extract_signals_cc
 
+    if not shutil.which("bash"):
+        pytest.skip("Bash is required for the execution oracle")
     if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
         pytest.skip("tree-sitter is not installed")
     monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
@@ -815,3 +821,12 @@ def test_written_script_executed_in_same_command(
         }
     ]
     assert sorted(extract_signals_cc(messages)["file_writes"]) == expected
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_other_script_on_same_header_does_not_run_data(monkeypatch, tree_sitter):
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = (
+        "cat > a.md <<'A'; cat > run.sh <<'B'\ncat > c.md <<X\nhi\nX\nA\necho hi\nB\nbash run.sh"
+    )
+    assert sorted(bash_heredoc_write_paths(command)) == ["a.md", "run.sh"]

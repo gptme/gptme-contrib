@@ -510,7 +510,18 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             # a body kept for nothing is only searched, a dropped one is lost.
             pipeline = re.split(r";|&&|\|\|", _mask_quoted(after))[0]
             later = after + "\n" + "\n".join(lines[end + 1 :])
-            if _MAY_RUN_BODY_RE.search(f"{before} {pipeline}") or _written_script_runs(line, later):
+            # Associate this body with its own command, not other writes on the
+            # same line. Preserve quotes in the redirect's target.
+            suffix = line[m.end() :]
+            stop = re.search(r";|&&|\|\|", _mask_quoted(suffix))
+            header = (
+                _split_shell_segments(line[: m.start()])[-1]
+                + m.group()
+                + suffix[: stop.start() if stop else len(suffix)]
+            )
+            if _MAY_RUN_BODY_RE.search(f"{before} {pipeline}") or _written_script_runs(
+                header, later
+            ):
                 out.append(_drop_unrun_heredoc_bodies(body))
             elif m.group(5) is not None and not m.group(4):
                 out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
@@ -525,7 +536,10 @@ def _written_script_runs(header: str, later: str) -> bool:
     if not paths:
         return False
     # Text in another here-document is not a later invocation of this script.
-    for segment in _split_shell_segments(_strip_heredoc_bodies(later)):
+    later = _strip_heredoc_bodies(later)
+    if any(_written_script_runs(header, sub) for sub in _command_substitutions(later)):
+        return True
+    for segment in _split_shell_segments(later):
         words = _command_words(segment, keep_interpreter=True)
         if not words:
             continue
