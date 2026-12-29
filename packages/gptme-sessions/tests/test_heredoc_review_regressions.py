@@ -673,3 +673,48 @@ def test_unmodelled_cat_output_keeps_the_write(monkeypatch, tree_sitter, later):
     monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
     command = _SCRIPT.format(_WRITES_B) + later
     assert sorted(shell_parse.bash_heredoc_write_paths(command)) == ["a.sh", "b.md"]
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize(
+    "option", ["--target-directory=d", "--target-directory d", "-td", "-ftd", "-t d"]
+)
+@pytest.mark.parametrize("after_source", [False, True])
+def test_target_directory_option_invalidates_short_copy(
+    tmp_path, monkeypatch, tree_sitter, copier, option, after_source
+):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "alias.sh").symlink_to(tmp_path / "a.sh")
+    args = f"alias.sh {option}" if after_source else f"{option} alias.sh"
+    command = (
+        _SCRIPT.format("# first\n" + _WRITES_B)
+        + f"head -n 1 a.sh > d/alias.sh; {copier} {args}; bash d/alias.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("boundary", [";", "\n"])
+@pytest.mark.parametrize("guard", ["true && echo ok", "false || echo ok"])
+def test_conditional_state_ends_at_command_list_boundary(
+    tmp_path, monkeypatch, tree_sitter, boundary, guard
+):
+    command = (
+        _SCRIPT.format("# first\n" + _WRITES_B)
+        + f"{guard}{boundary} head -n 1 a.sh > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("guard", ["false &&", "true ||"])
+@pytest.mark.parametrize("continuation", ["\n", "\n# continued list\n", "printf x | "])
+def test_conditional_state_survives_continuations(
+    tmp_path, monkeypatch, tree_sitter, guard, continuation
+):
+    command = (
+        _SCRIPT.format("# first\n" + _WRITES_B)
+        + f"cat a.sh > run.sh; {guard} {continuation}head -n 1 a.sh > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])

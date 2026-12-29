@@ -777,7 +777,8 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         masked = _mask_quoted(segment)
         if conditional and writes_files(masked) and _segment_mentions_path(segment, paths):
             return len(source)
-        conditional = conditional or separator in ("&&", "||")
+        if segment.strip():  # Empty lines after &&/|| continue the same conditional list.
+            conditional = separator in ("&&", "||") or (conditional and separator == "|")
         if name in ("cp", "mv"):
             invalidate_overwritten(words, contents, paths)
         copies = reader_copy_paths(segment, masked, words)

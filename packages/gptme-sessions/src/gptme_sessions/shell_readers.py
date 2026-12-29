@@ -280,6 +280,8 @@ def track_copies(
         for dest in dests - sources:
             contents.pop(dest, None)
         contents.update(copied_contents(words, contents, sources))
+
+
 def invalidate_overwritten(
     words: list[str], contents: dict[str, bytes], paths: Collection[str]
 ) -> None:
@@ -288,7 +290,20 @@ def invalidate_overwritten(
     Any of the script may then run. The destination can be a directory, so it need
     not be named: ``cp alias.sh dir`` replaces ``dir/alias.sh``.
     """
-    operands = [word for word in words[1:] if not word.startswith("-")]
+    operands = []
+    options = True
+    for word in words[1:]:
+        if options and word == "--":
+            options = False
+        elif options and word.startswith("--target-directory="):
+            operands.append(word.split("=", 1)[1])
+        elif options and word.startswith("-") and not word.startswith("--"):
+            # In a short-option cluster, -t consumes the rest as its value.
+            # A separate value (including plain -t dir) is collected below.
+            if "t" in word[1:] and (target := word.split("t", 1)[1]):
+                operands.append(target)
+        elif not options or not word.startswith("-"):
+            operands.append(word)
     known = {os.path.normpath(word) for word in operands[:-1]} & set(paths)
     for dest in {
         os.path.normpath(os.path.join(operand, os.path.basename(word)))
