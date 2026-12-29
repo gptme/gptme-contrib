@@ -10,6 +10,10 @@ on:
   # Merge queue: test the queued merge commit before it lands on master.
   merge_group:
     types: [checks_requested]
+  # Nightly full run: PRs and the merge queue may run only the root tests that
+  # scripts/select_root_tests.py picks, and master skips what the queue passed.
+  schedule:
+    - cron: '30 3 * * *'
   # lock-refresh.yml dispatches this so its PR gets the required check.
   workflow_dispatch:
 
@@ -85,7 +89,7 @@ jobs:
         if: >-
           github.event.pull_request.draft != true &&
           steps.queue.outputs.passed != 'true' &&
-          (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.code == 'true')
+          (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.code == 'true')
         env:
           BASE_REF: ${{ github.base_ref }}
           MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}

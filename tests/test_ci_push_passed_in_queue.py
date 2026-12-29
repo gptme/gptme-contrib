@@ -139,10 +139,16 @@ def test_single_job_workflow_skips_work_steps_when_queue_passed(workflow, job_na
     assert f"push-passed-in-queue.sh {workflow})" in queue_step["run"]
     # Every step after `queue` that does real work must respect queue_passed
     # (either directly or via `steps.select.outputs.mode` which is gated by it).
+    # The path filter never runs on a push, so it needs no guard; its condition
+    # is compared whole, because one that adds `push` must fail here.
+    never_on_push = (
+        "github.event.pull_request.draft != true && "
+        "(github.event_name == 'pull_request' || github.event_name == 'merge_group')"
+    )
     for step in steps[queue_idx + 1 :]:
         cond = step.get("if", "")
         assert (
             "steps.queue.outputs.passed != 'true'" in cond
             or "steps.select.outputs." in cond
-            or "github.event_name == 'pull_request'" in cond
+            or cond == never_on_push
         ), f"{workflow} step {step.get('name')!r} missing queue_passed guard: {cond!r}"

@@ -98,6 +98,55 @@ def test_package_change_includes_transitive_dependents_and_global_scanners(tmp_p
     assert "tests/integration/test_git_hooks.py" not in selected
 
 
+def _select_alpha(repo: Path) -> str | list[str]:
+    return select_root_tests.select_root_tests(
+        ["packages/alpha/src/alpha_pkg/__init__.py"], [], repo
+    )
+
+
+def test_python_script_running_a_package_command_is_followed(tmp_path):
+    repo = _make_repo(tmp_path)
+    (repo / "packages/alpha/pyproject.toml").write_text(
+        '[project]\nname = "alpha"\n[project.scripts]\nalphactl = "alpha_pkg:main"\n'
+        '[tool.other]\nunrelated_tool = "x"\n'
+    )
+    (repo / "scripts/run_it.py").write_text('subprocess.run(["alphactl", "list"])\n')
+    (repo / "tests/test_run_it.py").write_text("SCRIPT = 'scripts/run_it.py'\n")
+    selected = _select_alpha(repo)
+    assert "tests/test_run_it.py" in selected
+    assert "tests/test_unrelated.py" not in selected
+
+
+def test_script_reached_through_other_scripts_is_followed(tmp_path):
+    repo = _make_repo(tmp_path)
+    (repo / "scripts/middle.sh").write_text("python3 scripts/use_beta.py\n")
+    (repo / "scripts/outer.sh").write_text("exec ./middle.sh\n")
+    (repo / "tests/test_outer.py").write_text("SCRIPT = 'scripts/outer.sh'\n")
+    assert "tests/test_outer.py" in _select_alpha(repo)
+
+
+def test_plugin_importing_a_changed_package_is_followed(tmp_path):
+    repo = _make_repo(tmp_path)
+    (repo / "plugins/plug_a/src/plug_a/__init__.py").write_text("import beta_pkg\n")
+    (repo / "tests/test_names_plugin.py").write_text("PLUGIN = 'plug_a'\n")
+    assert "tests/test_names_plugin.py" in _select_alpha(repo)
+
+
+def test_shared_test_helper_is_followed(tmp_path):
+    repo = _make_repo(tmp_path)
+    (repo / "tests/alpha_standin.py").write_text("import alpha_pkg\n")
+    (repo / "tests/test_with_helper.py").write_text("from alpha_standin import x\n")
+    assert "tests/test_with_helper.py" in _select_alpha(repo)
+
+
+def test_real_repo_nested_script_dependency_is_selected():
+    """match-lessons reaches gptme-sessions only through other scripts."""
+    selected = select_root_tests.select_root_tests(
+        ["packages/gptme-sessions/src/gptme_sessions/cli.py"], [], REPO_ROOT
+    )
+    assert "tests/test_cc_match_lessons.py" in selected
+
+
 def test_plugin_change_selects_plugin_invariants_only(tmp_path):
     repo = _make_repo(tmp_path)
     selected = select_root_tests.select_root_tests(

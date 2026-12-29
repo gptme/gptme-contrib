@@ -14,14 +14,17 @@ Conservative contract (never drop an affected test):
 - Otherwise, returns every test file under `tests/` (including
   `tests/integration/`) that:
     1. Imports a module owned by an affected package/plugin (expanded
-       with transitive reverse-dependent packages via
-       `scripts/typecheck_dependents.py`),
-    2. References any code script in `scripts/` that imports or invokes
-       an affected package/plugin,
-    3. Mentions an affected package/plugin directory or module name
-       outside comments, or
+       with packages and plugins that import it, transitively),
+    2. References a code file in `scripts/` or a helper in `tests/` that
+       reaches an affected package/plugin, directly or through other
+       scripts and helpers,
+    3. Mentions an affected package/plugin directory, module or console
+       script outside comments, or
     4. Scans `packages/` or `plugins/` repo-wide (licenses, entrypoints,
        Python floor, CI matrix/shard checks, etc.).
+
+Matching is textual, so a name assembled at run time can still be missed.
+The nightly full run in test-integration.yml is the backstop for that.
 
 Usage:
     select_root_tests.py [--deleted-file FILE] [CHANGED_FILE...]
@@ -124,51 +127,101 @@ def _parse_member_path(path: str) -> tuple[str, str] | None:
     return None
 
 
-def _affected_scripts(
-    repo_root: Path,
-    affected_paths: set[str],
-    affected_modules: set[str],
-    name_pattern: re.Pattern[str] | None,
-) -> set[str]:
-    """Return stems/filenames of code scripts under scripts/ that depend on affected members."""
-    scripts_dir = repo_root / "scripts"
-    if not scripts_dir.is_dir():
+def _console_scripts(member_dir: Path) -> set[str]:
+    """Return the command names in the member's `[project.scripts]` table."""
+    pyproject = member_dir / "pyproject.toml"
+    if not pyproject.is_file():
         return set()
+    # Read by line rather than with tomllib, which Python 3.10 lacks.
+    names: set[str] = set()
+    in_table = False
+    for line in pyproject.read_text(encoding="utf-8").splitlines():
+        if line.startswith("["):
+            in_table = line.strip() == "[project.scripts]"
+        elif in_table and "=" in line and not line.startswith("#"):
+            names.add(line.split("=", 1)[0].strip().strip("\"'"))
+    return names
+
+
+def _with_importing_plugins(
+    plugins: set[str], modules: set[str], plugins_dir: Path
+) -> set[str]:
+    """Add every plugin that imports one of `modules`, or a plugin added here."""
+    found = set(plugins)
+    if not plugins_dir.is_dir():
+        return found
+    imports: dict[str, set[str]] = {}
+    for plugin in plugins_dir.iterdir():
+        if (plugin / "src").is_dir():
+            imports[plugin.name] = set().union(
+                *(
+                    _extract_imports(path.read_text(encoding="utf-8", errors="ignore"))
+                    for path in (plugin / "src").rglob("*.py")
+                )
+            )
+    reached = set(modules)
+    for name in found:
+        reached |= _member_top_level_modules(plugins_dir / name)
+    while True:
+        new = {n for n, mods in imports.items() if n not in found and mods & reached}
+        if not new:
+            return found
+        found |= new
+        for name in new:
+            reached |= _member_top_level_modules(plugins_dir / name)
+
+
+def _code_files(repo_root: Path) -> dict[Path, str]:
+    """Scripts and shared test helpers, with their comment-free text."""
+    files = [
+        path
+        for path in (repo_root / "scripts").rglob("*")
+        if path.suffix.lower() not in _DOC_SUFFIXES
+    ]
+    files += [
+        path
+        for path in (repo_root / "tests").rglob("*.py")
+        if not path.name.startswith("test_")
+    ]
+    return {
+        path: _strip_hash_comments(path.read_text(encoding="utf-8", errors="ignore"))
+        for path in files
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+def _file_tokens(path: Path) -> set[str]:
+    """Names by which other code can refer to this file."""
+    tokens = {path.name}
+    # A short or one-word stem of a shell script is too common a word.
+    if len(path.stem) >= 6 and (path.suffix == ".py" or re.search("[-_]", path.stem)):
+        tokens |= {path.stem, path.stem.replace("-", "_")}
+    return tokens
+
+
+def _affected_file_tokens(
+    repo_root: Path, affected_modules: set[str], member_terms: set[str]
+) -> set[str]:
+    """Return the names of scripts and test helpers that reach an affected member.
+
+    Follows references between those files until nothing new is found: a test
+    may run a script that only runs another script that uses the package.
+    """
+    remaining = _code_files(repo_root)
     tokens: set[str] = set()
-    for script in scripts_dir.rglob("*"):
-        if not script.is_file() or "__pycache__" in script.parts:
-            continue
-        if script.suffix.lower() in _DOC_SUFFIXES:
-            continue
-        text = script.read_text(encoding="utf-8", errors="ignore")
-        hit = False
-        if script.suffix == ".py":
-            # Python scripts: check actual imports (incl. importlib.import_module)
-            # or explicit subprocess/path references to packages/<name>/ or plugins/<name>/.
-            if _extract_imports(text) & affected_modules:
-                hit = True
-            else:
-                code_lines = _strip_hash_comments(text)
-                if any(f"{p}/" in code_lines for p in affected_paths):
-                    hit = True
-        else:
-            # Shell / extensionless scripts: match non-comment lines against
-            # affected package/plugin paths or CLI/module names.
-            code_lines = _strip_hash_comments(text)
-            if any(p in code_lines for p in affected_paths):
-                hit = True
-            elif name_pattern is not None and name_pattern.search(code_lines):
-                hit = True
-        if hit:
-            rel = script.relative_to(repo_root).as_posix()
-            tokens.add(rel)
-            tokens.add(script.name)
-            if script.suffix == ".py" and len(script.stem) >= 6:
-                tokens.add(script.stem)
-                tokens.add(script.stem.replace("-", "_"))
-            elif ("-" in script.stem or "_" in script.stem) and len(script.stem) >= 6:
-                tokens.add(script.stem)
-                tokens.add(script.stem.replace("-", "_"))
+    frontier = set(member_terms)
+    while pattern := _word_regex(frontier):
+        hits = {
+            path
+            for path, text in remaining.items()
+            if pattern.search(text)
+            or (path.suffix == ".py" and _extract_imports(text) & affected_modules)
+        }
+        frontier = set()
+        for path in hits:
+            del remaining[path]
+            frontier |= _file_tokens(path)
+        tokens |= frontier
     return tokens
 
 
@@ -210,27 +263,25 @@ def select_root_tests(
         if changed_packages and packages_dir.is_dir()
         else set(changed_packages)
     )
-    affected_plugins = set(changed_plugins)
-
-    affected_paths = {f"packages/{p}" for p in affected_packages} | {
-        f"plugins/{p}" for p in affected_plugins
-    }
-    affected_modules: set[str] = set()
-    affected_terms: set[str] = set()
+    package_modules: set[str] = set()
     for pkg in affected_packages:
-        affected_terms.add(pkg)
-        affected_terms.add(pkg.replace("-", "_"))
-        affected_modules |= _member_top_level_modules(packages_dir / pkg)
-    for plugin in affected_plugins:
-        affected_terms.add(plugin)
-        affected_terms.add(plugin.replace("-", "_"))
-        affected_modules |= _member_top_level_modules(plugins_dir / plugin)
+        package_modules |= _member_top_level_modules(packages_dir / pkg)
+    affected_plugins = _with_importing_plugins(
+        changed_plugins, package_modules, plugins_dir
+    )
+
+    affected_modules = set(package_modules)
+    affected_terms: set[str] = set()
+    for member_dir in [packages_dir / p for p in affected_packages] + [
+        plugins_dir / p for p in affected_plugins
+    ]:
+        affected_terms |= {member_dir.name, member_dir.name.replace("-", "_")}
+        affected_terms |= _console_scripts(member_dir)
+        affected_modules |= _member_top_level_modules(member_dir)
     affected_terms |= affected_modules
 
     name_pattern = _word_regex(affected_terms)
-    script_tokens = _affected_scripts(
-        repo_root, affected_paths, affected_modules, name_pattern
-    )
+    script_tokens = _affected_file_tokens(repo_root, affected_modules, affected_terms)
     script_pattern = _word_regex(script_tokens)
 
     always_global: set[str] = set()
