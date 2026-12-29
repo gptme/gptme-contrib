@@ -73,7 +73,7 @@ jobs:
           # GitHub holds the PR's own runs at "action_required" because a bot
           # opened it (#2936). Approve them: this PR only changes uv.lock on a
           # branch of this repo. Wait until every workflow behind a required
-          # check has a run that is no longer held.
+          # check has a run that is no longer held; a failed API call is retried.
           head=$(git rev-parse HEAD)
           runs="repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$head&event=pull_request&per_page=50"
           missing="pre-commit test-packages test-plugins test-integration"
@@ -83,7 +83,7 @@ jobs:
               gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/approve" > /dev/null \
                 || echo "::warning::could not approve run $id"
             done
-            started=$(gh api "$runs" --jq '.workflow_runs[] | select(.conclusion != "action_required") | .path')
+            started=$(gh api "$runs" --jq '.workflow_runs[] | select(.conclusion != "action_required") | .path') || true
             still=""
             for workflow in $missing; do
               grep -qF "/$workflow.yml" <<< "$started" || still="$still $workflow"
