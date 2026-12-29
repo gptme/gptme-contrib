@@ -59,6 +59,25 @@ class _JsonWarningCaptureHandler(logging.Handler):
         self.messages.append(self.format(record))
 
 
+@contextlib.contextmanager
+def _muted_rich_log_handlers():
+    """Silence the CLI's RichHandler on the root logger for the block.
+
+    ``search`` hides log output while it loads the index and re-prints the
+    warnings it captured itself. The RichHandler logs to stderr, which
+    non-json ``search`` leaves visible, so it is muted here instead.
+    """
+    root = logging.getLogger()
+    muted = [(h, h.level) for h in root.handlers if isinstance(h, RichHandler)]
+    for handler, _ in muted:
+        handler.setLevel(logging.CRITICAL + 1)
+    try:
+        yield
+    finally:
+        for handler, level in muted:
+            handler.setLevel(level)
+
+
 class ChunkMerger:
     @staticmethod
     def find_best_overlap(text1: str, text2: str) -> int:
@@ -171,7 +190,9 @@ class SearchOutputFormatter:
 @click.option("-v", "--verbose", is_flag=True, help="Enable verbose output")
 def cli(verbose: bool):
     """RAG implementation for gptme context management."""
-    handler = RichHandler()
+    # Log to stderr: stdout carries command output (``search --json``) and,
+    # for ``mcp``, the JSON-RPC stream, which a log line would corrupt.
+    handler = RichHandler(console=Console(stderr=True))
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(message)s",
@@ -633,12 +654,12 @@ def search(
                 )
             return
 
-    # Capture in both modes: stdout is redirected to /dev/null during init/search
-    # regardless of --json, and RichHandler logs to stdout, so warnings would
-    # otherwise be swallowed for humans too (not just JSON consumers).
+    # Capture in both modes: log output is hidden during init/search regardless
+    # of --json (the RichHandler is muted), so warnings would otherwise be
+    # swallowed for humans too (not just JSON consumers).
     warning_handler = _JsonWarningCaptureHandler(captured_warnings)
     logging.getLogger().addHandler(warning_handler)
-    with status_ctx:
+    with status_ctx, _muted_rich_log_handlers():
         # Redirect stdout to suppress ChromaDB/model-loading noise that would
         # corrupt stdout consumers.  In json mode, also redirect stderr:
         # tqdm "Loading weights" progress bars go to stderr, and Click 8.4+
@@ -718,8 +739,8 @@ def search(
         finally:
             logging.getLogger().removeHandler(warning_handler)
             if not output_json:
-                # stdout was redirected to /dev/null above, taking RichHandler's
-                # output with it. Re-emit before propagating any search failure.
+                # The RichHandler was muted above, so the warnings were not shown.
+                # Re-emit before propagating any search failure.
                 for message in captured_warnings:
                     console.print(f"⚠️  {message}", style="yellow", markup=False, emoji=False)
 
