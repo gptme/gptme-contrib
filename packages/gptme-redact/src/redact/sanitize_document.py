@@ -71,7 +71,38 @@ _PAYLOAD_REQUIRED_TRIGGERS = frozenset({"+", "-", "@"})
 # cell of the row (``| -5ms | see git-log(1) |``) is prose, not part of the
 # signed formula. The cell end is pipe-aware, so a pipe inside a string
 # literal (``+0&"|"&WEBSERVICE(...)``) does not cut the cell short.
-_FUNCTION_CALL_REGEX = re.compile(r"[-+*/^&=<>(@][^\S\n]*[A-Za-z_][\w.]*\(")
+#
+# A space before the bracket (``+HYPERLINK ("http://...","x")``) also counts,
+# but only for a function that reaches outside the sheet, so prose like
+# ``@alice foo (bar)`` or ``-count (old)`` stays out. Those names also count as
+# an argument, so a spaced harmless wrapper (``+IF (1,WEBSERVICE (A1))``) does
+# not hide one. Whether LibreOffice Calc and Google Sheets run the spaced form
+# on import or paste was not tested; it is blocked as if they do.
+_EXTERNAL_FUNCTIONS = (
+    "DDE",
+    "GOOGLEFINANCE",
+    "GOOGLETRANSLATE",
+    "HYPERLINK",
+    "IMAGE",
+    "IMPORTDATA",
+    "IMPORTFEED",
+    "IMPORTHTML",
+    "IMPORTRANGE",
+    "IMPORTXML",
+    "INDIRECT",
+    "REGISTER.ID",
+    "RTD",
+    "SQL.REQUEST",
+    "STOCKHISTORY",
+    "WEBSERVICE",
+)
+_FUNCTION_CALL_REGEX = re.compile(
+    r"[-+*/^&=<>(@][^\S\n]*[A-Za-z_][\w.]*\("
+    # ``_xlfn.`` is the prefix Excel stores newer functions under.
+    r"|[-+*/^&=<>(@,;{][^\S\n]*(?:_xl\w+\.)*(?i:"
+    + "|".join(re.escape(name) for name in _EXTERNAL_FUNCTIONS)
+    + r")[^\S\n]*\("
+)
 # DDE is ``app|topic!item``. In a Markdown table the ``|`` also ends the cell,
 # so the app name is the cell's last token (optionally pipe-escaped, optionally
 # padded by the table serializer) and the ``!item`` part sits later on the same
