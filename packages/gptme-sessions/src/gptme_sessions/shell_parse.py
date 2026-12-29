@@ -531,11 +531,12 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             else:
                 continue
             body = "\n".join(lines[i:end])
-            before = _split_shell_segments(opened)[-1]
+            before = _split_shell_segments("\n".join(out)[: start + m.start()])[-1]
             after = _HEREDOC_OP_RE.sub(" ", line[m.end() :])
             # A runnable shell in the pipeline may consume this body. Also keep
             # scripts written here and executed later in this command.
-            pipeline = re.split(r";|&&|\|\|", _mask_quoted(after))[0]
+            pipeline_stop = re.search(r";|&&|\|\|", _mask_quoted(after))
+            pipeline = after[: pipeline_stop.start() if pipeline_stop else len(after)]
             later = line[m.end() :] + "\n" + "\n".join(lines[end + 1 :])
             # Associate this body with its own command, not other writes on the
             # same line. Preserve quotes in the redirect's target.

@@ -719,6 +719,8 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
         ("cat > a.sh <<'E'\nEcho=1\ncat > b.md <<X\nhi\nX\nE", ["a.sh"]),
         # These do run.
         ("bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("\"bash\" <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("cat <<'EOF' | 'bash'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("cat <<'EOF' | bash\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         (
             "tee a.sh <<'EOF' | sudo sh -s 2>&1 | tail -3\ncat > b.md <<X\nhi\nX\nEOF",
