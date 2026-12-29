@@ -454,6 +454,9 @@ damaged file) the rows stay and the next run checks again. For a restored copy w
 cannot yet be checked, its indexed fingerprint stays unchanged until the bundle is readable.
 The next `index --archive` checks identity before accepting the sealed member: a restored session
 is archived, and an unrelated session at the same path is dropped without mixing their rows.
+A restored native agy session is re-read from both verified sealed members, including
+fields restored from its full companion; equal-length edits to either copy do not survive
+as archived text. Fallback pairs come from one sealing, not a mix of different bundles.
 Until the bundle that could not be read is readable again, a run that names other directories
 keeps the session too.
 

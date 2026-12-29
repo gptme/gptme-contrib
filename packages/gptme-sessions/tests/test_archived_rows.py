@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -618,6 +620,120 @@ def test_restored_agy_pair_that_is_deleted_again(tmp_path: Path, copy: str) -> N
     assert not _citations(index, "llama")
     build_index(index, paths=[])
     assert bool(_citations(index, "zebra")) is kept
+
+
+@pytest.mark.parametrize("edited", ["compact", "companion"])
+@pytest.mark.parametrize("damaged", ["none", "bundle", "companion"])
+def test_restored_edited_agy_pair_uses_sealed_text(
+    tmp_path: Path, edited: str, damaged: str
+) -> None:
+    """The real index caller must re-read both members, not retain equal-size edits."""
+    logs = tmp_path / "brain" / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    compact = logs / "transcript.jsonl"
+    companion = logs / "transcript_full.jsonl"
+    row = {
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "zebra plan",
+    }
+    full = json.dumps(row) + "\n"
+    if edited == "companion":
+        row.update(content="zebra...", truncated_fields=["content"])
+    short = json.dumps(row) + "\n"
+    old = time.time() - 30 * DAY
+    for path, text in ((compact, short), (companion, full)):
+        path.write_text(text)
+        os.utime(path, (old, old))
+    bundles, index = tmp_path / "bundles", tmp_path / "sessions.db"
+    assert archive.seal([compact], bundles, older_than_days=7).sealed == 2
+    for path, text in ((compact, short), (companion, full)):
+        path.unlink()
+        path.write_text(
+            text.replace("zebra", "okapi")
+            if (
+                (edited == "compact" and path == compact)
+                or (edited == "companion" and path == companion)
+            )
+            else text
+        )
+    build_index(index, paths=[compact])
+    assert _citations(index, "okapi")
+    fingerprint = _rows(index, "SELECT size, mtime_ns, file_id FROM files")
+    compact.unlink()
+    companion.unlink()
+    (bundle,) = bundles.glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    if damaged != "none":
+        bundle.unlink()
+        if damaged == "companion":
+            # The compact member still verifies, but the full companion does not.
+            with tarfile.open(fileobj=io.BytesIO(good), mode="r:xz") as src:
+                with tarfile.open(bundle, mode="w:xz") as dst:
+                    for member in src:
+                        stream = src.extractfile(member)
+                        assert stream is not None
+                        data = stream.read()
+                        if member.name.endswith("transcript_full.jsonl"):
+                            data = data.replace(b"zebra", b"llama")
+                        dst.addfile(member, io.BytesIO(data))
+        else:
+            bundle.write_bytes(b"not an xz stream")
+        stats = build_index(index, paths=[], archives=[bundles])
+        assert (stats.unverified, stats.removed) == (1, 0)
+        assert _citations(index, "okapi")
+        assert _rows(index, "SELECT size, mtime_ns, file_id FROM files") == fingerprint
+        build_index(index, paths=[], archives=[bundles], rebuild=True)
+        assert _citations(index, "okapi")
+        assert _rows(index, "SELECT size, mtime_ns, file_id FROM files") == fingerprint
+        bundle.write_bytes(good)
+    stats = build_index(index, paths=[], archives=[bundles])
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+    assert not _citations(index, "okapi")
+    build_index(index, paths=[])
+    assert _citations(index, "zebra")
+    assert not _citations(index, "okapi")
+
+
+def test_restored_agy_pair_does_not_mix_sealings(tmp_path: Path) -> None:
+    logs = tmp_path / "brain" / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    compact, full = logs / "transcript.jsonl", logs / "transcript_full.jsonl"
+    row = {
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "zebra plan",
+    }
+    bundles, index = tmp_path / "bundles", tmp_path / "sessions.db"
+    for word, compact_days, full_days in (("zebra", 30, 30), ("okapi", 20, 40)):
+        row["content"] = word + " plan"
+        full.write_text(json.dumps(row) + "\n")
+        compact.write_text(
+            json.dumps(dict(row, content=word + "...", truncated_fields=["content"])) + "\n"
+        )
+        for path, days in ((compact, compact_days), (full, full_days)):
+            old = time.time() - days * DAY
+            os.utime(path, (old, old))
+        assert archive.seal([compact], bundles, older_than_days=7).sealed == 2
+    for path in (compact, full):
+        data = path.read_bytes()
+        path.unlink()
+        path.write_bytes(data)
+    build_index(index, paths=[compact])
+    assert _citations(index, "okapi")
+    compact.unlink()
+    full.unlink()
+    stats = build_index(index, paths=[], archives=[bundles])
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "okapi")
+    assert not _citations(index, "zebra")
 
 
 def test_unrelated_transcript_of_the_same_size_does_not_pass_for_the_sealed_one(env: dict) -> None:

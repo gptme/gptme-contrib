@@ -20,9 +20,10 @@ from itertools import product
 from pathlib import Path
 
 from . import session_index
-from .agy import full_companion_path
+from .agy import full_companion_path, restore_truncated_fields
 from .archive import SealedMember, iter_verified, verify_members
 from .compressed import COMPRESSED_SUFFIX
+from .trajectory import parse_trajectory
 from .transcript import read_transcript
 
 logger = logging.getLogger(__name__)
@@ -396,23 +397,44 @@ def _sealed_versions(
     versions = [sealed.get(path, ())]
     if file_id is not None and "|" in file_id:
         versions.append(sealed.get(str(full_companion_path(Path(path))), ()))
-    return list(product(*versions))
+    # Without the original fingerprint, only a pair sealed together establishes
+    # which full companion belongs to the compact log being restored.
+    return [members for members in product(*versions) if len({m.bundle for m in members}) == 1]
 
 
-def _is_sealed_session(conn: sqlite3.Connection, path: str, entry: SealedMember) -> bool | None:
-    """Whether the row at *path* and *entry* are one session, by the rule for a
+def _sealed_data(path: str, members: Sequence[SealedMember]) -> bytes | None:
+    """Read every verified member, restoring native agy fields from its sealed companion."""
+    contents = []
+    for entry in members:
+        data = dict(iter_verified(entry.bundle, {entry.member.arcname: entry.member.sha256}))
+        if entry.member.arcname not in data:
+            return None
+        contents.append(data[entry.member.arcname])
+    if len(contents) == 1:
+        return contents[0]
+    records = restore_truncated_fields(
+        parse_trajectory(Path(path), data=contents[0]), Path(path), full_data=contents[1]
+    )
+    return "".join(json.dumps(record) + "\n" for record in records).encode()
+
+
+def _is_sealed_session(
+    conn: sqlite3.Connection, path: str, members: Sequence[SealedMember]
+) -> bool | None:
+    """Whether the row at *path* and *members* are one session, by the rule for a
     changed file on disk: a gptme path can be reused by an unrelated chat.
 
     None when the member cannot be read: keep the rows, but retry the identity
     check before replacing their fingerprint or reading sealed text into them.
     """
-    for _, data in iter_verified(entry.bundle, {entry.member.arcname: entry.member.sha256}):
-        try:
-            transcript = read_transcript(Path(path), data=data, mtime_ns=entry.member.mtime_ns)
-        except Exception:  # noqa: BLE001 — as in _index_file: one bad member must not stop the build
+    try:
+        data = _sealed_data(path, members)
+        if data is None:
             return None
-        return session_index._carried_join(conn, Path(path), transcript) is not None
-    return None
+        transcript = read_transcript(Path(path), data=data, mtime_ns=members[0].member.mtime_ns)
+    except Exception:  # noqa: BLE001 — as in _index_file: one bad member must not stop the build
+        return None
+    return session_index._carried_join(conn, Path(path), transcript) is not None
 
 
 def _unread_before(conn: sqlite3.Connection, path: str) -> set[str] | None:
@@ -441,9 +463,8 @@ def fall_back_to_sealed(
 
     The file may have held other turns than were sealed, so the sessions are also
     marked for a re-read: the index must show what the bundle holds, as a rebuild
-    would (except an agy pair, which ``reparse`` can't read: an edited copy of equal
-    length keeps the edited text). Updates *known* and returns the gone paths under
-    their new names.
+    would, including both members of a native agy pair. Updates *known* and returns
+    the gone paths under their new names.
     """
     paths = []
     restored = set()
@@ -479,7 +500,7 @@ def fall_back_to_sealed(
             unread = _unread_before(conn, path)
             for candidate in found:
                 sha256 = candidate[0].member.sha256
-                match = _is_sealed_session(conn, path, candidate[0])
+                match = _is_sealed_session(conn, path, candidate)
                 if match:
                     newest, same = candidate, True
                     break
@@ -544,14 +565,12 @@ def reparse(
     only: Collection[str] | None = None,
 ) -> int:
     """Re-read carried archived sessions from their bundles, so they follow the
-    current parser. A session whose member no longer verifies keeps its carried
-    rows, and so does an agy session with a companion, whose two files the
-    parser only reads from disk.
+    current parser. A session whose members no longer verify keeps its carried
+    rows. Native agy pairs are read together, including their full companion.
 
     With *only*, just those sessions. Returns the number re-read. Sessions to
     retry later are left marked as pending: no bundle in *sealed* holds them, or
-    the member did not verify or did not parse. The agy case is not one: no later
-    run could re-read it.
+    a member did not verify or did not parse.
 
     Commits after every bundle, with the sessions still to do in the pending mark.
     Re-reading a large archive takes hours, and a run that is killed part-way must
@@ -559,6 +578,7 @@ def reparse(
     """
     wanted: dict[Path, dict[str, str]] = {}
     by_member: dict[tuple[Path, str], tuple[str, str, SealedMember]] = {}
+    pairs: dict[str, tuple[str, Sequence[SealedMember]]] = {}
     unreadable: set[str] = set()
     for path, archived_at in conn.execute(
         "SELECT path, archived_at FROM sessions WHERE archived_at IS NOT NULL"
@@ -570,45 +590,58 @@ def reparse(
             (entry,) = found
             wanted.setdefault(entry.bundle, {})[entry.member.arcname] = entry.member.sha256
             by_member[(entry.bundle, entry.member.arcname)] = (path, archived_at, entry)
-        elif not found:
+        elif found:
+            pairs[path] = (archived_at, found)
+        else:
             unreadable.add(path)  # its bundle may be in a directory not named this time
     done = 0
-    todo = {path for path, _, _ in by_member.values()}
+    todo = {path for path, _, _ in by_member.values()} | pairs.keys()
+
+    def reread(path: str, archived_at: str, entry: SealedMember, data: bytes) -> int:
+        size, token, file_id = known[path]
+        context = _live_context(conn, path)
+        errors = conn.execute(
+            "SELECT error, refs_error FROM files WHERE path = ?", (path,)
+        ).fetchone()
+        if session_index._index_file(
+            conn,
+            Path(path),
+            size,
+            token,
+            file_id=file_id,
+            data=data,
+            data_mtime_ns=entry.member.mtime_ns,
+        ):
+            conn.execute("UPDATE sessions SET archived_at = ? WHERE path = ?", (archived_at, path))
+            _restore_context(conn, path, context)
+            return 1
+        # The parser failed and the carried rows stay, so the session is
+        # still indexed: drop the error mark and retry on a later run.
+        conn.execute("UPDATE files SET error = ?, refs_error = ? WHERE path = ?", (*errors, path))
+        unreadable.add(path)
+        return 0
+
     for bundle, expected in wanted.items():
         read: set[str] = set()
         for arcname, data in iter_verified(bundle, expected):
             read.add(arcname)
             path, archived_at, entry = by_member[(bundle, arcname)]
-            size, token, file_id = known[path]
-            context = _live_context(conn, path)
-            errors = conn.execute(
-                "SELECT error, refs_error FROM files WHERE path = ?", (path,)
-            ).fetchone()
-            if session_index._index_file(
-                conn,
-                Path(path),
-                size,
-                token,
-                file_id=file_id,
-                data=data,
-                data_mtime_ns=entry.member.mtime_ns,
-            ):
-                conn.execute(
-                    "UPDATE sessions SET archived_at = ? WHERE path = ?", (archived_at, path)
-                )
-                _restore_context(conn, path, context)
-                done += 1
-            else:
-                # The parser failed and the carried rows stay, so the session is
-                # still indexed: drop the error mark and retry on a later run.
-                conn.execute(
-                    "UPDATE files SET error = ?, refs_error = ? WHERE path = ?", (*errors, path)
-                )
-                unreadable.add(path)
+            done += reread(path, archived_at, entry, data)
         unreadable.update(by_member[(bundle, name)][0] for name in set(expected) - read)
         todo.difference_update(by_member[(bundle, name)][0] for name in expected)
         _save_pending(conn, todo | unreadable)
-    if not wanted:
+    for path, (archived_at, members) in pairs.items():
+        try:
+            pair_data = _sealed_data(path, members)
+        except Exception:  # noqa: BLE001 — keep carried rows on a parser failure
+            pair_data = None
+        if pair_data is None:
+            unreadable.add(path)
+        else:
+            done += reread(path, archived_at, members[0], pair_data)
+        todo.discard(path)
+        _save_pending(conn, todo | unreadable)
+    if not wanted and not pairs:
         _save_pending(conn, unreadable)
     return done
 
