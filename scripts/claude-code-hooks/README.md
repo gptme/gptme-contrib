@@ -448,6 +448,20 @@ the matcher.
 
 ## `credential-value-read-guard.py` — Deny reads that print credential values
 
+The hook delegates to `gptme-util guard check --format claude --only secret-path
+--secret-policy contrib` when that explicit policy is supported. It keeps the
+local checker for one supporting release. Missing tools, older gptme versions,
+nonzero exits, timeouts and malformed responses use that checker; they do not
+silently allow the command. This requires the API from
+[gptme/gptme#7695](https://github.com/gptme/gptme/pull/7695), not merely a version
+with the default `secret-path` rule. The default content-aware policy is not a
+substitute for this hook's reach-only scope.
+
+The retained fallback corpus is exercised independently. Delegate tests cover
+response validation and failures; when a supporting CLI is on PATH they also
+exercise the actual process without permitting fallback. The full fixture
+corpus is ported into gptme's policy tests as well.
+
 A PreToolUse hook for the Bash tool, ported from the closed #2909 on the same
 `shell_tokens.py` boundary as the gh guard. Tool output goes to the model and
 its provider, so `cat .env` exposes every key in it. The hook denies a known
