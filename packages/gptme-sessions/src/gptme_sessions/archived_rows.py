@@ -23,6 +23,7 @@ from . import session_index
 from .agy import full_companion_path
 from .archive import SealedMember, iter_verified, verify_members
 from .compressed import COMPRESSED_SUFFIX
+from .transcript import read_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -387,6 +388,21 @@ def replaced_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     ).fetchall()
 
 
+def _is_sealed_session(conn: sqlite3.Connection, path: str, entry: SealedMember) -> bool:
+    """Whether the row at *path* and *entry* are one session, by the rule for a
+    changed file on disk: a gptme path can be reused by an unrelated chat.
+
+    True when the member cannot be read: the rows may be the last readable copy.
+    """
+    for _, data in iter_verified(entry.bundle, {entry.member.arcname: entry.member.sha256}):
+        try:
+            transcript = read_transcript(Path(path), data=data, mtime_ns=entry.member.mtime_ns)
+        except Exception:  # noqa: BLE001 — as in _index_file: one bad member must not stop the build
+            return True
+        return session_index._carried_join(conn, Path(path), transcript) is not None
+    return True
+
+
 def fall_back_to_sealed(
     conn: sqlite3.Connection,
     gone: Sequence[str],
@@ -396,8 +412,8 @@ def fall_back_to_sealed(
     """Point the rows of a file that left the disk at a sealed member that is not
     the exact file indexed, so ``archive_gone`` can verify and keep them.
 
-    Two cases. A copy restored from a bundle has the size of its member, but its
-    own inode and mtime, and indexing it cleared the archived mark. And a
+    Two cases. A copy restored from a bundle has the size and the messages of its
+    member, but its own inode and mtime, and indexing it cleared the archived mark. And a
     compressed rollout that was never sealed itself goes back to the path of the
     plain one, which undoes ``replaced_since``.
 
@@ -409,11 +425,11 @@ def fall_back_to_sealed(
     restored = set()
     for path in gone:
         target = path
-        found = [m.member for m in sealed.get(path, ()) if m.member.size == known[path][0]]
+        found = [m for m in sealed.get(path, ()) if m.member.size == known[path][0]]
         plain = path.removesuffix(COMPRESSED_SUFFIX)
         if not found and plain not in known and not os.path.lexists(plain):
             target = plain
-            found = [m.member for m in sealed.get(plain, ())]
+            found = list(sealed.get(plain, ()))
         if (
             not found
             or sealed_as(path, known[path], sealed)
@@ -423,7 +439,11 @@ def fall_back_to_sealed(
         ):
             paths.append(path)
             continue
-        member = max(found, key=lambda m: m.mtime_ns)
+        newest = max(found, key=lambda m: m.member.mtime_ns)
+        if target == path and not _is_sealed_session(conn, path, newest):
+            paths.append(path)
+            continue
+        member = newest.member
         file_id = f"0:{member.ino}"  # the device is not recorded, and not compared
         token = session_index._stamp_token(f"{member.mtime_ns}:{file_id}")
         conn.execute("UPDATE sessions SET path = ? WHERE path = ?", (target, path))

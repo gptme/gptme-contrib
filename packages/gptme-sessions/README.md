@@ -446,8 +446,8 @@ When a transcript has left the disk but a sealed bundle holds the exact file the
 size, mtime and inode, and the member's sha256 still verifies), `index --archive` keeps the
 session's turns, refs and citations and sets `sessions.archived_at`. `search`, `read` and `sql`
 work on it as before. A session with no such bundle is dropped, as it always was. A transcript that
-reappears on disk is re-read and is no longer archived; when a copy restored from the bundle is
-deleted again, the next `index --archive` marks it archived again. The same goes for a sealed Codex rollout
+reappears on disk is re-read and is no longer archived; when an unchanged copy restored from
+the bundle is deleted again, the next `index --archive` marks it archived again. The same goes for a sealed Codex rollout
 that Codex later compresses to `.jsonl.zst`, or back when it is resumed: it stays one session. An unreadable manifest is an error rather
 than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
 damaged file) the rows stay and the next run checks again.

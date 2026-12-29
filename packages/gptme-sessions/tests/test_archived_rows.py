@@ -571,6 +571,46 @@ def test_restored_copy_that_is_deleted_again_stays_searchable(env: dict, same_te
     assert _citations(index, "zebra")
 
 
+def test_unrelated_transcript_of_the_same_size_does_not_pass_for_the_sealed_one(env: dict) -> None:
+    """gptme reuses a path; the size alone must not mix two sessions into one row."""
+    index, victim = env["index"], env["paths"][0]
+    build_index(index, paths=env["paths"])
+    original = victim.read_text()
+    victim.unlink()
+    build_index(index, paths=env["paths"][1:])  # not archived: the row is gone
+    victim.write_text(original.replace("zebra", "llama").replace("2026-03-01", "2026-06-01"))
+    assert victim.stat().st_size == len(original.encode())
+    build_index(index, paths=env["paths"])
+    victim.unlink()
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert (stats.archived, stats.removed) == (0, 1)
+    assert not _citations(index, "llama") and not _citations(index, "zebra")
+
+
+def test_restored_copy_stays_while_the_bundle_cannot_be_read(env: dict) -> None:
+    index, victim = env["index"], env["paths"][0]
+    original = victim.read_bytes()
+    (bundle,) = env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    victim.unlink()
+    victim.write_bytes(original)
+    build_index(index, paths=env["paths"])
+    victim.unlink()
+    bundle.unlink()  # sealed read-only
+    bundle.write_bytes(b"not an xz stream")
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.unverified, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+
+    bundle.write_bytes(good)
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+
+
 def test_unrelated_transcript_at_an_archived_path_does_not_take_its_rows(env: dict) -> None:
     """gptme names conversations by date and title: a new one can reuse the path."""
     index, victim = env["index"], env["paths"][0]
