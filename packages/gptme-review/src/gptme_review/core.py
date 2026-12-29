@@ -81,6 +81,10 @@ from gptme_block_registry import BlockRegistry  # noqa: E402
 
 from gptme_review.lockfile_diff import is_lockfile  # noqa: E402
 from gptme_review.policy import blocking_shortfall  # noqa: E402
+from gptme_review.summary_clause import (  # noqa: E402
+    SAME_CLAUSE,
+    describes_code_condition,
+)
 from gptme_review.untrusted_text import (  # noqa: E402
     contents_endpoint,
     strip_structured_fences,
@@ -6490,36 +6494,6 @@ def drop_self_disclaiming_findings(
     return kept, dropped
 
 
-#: What may stand between the reviewer's input and the verb that says it is
-#: missing: anything but a conjunction with its own subject ("the diff makes
-#: load() return {} when the file is missing"). "Since" still matches: a missed disclaimer scores 5/5.
-#: A conjunction that opens an aside between two commas ("The diff, although
-#: referenced, was not included") does not start a new clause: the aside is
-#: skipped as one unit and the verb after it still belongs to the diff.
-_SAME_CLAUSE = (
-    r"\b(?:\s+where\b)?(?:,\s*(?:even\s+)?(?:if|when|whenever|where|whereas|while|unless|so"
-    r"|although|though|whether|because)\b[^.;,]{0,40},"
-    r"|(?!\b(?:if|when|whenever|where|while|unless|so(?! far)"
-    r"|although|though|whether|because(?! of))\b)[^.;]){0,48}\b(?<!\bthat )"
-)
-#: "when the git diff is empty" is about the code; "once again the diff is empty" is not.
-_CONDITION_BEFORE_RE = re.compile(
-    r"\b(?:if|when|whenever|where|unless|whether|which)"
-    r"(?:\s+(?:the|a|an|any|no|its|this|that))?(?:\s+(?!(?:the|this|i|we)\b)[\w'’-]+){0,2}\s+$",
-    re.I,
-)
-
-#: The reviewer, in the first person, saying it could not check something. A
-#: condition after it ("I could not verify this when the diff was not provided")
-#: describes the reviewer's input, not the code, so it is never skipped.
-_INABILITY_BEFORE_RE = re.compile(
-    r"\b(?:(?:I|we)\s+(?:could\s*not|couldn['’]t|cannot|can\s*not|can['’]t"
-    r"|(?:was|were|am)\s+(?:not\s+able|unable)\s+to|did\s+not\s+manage\s+to)"
-    r"|(?:unable|not\s+able)\s+to)\s+(?:\w+\s+){0,3}?"
-    r"(?:verify|review|check|assess|confirm|evaluate|validate|judge|inspect)\b",
-    re.I,
-)
-
 #: Summary-level non-coverage assertions. `self_disclaims` catches a *finding*
 #: that argues itself away; this catches the **review's own summary** claiming
 #: it could not read the input at all. Observed on gptme/gptme-cloud#978
@@ -6540,13 +6514,13 @@ SUMMARY_NON_COVERAGE_PHRASES = (
     r"cannot be reviewed",
     r"(?:unable|can\s*not|can't) to review (?:the|this|its|any|the supplied|the provided)?\s*(?:diff|change|pr|patch)",
     r"(?:hunks?|lines?)"
-    + _SAME_CLAUSE
+    + SAME_CLAUSE
     + r"(?:is|are|was|were|has been|have been) elided",
     r"(?:diff|hunks?|excerpts?|file contents?|post-change[^.]{0,20})"
-    + _SAME_CLAUSE
+    + SAME_CLAUSE
     + r"(?:is|are|was|were|has been|have been) (?:elided|missing|absent|omitted)",
     r"(?:diff|hunks?|excerpts?|file contents?|post-change[^.]{0,20})"
-    + _SAME_CLAUSE
+    + SAME_CLAUSE
     + r"(?:is|are|was|were) (?:never|not) (?:shown|included|provided|present|available)",
     r"\bno \+\s*/\s*- lines\b",
     r"\bno @@ hunks?\b",
@@ -6567,10 +6541,10 @@ SUMMARY_NON_COVERAGE_PHRASES = (
     # in the prompt … No findings are reported" returned 0 findings and still
     # scored a false 5/5. Kept anchored to the reviewer's own input nouns.
     r"(?:diff|hunks?|excerpts?|file contents?|post-change[^.]{0,20})"
-    + _SAME_CLAUSE
+    + SAME_CLAUSE
     + r"(?:was|were|is|are) not (?:fully|entirely|completely) (?:provided|supplied|included|shown|available|present)",
     r"(?:diff|hunks?|excerpts?|file contents?|post-change[^.]{0,20})"
-    + _SAME_CLAUSE
+    + SAME_CLAUSE
     + r"partial(?:ly)? (?:provided|supplied|included|shown|available|present)",
     # "a/only a partial diff was provided" — require the copula+participle so
     # a summary describing a "partial diff renderer" is not misread.
@@ -6597,15 +6571,7 @@ def summary_disclaims_coverage(summary: str) -> str:
     prose = _finding_prose(summary)
     pos = 0
     while m := _SUMMARY_NON_COVERAGE_RE.search(prose, pos):
-        before = prose[: m.start()]
-        condition = _CONDITION_BEFORE_RE.search(before)
-        if (
-            not condition
-            or re.search(r"(?:be reviewed|to review)\b", m.group(0), re.I)
-            or _INABILITY_BEFORE_RE.search(
-                re.split(r"[.;!?]", before[: condition.start()])[-1]
-            )
-        ):
+        if not describes_code_condition(prose, m):
             return m.group(0)
         pos = m.start() + 1  # a real disclaimer may follow in the same match
     return ""

@@ -77,7 +77,27 @@ def test_summary_about_missing_input_in_the_code_is_accepted(summary):
         "The diff hunks, if any, were not provided.",
         "The excerpts, whether complete or not, were not available.",
         "I could not verify this when the diff was not provided.",
+        "I read the prompt, in which the diff was not included.",
+        "This is a PR where the file contents were not provided.",
+        "The diff (although referenced) was not included.",
+        "The diff - although referenced - was not included.",
+        "The diff \u2013 although referenced \u2013 was not included.",
+        "The diff\u2014although referenced\u2014was not included.",
+        "If the diff is missing, as it is here, nothing can be said.",
+        "If the diff is missing, as here, nothing can be said.",
     ],
 )
 def test_summary_that_could_not_read_its_input_is_still_caught(summary):
     assert summary_disclaims_coverage(summary)
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Returns {} if the diff is missing, as it should.",
+        "The diff (see the docs) makes load() return {} when the file is missing.",
+        "The diff - a small one - makes load() return {} when the file is missing.",
+    ],
+)
+def test_asides_and_relative_clauses_about_the_code_are_still_accepted(summary):
+    assert summary_disclaims_coverage(summary) == ""
