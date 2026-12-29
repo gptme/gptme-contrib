@@ -168,13 +168,21 @@ def test_unknown_token_counts_do_not_lose_the_review():
     assert result.tokens == {"input_tokens": None, "output_tokens": 100}
 
 
-def test_failed_second_call_reports_the_unreadable_answer():
-    """The timeout breaker reads the error, and this reviewer did answer."""
-    transports, calls = scripted([NO_FINDINGS_KEY, ReviewError("host timed out")])
+@pytest.mark.parametrize(
+    ("second", "reported"),
+    [
+        ("host timed out after 60s", "no second answer in the time left"),
+        ("host HTTP 429 usage limit", "HTTP 429 usage limit"),
+    ],
+)
+def test_failed_second_call_reports_both_faults(second, reported):
+    """Quota errors stay visible; timeout text would trip the breaker."""
+    transports, calls = scripted([NO_FINDINGS_KEY, ReviewError(second)])
     result = panel.run_reviewer(FIRST, "P", prices=PRICES, transports=transports)
     assert not result.ok and len(calls) == 2
-    assert "unparseable" in result.error and "timed out" not in result.error
     row = result.row()
+    assert reported in row["error"] and "unparseable" in row["error"]
+    assert "timed out" not in row["error"]
     assert row["attempts"] == 2
     assert row["tokens"]["input_tokens"] == 1000
     assert row["list_price_usd"] == pytest.approx(0.003)

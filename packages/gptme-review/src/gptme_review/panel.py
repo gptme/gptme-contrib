@@ -929,17 +929,21 @@ def run_reviewer(
     except BaseException as exc:  # noqa: BLE001
         if isinstance(exc, KeyboardInterrupt | SystemExit):
             raise
-        # If the second call failed to answer, the unreadable first answer is
-        # the fault to report: timeout text would trip the timeout breaker.
+        error = f"{type(exc).__name__}: {exc}"
+        if unreadable and unreadable not in error:
+            # The second call failed. Keep its error (quota, login), but not
+            # timeout text: that call had less time, and this reviewer did
+            # answer, so it must not trip the timeout breaker.
+            if "timed out" in error:
+                error = "ReviewError: no second answer in the time left"
+            error = f"{error}; first {unreadable}"
         return ReviewerResult(
             reviewer,
             False,
             wall_s=time.monotonic() - started,
             tokens=tokens,
             list_price_usd=cost if unreadable else None,
-            error=f"ReviewError: {unreadable}"
-            if unreadable
-            else f"{type(exc).__name__}: {exc}",
+            error=error,
             attempts=attempts,
         )
 
