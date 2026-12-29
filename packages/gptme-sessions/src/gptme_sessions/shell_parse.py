@@ -483,7 +483,9 @@ def _may_run_body(command: str) -> bool:
             if not word.startswith("-") or word == "--":
                 break
             options.append(word)
-        if not any("n" in opt[1:] for opt in options) and "noexec" not in words:
+        syntax_only = any(not opt.startswith("--") and "n" in opt[1:] for opt in options)
+        syntax_only |= any(words[i : i + 2] == ["-o", "noexec"] for i in range(len(words)))
+        if not syntax_only:
             return True
     return False
 

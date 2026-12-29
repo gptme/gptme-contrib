@@ -730,6 +730,8 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
         ("git commit -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", []),
         ("bash -eo pipefail <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("bash -n <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", []),
+        ("bash --norc <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("bash -o noexec <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", []),
         ("cat > bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["bash"]),
         ("time nohup /bin/bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("docker exec -i box sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
