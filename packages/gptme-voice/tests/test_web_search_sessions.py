@@ -76,6 +76,10 @@ def test_web_search_without_rag_on_trusted_call_handlers(
             if transport == "browser-resumable":
                 # The resumable wrapper hides the peer: it must be read first.
                 monkeypatch.setenv("GPTME_VOICE_LOOKUP_MODE", "call_scoped")
+                # Nobody reconnects here, so don't sit out the 30 s grace.
+                monkeypatch.setattr(
+                    "gptme_voice.realtime.resumable.RESUME_GRACE_SECONDS", 0.05
+                )
                 server.browser_secret = "s3cret"
                 websocket.headers = {"x-gptme-voice-secret": "s3cret"}
                 websocket.query_params = {"resumable": "1"}
