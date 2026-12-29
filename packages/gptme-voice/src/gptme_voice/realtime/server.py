@@ -2314,8 +2314,10 @@ class VoiceServer:
         side effects — useful when building bootstrap instructions before a
         connect() that may fail, to avoid losing resume context.
 
-        *as_of* is when a pre-warm peeked. Its prompt already resumes the call
-        or not, so the window is judged at that time, not when it is accepted.
+        *as_of* is when a pre-warm peeked; a record saved after that is left
+        alone. The window is still judged now, not then: once it has passed,
+        the previous call's post-call job may be running, and consuming the
+        record would stop it halfway.
         """
         if not caller_id:
             return None
@@ -2324,12 +2326,11 @@ class VoiceServer:
         if not recent_call:
             return None
 
-        now = time.time() if as_of is None else as_of
         if as_of is not None and recent_call.ended_at > as_of:
             # Another call ended after the pre-warm peeked; its prompt does not
             # know that call, so the record stays for the next one.
             return None
-        age_seconds = now - recent_call.ended_at
+        age_seconds = time.time() - recent_call.ended_at
         if age_seconds > self.resume_window_seconds:
             group = self._pending_call_groups.get(caller_id)
             if consume and not (group and self._active_call_group_legs.get(group)):

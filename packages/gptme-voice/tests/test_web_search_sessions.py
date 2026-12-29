@@ -515,13 +515,14 @@ def test_accepted_prewarm_consumes_the_resume_record(
     assert "Hello again" in configs[0].instructions
 
 
-@pytest.mark.parametrize(("age_at_ring", "resumed"), [(290, True), (310, False)])
-def test_resume_window_is_judged_when_the_prewarm_was_built(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, age_at_ring: int, resumed: bool
+@pytest.mark.parametrize(("age_at_ring", "consumed"), [(270, True), (290, False)])
+def test_post_call_job_is_only_cancelled_inside_the_resume_window(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, age_at_ring: int, consumed: bool
 ) -> None:
     """The 300 s window may end between the ring and the stream's start.
 
-    What happens to the record must match the prompt the session already has.
+    The previous call's post-call job starts when the window ends. From then on
+    it must not be stopped, even if this session's prompt resumes that call.
     """
     monkeypatch.setenv("GPTME_VOICE_RAG", "0")
     monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
@@ -553,11 +554,11 @@ def test_resume_window_is_judged_when_the_prewarm_was_built(
         offset += 20
         await server.handle_twilio_websocket(_twilio_start_without_grant())
         assert client.activate_session_count == 1
-        assert resume_path.exists() is not resumed
+        assert resume_path.exists() is not consumed
 
     asyncio.run(exercise())
-    assert ("Hello again" in configs[0].instructions) is resumed
-    assert cancelled == (["post-call-unit"] if resumed else [])
+    assert "Hello again" in configs[0].instructions
+    assert cancelled == (["post-call-unit"] if consumed else [])
 
 
 def test_record_saved_after_the_prewarm_was_built_is_left_alone(
