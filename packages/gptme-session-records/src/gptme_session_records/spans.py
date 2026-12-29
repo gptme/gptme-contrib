@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from gptme_sessions.cc_usage import CCUsage
+from gptme_sessions.gptme_fences import OUT, fence_roles
 
 from .gptme_tool_calls import message_calls, result_call_index
 
@@ -28,6 +29,12 @@ if TYPE_CHECKING:
     pass  # avoid circular import; subagent_record_files imported lazily
 
 _EXIT_CODE_RE = re.compile(r"(?:Exit code|exit code):\s*(\d+)")
+
+# gptme's shell tool ends the result of a failed command with a line
+# "Return code: N" (it writes none for 0), after the command's output, which
+# sits in fenced blocks and is skipped so a printed "Return code:" is not read.
+_GPTME_RETURN_CODE_RE = re.compile(r"^Return code: (-?\d+)[ \t]*$", re.MULTILINE)
+
 
 # codex exec_command annotates the subprocess exit in its plaintext output as
 # "Process exited with code N".
@@ -94,6 +101,14 @@ def _exit_code(content: object) -> int | None:
     text = _output_text(content)
     m = _EXIT_CODE_RE.search(text)
     return int(m.group(1)) if m else None
+
+
+def _gptme_exit_code(content: str) -> int | None:
+    """Exit code of a gptme shell result: its last ``Return code:`` line, else ``_exit_code``."""
+    lines = content.split("\n")
+    outside = "\n".join(line for line, (role, _) in zip(lines, fence_roles(lines)) if role == OUT)
+    matches = _GPTME_RETURN_CODE_RE.findall(outside)
+    return int(matches[-1]) if matches else _exit_code(outside)
 
 
 def _as_int(value: object) -> int | None:
@@ -679,7 +694,7 @@ def extract_spans_from_gptme_jsonl(
                 except TypeError:
                     pass  # mixed tz-aware/naive timestamps – leave sentinel
 
-            exit_code = _exit_code(content) if tool_name == "shell" else None
+            exit_code = _gptme_exit_code(content) if tool_name == "shell" else None
             # Shell success: explicit nonzero exit code overrides text heuristic;
             # missing exit code means "successful exit 0" (gptme only annotates nonzero)
             if tool_name == "shell" and exit_code is not None:

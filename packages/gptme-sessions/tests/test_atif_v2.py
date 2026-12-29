@@ -556,6 +556,350 @@ def test_v2_call_after_a_result_is_a_new_step_unless_it_is_the_same_reply(same_r
     assert [a.output[0].text for s in steps for a in s.actions] == ["a", "b"]
 
 
+def test_v2_claude_reply_split_by_its_results_is_one_step():
+    # Claude Code writes one record per block; results can come between them.
+    from gptme_sessions.transcript import _normalize_cc
+
+    def call(block_id: str) -> dict:
+        return {
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "tool_use", "id": block_id, "name": "Read", "input": {}}],
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        }
+
+    def result(block_id: str) -> dict:
+        return {
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": block_id}]},
+        }
+
+    messages = _normalize_cc([call("a"), result("a"), call("b"), result("b")])
+    doc = session_transcript_to_atif_v2(_make_transcript(messages, harness="claude-code"))
+    assert atif.validate_document(doc) == []
+    steps = [s for s in doc.trajectories[0].steps if s.source == "agent"]
+    assert [[a.action_id for a in s.actions] for s in steps] == [["a", "b"]]
+    assert (steps[0].metrics.input_tokens, steps[0].metrics.output_tokens) == (10, 5)
+
+
+@pytest.mark.parametrize("reply_id", [None, "msg_1"])
+def test_v1_reasoning_fills_empty_pending_step(reply_id):
+    transcript = _make_transcript(
+        [
+            NormalizedMessage(role="assistant", content="", reply_id=reply_id),
+            NormalizedMessage(
+                role="assistant", content="thought", is_reasoning=True, reply_id=reply_id
+            ),
+        ]
+    )
+    steps = session_transcript_to_atif(transcript)["steps"]
+    assert len(steps) == 1
+    assert steps[0]["message"] == "thought"
+    assert steps[0]["extra"]["is_reasoning"] is True
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_positional_normalized_message_keeps_carried_call_group(version):
+    carried = NormalizedMessage(
+        "assistant", "", None, "Read", {}, None, False, "b", False, None, None, None, True
+    )
+    transcript = _make_transcript(
+        [
+            NormalizedMessage(role="assistant", content="", tool_name="Read", tool_call_id="a"),
+            NormalizedMessage(role="tool_result", content="ok", tool_call_id="a"),
+            carried,
+        ]
+    )
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        groups = [[c["tool_call_id"] for c in s.get("tool_calls", [])] for s in steps]
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        groups = [[a.action_id for a in s.actions] for s in doc.trajectories[0].steps]
+    assert groups == [["a", "b"]]
+    assert carried.usage_carried is True
+    assert carried.reply_id is None
+
+
+@pytest.mark.parametrize(
+    "block_types,reasoning_only",
+    [
+        (["thinking", "thinking"], True),
+        (["thinking", "text"], False),
+        (["text", "thinking"], False),
+        (["thinking", "tool_use"], False),
+    ],
+)
+def test_claude_v1_reasoning_flag_describes_whole_step(block_types, reasoning_only):
+    from gptme_sessions.transcript import _normalize_cc
+
+    records = []
+    for index, block_type in enumerate(block_types):
+        block = (
+            {"type": "tool_use", "id": "a", "name": "Read", "input": {}}
+            if block_type == "tool_use"
+            else {"type": block_type, block_type: f"fragment {index}"}
+        )
+        records.append({"type": "assistant", "message": {"id": "msg_1", "content": [block]}})
+    transcript = _make_transcript(
+        _normalize_cc(records, include_reasoning=True), harness="claude-code"
+    )
+    steps = session_transcript_to_atif(transcript)["steps"]
+    assert len(steps) == 1
+    assert bool(steps[0].get("extra", {}).get("is_reasoning")) is reasoning_only
+    for index, block_type in enumerate(block_types):
+        if block_type != "tool_use":
+            assert f"fragment {index}" in steps[0]["message"]
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("fragment_type", ["text", "thinking", "thinking-and-text"])
+@pytest.mark.parametrize("same_reply", [False, True])
+def test_claude_text_fragment_after_result_keeps_reply_group(version, fragment_type, same_reply):
+    from gptme_sessions.transcript import _normalize_cc
+
+    def assistant(reply_id, content):
+        return {
+            "type": "assistant",
+            "message": {
+                "id": reply_id,
+                "content": content,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        }
+
+    def call(call_id):
+        return {"type": "tool_use", "id": call_id, "name": "Read", "input": {}}
+
+    def result(call_id):
+        return {
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "ok"}]
+            },
+        }
+
+    reply_id = "msg_1" if same_reply else "msg_2"
+    fragment_key = "thinking" if fragment_type == "thinking" else "text"
+    fragment = [{"type": fragment_type, fragment_key: "Also checking b."}]
+    if fragment_type == "thinking-and-text":
+        fragment = [
+            {"type": "thinking", "thinking": "Reasoning about b."},
+            {"type": "text", "text": "Also checking b."},
+        ]
+    records = [
+        assistant("msg_1", [call("a")]),
+        result("a"),
+        assistant(reply_id, fragment),
+        assistant(reply_id, [call("b")]),
+        result("b"),
+    ]
+    transcript = _make_transcript(
+        _normalize_cc(records, include_reasoning=True), harness="claude-code"
+    )
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        groups = [[c["tool_call_id"] for c in s.get("tool_calls", [])] for s in steps]
+        tokens = [s["metrics"]["prompt_tokens"] for s in steps]
+        # A mixed reply is not a reasoning-only step: hiding it would hide calls.
+        assert all(not s.get("extra", {}).get("is_reasoning") for s in steps)
+        assert "Also checking b." in steps[-1]["message"]
+        if fragment_type == "thinking-and-text":
+            assert "Reasoning about b." in steps[-1]["message"]
+            if not same_reply:
+                assert not steps[0].get("extra", {}).get("is_reasoning")
+                assert "Reasoning about b." not in steps[0]["message"]
+        assert [r["source_call_id"] for s in steps for r in s["observation"]["results"]] == [
+            "a",
+            "b",
+        ]
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        steps = doc.trajectories[0].steps
+        groups = [[a.action_id for a in s.actions] for s in steps]
+        tokens = [s.metrics.input_tokens for s in steps]
+        assert any(
+            p.text == "Also checking b." or (p.reasoning and p.reasoning.text == "Also checking b.")
+            for p in steps[-1].content
+        )
+        if fragment_type == "thinking-and-text":
+            assert any(
+                p.reasoning and p.reasoning.text == "Reasoning about b." for p in steps[-1].content
+            )
+            if not same_reply:
+                assert not any(p.reasoning for p in steps[0].content)
+        assert [a.output[0].text for s in steps for a in s.actions] == ["ok", "ok"]
+    assert groups == ([["a", "b"]] if same_reply else [["a"], ["b"]])
+    assert tokens == ([10] if same_reply else [10, 10])
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_gptme_new_reply_reasoning_does_not_join_previous_tool_step(version):
+    from gptme_sessions.transcript import _normalize_gptme
+
+    records = [
+        {
+            "role": "assistant",
+            "content": "```shell\nprintf ok\n```",
+            "metadata": {"usage": {"input_tokens": 10}},
+        },
+        {"role": "system", "content": "Ran command: printf ok\n```stdout\nok\n```"},
+        {
+            "role": "assistant",
+            "content": "Finished.",
+            "reasoning_content": "Reasoning about the next reply.",
+            "metadata": {"usage": {"input_tokens": 20}},
+        },
+    ]
+    transcript = _make_transcript(_normalize_gptme(records, include_reasoning=True))
+    assert any(m.is_reasoning and m.usage_carried for m in transcript.messages)
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        assert len(steps[0]["tool_calls"]) == 1
+        assert "Reasoning about" not in steps[0]["message"]
+        assert not steps[0].get("extra", {}).get("is_reasoning")
+        assert any("Reasoning about" in s["message"] for s in steps[1:])
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        steps = doc.trajectories[0].steps
+        assert len(steps[0].actions) == 1
+        assert not any(p.reasoning for p in steps[0].content)
+        assert any(p.reasoning for s in steps[1:] for p in s.content)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_claude_late_reply_fragment_does_not_join_a_different_reply(version):
+    from gptme_sessions.transcript import _normalize_cc
+
+    records = []
+    for block_id, msg_id, tokens in [("a", "msg_1", 10), ("c", "msg_2", 20), ("b", "msg_1", 10)]:
+        records += [
+            {
+                "type": "assistant",
+                "message": {
+                    "id": msg_id,
+                    "content": [{"type": "tool_use", "id": block_id, "name": "Read", "input": {}}],
+                    "usage": {"input_tokens": tokens, "output_tokens": 5},
+                },
+            },
+            {
+                "type": "user",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": block_id}]},
+            },
+        ]
+    transcript = _make_transcript(_normalize_cc(records), harness="claude-code")
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        groups = [[call["tool_call_id"] for call in step.get("tool_calls", [])] for step in steps]
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        groups = [
+            [action.action_id for action in step.actions] for step in doc.trajectories[0].steps
+        ]
+    assert [group for group in groups if group] == [["a"], ["c"], ["b"]]
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("first_block_type", ["tool_use", "text", "thinking"])
+@pytest.mark.parametrize(
+    "reply_ids, expected_tokens",
+    [
+        (["msg_1", "msg_1", "msg_1"], [10]),
+        (["msg_1", "msg_2", "msg_2"], [10, 20]),
+        (["msg_1", "msg_2", "msg_1"], [10, 20, 0]),
+    ],
+    ids=["same-reply", "different-reply", "late-fragment"],
+)
+def test_claude_reply_boundary_before_tool_results(
+    version, first_block_type, reply_ids, expected_tokens
+):
+    from gptme_sessions.transcript import _normalize_cc
+
+    def call(call_id):
+        return {"type": "tool_use", "id": call_id, "name": "Read", "input": {}}
+
+    first_block = {
+        "tool_use": call("a"),
+        "text": {"type": "text", "text": "First reply."},
+        "thinking": {"type": "thinking", "thinking": "First thought."},
+    }[first_block_type]
+    records = [
+        {
+            "type": "assistant",
+            "message": {
+                "id": reply_id,
+                "content": [block],
+                "usage": {"input_tokens": 10 if reply_id == "msg_1" else 20},
+            },
+        }
+        for reply_id, block in zip(reply_ids, [first_block, call("b"), call("c")])
+    ]
+    call_ids = (["a"] if first_block_type == "tool_use" else []) + ["b", "c"]
+    # All results arrive after all calls, in reverse order. IDs retain ownership.
+    records += [
+        {
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": call_id, "content": call_id}]
+            },
+        }
+        for call_id in reversed(call_ids)
+    ]
+    transcript = _make_transcript(
+        _normalize_cc(records, include_reasoning=True), harness="claude-code"
+    )
+    first_calls = call_ids[:-2]
+    expected_groups = {
+        1: [call_ids],
+        2: [first_calls, ["b", "c"]],
+        3: [first_calls, ["b"], ["c"]],
+    }[len(expected_tokens)]
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        groups = [[c["tool_call_id"] for c in s.get("tool_calls", [])] for s in steps]
+        tokens = [s.get("metrics", {}).get("prompt_tokens", 0) for s in steps]
+        for step in steps:
+            assert sorted(
+                r["content"] for r in step.get("observation", {}).get("results", [])
+            ) == sorted(c["tool_call_id"] for c in step.get("tool_calls", []))
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        steps = doc.trajectories[0].steps
+        groups = [[a.action_id for a in s.actions] for s in steps]
+        tokens = [s.metrics.input_tokens if s.metrics else 0 for s in steps]
+        assert all(a.output[0].text == a.action_id for s in steps for a in s.actions)
+    assert groups == expected_groups
+    if first_block_type == "thinking" and len(expected_tokens) == 3:
+        # The reader moves usage from reasoning to that reply's first visible call.
+        expected_tokens = [0, 20, 10]
+    assert tokens == expected_tokens
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["```shell\nls -la\n```", '@shell(c1): {"command": "ls -la"}'],
+    ids=["fenced", "native"],
+)
+def test_gptme_adapter_canonical_shell_command(content):
+    raw = json.dumps({"role": "assistant", "content": content}).encode()
+    output = io.BytesIO()
+    GptmeAdapter().import_stream(io.BytesIO(raw), output)
+    (action,) = atif.loads(output.getvalue()).trajectories[0].steps[0].actions
+    assert action.canonical.shell_command.command == "ls -la"
+    # The recorded arguments stay as gptme's reader gave them.
+    assert action.arguments == (
+        {"content": "ls -la"} if content.startswith("```") else {"command": "ls -la"}
+    )
+
+
 @pytest.mark.parametrize("separate_steps", [False, True])
 @pytest.mark.parametrize("unknown_first", [False, True])
 @pytest.mark.parametrize("unknown_usage", [{"input_tokens": 20}, None, {}])
