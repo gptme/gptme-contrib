@@ -47,7 +47,10 @@ from .source_evidence import (
     parent_session,
 )
 from .trajectory import _parse_timestamp
+from .transcript_metadata import SESSION_END_BLOCK_CLOSE as SESSION_END_BLOCK_CLOSE
+from .transcript_metadata import SESSION_END_BLOCK_OPEN as SESSION_END_BLOCK_OPEN
 from .transcript_metadata import cc_session_metadata
+from .transcript_metadata import parse_session_end_block as parse_session_end_block
 from .transcript_metadata import extract_model as _extract_model
 from .transcript_source import (
     cc_origin,
@@ -155,45 +158,6 @@ class NormalizedMessage:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""
         d = asdict(self)
         return {k: v for k, v in d.items() if v is not None and v is not False}
-
-
-# Structured session-end block emitted by gptme's SESSION_END hook (see
-# gptme/tools/complete.py). It is an HTML comment inside a ``ui_only`` system
-# message, so it lives in the transcript but never reaches a provider request.
-SESSION_END_BLOCK_OPEN = "<!-- gptme:session-end "
-SESSION_END_BLOCK_CLOSE = " -->"
-
-
-def parse_session_end_block(messages: list[dict]) -> dict[str, Any] | None:
-    """Read hook metadata from raw gptme records, before normalization.
-
-    Only ``ui_only`` system records can carry hook metadata; matching user,
-    assistant or tool-result text is ordinary content, not a session outcome.
-    Callers must restrict extraction to gptme trajectories.
-
-    The newest block wins: a resumed log can carry the block from an earlier
-    run, and only the last one describes the session that just finished.
-    Malformed payloads are ignored rather than raised — a transcript reader
-    must never fail because a diagnostic tail block was truncated.
-    """
-    for message in reversed(messages):
-        if message.get("role") != "system" or message.get("ui_only") is not True:
-            continue
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        if not (
-            content.startswith(SESSION_END_BLOCK_OPEN) and content.endswith(SESSION_END_BLOCK_CLOSE)
-        ):
-            continue
-        raw = content[len(SESSION_END_BLOCK_OPEN) : -len(SESSION_END_BLOCK_CLOSE)]
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
 
 
 @dataclass
