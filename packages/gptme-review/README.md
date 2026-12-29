@@ -170,8 +170,9 @@ a uniquely resolved commit on the actual PR head repository's current ancestry,
 strictly after the finding's original reviewed commit. Both comparisons use
 full commit ids and checked merge bases. Unknown or ambiguous ids, a moved
 head, off-branch history, missing review provenance and failed API reads leave
-the claim unsettled. The default transport bypasses a host `gh` cache only for
-the evidence subprocesses; memoization lasts one evaluation.
+the claim unsettled. The default transport bypasses a host `gh` cache for mutable PR/root metadata
+and abbreviated-id resolution. Full-commit and full-SHA compare reads reuse the
+host cache; memoization lasts one evaluation.
 
 A P0/P1 rejection argument is retained as counter-evidence, but does not by
 itself establish that the finding is false. These claims are not suppressions,
@@ -182,7 +183,9 @@ authority. Ancestry proves where a commit belongs, not that its code repairs the
 defect. Hosts still need their writer's code checks and independent review.
 
 Marker-only consumers cannot verify commit history from a cached `dispositions`
-map. The sweep and monitoring keep such fixed claims outstanding; readiness
+map. The sweep keeps such fixed claims outstanding; monitoring recognizes a recorded
+response solely to prevent unchanged-input dispatch loops, without granting
+merge authorization; readiness
 hosts can recover the own root's immutable review commit with
 `reviewed_commit_from_root` and verify against the exact current head.
 

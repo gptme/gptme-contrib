@@ -11,7 +11,7 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 FixVerifier = Callable[[str, str], bool]
@@ -20,19 +20,57 @@ _FULL_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
 
-def fresh_github_json(args: list[str]) -> Any:
-    """Evidence reads bypass a host gh cache only for these subprocesses."""
+def _github_json(args: list[str], *, fresh: bool) -> Any:
     try:
         result = subprocess.run(
             ["gh", *args],
             capture_output=True,
             text=True,
             timeout=30,
-            env={**os.environ, "GH_API_CACHE_TTL": "0"},
+            env={**os.environ, **({"GH_API_CACHE_TTL": "0"} if fresh else {})},
         )
         return json.loads(result.stdout) if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
+
+
+def fresh_github_json(args: list[str]) -> Any:
+    """Read mutable PR/root metadata without the host cache."""
+    return _github_json(args, fresh=True)
+
+
+def cached_github_json(args: list[str]) -> Any:
+    """Immutable commit and full-SHA compare reads may use the host cache."""
+    return _github_json(args, fresh=False)
+
+
+def rechecked_suppressions(
+    suppressed: Sequence[dict],
+    findings: Sequence[dict],
+    live_dismissals: Sequence[dict],
+    matches: Callable[[Mapping[str, object], Mapping[str, object]], bool],
+) -> list[dict]:
+    """Use the production matcher, including fuzzy matches and legacy rows."""
+    live = [e for e in live_dismissals if e.get("why") == "dismissed"]
+    return [
+        e
+        for e in suppressed
+        if e.get("why") not in (None, "", "dismissed")
+        or all(
+            any(matches(f, decision) for decision in live)
+            for f in findings
+            if f.get("severity") in ("P0", "P1") and matches(f, e)
+        )
+    ]
+
+
+def disposition_has_response(stamp: Mapping[str, object]) -> bool:
+    """A response stops unchanged-input PM loops; it is not merge proof."""
+    reason = stamp.get("reason")
+    if reason == "fixed":
+        sha = stamp.get("sha")
+        return isinstance(sha, str) and _SHA.fullmatch(sha) is not None
+    return reason in ("rejected", "accepted-tradeoff", "wontfix")
 
 
 def reviewed_commit_from_root(
@@ -131,7 +169,11 @@ def github_fix_verifier(
     def read(endpoint: str) -> Any:
         if endpoint not in responses:
             try:
-                responses[endpoint] = (gh_json or fresh_github_json)(["api", endpoint])
+                mutable = endpoint == f"repos/{repo}/pulls/{number}" or (
+                    "/commits/" in endpoint and len(endpoint.rsplit("/", 1)[1]) != 40
+                )
+                transport = fresh_github_json if mutable else cached_github_json
+                responses[endpoint] = (gh_json or transport)(["api", endpoint])
             except Exception:
                 responses[endpoint] = None
         value = responses[endpoint]

@@ -163,3 +163,36 @@ def test_evidence_cache_bypass_is_scoped_to_the_subprocess(monkeypatch):
         "sha": "abc"
     }
     assert os.environ["GH_API_CACHE_TTL"] == "900"
+
+
+@pytest.mark.parametrize("why", [None, "dismissed"])
+def test_carried_rejections_use_actual_finding_matching(why):
+    from gptme_review.disposition_evidence import rechecked_suppressions
+
+    finding = {
+        "file": "app.py",
+        "line": 1,
+        "severity": "P1",
+        "body": "Return value drops the cancelled charge before validation",
+    }
+    entry = core.suppression_entry(finding, why=why or "")
+    if why is None:
+        entry.pop("why", None)
+    assert "fp" not in finding
+    assert core.filter_suppressed([finding], [entry])[1]
+    assert rechecked_suppressions([entry], [finding], [], core.matches_entry) == []
+    live = core.suppression_entry(finding, why="dismissed")
+    assert rechecked_suppressions([entry], [finding], [live], core.matches_entry) == [
+        entry
+    ]
+
+
+def test_other_reply_does_not_replace_a_closing_disposition():
+    from gptme_review.disposition_stamps import collect_dispositions
+
+    comments = {"in_reply_to_id": 7}
+    stamps = [
+        (comments, {"fp": "a", "reason": "accepted-tradeoff"}),
+        (comments, {"fp": "a", "reason": "other"}),
+    ]
+    assert collect_dispositions(stamps)["a"]["reason"] == "accepted-tradeoff"

@@ -1332,6 +1332,8 @@ def _ai_review_disposition_evidence(
                 error = "unreadable disposition evidence"
                 continue
             if isinstance(stamp, dict) and stamp.get("fp") == fp:
+                if stamp.get("reason") == "other":
+                    continue
                 latest = stamp
                 error = evidence.disposition_evidence_error(
                     stamp,
@@ -1620,7 +1622,7 @@ def _ai_review_disposition_shortfall(
                 "replied": replied,
                 "superseded": superseded,
                 "retired_unchanged": bool(
-                    fp and fp in auto_resolved and not superseded
+                    fp and fp in auto_resolved and thread.get("isOutdated") is not True
                 ),
                 "disposition": stamp if thread.get("isResolved") else None,
                 "disposition_error": evidence_error,

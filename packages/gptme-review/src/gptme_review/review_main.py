@@ -1234,17 +1234,12 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
     )
     # Historical rejection stamps are claims too. Do not let a carried
     # suppression hide a fresh P0/P1 after its live reply stopped qualifying.
-    live_rejections = {
-        e.get("fp") for e in live_dismissals if e.get("why") == "dismissed"
-    }
-    high_fps = {f.get("fp") for f in findings if f.get("severity") in ("P0", "P1")}
-    suppressed = [
-        e
-        for e in suppressed
-        if e.get("why") != "dismissed"
-        or e.get("fp") not in high_fps
-        or e.get("fp") in live_rejections
-    ]
+    from gptme_review.core import matches_entry
+    from gptme_review.disposition_evidence import rechecked_suppressions
+
+    suppressed = rechecked_suppressions(
+        suppressed, findings, live_dismissals, matches_entry
+    )
     suppressed, added = merge_suppressions(suppressed, live_dismissals)
     for entry in added:
         print(

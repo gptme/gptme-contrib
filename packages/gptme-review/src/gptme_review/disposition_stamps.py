@@ -17,6 +17,8 @@ def collect_dispositions(
     """
     out: dict[str, dict] = {}
     for comment, stamp in stamps:
+        if stamp.get("reason") == "other":
+            continue  # no decision; retain an earlier closing disposition
         fp = str(stamp["fp"])
         roots = dict(out.get(fp, {}).get("by_root", {}))
         root = comment.get("in_reply_to_id")

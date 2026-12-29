@@ -93,7 +93,10 @@ from gptme_review.core import (
     suppression_entry,
 )
 from gptme_review.demotions import demoted_thread_identities
-from gptme_review.disposition_evidence import FixVerifier, disposition_evidence_error
+from gptme_review.disposition_evidence import (
+    FixVerifier,
+    disposition_evidence_error,
+)
 from gptme_review.disposition_race import dispositions_only_change
 from gptme_review.disposition_reply import thread_rejects_finding
 from gptme_review.disposition_stamps import collect_dispositions, disposition_after

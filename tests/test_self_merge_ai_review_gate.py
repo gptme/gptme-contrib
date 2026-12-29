@@ -1566,8 +1566,8 @@ def test_auto_resolved_thread_does_not_satisfy_the_recall_guard(
         review_data=(
             [],
             [
-                # Outdated, so the retirement itself is a valid supersession
-                # and this test isolates the recall guard.
+                # Outdated lines do not supersede a finding the current
+                # marker still lists. The thread itself can refuse first.
                 {
                     **_finding_thread_body(
                         "🛑 **P1** — the hash ignores .state",
@@ -1581,9 +1581,7 @@ def test_auto_resolved_thread_does_not_satisfy_the_recall_guard(
         ),
     )
     assert status["accepted"] is False
-    assert "current marker findings lack disposed threads for: 2 P1" in (
-        status["detail"] or ""
-    )
+    assert "not disposed" in (status["detail"] or "")
 
 
 def test_refusal_detail_is_not_double_prefixed(gh_comments: Any) -> None:

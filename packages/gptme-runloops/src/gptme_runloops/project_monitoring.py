@@ -541,10 +541,10 @@ class ProjectMonitoringRun(BaseRunLoop):
             # The review package is optional in standalone runloops installs.
             # Missing validation means outstanding work, never settled work.
             try:
-                from gptme_review.disposition_evidence import disposition_evidence_error
+                from gptme_review.disposition_evidence import disposition_has_response
             except ImportError:
                 return True
-            if disposition_evidence_error(stamp, finding.get("severity")):
+            if not disposition_has_response(stamp):
                 return True
         return False
 
