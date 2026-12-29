@@ -252,30 +252,35 @@ def _main_redact(argv: list[str] | None = None) -> int:
                 print(f"error: cannot write {args.out}: {exc}", file=sys.stderr)
                 return 2
         else:
-            out_buf = getattr(sys.stdout, "buffer", None)
-            if out_buf is not None:
-                out_buf.write(_encode_output(out))
-                out_buf.flush()
-            else:
-                sys.stdout.write(out)
+            try:
+                out_buf = getattr(sys.stdout, "buffer", None)
+                if out_buf is not None:
+                    data = _encode_output(out)
+                    sys.stdout.flush()
+                    out_buf.write(data)
+                    out_buf.flush()
+                else:
+                    sys.stdout.write(out)
+            except UnicodeEncodeError:
+                print(
+                    "error: stdout encoding cannot represent artifact", file=sys.stderr
+                )
+                return 2
 
     return 2 if result.blocked else 0
 
 
-def _encode_output(text: str) -> bytes:
-    """Bytes for *text* on the inherited stdout stream.
+def _encode_output(text: str, *, report: bool = False) -> bytes:
+    """Preserve the declared encoding; only ASCII streams opt into UTF-8.
 
-    Symmetric with ``_read_input``: keep the stream's declared encoding so a
-    clean artifact round-trips unchanged (``PYTHONIOENCODING=latin-1`` must not
-    transcode ``0xE9`` to UTF-8), and fall back to UTF-8 only when that
-    encoding cannot represent the redacted text (e.g. an ASCII locale receiving
-    non-ASCII input).
+    Reports may escape unrepresentable preview characters. Artifacts must not
+    silently transcode or replace content for a non-ASCII declared encoding.
+    Writing bytes preserves newlines, matching raw stdin reads.
     """
     encoding = sys.stdout.encoding or "utf-8"
-    try:
-        return text.encode(encoding)
-    except UnicodeEncodeError:
-        return text.encode("utf-8")
+    if encoding.lower().replace("_", "-") in {"ascii", "us-ascii", "ansi-x3.4-1968"}:
+        encoding = "utf-8"
+    return text.encode(encoding, errors="backslashreplace" if report else "strict")
 
 
 def _print_stdout(text: str) -> None:
@@ -286,9 +291,13 @@ def _print_stdout(text: str) -> None:
     """
     buf = getattr(sys.stdout, "buffer", None)
     if buf is None:
-        sys.stdout.write(text + "\n")
+        encoding = sys.stdout.encoding or "utf-8"
+        safe = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        sys.stdout.write(safe + "\n")
         return
-    buf.write(_encode_output(text) + b"\n")
+    data = _encode_output(text + "\n", report=True)
+    sys.stdout.flush()
+    buf.write(data)
     buf.flush()
 
 
@@ -332,7 +341,16 @@ def _write_in_place(path: Path, data: bytes) -> None:
     """
     try:
         original: bytes | None = path.read_bytes()
-    except (FileNotFoundError, PermissionError):
+    except FileNotFoundError:
+        original = None
+    except PermissionError:
+        # Warn before the truncating open, even if the following write fails.
+        print(
+            "redact: warning: output is unreadable; cannot restore the original "
+            "if the in-place write fails",
+            file=sys.stderr,
+            flush=True,
+        )
         original = None
     try:
         with open(path, "wb") as fh:

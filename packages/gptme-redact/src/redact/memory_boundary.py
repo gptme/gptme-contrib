@@ -743,11 +743,13 @@ def main(argv: list[str] | None = None) -> int:
         # path components may hold lone surrogates (surrogateescape), and an
         # ASCII locale cannot encode the replacement character through print().
         buf = getattr(sys.stdout, "buffer", None)
-        if buf is None:
-            print(text.encode("utf-8", errors="replace").decode("utf-8"))
-            return
         encoding = sys.stdout.encoding or "utf-8"
-        buf.write(text.encode(encoding, errors="replace") + b"\n")
+        if buf is None:
+            print(text.encode(encoding, errors="replace").decode(encoding))
+            return
+        data = (text + "\n").encode(encoding, errors="replace")
+        sys.stdout.flush()
+        buf.write(data)
         buf.flush()
 
     if args.dry_run:

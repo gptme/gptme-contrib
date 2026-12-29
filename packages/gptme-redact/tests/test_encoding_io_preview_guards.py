@@ -33,6 +33,9 @@ def test_memory_boundary_main_prints_surrogateescape_filename(
     assert "notes_" in captured.out
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or not Path("/bin/sh").exists(), reason="POSIX shell fixture"
+)
 def test_trufflehog_scan_non_utf8_raises_runtime_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -160,6 +163,9 @@ def test_memory_boundary_dry_run_prints_surrogateescape_filename(
     assert b"notes_" in proc.stdout
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or not Path("/bin/sh").exists(), reason="POSIX shell fixture"
+)
 def test_trufflehog_scan_lone_surrogate_raises_runtime_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
