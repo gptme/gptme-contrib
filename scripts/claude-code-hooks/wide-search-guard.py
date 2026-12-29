@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Code PreToolUse hook: deny searches that walk the whole disk or home folder.
+"""Claude Code PreToolUse hook: deny searches that read far more than they need to.
 
 ``find / -name x`` reads every directory on the machine to answer a question
 that a narrower lookup answers in a second. It usually outlives the tool call,
@@ -11,12 +11,18 @@ Denied when the search starts at ``/``, ``/Users``, ``/home`` or a home folder
 * ``find``, ``fd``, ``tree`` and ``rg`` without a depth limit of 3 or less
 * ``grep -r`` and ``ls -R``
 * ``du``, unless it runs under ``timeout`` with 30 seconds or less: finding out
-  what fills a disk is a real need, and it has no index to ask
+  what fills a disk is a real need, and it has no index to ask. Over ``ssh`` the
+  ``timeout`` has to be in the remote command: a local one leaves it running
+
+Also denied: ``grep -r`` from the top of a large git repository. It reads
+virtualenvs, submodules, ``.git`` and ignored logs too. In a repository with
+112,000 files ``git grep`` and ``rg`` took under a second where it took 23.
 
 Allowed: the same commands on any folder below that. It guards against a habit,
 not a determined bypass, and fails open on anything it cannot parse.
 
-The matcher, :func:`detect`, is a pure function, so other runtimes can reuse it.
+The matcher, :func:`detect`, only looks at the command and at the size of a
+repository's index, so other runtimes can reuse it.
 
 Wire it in ``~/.claude/settings.json``::
 
@@ -36,6 +42,7 @@ from typing import Any, Iterator
 
 MAX_DEPTH = 3
 MAX_DU_SECONDS = 30
+BIG_INDEX = 2_000_000  # bytes of .git/index, about 20,000 files
 _BROAD = frozenset({"/", "/System/Volumes/Data", "/Users", "/home", "/root"})
 _HOME_RE = re.compile(r"/(?:Users|home)/[^/]+")
 _REMOTE_HOME = "/root"  # stands for the unknown home folder behind ssh
@@ -47,10 +54,18 @@ REASON = (
     f"or list the top levels first (`find ~ -maxdepth 2`; up to {MAX_DEPTH} is allowed)\n"
     "- program or package file: `command -v`, `brew list`, `dpkg -L`, `pip show -f`\n"
     "- anything by name on Linux: `plocate name`, if installed\n"
-    f"- disk use: `df -h`, `du` on a named folder, or `timeout {MAX_DU_SECONDS} du ...`\n"
+    f"- disk use: `df -h`, `du` on a named folder, or `timeout {MAX_DU_SECONDS} du ...` (over ssh: `ssh host 'timeout ...'`)\n"
     "- other hard links to a file: nothing indexes them; check likely folders, or do without\n"
     "If none of these fit, first ask whether the answer is needed; then ask the user where to look. "
     "Do not retry the same search in another form."
+)
+
+REPO_REASON = (
+    "Blocked: `{cmd}` reads everything under {root}, a large repository, with its virtualenvs, submodules, .git and "
+    "ignored logs. These take about a second:\n"
+    "- tracked files: `git grep -n pattern`, or `git grep -n pattern -- '*.py' docs`\n"
+    "- new files too: `rg pattern .` (name the `.`: without a path rg may read stdin)\n"
+    "- ignored files such as logs: name the file or folder"
 )
 
 # Options that take a separate argument, per program.
@@ -117,6 +132,8 @@ _HEREDOC_RE = re.compile(
     re.M,
 )
 _RUNS_BODY_RE = re.compile(r"(?:^|[\s|;&(/])(?:bash|sh|zsh|dash|ksh|fish|ssh)(?=\s|$)")
+_QUOTED_RE = re.compile(r"\\.|\"(?:\\.|[^\"\\])*\"|'[^']*'", re.S)
+_LITERAL = "\x01("  # a "$(" in single quotes, which this shell does not run
 _SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
@@ -126,6 +143,9 @@ def _simple_commands(command: str) -> Iterator[tuple[bool, list[str]]]:
         lambda m: m[0] if _RUNS_BODY_RE.search(m["head"]) else m["head"], command
     )
     text = re.sub(r"^\s*#.*$", "", text.replace("\\\n", " "), flags=re.M)
+    text = _QUOTED_RE.sub(
+        lambda m: m[0].replace("$(", _LITERAL) if m[0][0] == "'" else m[0], text
+    )
     lexer = shlex.shlex(
         text.replace("\n", " ; "), posix=True, punctuation_chars=_BREAKS
     )
@@ -154,6 +174,8 @@ def _unwrap(words: list[str]) -> tuple[list[str], float | None]:
             continue
         if head not in _WRAPPERS:
             break
+        if head == "command" and re.match(r"-p?[vV]", "".join(args[1:2])):
+            return [], limit  # only says where a program is
         with_value, positionals = _WRAPPERS[head]
         args.pop(0)
         while args and args[0].startswith("-"):
@@ -269,18 +291,50 @@ def _roots(prog: str, args: list[str], piped: bool) -> list[str]:
     return positional or ["."]
 
 
+def _name(path: str | None) -> str:
+    if path in ("/", "/System/Volumes/Data"):
+        return "the whole disk"
+    return "every home folder" if path in ("/Users", "/home") else "the home folder"
+
+
+def _is_big_repo(path: str | None) -> bool:
+    """True for the top folder of a git repository or worktree with a large index."""
+    if path is None:
+        return False
+    git = os.path.join(path, ".git")
+    try:
+        if os.path.isfile(git):  # a linked worktree or submodule
+            with open(git, encoding="utf-8") as f:
+                git = os.path.join(path, f.read(4096).partition("gitdir:")[2].strip())
+        return os.path.getsize(os.path.join(git, "index")) >= BIG_INDEX
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def _find_wide(
-    command: str, cwd: str | None, home: str, level: int = 0
-) -> tuple[str, str] | None:
-    """(command, folder) of the first search that is too wide."""
+    command: str,
+    cwd: str | None,
+    home: str,
+    outer: float | None = None,
+    level: int = 0,
+) -> str | None:
+    """Why the first search that is too wide is denied.
+
+    *outer* is the ``timeout`` in seconds around the shell that runs *command*.
+    """
     if level > 3:
         return None
-    for piped, words in _simple_commands(command):
+    try:
+        commands = list(_simple_commands(command))
+    except ValueError:
+        return None  # unbalanced quotes: not ours to judge
+    for piped, words in commands:
         for word in words:  # "$(find / ...)" inside a quoted word
-            for inner in re.findall(r"\$\(([^()]*)\)", word):
-                if hit := _find_wide(inner, cwd, home, level + 1):
+            for inner in re.findall(r"(?<!\\)\$\(([^()]*)\)", word):
+                if hit := _find_wide(inner, cwd, home, outer, level + 1):
                     return hit
-        args, limit = _unwrap(words)
+        args, limit = _unwrap([w.replace(_LITERAL, "$(") for w in words])
+        limit = min((x for x in (limit, outer) if x is not None), default=None)
         args = _without_redirects(args)
         if not args:
             continue
@@ -298,34 +352,33 @@ def _find_wide(
                 (i for i, a in enumerate(rest) if re.fullmatch(r"-[a-z]*c", a)), None
             )
             if at is not None and at + 1 < len(rest):
-                if hit := _find_wide(rest[at + 1], cwd, home, level + 1):
+                if hit := _find_wide(rest[at + 1], cwd, home, limit, level + 1):
                     return hit
         elif prog == "ssh":
             i = 0
             while i < len(rest) and rest[i].startswith("-"):
                 i += 2 if rest[i] in _VALUES["ssh"] else 1
             remote = " ".join(rest[i + 1 :])
-            if hit := _find_wide(remote, _REMOTE_HOME, _REMOTE_HOME, level + 1):
+            # A timeout around ssh ends ssh, not what it started on the other host.
+            if hit := _find_wide(remote, _REMOTE_HOME, _REMOTE_HOME, None, level + 1):
                 return hit
-        elif prog == "find" or (prog in _VALUES and prog != "ssh"):
+        elif prog == "find" or prog in _VALUES:
             if prog == "du" and limit is not None and limit <= MAX_DU_SECONDS:
                 continue
             for root in _roots(prog, rest, piped):
-                if _is_broad(_resolve(root, cwd, home), home):
-                    return " ".join(args)[
-                        :80
-                    ], "the home folder" if root != "/" else "the whole disk"
+                path = _resolve(root, cwd, home)
+                cmd = " ".join(args)[:80]
+                if _is_broad(path, home):
+                    return REASON.format(cmd=cmd, root=_name(path))
+                if prog == "grep" and _is_big_repo(path):
+                    return REPO_REASON.format(cmd=cmd, root=path)
     return None
 
 
 def detect(command: str, cwd: str | None = None, home: str | None = None) -> str | None:
-    """Return a deny reason if *command* searches the whole disk or a home folder."""
+    """Return a deny reason if *command* searches the disk, a home folder or a large repository."""
     home = posixpath.normpath(home or os.path.expanduser("~"))
-    try:
-        hit = _find_wide(command, cwd, home)
-    except ValueError:
-        return None  # unbalanced quotes: not ours to judge
-    return REASON.format(cmd=hit[0], root=hit[1]) if hit else None
+    return _find_wide(command, cwd, home)
 
 
 def check(payload: dict[str, Any]) -> dict[str, Any] | None:

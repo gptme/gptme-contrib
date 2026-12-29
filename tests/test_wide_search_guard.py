@@ -1,7 +1,8 @@
 """Tests for the wide search guard (Claude Code PreToolUse hook).
 
 The guard denies ``find``/``fd``/``grep -r``/``rg``/``du``/``ls -R``/``tree``
-that start at the root of the disk or at a home folder.
+that start at the root of the disk or at a home folder, and ``grep -r`` from the
+top of a large git repository.
 """
 
 from __future__ import annotations
@@ -90,6 +91,14 @@ guard = _load_guard()
         "ls -R ~",
         "ls -laR /",
         "tree ~",
+        "cd ~ && command fd foo",
+        "command -v fd; find / -name x",
+        "timeout 300 bash -c 'du -sh /'",
+        # A local timeout ends ssh, not the search it started on the other host.
+        "timeout 20 ssh host 'du -sh /'",
+        "bash -c 'echo $(find / -name x)'",
+        # One part that can't be read doesn't hide the rest.
+        "bash -c 'echo \"' ; find / -name x",
     ],
 )
 def test_denied(command: str) -> None:
@@ -142,6 +151,13 @@ def test_denied(command: str) -> None:
         "# find / -name x\nls",
         "git log --grep find / -- .",
         "echo 'unbalanced; find / -name x",
+        "cd ~ && command -v fd rg",
+        "cd ~ && command -V du",
+        "git commit -m 'avoid $(find / -name x)'",
+        "echo '$(find ~ -name x)' >> notes.md",
+        'echo "\\$(find / -name x)"',
+        "timeout 20 bash -c 'du -sh /'",
+        "ssh host 'timeout 20 du -xsh /'",
         "",
     ],
 )
@@ -159,7 +175,64 @@ def test_reason_names_the_command_and_what_to_do_instead() -> None:
     reason = guard.detect("ls; find / -name foo | head", REPO, HOME)
     assert "`find / -name foo`" in reason and "the whole disk" in reason
     assert "git ls-files" in reason
-    assert "the home folder" in guard.detect("fd foo ~", REPO, HOME)
+
+
+@pytest.mark.parametrize(
+    ("command", "cwd", "folder"),
+    [
+        ("fd foo ~", REPO, "the home folder"),
+        ("rg foo", "/", "the whole disk"),
+        ("cd / && find . -name x", REPO, "the whole disk"),
+        ("find /System/Volumes/Data -name x", REPO, "the whole disk"),
+        ("find /home -name x", REPO, "every home folder"),
+    ],
+)
+def test_reason_names_the_folder(command: str, cwd: str, folder: str) -> None:
+    assert f"walks {folder}," in guard.detect(command, cwd, HOME)
+
+
+def _repo(path: Path, index_bytes: int) -> str:
+    (path / ".git").mkdir(parents=True)
+    with open(path / ".git" / "index", "wb") as f:
+        f.truncate(index_bytes)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ("grep -rn foo .", True),
+        ("grep -rln foo --include='*.py' . | head", True),
+        ("grep -rn foo", True),
+        ("cd src && grep -rn foo ..", True),
+        ("grep -rn foo src", False),
+        ("cd src && grep -rn foo .", False),
+        ("git grep -n foo", False),
+        ("rg foo .", False),
+        ("find . -name foo.py", False),
+        ("grep -n foo README.md", False),
+    ],
+)
+def test_grep_from_the_top_of_a_large_repository(
+    tmp_path: Path, command: str, denied: bool
+) -> None:
+    repo = _repo(tmp_path / "big", guard.BIG_INDEX)
+    reason = guard.detect(command, repo, HOME)
+    assert bool(reason) is denied
+    if reason:
+        assert "git grep" in reason and repo in reason
+    small = _repo(tmp_path / "small", 1000)
+    assert guard.detect(command, small, HOME) is None
+
+
+def test_a_linked_worktree_of_a_large_repository(tmp_path: Path) -> None:
+    _repo(tmp_path / "gitdir", guard.BIG_INDEX)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / ".git").write_text("gitdir: ../gitdir/.git\n", encoding="utf-8")
+    assert guard.detect("grep -rn foo .", str(tree), HOME)
+    (tree / ".git").write_text("gitdir: ../gone\n", encoding="utf-8")
+    assert guard.detect("grep -rn foo .", str(tree), HOME) is None
 
 
 def _run(stdin: str) -> subprocess.CompletedProcess[str]:
