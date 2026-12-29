@@ -55,6 +55,17 @@ _DISABLE_ENV = "GPTME_VOICE_WEB_SEARCH"
 _SEARCH_SLOTS = threading.BoundedSemaphore(2)
 # How often a caller blocked on a full slot retries.
 _SLOT_POLL_SECONDS = 0.02
+_WORKER_THREAD_NAME = "voice-web-search"
+
+
+def _drop_worker_records(record: logging.LogRecord) -> bool:
+    """Log filter: drop records written by a lookup worker thread.
+
+    gptme's ``search()`` logs the query itself, and on failure a traceback whose
+    message holds the search URL. ``run_web_search`` logs the backend, the
+    status and the failure reason with the query removed.
+    """
+    return record.threadName != _WORKER_THREAD_NAME
 
 
 class _LookupGate:
@@ -133,7 +144,7 @@ async def _bounded_search(
 
     try:
         # Daemon workers cannot hold call teardown or process shutdown hostage.
-        threading.Thread(target=run, daemon=True, name="voice-web-search").start()
+        threading.Thread(target=run, daemon=True, name=_WORKER_THREAD_NAME).start()
     except BaseException:
         gate.thread_done()
         raise
@@ -256,6 +267,10 @@ def _search_sync(query: str, backend: str) -> str:
     # call that actually searches.
     from gptme.tools.browser import search
 
+    # On the handlers, not on one logger: a logger's filter does not see what the
+    # backend modules and the HTTP client log. Adding it again is a no-op.
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(_drop_worker_records)
     return search(query, engine=backend)  # type: ignore[arg-type]
 
 
