@@ -727,6 +727,57 @@ def test_gptme_shell_exit_code_overrides_text(tmp_path: Path) -> None:
     assert spans[0].success is False
 
 
+@pytest.mark.parametrize(
+    ("output", "exit_code"),
+    [
+        # As gptme's shell tool writes a failed command (gptme-contrib#4186).
+        ("```stdout\nnope\n```\n\nReturn code: 1\n", 1),
+        ("```stdout\nnope\n```\n\nReturn code: 2\nRedacted secret values on 1 output line\n", 2),
+        # The command printed the words itself; gptme's own line comes last.
+        ("```stdout\nReturn code: 0\n```\n\nReturn code: 3\n", 3),
+        # Printed by a command that succeeded: gptme writes no line for 0.
+        ("```stdout\nReturn code: 1\n```\n\n", None),
+        ("```stdout\ntest runner exit code: 1\n```\n\n", None),
+        ("```stderr\nExit code: 1\n```\n\n", None),
+        ("```stdout\nexit code: 1\n```\nExit code: 2\n", 2),
+        ("````stdout\n```\nReturn code: 1\n```\n````\n\n", None),
+        # A cat result can contain tagged fences nested inside stdout/stderr.
+        ("```stdout\n```python\nprint()\n```\nReturn code: 1\n```\n", None),
+        ("```stderr\n```python\nprint()\n```\nReturn code: 1\n```\n", None),
+        ("```stdout\n```python\nprint()\n```\nReturn code: 1\n```\nReturn code: 2\n", 2),
+        ("````stdout\n```python\nprint()\n```\nReturn code: 1\n````\n", None),
+        ("```stdout\nok\u2028```\u2028Return code: 1\n```\n", None),
+        ("```stdout\nok\v```\vReturn code: 1\n```\nReturn code: 2\n", 2),
+    ],
+    ids=[
+        "failed",
+        "before-redaction-note",
+        "printed-then-failed",
+        "printed",
+        "printed-legacy-code-stdout",
+        "printed-legacy-code-stderr",
+        "printed-legacy-code-then-failed",
+        "printed-in-long-fence",
+        "nested-stdout",
+        "nested-stderr",
+        "nested-then-failed",
+        "nested-in-long-fence",
+        "unicode-separator-in-output",
+        "vertical-tab-then-failed",
+    ],
+)
+def test_gptme_shell_return_code_line(tmp_path: Path, output: str, exit_code: int | None) -> None:
+    records = [
+        _gptme_assistant("shell", "abc-0", {"command": "x"}, "2026-04-21T10:00:00"),
+        _gptme_result(f"Ran command:\n```bash\nx\n```\n\n{output}", "2026-04-21T10:00:00.5"),
+    ]
+    p = _write_gptme_session(tmp_path, records, "sess")
+    spans = extract_spans_from_gptme_jsonl(p)
+
+    assert spans[0].exit_code == exit_code
+    assert spans[0].success is (exit_code is None)
+
+
 def test_gptme_noise_skipped_lessons_warnings(tmp_path: Path) -> None:
     """Lesson injections and system warnings must not be paired as tool results."""
     records = [

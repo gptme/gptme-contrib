@@ -47,7 +47,10 @@ from .source_evidence import (
     parent_session,
 )
 from .trajectory import _parse_timestamp
+from .transcript_metadata import SESSION_END_BLOCK_CLOSE as SESSION_END_BLOCK_CLOSE
+from .transcript_metadata import SESSION_END_BLOCK_OPEN as SESSION_END_BLOCK_OPEN
 from .transcript_metadata import cc_session_metadata
+from .transcript_metadata import parse_session_end_block as parse_session_end_block
 from .transcript_metadata import extract_model as _extract_model
 from .transcript_source import (
     cc_origin,
@@ -102,6 +105,10 @@ class NormalizedMessage:
         True for a message delivered while the agent was already working (a
         background job result, or something typed or sent by a peer). It did
         not start a turn, so it must not be counted as a wake or a new prompt.
+    reply_id : str | None
+        Source assistant reply identity, when recorded by the harness. Unlike
+        ``usage_carried``, this identifies reply boundaries independently of
+        which fragment owns the usage.
     usage_carried : bool
         True for a fragment of one source record that was split into several
         messages when the record's usage sits on another fragment, and for a
@@ -145,50 +152,12 @@ class NormalizedMessage:
     compaction: dict | None = None
     approval: dict | None = None
     mid_turn: bool = False
+    reply_id: str | None = None
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""
         d = asdict(self)
         return {k: v for k, v in d.items() if v is not None and v is not False}
-
-
-# Structured session-end block emitted by gptme's SESSION_END hook (see
-# gptme/tools/complete.py). It is an HTML comment inside a ``ui_only`` system
-# message, so it lives in the transcript but never reaches a provider request.
-SESSION_END_BLOCK_OPEN = "<!-- gptme:session-end "
-SESSION_END_BLOCK_CLOSE = " -->"
-
-
-def parse_session_end_block(messages: list[dict]) -> dict[str, Any] | None:
-    """Read hook metadata from raw gptme records, before normalization.
-
-    Only ``ui_only`` system records can carry hook metadata; matching user,
-    assistant or tool-result text is ordinary content, not a session outcome.
-    Callers must restrict extraction to gptme trajectories.
-
-    The newest block wins: a resumed log can carry the block from an earlier
-    run, and only the last one describes the session that just finished.
-    Malformed payloads are ignored rather than raised — a transcript reader
-    must never fail because a diagnostic tail block was truncated.
-    """
-    for message in reversed(messages):
-        if message.get("role") != "system" or message.get("ui_only") is not True:
-            continue
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        if not (
-            content.startswith(SESSION_END_BLOCK_OPEN) and content.endswith(SESSION_END_BLOCK_CLOSE)
-        ):
-            continue
-        raw = content[len(SESSION_END_BLOCK_OPEN) : -len(SESSION_END_BLOCK_CLOSE)]
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
 
 
 @dataclass
@@ -784,6 +753,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     compactions: list[tuple[int, dict[str, Any], frozenset[str]]] = []
     summaries_at: set[int] = set()
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
+    last_reply_id: str | None = None
     pending_usage_by_msg_id: dict[
         str, tuple[int, dict[str, int], str | None, str | None, bool]
     ] = {}
@@ -813,6 +783,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 usage = {**(usage or {}), **reasoning_usage}
             raw_msg_id = msg_obj.get("id")
             msg_id = raw_msg_id if isinstance(raw_msg_id, str) and raw_msg_id else None
+            continues_reply = msg_id is not None and msg_id == last_reply_id
+            last_reply_id = msg_id
 
             model_starts.append((len(normalized), msg_obj.get("model")))
             if msg_id is not None:
@@ -865,10 +837,16 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 latest_usage = merge_usage(prev_target.usage, usage)
                 if prev_target.is_reasoning and non_reasoning is not None:
                     prev_target.usage = None
+                    prev_target.usage_carried = True
                     non_reasoning.usage = latest_usage
                     usage_target_by_msg_id[msg_id] = non_reasoning
                 elif usage is not None:
                     prev_target.usage = latest_usage
+                # Usage stays on its original reply, but a late fragment must not
+                # join the ATIF step of a different reply emitted in between.
+                carried_by = usage_target_by_msg_id[msg_id]
+                for i, message in enumerate(emitted):
+                    message.usage_carried = message is not carried_by and (continues_reply or i > 0)
             else:
                 pending_entry = pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None
                 effective_usage = merge_usage(pending_entry[1] if pending_entry else None, usage)
@@ -876,6 +854,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                     if emitted:
                         target = non_reasoning if non_reasoning is not None else emitted[0]
                         target.usage = effective_usage
+                        for message in emitted:
+                            message.usage_carried = message is not target
                         if msg_id is not None:
                             usage_target_by_msg_id[msg_id] = target
                             pending_usage_by_msg_id.pop(msg_id, None)
@@ -911,6 +891,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                                 usage_only=True,
                             )
                         )
+            for message in emitted:
+                message.reply_id = msg_id
             normalized.extend(emitted)
 
         elif rec_type == "system" and record.get("subtype") == "compact_boundary":
