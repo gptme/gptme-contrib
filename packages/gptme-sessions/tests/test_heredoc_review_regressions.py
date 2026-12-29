@@ -124,6 +124,28 @@ def test_data_heredoc_in_expanding_substitution(tmp_path, monkeypatch, tree_sitt
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.md"])
 
 
+@pytest.mark.xfail(strict=True, reason="gptme/gptme-contrib#4196: truncated script provenance")
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("count", [1, 3])
+def test_head_retained_prefix_can_execute(tmp_path, monkeypatch, tree_sitter, count):
+    command = (
+        "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\n# trailing comment\nEOF\n"
+        f"cat a.sh | head -n {count} | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.xfail(strict=True, reason="gptme/gptme-contrib#4196: appended script provenance")
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_head_of_appended_script_may_not_include_body(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "printf '# prefix\\n%.0s' {1..5} > a.sh\n"
+        "cat >> a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 5 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
 def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
     if not shutil.which("bash"):
         pytest.skip("Bash is required for the execution oracle")
