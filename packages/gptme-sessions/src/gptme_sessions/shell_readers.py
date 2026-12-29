@@ -203,6 +203,20 @@ def copied_contents(
     return result
 
 
+def track_copies(words: list[str], paths: set[str], contents: dict[str, bytes]) -> None:
+    """Update tracked cp/mv destinations, invalidating stale bytes even for unknown sources."""
+    sources = {os.path.normpath(word) for word in words[1:-1] if not word.startswith("-")}
+    dests = {
+        os.path.normpath(words[-1]),
+        *(os.path.normpath(os.path.join(words[-1], os.path.basename(src))) for src in sources),
+    }
+    if (sources | dests) & paths:
+        paths |= dests
+        for dest in dests - sources:
+            contents.pop(dest, None)
+        contents.update(copied_contents(words, contents, sources))
+
+
 def tee_content(words: list[str], known: Mapping[str, bytes], stdin: bytes | None) -> bytes | None:
     """What tee reads: an explicit input redirect takes precedence over the pipe."""
     _, input_path = _without_redirects(words[1:])
@@ -243,13 +257,15 @@ def tee_appends(words: list[str]) -> bool:
     return False
 
 
-def redirect_targets(segment: str, masked: str, *, truncating_only: bool = False) -> set[str]:
+def redirect_targets(
+    segment: str, masked: str, *, truncating_only: bool = False, normalize: bool = True
+) -> set[str]:
     """Files that stdout is redirected to; *masked* is *segment* with quoted text masked."""
     # Match stdout operators on masked text, but read their quoted targets
     # from the original segment at the same offsets.
     redir_re = r"(?<![<>\d])(?:1)?>(?![>&])" if truncating_only else r"(?<![<>\d])(?:1)?>>?(?![>&])"
     return {
-        os.path.normpath(targets[0])
+        os.path.normpath(targets[0]) if normalize else targets[0]
         for redirect in re.finditer(redir_re, masked)
         if (targets := _shell_tokens(segment[redirect.end() :]))
     }

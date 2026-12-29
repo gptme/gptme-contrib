@@ -484,3 +484,55 @@ def test_numbered_cat_still_performs_output_redirection(tmp_path, monkeypatch, t
     command = "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n" f"cat {option} a.sh | bash; true"
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
     assert (tmp_path / "b.md").read_bytes() == b""
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize("source", ['"$PWD/a.sh"', "alias.sh"])
+def test_untracked_copy_overwrites_a_short_prefix(
+    tmp_path, monkeypatch, tree_sitter, copier, source
+):
+    (tmp_path / "alias.sh").symlink_to("a.sh")
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 > run.sh; "
+        f"{copier} {source} run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize("extra_source", ["", "short.sh "])
+def test_untracked_directory_copy_overwrites_a_short_prefix(
+    tmp_path, monkeypatch, tree_sitter, copier, extra_source
+):
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "copies").mkdir()
+    (tmp_path / "inputs" / "run.sh").symlink_to("../a.sh")
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "head -n 1 a.sh > short.sh; head -n 1 a.sh > copies/run.sh; "
+        f"{copier} {extra_source}inputs/run.sh copies; bash copies/run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("command", "written"),
+    [
+        ("head -c $((1<<20)) /dev/null > sample.txt", []),
+        ("head -c $(((1+1)<<2)) /dev/null > sample.txt", []),
+        ('head > out.md <<< "$x"', []),
+        ("head > out.md <<< 'hi'", []),
+        ("head /dev/null > out.md # <<EOF", []),
+        ("head -n 1 > ./notes.md <<'EOF'\nhi\nEOF", ["./notes.md"]),
+        ('head -n 1 > ./notes.md <<"EOF"\nhi\nEOF', ["./notes.md"]),
+        ("head -n 1 > ./notes.md <<EOF\nhi\nEOF", ["./notes.md"]),
+    ],
+)
+def test_head_only_reports_real_heredocs_without_normalizing_paths(
+    tmp_path, monkeypatch, tree_sitter, command, written
+):
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, written)

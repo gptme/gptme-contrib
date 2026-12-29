@@ -38,7 +38,6 @@ from .gh_api_args import _gh_api_writes as _gh_api_writes
 from .shell_readers import _shell_tokens as _shell_tokens
 from .shell_readers import (
     UNKNOWN,
-    copied_contents,
     executed_text,
     heredoc_contents,
     is_syntax_only_shell,
@@ -48,6 +47,7 @@ from .shell_readers import (
     redirect_targets,
     script_prefix_length,
     tee_content,
+    track_copies,
 )
 
 # ---------------------------------------------------------------------------
@@ -825,6 +825,9 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
             contents.update(held)
             if separator == "|" and name == "tee":
                 fed, fed_content = piped, content
+        if name in ("cp", "mv") and len(words) > 2:
+            track_copies(words, paths, contents)
+            continue
         if not _segment_mentions_path(segment, paths):
             continue
         if not words:
@@ -832,19 +835,6 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         if name in _DATA_FILE_READERS:
             paths |= copies
             contents.update(held)
-            sources = {os.path.normpath(word) for word in words[1:-1]} & paths
-            if name in ("cp", "mv") and sources:
-                dests = {
-                    os.path.normpath(words[-1]),
-                    *(
-                        os.path.normpath(os.path.join(words[-1], os.path.basename(src)))
-                        for src in sources
-                    ),
-                }
-                paths |= dests
-                for dest in dests - sources:
-                    contents.pop(dest, None)
-                contents.update(copied_contents(words, contents, sources))
             continue
         if is_syntax_only_shell(words, _SHELLS):
             continue
@@ -892,8 +882,12 @@ def _re_heredoc_write_paths(cmd: str) -> list[str]:
                 paths.append(path)
     for segment in _split_shell_segments(cmd):
         words = _command_words(segment, keep_interpreter=True)
-        if words and words[0].rsplit("/", 1)[-1] == "head" and "<<" in _mask_quoted(segment):
-            paths.extend(reader_copy_paths(segment, _mask_quoted(segment), words))
+        if (
+            words
+            and words[0].rsplit("/", 1)[-1] == "head"
+            and _strip_heredoc_bodies(segment) != segment
+        ):
+            paths.extend(redirect_targets(segment, _mask_quoted(segment), normalize=False))
     return paths
 
 
