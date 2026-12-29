@@ -133,6 +133,7 @@ def reader_content(
     known: Mapping[str, bytes],
     stdin: bytes | None,
     source: bytes,
+    segment: str,
 ) -> bytes | None:
     """What cat or head prints, or None for an untracked input that could alias the script.
 
@@ -141,6 +142,10 @@ def reader_content(
     *source* is the script: once all of it is in, what follows does not change
     which part of it can run.
     """
+    # Quote-stripped words cannot distinguish literal operator filenames from
+    # redirects. Leave those commands unbounded rather than discard an operand.
+    if re.search(r"""(['"])[<>|&]+\1|\\[<>|&]""", segment):
+        return None
     is_cat = words[0].rsplit("/", 1)[-1] == "cat"
     args = None if is_cat else _head_args(words)
     if not is_cat and args is None:
@@ -161,6 +166,37 @@ def reader_content(
         if len(content) > _MAX_CONTENT:
             return None
     return _head_content(args, content) if args else content
+
+
+def heredoc_contents(
+    words: list[str],
+    segment: str,
+    source: bytes,
+    copies: Collection[str],
+    truncated: Collection[str],
+) -> dict[str, bytes]:
+    """Initial copies contain the reader's actual output, not necessarily the whole heredoc."""
+    content = (
+        reader_content(words, {}, source, source, segment)
+        if words and words[0].rsplit("/", 1)[-1] in ("cat", "head")
+        else source
+    )
+    if content is None:
+        return {}
+    return {dest: content if dest in truncated else UNKNOWN + content for dest in copies}
+
+
+def copied_contents(
+    words: list[str], known: Mapping[str, bytes], sources: Collection[str]
+) -> dict[str, bytes]:
+    """Keep each source's own bytes when cp/mv copies several files into a directory."""
+    result = {}
+    for src in sources:
+        if src in known:
+            result[os.path.normpath(os.path.join(words[-1], os.path.basename(src)))] = known[src]
+            if len(words) == 3:
+                result[os.path.normpath(words[-1])] = known[src]
+    return result
 
 
 def tee_content(words: list[str], known: Mapping[str, bytes], stdin: bytes | None) -> bytes | None:

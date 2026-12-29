@@ -416,3 +416,41 @@ def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written, *, ex
     ]
     assert sorted(extract_signals_cc(messages)["file_writes"]) == written
     assert sorted(shell_parse.bash_heredoc_write_paths(command)) == written
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+def test_multi_source_copy_keeps_each_prefix(tmp_path, monkeypatch, tree_sitter, copier):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "head -n 2 a.sh > short.sh; head -n 1 a.sh > comment.sh; "
+        "cat comment.sh a.sh > long.sh; mkdir copies; "
+        f"{copier} short.sh long.sh copies; head -n 2 copies/short.sh | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("operand", ["'>'", '"<"', r"\>"])
+def test_quoted_redirect_operand_keeps_following_script(
+    tmp_path, monkeypatch, tree_sitter, operand
+):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "head -n 1 a.sh > short.sh; "
+        f"cat short.sh {operand} a.sh > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("reader", ["head -n 1", "head -c 8", "head -n 4"])
+def test_head_header_tracks_only_its_output(tmp_path, monkeypatch, tree_sitter, reader):
+    command = f"{reader} > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\nbash a.sh"
+    _check_execution(
+        tmp_path,
+        monkeypatch,
+        tree_sitter,
+        command,
+        ["a.sh", "b.md"] if reader == "head -n 4" else ["a.sh"],
+    )

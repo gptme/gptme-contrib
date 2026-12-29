@@ -38,7 +38,9 @@ from .gh_api_args import _gh_api_writes as _gh_api_writes
 from .shell_readers import _shell_tokens as _shell_tokens
 from .shell_readers import (
     UNKNOWN,
+    copied_contents,
     executed_text,
+    heredoc_contents,
     is_syntax_only_shell,
     reader_content,
     reader_copy_paths,
@@ -765,9 +767,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         paths |= copies
         if literal:
             truncated = reader_copy_paths(segment, masked, words, truncating_only=True)
-            contents.update(
-                {dest: source if dest in truncated else UNKNOWN + source for dest in copies}
-            )
+            contents.update(heredoc_contents(words, segment, source, copies, truncated))
     later = _strip_heredoc_bodies(later)
     if not paths or not _segment_mentions_path(later, paths):
         return 0
@@ -800,7 +800,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         from_pipe = piped is not None and os.path.normpath(piped) in paths
         content = tee_content(words, contents, piped_content) if name == "tee" else piped_content
         if name in ("cat", "head"):
-            content = reader_content(words, contents, piped_content, source)
+            content = reader_content(words, contents, piped_content, source, segment)
             inputs = reader_sources(words)
             from_pipe = from_pipe and ("-" in inputs or not inputs)
             if separator == "|" and not copies:
@@ -842,12 +842,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
                 paths |= dests
                 for dest in dests - sources:
                     contents.pop(dest, None)
-                if sources <= contents.keys():
-                    most = max(
-                        (contents[src] for src in sources),
-                        key=lambda copied: script_prefix_length(copied, source),
-                    )
-                    contents.update(dict.fromkeys(dests, most))
+                contents.update(copied_contents(words, contents, sources))
             continue
         if is_syntax_only_shell(words, _SHELLS):
             continue
@@ -893,6 +888,10 @@ def _re_heredoc_write_paths(cmd: str) -> list[str]:
                 path = m.group(1).strip()
             if path and path not in paths:
                 paths.append(path)
+    for segment in _split_shell_segments(cmd):
+        words = _command_words(segment, keep_interpreter=True)
+        if words and words[0].rsplit("/", 1)[-1] == "head" and "<<" in _mask_quoted(segment):
+            paths.extend(reader_copy_paths(segment, _mask_quoted(segment), words))
     return paths
 
 
