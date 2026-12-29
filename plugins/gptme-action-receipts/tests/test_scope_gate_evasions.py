@@ -197,9 +197,11 @@ def test_non_exempt_backticks_stay_denied(cmd: str, ws: Path) -> None:
         f"gh codespace ssh -- 'echo `{_HIDDEN_PUT}`'",
         f"gh alias set --shell x 'echo `{_HIDDEN_PUT}`'",
         f"gh some-alias 'echo `{_HIDDEN_PUT}`'",
+        # ``>|`` is one redirect, so the command is ``eval``.
+        f"eval >|gh api x '`{_HIDDEN_PUT}`'",
     ],
 )
-def test_gh_commands_that_run_their_argument_stay_denied(cmd: str, ws: Path) -> None:
+def test_commands_that_run_their_argument_stay_denied(cmd: str, ws: Path) -> None:
     assert _violation(cmd, ws), cmd
 
 
