@@ -570,3 +570,65 @@ def test_unknown_adjacent_expansion_does_not_invent_a_link(
         f"gh pr comment 5 -R o/r --body \"$(cat <<'EOF'\nCloses {reference}\nEOF\n){substitution}\""
     )
     assert not [row for row in refs(command, "") if row[2] == "linked"]
+
+
+@pytest.mark.parametrize(
+    "builtin",
+    [
+        'printf -v "R" x/y',
+        "printf -v 'R' x/y",
+        'printf -v "R[0]" x/y',
+        'command printf -v "R" x/y',
+        'read "R"',
+        'readarray "R"',
+        'mapfile "R"',
+        'unset "R"',
+        'getopts a "R"',
+    ],
+)
+def test_quoted_builtin_destinations_invalidate_a_repo(builtin: str) -> None:
+    assert refs(f'R=o/r; {builtin}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("reference", ["#1", "o/r#1", "https://github.com/o/r/issues/1"])
+@pytest.mark.parametrize("suffix", ["${N}", "$N", "${N:-2}", "$2"])
+def test_unknown_parameter_suffix_does_not_invent_a_link(reference: str, suffix: str) -> None:
+    command = (
+        f"N=2; gh pr comment 5 -R o/r --body \"$(cat <<'EOF'\nCloses {reference}\nEOF\n){suffix}\""
+    )
+    assert not [row for row in refs(command, "") if row[2] == "linked"]
+
+
+@pytest.mark.parametrize("delimiter", ["'EOF'", "EOF"])
+@pytest.mark.parametrize("tabs", [False, True])
+def test_first_cat_terminator_does_not_swallow_an_executed_command(
+    delimiter: str, tabs: bool
+) -> None:
+    dash, tab = ("-", "\t") if tabs else ("", "")
+    command = (
+        f'gh pr create -R o/r --title x --body "$(cat <<{dash}{delimiter}\n'
+        f"{tab}text\n{tab}EOF\ngh pr merge 9 -R x/y\n"
+        f'cat <<{dash}{delimiter}\n{tab}more\n{tab}EOF\n)"'
+    )
+    rows = refs(command)
+    assert ("x/y", 9, "merged", None) in rows
+    assert not [row for row in rows if row[2] == "created"]
+
+
+@pytest.mark.parametrize("body", ["'Closes #12 ${N}'", '"Closes #12 \\$N"'])
+def test_literal_parameter_text_does_not_hide_a_known_link(body: str) -> None:
+    assert ("o/r", 12, "linked", 1) in refs(f"gh pr comment 5 -R o/r --body {body}", "")
+
+
+def test_unknown_parameter_default_is_not_a_literal_link() -> None:
+    assert not [
+        row
+        for row in refs('gh pr comment 5 -R o/r --body "${N:-Closes #12}"', "")
+        if row[2] == "linked"
+    ]
+
+
+def test_printf_writing_a_different_variable_preserves_a_known_repo() -> None:
+    assert refs('R=o/r; printf -v "OTHER" x/y; gh pr view 12 -R "$R"') == [
+        ("o/r", 12, "viewed", None)
+    ]

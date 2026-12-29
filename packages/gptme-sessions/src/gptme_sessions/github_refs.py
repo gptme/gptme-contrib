@@ -358,12 +358,17 @@ def _times_set(cmd: str, name: str) -> int:
     """How often *cmd* sets a variable; a loop, ``read`` or ``unset`` counts as many times."""
     for segment in _split_shell_segments(cmd):
         words = _command_words(segment)
-        if (
-            words[:1] == ["printf"]
-            and len(words) > 1
-            and re.fullmatch(rf"-v{re.escape(name)}(?:\[.*\])?", words[1])
-        ):
-            return 2
+        if words[:1] == ["printf"] and len(words) > 1:
+            destination = words[2:3] if words[1] == "-v" else [words[1].removeprefix("-v")]
+            if words[1].startswith("-v") and any(
+                re.fullmatch(rf"{re.escape(name)}(?:\[.*\])?", word) for word in destination
+            ):
+                return 2
+        if words[:1] and words[0] in {"read", "readarray", "mapfile", "unset", "getopts"}:
+            # Tokenization removes quotes around builtin destinations. Treat any
+            # matching argument conservatively rather than interpret all options.
+            if any(re.fullmatch(rf"{re.escape(name)}(?:\[.*\])?", word) for word in words[1:]):
+                return 2
     # With no destination read writes REPLY. Conservatively invalidate it for
     # any read rather than interpreting every builtin option and its argument.
     if name == "REPLY" and any(
@@ -436,7 +441,7 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
     return found
 
 
-def _expand_repos(text: str, repos: dict[str, str]) -> str:
+def _expand_repos(text: str, repos: dict[str, str], *, mask_unknown: bool = False) -> str:
     """Expand known repos before tokenization removes shell quotes and escapes.
 
     Callers mask substitutions first: their bodies have their own quote scope.
@@ -457,8 +462,21 @@ def _expand_repos(text: str, repos: dict[str, str]) -> str:
         elif char == "$" and quote != "'":
             match = re.match(r"\$(?:\{(\w+)\}|(\w+))", text[i:], flags=re.ASCII)
             if match:
-                out.append(repos.get(match[1] or match[2], match[0]))
+                value = repos.get(match[1] or match[2])
+                out.append(
+                    value
+                    if value is not None
+                    else "__REFS_PARAMETER__"
+                    if mask_unknown
+                    else match[0]
+                )
                 i += len(match[0])
+                continue
+            if mask_unknown and i + 1 < len(text) and text[i + 1] in "{0123456789@*#?$!-":
+                # Complex and special parameters are not evaluated. A body with
+                # one is opaque, including defaults that themselves contain refs.
+                out.append("__REFS_PARAMETER__")
+                i += 1
                 continue
         out.append(char)
         i += 1
@@ -484,12 +502,17 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
             out.append(m.group(0))
             continue
         tabs = r"\t*" if m.group(1) else ""
-        delimiter = re.compile(rf"^{tabs}{re.escape(m.group(3))}\n\s*\)", re.MULTILINE)
+        delimiter = re.compile(rf"^{tabs}{re.escape(m.group(3))}\n", re.MULTILINE)
         end = delimiter.search(cmd, pos)
+        closing = re.match(r"\s*\)", cmd[end.end() :]) if end else None
         text = cmd[pos : end.start()] if end else ""
         # The opener's executable check already excludes comments and quoted
         # examples. Inside this body, another `<<EOF` is only literal text.
-        if end is None or (not m.group(2) and _command_substitutions(text, heredoc=True)):
+        if (
+            end is None
+            or closing is None
+            or (not m.group(2) and _command_substitutions(text, heredoc=True))
+        ):
             out.append(m.group(0))
             continue
         if not m.group(2) and any(ch in text for ch in ("$", "`", "\\")):
@@ -520,7 +543,7 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
             text = "\n".join(line.lstrip("\t") for line in text.split("\n"))
         texts[marker] = text.rstrip("\n") if quoted else ""
         out.append(marker)
-        pos = end.end()
+        pos = end.end() + closing.end()
     return "".join(out) + cmd[pos:]
 
 
@@ -1013,7 +1036,12 @@ def _extract_from_shell(
                 action = action_map[subcmd]
                 kind = "pr" if group == "pr" else "issue"
                 rest = command_words[3:]
-                repo_flag, head_flag, bodies, positionals, reads_stdin = _parse_gh_flags(rest)
+                repo_flag, head_flag, _, positionals, reads_stdin = _parse_gh_flags(rest)
+                # Preserve quote scope while marking unknown parameters. Restoring
+                # a heredoc beside one cannot prove any literal linked reference.
+                body_words = _command_words(_expand_repos(expanded_seg, {}, mask_unknown=True))
+                _, _, bodies, _, _ = _parse_gh_flags(body_words[3:])
+                bodies = [body for body in bodies if "__REFS_PARAMETER__" not in body]
                 default_repo = (
                     _repo_flag_slug(repo_flag)
                     if repo_flag
