@@ -1120,3 +1120,42 @@ def test_fan_in_releases_when_one_dep_cancelled_and_other_done(tmp_path):
     assert frontmatter.load(dependent).metadata["state"] == "waiting"
     mutate_task(tmp_path / "tasks" / "dep2.md", patch={"state": "done"})
     assert frontmatter.load(dependent).metadata["state"] == "todo"
+
+
+@pytest.mark.parametrize("terminal", ["done", "cancelled"])
+def test_edit_command_releases_dependent(tmp_path, monkeypatch, terminal):
+    """`gptodo edit` runs the effects itself, so mutate_task's own tests miss it (#3905)."""
+    write_task(tmp_path, name="dep", state="todo")
+    dependent = write_task(
+        tmp_path,
+        name="waiter",
+        state="waiting",
+        requires=["dep"],
+        waiting_for="dep",
+        waiting_since="2026-01-01",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "dep", "--set", "state", terminal])
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(dependent).metadata["state"] == "todo"
+
+
+def test_edit_command_fan_in_with_one_cancelled_dependency(tmp_path, monkeypatch):
+    for name in ("dep", "dep2"):
+        write_task(tmp_path, name=name, state="todo")
+    dependent = write_task(
+        tmp_path,
+        name="waiter",
+        state="waiting",
+        requires=["dep", "dep2"],
+        waiting_for=["dep", "dep2"],
+        waiting_since="2026-01-01",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    for name, state, expected in (("dep", "cancelled", "waiting"), ("dep2", "done", "todo")):
+        result = CliRunner().invoke(cli, ["edit", name, "--set", "state", state])
+        assert result.exit_code == 0, result.output
+        assert frontmatter.load(dependent).metadata["state"] == expected
