@@ -848,6 +848,8 @@ _CUT = "head -n 1 a.sh > run.sh"
         f"f() {{ echo q; {_CUT}; }}",
         f"f()\n{{\necho q\n{_CUT}\n}}",
         f"function f {{ echo q; {_CUT}; }}",
+        f"function f() {{ {_CUT}; }}",
+        f"function f () {{ echo q; {_CUT}; }}",
     ],
 )
 def test_skipped_compound_keeps_the_old_script(tmp_path, monkeypatch, tree_sitter, compound):
@@ -913,6 +915,9 @@ def test_script_that_is_not_run_in_full_has_no_nested_write(
         "cat a.sh > run.sh; true || echo hi > run.sh; bash run.sh",
         "cat a.sh > run.sh; true || head -n 1 a.sh | tee run.sh; bash run.sh",
         "ln -s a.sh new.sh; true || head -n 1 a.sh > new.sh; bash new.sh",
+        "ln -s a.sh new.sh; true || head -n 1 a.sh | tee new.sh; bash new.sh",
+        "ln -s a.sh new.sh; true || head -n 1 a.sh | cat > new.sh; bash new.sh",
+        "ln -s a.sh new.sh; if false; then head -n 1 a.sh | tee new.sh; fi; bash new.sh",
         f"{_CUT}; true && cp a.sh run.sh; bash run.sh",
         f"{_CUT}; true && cp a.sh run.sh && bash run.sh",
         "( cp a.sh run.sh ); bash run.sh",

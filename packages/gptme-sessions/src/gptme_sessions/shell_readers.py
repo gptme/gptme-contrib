@@ -376,6 +376,7 @@ class CompoundTracker:
                 at_command = True
             elif token[-1] == ")" and len(token) > 1:  # ``name()``, or an empty ``a=()``/``$()``.
                 self._function = at_command = not re.search("[$=<>]", token)
+                function_name = False  # ``function name()``
             elif token[-1] == "(":  # A subshell; with text before it a substitution or array.
                 skip = conditional or self._function
                 self.runs_again |= self._function

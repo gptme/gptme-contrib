@@ -782,7 +782,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         masked = _mask_quoted(segment)
         if unsure or repeated:
             contents.clear()
-        unsure = writes_files(masked) and _segment_mentions_path(segment, paths)
+        unsure = writes_files(masked) and bool(piped or _segment_mentions_path(segment, paths))
         if compounds.may_skip(masked, conditional):
             conditional = True
             if unsure and compounds.runs_again and not repeated:
