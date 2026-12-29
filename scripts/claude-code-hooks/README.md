@@ -594,15 +594,17 @@ stays for one release after the API ships.
 
 The engine refuses less than the local checker, which refuses nearly any
 command that has a pipe, a word like `push` and syntax it cannot read. On 1,383
-commands from real sessions the local checker refused 445 and the engine 177 of
+commands from real sessions the local checker refused 445 and the engine 181 of
 those, and none that the local checker allowed. The rest are mostly heredoc text
 that mentions a push, `git show $REF:file | sed`, and shell names as plain data
-(`grep -rn eval src | head && git push`). One of the 268 was a real loss: inside
-syntax the engine cannot read, such as `(git add f && git commit)`, it only
-refuses for checks it knows by name, so a project's own check script piped
-before such a group is not caught. It also allows
-`if ...; then git push; fi | pytest`. Commands without a pipe are allowed
-without starting a process.
+(`grep -rn eval src | head && git push`).
+
+The engine knows checks by name. In syntax it cannot read, such as
+`(git add f && git commit)`, the hook therefore also refuses when a script run by
+its path (`./check`, `scripts/lint.sh`) is piped ahead of a publication. A check
+installed under a bare name gptme does not know is not caught there. The engine
+also allows `if ...; then git push; fi | pytest`. Commands without a pipe are
+allowed without starting a process.
 
 The rest of this section describes the local checker.
 

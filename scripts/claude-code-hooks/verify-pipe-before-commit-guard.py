@@ -395,6 +395,9 @@ _POLICY_NAMES_RE = re.compile(
     r"(?<![\w.\-])(?:work-claim|git-safe-commit|git-safe-push-master"
     r"|claim-cascade-task\.py|claim-github-issue\.py|seed-idea-backlog\.py)(?![\w\-])"
 )
+_OPERATOR_RE = re.compile(r"\|\||&&|\||[;\n(){}]|(?<![<>&])&(?![>&])")
+_HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"])(\w+)\1")
+_SCRIPT_LEAD = _KEYWORDS | _NESTED_SHELLS | {"python", "python3"}
 _CLAIM_NOTE = (
     " A denied work claim must stop every later command in the same way, so run "
     "the claim in its own Bash call."
@@ -403,8 +406,58 @@ _SHARED_FLAG = "--shared-engine"
 _SHARED_TIMEOUT = 3  # seconds
 
 
+def _without_quoted_heredocs(command: str) -> str:
+    """*command* without the bodies of quoted heredocs, which are plain text."""
+    kept: list[str] = []
+    end: str | None = None
+    for line in command.split("\n"):
+        if end is not None:
+            if line.strip() == end:
+                end = None
+            continue
+        kept.append(line)
+        if match := _HEREDOC_RE.search(line):
+            end = match.group(2)
+    return "\n".join(kept)
+
+
+def _runs_script(segment: str) -> bool:
+    for word in segment.split():
+        if word in _SCRIPT_LEAD or _ASSIGNMENT_RE.match(word):
+            continue
+        return "/" in word or word.endswith((".sh", ".py"))
+    return False
+
+
+def _publishes(segment: str) -> bool:
+    words = set(segment.split())
+    return bool("git" in words and words & _GIT_GATED) or bool(
+        {"gh", "pr"} <= words and words & _GH_PR_GATED
+    )
+
+
+def _pipes_script_before_publication(command: str) -> bool:
+    """Whether a script run by its path is piped before a publication.
+
+    gptme knows checks by name, so in syntax it cannot read it would miss a
+    project's own check script. A guess from the text: one pass, no parsing.
+    """
+    text = _normalized(_without_quoted_heredocs(command))
+    piped = False
+    start = 0
+    for operator in _OPERATOR_RE.finditer(text):
+        segment = text[start : operator.start()]
+        if piped and _publishes(segment):
+            return True
+        piped = piped or (operator.group() == "|" and _runs_script(segment))
+        start = operator.end()
+    return piped and _publishes(text[start:])
+
+
 def _names_policy(command: str) -> bool:
-    return _POLICY_NAMES_RE.search(_normalized(command)) is not None
+    if _POLICY_NAMES_RE.search(_normalized(command)):
+        return True
+    return _pipes_script_before_publication(command)
 
 
 def _shared_main() -> int:

@@ -166,6 +166,13 @@ def engine() -> None:
         ("set -o pipefail; coordination work-claim o a | cat && echo go", False),
         ("coordination work-claim owner a | tail -1", False),
         ("git log --oneline | head -5 && git push", False),
+        # A project's own check, ahead of syntax the engine cannot read.
+        ("./check-project | tail && (git add f && git commit -m x)", True),
+        ("scripts/lint.sh a 2>&1 | tail -1; (git add f && git commit -m x)", True),
+        ("(cd p && bash check.sh | tail) && (git add f; git push)", True),
+        ("cat a/b | head && (git add f && git commit -m x)", False),
+        ("(git add f && git commit -m x); ./check-project | tail", False),
+        ("cat > a.md <<'E'\n./check | tail\nE\n(git add a.md && git push)", False),
         # Documented false positives of the local checker, gone with the engine.
         ("grep -rn eval src | head -5 && git commit -m x", False),
         ("git -C repo status | cat && git push", False),
