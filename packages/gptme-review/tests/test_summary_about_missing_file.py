@@ -1,0 +1,49 @@
+"""A summary about code that handles missing input is not a failed review."""
+
+import pytest
+from gptme_review.core import summary_disclaims_coverage
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The diff makes load() return {} when the file is missing.",
+        "Prints a warning when lines are omitted; load() returns {} if the file contents are not available.",
+        "The diff adds a check so the cache is not included in backups.",
+        "This diff changes what happens when the lockfile is not present.",
+        "The hunks in core.py handle a header that is missing.",
+        "The parser returns None when the diff is missing.",
+        "Skips the upload if no diff is present.",
+        "The diff covers the case where a token is not fully provided.",
+        "The diff logs which fields are missing.",
+        "The command exits 0 when the diff is empty.",
+    ],
+)
+def test_summary_about_missing_input_in_the_code_is_accepted(summary):
+    assert summary_disclaims_coverage(summary) == ""
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The diff is missing.",
+        "No findings are reported because the diff is not available.",
+        "The diff for this PR was not included in the prompt.",
+        "The hunks in the diff are elided.",
+        "The diff that was supplied is missing.",
+        "The hunks that should hold the change are omitted.",
+        "The diff I received for this change is elided, so nothing can be checked.",
+        "The diff is empty.",
+        "No diff was provided.",
+        "The diff content is absent.",
+        "The diff hunks are not shown.",
+        "The excerpts of the changed files are omitted.",
+        "The file contents were not provided.",
+        "The post-change file excerpts are missing.",
+        "The post-change contents of the module are not present.",
+        "The diff was not fully provided in the prompt.",
+        "The diff is partially shown.",
+    ],
+)
+def test_summary_that_could_not_read_its_input_is_still_caught(summary):
+    assert summary_disclaims_coverage(summary)
