@@ -97,10 +97,11 @@ class IndexRecord(Protocol):
 # 13: rows number SessionTranscript.turns, so a reply that showed nothing is not a turn.
 # 14: parent, kind of run and host on sessions; Claude Code subagents and gptme evals are indexed.
 # 15: messages that reached Claude Code mid-turn are turns.
-INDEX_VERSION = 15
+# 16: Copilot messages have their text, so its prompts and replies are turns.
+INDEX_VERSION = 16
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
-# renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
+# and 16 renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
 # with the current transcript reader, still needs the current version.
 # Raise this when a bump changes a column or table the readers select from.
 MIN_READABLE_VERSION = 14

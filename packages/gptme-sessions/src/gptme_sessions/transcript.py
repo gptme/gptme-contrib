@@ -1216,6 +1216,8 @@ def _normalize_copilot(msgs: list[dict]) -> list[NormalizedMessage]:
     - ``assistant.message``: agent turn with toolRequests[]
     - ``tool.execution_complete``: tool result
     - ``user.message``: user input (if present)
+
+    The text of a message is in ``content``.
     """
     normalized: list[NormalizedMessage] = []
 
@@ -1225,7 +1227,7 @@ def _normalize_copilot(msgs: list[dict]) -> list[NormalizedMessage]:
         data = record.get("data") or {}
 
         if rec_type == "assistant.message":
-            text = data.get("text", "") or ""
+            text = data.get("content") or data.get("text") or ""
             tool_requests = data.get("toolRequests") or []
             if text:
                 normalized.append(NormalizedMessage(role="assistant", content=text, timestamp=ts))
@@ -1272,7 +1274,7 @@ def _normalize_copilot(msgs: list[dict]) -> list[NormalizedMessage]:
             )
 
         elif rec_type == "user.message":
-            text = data.get("text", "") or ""
+            text = data.get("content") or data.get("text") or ""
             if text:
                 normalized.append(NormalizedMessage(role="user", content=text, timestamp=ts))
 
@@ -1861,6 +1863,9 @@ def read_transcript(
     elif fmt == "cursor":
         session_id = cursor_session_id(msgs, path)
     elif path.suffix == ".jsonl" and fmt == "gptme":
+        session_id = path.parent.name
+    elif fmt == "copilot" and path.name == "events.jsonl":
+        # Every Copilot session is called events.jsonl; its directory is the ID.
         session_id = path.parent.name
     else:
         # A compressed rollout (.jsonl.zst) keeps the plain file's stem, so

@@ -142,10 +142,15 @@ def copilot_jsonl(tmp_path: Path) -> Path:
             "data": {"producer": "copilot-agent", "selectedModel": "gpt-5.4"},
         },
         {
+            "type": "user.message",
+            "timestamp": "2026-03-01T10:00:00.500Z",
+            "data": {"content": "Write a test.", "transformedContent": "<now/> Write a test."},
+        },
+        {
             "type": "assistant.message",
             "timestamp": "2026-03-01T10:00:01.000Z",
             "data": {
-                "text": "Writing a test file.",
+                "content": "Writing a test file.",
                 "toolRequests": [
                     {
                         "name": "write",
@@ -903,7 +908,19 @@ class TestReadTranscript:
         t = read_transcript(copilot_jsonl)
         assert t.harness == "copilot"
         assert t.model == "gpt-5.4"
-        assert len(t.messages) > 0
+        assert [(m.role, m.content) for m in t.messages] == [
+            ("user", "Write a test."),
+            ("assistant", "Writing a test file."),
+            ("assistant", ""),  # the tool call
+            ("tool_result", "File written"),
+        ]
+
+    def test_copilot_session_id_is_the_directory(self, copilot_jsonl: Path):
+        """Every Copilot session file is called events.jsonl."""
+        session = copilot_jsonl.parent / "11111111-2222-4333-8444-555555555555"
+        session.mkdir()
+        t = read_transcript(copilot_jsonl.rename(session / "events.jsonl"))
+        assert t.session_id == session.name
 
     def test_grok_transcript(self, grok_jsonl: Path):
         t = read_transcript(grok_jsonl)
