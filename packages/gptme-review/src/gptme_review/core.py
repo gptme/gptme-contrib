@@ -6493,11 +6493,12 @@ def drop_self_disclaiming_findings(
 #: What may stand between the reviewer's input and the verb that says it is
 #: missing: anything but a conjunction, which starts a clause with a subject of
 #: its own. "The diff makes load() return {} when the file is missing" does not
-#: say that the diff is missing. Everything else still matches, because a missed
-#: disclaimer scores a false 5/5.
+#: say that the diff is missing. Everything else still matches, "which" and "since"
+#: too ("the diff since the last review is missing"), because a missed disclaimer
+#: scores a false 5/5.
 _SAME_CLAUSE = (
-    r"\b(?:(?!\b(?:if|when|whenever|where|while|unless|once|until|so|because|since"
-    r"|although|though|whether|which|whose)\b)[^.;]){0,48}\b(?<!\bthat )"
+    r"\b(?:(?!\b(?:if|when|whenever|where|while|unless|once|until|so"
+    r"|although|though|whether)\b)[^.;]){0,48}\b(?<!\bthat )"
 )
 #: "exits early when the staged diff is empty" is about the code, too.
 _CONDITION_BEFORE_RE = re.compile(
