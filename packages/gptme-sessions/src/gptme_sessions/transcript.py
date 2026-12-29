@@ -1189,6 +1189,9 @@ def _normalize_codex(
                         or (payload.get("id") if payload_type == "web_search_call" else None)
                         or None,
                         cwd=call_cwd,
+                        # A web search has no output record; its failure lives here.
+                        is_error=payload_type == "web_search_call"
+                        and payload.get("status") == "failed",
                     )
                 )
                 if reply_ended:

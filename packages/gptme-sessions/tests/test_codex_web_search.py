@@ -81,3 +81,10 @@ def test_a_web_search_without_an_action_still_counts(tmp_path):
     (call,) = read_transcript(rollout(tmp_path, {"type": "web_search_call", "id": "ws_9"})).messages
     assert call.tool_name == "web_search"
     assert call.tool_input == {}
+
+
+def test_a_failed_web_search_is_an_error(tmp_path):
+    failed = {**SEARCH, "status": "failed"}
+    ok, bad = read_transcript(rollout(tmp_path, SEARCH, {**failed, "id": "ws_f"})).messages
+    assert not ok.is_error
+    assert bad.is_error
