@@ -509,13 +509,34 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             # Any shell in the pipeline counts, whatever its options and wrappers:
             # a body kept for nothing is only searched, a dropped one is lost.
             pipeline = re.split(r";|&&|\|\|", _mask_quoted(after))[0]
-            if _MAY_RUN_BODY_RE.search(f"{before} {pipeline}"):
+            later = after + "\n" + "\n".join(lines[end + 1 :])
+            if _MAY_RUN_BODY_RE.search(f"{before} {pipeline}") or _written_script_runs(line, later):
                 out.append(_drop_unrun_heredoc_bodies(body))
             elif m.group(5) is not None and not m.group(4):
                 out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
             out.append(lines[end])
             i = end + 1
     return "\n".join(out)
+
+
+def _written_script_runs(header: str, later: str) -> bool:
+    """Keep a written script's body when this command subsequently executes it."""
+    paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
+    if not paths:
+        return False
+    # Text in another here-document is not a later invocation of this script.
+    for segment in _split_shell_segments(_strip_heredoc_bodies(later)):
+        words = _command_words(segment, keep_interpreter=True)
+        if not words:
+            continue
+        name = words[0].rsplit("/", 1)[-1]
+        if name in _SHELLS:
+            words = _command_words(segment)
+        elif name in {".", "source"}:
+            words = words[1:]
+        if words and os.path.normpath(words[0]) in paths:
+            return True
+    return False
 
 
 def _re_heredoc_write_paths(cmd: str) -> list[str]:

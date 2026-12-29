@@ -744,8 +744,8 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
             [],
         ),
         ("cat > a.md <<'EOF'  # for zsh users\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
-        # The shell after `&&` or `;` does not read the body.
-        ("cat > a.sh <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        # A later shell may read the written script, but an unrelated one does not.
+        ("cat > a.sh <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh", "b.md"]),
         ("cat > a.sh <<'EOF'; echo ls | bash\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
         ("cat > a.md <<EOF\n$(tee b.md <<X\nhi\nX\n)\nEOF", ["a.md", "b.md"]),
         ("cat > a.md <<'A'\nx\nA\ncat > b.md <<'B'\ny\nB", ["a.md", "b.md"]),
@@ -768,3 +768,50 @@ def test_only_heredocs_that_run_write_files(monkeypatch, tree_sitter, command, w
         pytest.skip("tree-sitter is not installed")
     monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
     assert sorted(bash_heredoc_write_paths(command)) == written
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("header", "tail", "runs"),
+    [
+        (" && bash a.sh", "", True),
+        ("; /bin/sh ./a.sh", "", True),
+        ("", "\nbash -e -o pipefail a.sh", True),
+        ("", "\ncommand bash -- a.sh", True),
+        ("", "\n. ./a.sh", True),
+        ("", "\nsource a.sh", True),
+        ("", "\nchmod +x a.sh && ./a.sh", True),
+        ("", "\nbash -n a.sh", False),
+        ("", "\ncat a.sh", False),
+        ("", "\necho 'bash a.sh'", False),
+        ("", "\ncat > doc.txt <<'DOC'\nbash a.sh\nDOC", False),
+    ],
+)
+def test_written_script_executed_in_same_command(
+    tmp_path, monkeypatch, tree_sitter, header, tail, runs
+):
+    """Use Bash's actual files as the oracle, including the consensus-gate input."""
+    import subprocess
+
+    from gptme_sessions.signals import extract_signals_cc
+
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = f"cat > a.sh <<'EOF'{header}\ncat > b.md <<X\nhi\nX\nEOF{tail}"
+    subprocess.run(["bash", "-c", command], cwd=tmp_path, check=True, capture_output=True)
+    assert (tmp_path / "b.md").exists() is runs
+    expected = ["a.sh", "b.md"] if runs else ["a.sh"]
+    if "doc.txt" in tail:
+        expected.append("doc.txt")
+    assert sorted(bash_heredoc_write_paths(command)) == expected
+    messages = [
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}],
+            },
+        }
+    ]
+    assert sorted(extract_signals_cc(messages)["file_writes"]) == expected
