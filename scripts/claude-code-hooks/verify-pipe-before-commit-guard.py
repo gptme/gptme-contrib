@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -397,7 +398,10 @@ _POLICY_NAMES_RE = re.compile(
 )
 _OPERATOR_RE = re.compile(r"\|\||&&|\||[;\n(){}]|(?<![<>&])&(?![>&])")
 _HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"])(\w+)\1")
-_SCRIPT_LEAD = _KEYWORDS | _NESTED_SHELLS | {"python", "python3"}
+# Commands whose path arguments are data, not a script they run.
+_PATH_READERS = _BENIGN_PRODUCERS | {
+    "git", "gh", "sed", "awk", "jq", "find", "stat", "du", "curl", "cd",
+}  # fmt: skip
 _CLAIM_NOTE = (
     " A denied work claim must stop every later command in the same way, so run "
     "the claim in its own Bash call."
@@ -422,11 +426,19 @@ def _without_quoted_heredocs(command: str) -> str:
 
 
 def _runs_script(segment: str) -> bool:
-    for word in segment.split():
-        if word in _SCRIPT_LEAD or _ASSIGNMENT_RE.match(word):
-            continue
-        return "/" in word or word.endswith((".sh", ".py"))
-    return False
+    """Whether *segment* may run a script by its path, however it is launched."""
+    words = [
+        word
+        for word in segment.split()
+        if word not in _KEYWORDS and not _ASSIGNMENT_RE.match(word)
+    ]
+    if not words or words[0] in _PATH_READERS:
+        return False
+    return any(
+        word.endswith((".sh", ".py")) or ("/" in word and "://" not in word)
+        for word in words
+        if not re.match(r"\d*[<>]", word)
+    )
 
 
 def _publishes(segment: str) -> bool:
@@ -483,7 +495,11 @@ def _shared_main() -> int:
 
 def _shared_evaluate(command: str) -> tuple[bool, str | None]:
     """Return (judged by gptme's engine?, deny reason)."""
-    exe = shutil.which("gptme-util")
+    # A relative PATH entry would name a program in the project being worked on.
+    path = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    exe = shutil.which(
+        "gptme-util", path=os.pathsep.join(p for p in path if os.path.isabs(p))
+    )
     if exe is None:
         return False, None
     # venv, uv tool and pipx installs all keep Python beside the real script.

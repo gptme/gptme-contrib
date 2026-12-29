@@ -600,8 +600,9 @@ that mentions a push, `git show $REF:file | sed`, and shell names as plain data
 (`grep -rn eval src | head && git push`).
 
 The engine knows checks by name. In syntax it cannot read, such as
-`(git add f && git commit)`, the hook therefore also refuses when a script run by
-its path (`./check`, `scripts/lint.sh`) is piped ahead of a publication. A check
+`(git add f && git commit)`, the hook therefore also refuses when a command with
+a path or script argument (`./check`, `python3 -u ci/lint.py`) is piped ahead of a
+publication, unless the command only reads paths (`cat`, `git`, `sed`, ...). A check
 installed under a bare name gptme does not know is not caught there. The engine
 also allows `if ...; then git push; fi | pytest`. Commands without a pipe are
 allowed without starting a process.

@@ -105,6 +105,17 @@ def test_install_without_python_keeps_the_local_checker(
     assert _reason(guard.check(payload())) == guard.MASKED_REASON
 
 
+@pytest.mark.parametrize("entry", ["bin", "./bin", ""])
+def test_relative_path_entry_is_not_searched(
+    entry: str, install: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Such an entry would run a program shipped by the project itself.
+    _python(install, """cat >/dev/null; printf '{"reason": null}'""")
+    monkeypatch.chdir(install / "bin" if entry == "" else install)
+    monkeypatch.setenv("PATH", f"{entry}{os.pathsep}/nonexistent")
+    assert _reason(guard.check(payload())) == guard.MASKED_REASON
+
+
 def test_missing_gptme_keeps_the_local_checker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -118,7 +129,7 @@ def test_stalled_engine_keeps_the_local_checker(
     def run(argv: list[str], **kwargs: Any) -> None:
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-    monkeypatch.setattr(guard.shutil, "which", lambda _: "/fixture/gptme-util")
+    monkeypatch.setattr(guard.shutil, "which", lambda *a, **k: "/fixture/gptme-util")
     monkeypatch.setattr(guard.subprocess, "run", run)
     assert _reason(guard.check(payload())) == guard.MASKED_REASON
 
@@ -170,6 +181,11 @@ def engine() -> None:
         ("./check-project | tail && (git add f && git commit -m x)", True),
         ("scripts/lint.sh a 2>&1 | tail -1; (git add f && git commit -m x)", True),
         ("(cd p && bash check.sh | tail) && (git add f; git push)", True),
+        ("python3 -u scripts/lint.py | tail && (git add f; git push)", True),
+        ("env ./check-project | tail && (git add f; git push)", True),
+        ("uv run --no-sync ci/check | tail && (git add f; git push)", True),
+        ("timeout 60 bash -e x.sh | tail && (git add f; git push)", True),
+        ("curl -s https://x.org/a | head && (git add f; git push)", False),
         ("cat a/b | head && (git add f && git commit -m x)", False),
         ("(git add f && git commit -m x); ./check-project | tail", False),
         ("cat > a.md <<'E'\n./check | tail\nE\n(git add a.md && git push)", False),
