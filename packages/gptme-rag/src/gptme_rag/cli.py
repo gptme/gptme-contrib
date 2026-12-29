@@ -1038,6 +1038,7 @@ def watch(
     except Exception as e:
         console.print(f"❌ Error watching directory: {escape(str(e))}", style="red", emoji=False)
         console.print_exception()
+        raise SystemExit(1) from e
 
 
 @cli.command("gc-orphans")
@@ -1106,6 +1107,7 @@ def clean(persist_dir: Path, force: bool):
         console.print(f"❌ Error clearing index: {escape(str(e))}", style="red", emoji=False)
         if logging.getLogger().level <= logging.DEBUG:
             console.print_exception()
+        raise SystemExit(1) from e
 
 
 @cli.command()
@@ -1156,6 +1158,7 @@ def status():
         console.print(f"❌ Error getting index status: {escape(str(e))}", style="red", emoji=False)
         if logging.getLogger().level <= logging.DEBUG:
             console.print_exception()
+        raise SystemExit(1) from e
 
 
 @cli.command()

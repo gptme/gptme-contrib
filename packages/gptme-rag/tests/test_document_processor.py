@@ -212,3 +212,24 @@ def test_total_chunks_matches_chunks_emitted(text, chunk_size, chunk_overlap, ma
     assert len(chunks) > 1
     assert [c["metadata"]["chunk_index"] for c in chunks] == list(range(len(chunks)))
     assert {c["metadata"]["total_chunks"] for c in chunks} == {len(chunks)}
+
+
+@pytest.mark.parametrize("overlap", [10, 11])
+def test_bad_overlap_is_not_swallowed_into_one_chunk(overlap):
+    processor = DocumentProcessor(chunk_size=10, chunk_overlap=overlap)
+    with pytest.raises(ValueError, match="Chunk overlap must be less than chunk size"):
+        list(processor.process_text("hello world " * 20))
+
+
+def test_special_token_text_is_chunked_like_any_other():
+    """tiktoken refuses "<|endoftext|>" by default; the file must still be split."""
+    processor = DocumentProcessor(chunk_size=50, chunk_overlap=10)
+    text = "The stop token is <|endoftext|> here. " + "word " * 500
+
+    chunks = list(processor.process_text(text))
+
+    assert len(chunks) > 1
+    assert all(c["metadata"]["token_count"] <= 50 for c in chunks)
+    assert not any("error" in c["metadata"] for c in chunks)
+    assert "<|endoftext|>" in chunks[0]["text"]
+    assert processor.estimate_token_count(text) > 500

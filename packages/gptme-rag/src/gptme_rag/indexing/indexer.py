@@ -32,7 +32,7 @@ from ..embeddings import (
     stored_model_error,
 )
 from .document import Document, PathEscapedRootsError
-from .document_processor import DocumentProcessor
+from .document_processor import DocumentProcessor, check_chunk_config
 from .gc import _WRITER_LOCK_NAME, index_writer_lock
 from .search_cache import (
     invalidate as invalidate_search_cache,
@@ -589,6 +589,13 @@ class Indexer:
                     self.embedding_function = ONNXMiniLMEmbedding()
                     self.chunk_size, self.chunk_overlap = onnx_chunks(chunk_size, chunk_overlap)
                     reuse_auto_peeked_collection = True
+
+        # Checked before a collection can be recreated below: a bad setting must
+        # not cost the existing index. Only an overlap the caller chose is an
+        # error; the model's default gives way to a small explicit chunk size.
+        if chunk_overlap is None and self.chunk_overlap >= self.chunk_size:
+            self.chunk_overlap = self.chunk_size // 5
+        check_chunk_config(self.chunk_size, self.chunk_overlap)
 
         need_recreate = False
         if self.embedding_function is None:
@@ -2085,7 +2092,7 @@ class Indexer:
             return None
         count = _int_or_none(chunk.metadata.get("token_count"))
         if count is None:
-            count = len(self.processor.encoding.encode(chunk.content))
+            count = len(self.processor.encoding.encode(chunk.content, disallowed_special=()))
         return start + count
 
     def _merge_chunk_contents(self, chunks: list[Document]) -> str:
@@ -2105,7 +2112,7 @@ class Indexer:
             start = _chunk_start(chunk)
             overlap = ""
             if prev_end is not None and start is not None and prev_end > start:
-                tokens = encoding.encode(text)
+                tokens = encoding.encode(text, disallowed_special=())
                 candidate = encoding.decode(tokens[: prev_end - start])
                 if content.endswith(candidate) and text.startswith(candidate):
                     overlap = candidate
