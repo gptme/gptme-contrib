@@ -68,10 +68,13 @@ _PAYLOAD_REQUIRED_TRIGGERS = frozenset({"+", "-", "@"})
 # keeps a unit suffix like ``5ms(`` from reading as a call to ``ms``.
 _FUNCTION_CALL_REGEX = re.compile(r"(?<![\w.])[A-Za-z_][\w.]*\(")
 # DDE is ``app|topic!item``. In a Markdown table the ``|`` also ends the cell,
-# so the app name is the cell's last token (optionally pipe-escaped) and the
-# ``!item`` part sits later on the same line.
-_DDE_APP_BEFORE_PIPE_REGEX = re.compile(r"(?<![\w.])[A-Za-z][\w.]*\\?\Z")
-_DDE_ITEM_REGEX = re.compile(r"![A-Za-z0-9$]")
+# so the app name is the cell's last token (optionally pipe-escaped, optionally
+# padded by the table serializer) and the ``!item`` part sits later on the same
+# line. The item is a cell reference (``A0``, ``$A$1``, ``_xlbgnm.A1``): a
+# letter-led token holding a digit, so ``ok!1`` or ``wow!`` in a neighbouring
+# cell does not read as one.
+_DDE_APP_BEFORE_PIPE_REGEX = re.compile(r"(?<![\w.])[A-Za-z][\w.]*[^\S\n]*\\?\Z")
+_DDE_ITEM_REGEX = re.compile(r"!'?\$?[A-Za-z_][\w.]*?\$?\d")
 
 
 def _formula_matches(text: str) -> list[re.Match[str]]:
@@ -82,14 +85,17 @@ def _formula_matches(text: str) -> list[re.Match[str]]:
     """
     dde_items: list[int] | None = None
     matches: list[re.Match[str]] = []
+    line_end = -1
     for match in _FORMULA_REGEX.finditer(text):
         if match.group("trigger") not in _PAYLOAD_REQUIRED_TRIGGERS:
             matches.append(match)
             continue
         start = match.start("trigger")
-        line_end = text.find("\n", start)
-        if line_end == -1:
-            line_end = len(text)
+        # Matches arrive in order: find each line's end once, not per cell.
+        if start > line_end:
+            line_end = text.find("\n", start)
+            if line_end == -1:
+                line_end = len(text)
         cell_end = text.find("|", start, line_end)
         if cell_end == -1:
             cell_end = line_end
