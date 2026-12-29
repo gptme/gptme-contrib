@@ -349,6 +349,60 @@ async def test_answer_is_bounded() -> None:
     assert len(result["results"]) <= 2500
 
 
+@pytest.mark.asyncio
+async def test_source_links_survive_a_long_answer() -> None:
+    """gptme appends the links, so cutting the whole text would drop them."""
+    links = [f"[{n}] Page {n} - https://example.com/{n}" for n in range(1, 11)]
+    text = "x" * 10_000 + "\n\nSources:\n" + "\n".join(links)
+    result = await run_web_search(QUERY, search=lambda q, b: text)
+    assert result["results"] == "x" * 2500
+    assert result["sources"] == links[:8]
+
+
+@pytest.mark.asyncio
+async def test_source_lines_are_bounded_without_cutting_a_url() -> None:
+    text = (
+        "Answer.\n\nSources:\n"
+        f"[1] {'t' * 20_000} - https://example.com/a\n"
+        f"[2] Page - https://example.com/{'b' * 20_000}"
+    )
+    result = await run_web_search(QUERY, search=lambda q, b: text)
+    assert result["results"] == "Answer."
+    assert result["sources"] == [f"[1] {'t' * 120}… - https://example.com/a"]
+
+
+@pytest.mark.asyncio
+async def test_a_sources_heading_without_links_stays_in_the_answer() -> None:
+    text = "Two kinds.\n\nSources:\nspring water and rain"
+    result = await run_web_search(QUERY, search=lambda q, b: text)
+    assert result["results"] == text
+    assert result["sources"] == "no source links returned"
+
+
+@pytest.mark.asyncio
+async def test_links_match_the_format_gptme_writes() -> None:
+    """Pin the shape shared with gptme, which returns links since 0.41.
+
+    Keyed on the version: a renamed helper must fail here, not skip.
+    """
+    from importlib.metadata import version
+
+    if tuple(int(part) for part in version("gptme").split(".")[:2]) < (0, 41):
+        pytest.skip("this gptme returns no source links")
+    from gptme.tools import _browser_perplexity as perplexity
+
+    text = perplexity._with_sources(
+        "France[1] and Spain[2].",
+        [("Title", "https://a.example"), ("", "https://b.example")],
+    )
+    result = await run_web_search(QUERY, search=lambda q, b: text)
+    assert result["results"] == "France[1] and Spain[2]."
+    assert result["sources"] == [
+        "[1] Title - https://a.example",
+        "[2] https://b.example",
+    ]
+
+
 def test_schema_requires_a_query() -> None:
     schema = web_search_tool_schema()
     assert schema["name"] == TOOL_NAME == "web_search"
