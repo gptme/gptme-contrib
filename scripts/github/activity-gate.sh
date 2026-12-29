@@ -2533,8 +2533,10 @@ check_merge_ready() {
                 if [ "$bot_lacks_merge" = "1" ]; then
                     refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha"
                 fi
+                # A preview must not consume the dispatch pass's opportunity
+                # to refresh the head-scoped marker.
+                echo "${head_sha}:${now}" > "$state_file"
             fi
-            echo "${head_sha}:${now}" > "$state_file"
             continue
         fi
 

@@ -2,8 +2,8 @@
 # Helper sourced by scripts/github/activity-gate.sh.
 # Refreshes the head-scoped PM merge-handoff marker on an existing bot-authored
 # "waiting only on a maintainer click" comment in place (PATCH, no second
-# comment) when the PR is ready at a newer head and no human has commented
-# after the note. Best-effort: API failures are non-fatal.
+# comment) when the PR is ready at a newer head and no human has commented or
+# submitted a review after the note. Best-effort: API failures are non-fatal.
 # shellcheck shell=bash
 
 refresh_maintainer_waiting_comment_marker() {
@@ -14,10 +14,12 @@ refresh_maintainer_waiting_comment_marker() {
     local author="${AUTHOR:-$bot}"
     local marker_tag="<!-- ${PM_HUMAN_MERGE_MARKER} head=${head_sha} -->"
 
-    local comments_json match_json
+    local comments_json reviews_json match_json
     comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 0
+    reviews_json=$(fetch_pr_reviews_json "$repo" "$number") || return 0
     match_json=$(printf '%s' "$comments_json" | jq -c \
-        --arg bot "$bot" --arg author "$author" --arg marker "$PM_HUMAN_MERGE_MARKER" '
+        --arg bot "$bot" --arg author "$author" --arg marker "$PM_HUMAN_MERGE_MARKER" \
+        --argjson reviews "$reviews_json" '
             def is_self($b; $a):
                 ((.user.login // "" | ascii_downcase) == ($b | ascii_downcase))
                 or ((.user.login // "" | ascii_downcase) == ($a | ascii_downcase));
@@ -37,7 +39,13 @@ refresh_maintainer_waiting_comment_marker() {
             | if length == 0 then empty
               else
                 last as $idx
-                | if ([$all[$idx + 1:][] | select(is_human($bot; $author))] | length) > 0 then empty
+                | ($all[$idx].created_at // "") as $handoff_at
+                | if ([
+                    $all[$idx + 1:][] | select(is_human($bot; $author))
+                  ] + [
+                    $reviews[] | select(is_human($bot; $author)
+                        and ((.submitted_at // "") > $handoff_at))
+                  ] | length) > 0 then empty
                   else {id: $all[$idx].id, body: ($all[$idx].body // "")}
                   end
               end

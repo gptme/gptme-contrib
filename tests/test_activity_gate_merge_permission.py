@@ -98,6 +98,14 @@ if argv[0] == "api" and len(argv) > 1:
     if path == "repos/" + repo and "permissions" in jq:
         print(can_merge)
         sys.exit(0)
+    if "/reviews" in path:
+        reviews = json.loads(os.environ.get("TEST_REVIEWS_JSON", "[]"))
+        pages = [reviews[i:i + 100] for i in range(0, len(reviews), 100)] or [[]]
+        if "--paginate" not in argv:
+            pages = pages[:1]
+        for page in pages:
+            print(json.dumps(page))
+        sys.exit(0)
     # Bot comment history (has_maintainer_waiting_comment). Default: no prior
     # comments. TEST_COMMENTS_JSON serves a real list through real jq, so a
     # filter error surfaces exactly as gh's --jq would surface it.
@@ -135,6 +143,7 @@ def _run_gate(
     marker: Path,
     fmt: str = "jsonl",
     comments: list[dict] | None = None,
+    reviews: list[dict] | None = None,
     updated_at: str | None = None,
     rollup: list[dict] | None = None,
     head_sha: str = TEST_HEAD_SHA,
@@ -154,6 +163,7 @@ def _run_gate(
     env["PM_HUMAN_MERGE_MARKER"] = "bob-pm-human-merge-required"
     env["TEST_CAN_MERGE"] = can_merge
     env["TEST_MERGE_STATE"] = merge_state
+    env["TEST_REVIEWS_JSON"] = json.dumps(reviews or [])
     env["COMMENT_MARKER"] = str(marker)
     if comments is not None:
         env["TEST_COMMENTS_JSON"] = json.dumps(comments)
@@ -720,4 +730,97 @@ def test_refresh_treats_configured_identity_as_literal(
     log = marker.read_text()
     assert log.startswith("patch:9001\n"), log
     assert "comment:" not in log, log
+    assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
+
+
+@pytest.mark.parametrize(
+    ("review_login", "submitted_at", "should_patch"),
+    [
+        ("ErikBjare", "2026-12-29T02:00:00Z", False),
+        ("ErikBjare", "2026-12-29T00:00:00Z", True),
+        ("test-author", "2026-12-29T02:00:00Z", True),
+    ],
+)
+def test_refresh_checks_submitted_reviews_on_later_pages(
+    tmp_path: Path, review_login: str, submitted_at: str, should_patch: bool
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    reviews = [
+        {
+            "user": {"login": "review[bot]", "type": "Bot"},
+            "submitted_at": "2026-12-29T02:00:00Z",
+            "state": "COMMENTED",
+        }
+        for _ in range(100)
+    ] + [
+        {
+            "user": {"login": review_login, "type": "User"},
+            "submitted_at": submitted_at,
+            "state": "COMMENTED",
+            "body": "Please update the changelog.",
+        }
+    ]
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[
+            {
+                "id": 9001,
+                "user": {"login": "test-author", "type": "User"},
+                "created_at": "2026-12-29T01:00:00Z",
+                "body": "CI-green and mergeable — waiting only on a maintainer click.",
+            }
+        ],
+        reviews=reviews,
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert marker.exists() == should_patch
+    if should_patch:
+        assert marker.read_text().startswith("patch:9001\n")
+
+
+def test_markdown_preview_does_not_consume_handoff_refresh_cooldown(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    comments = [
+        {
+            "id": 9001,
+            "user": {"login": "test-author", "type": "User"},
+            "body": (
+                "CI-green and mergeable — waiting only on a maintainer click.\n\n"
+                f"<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+            ),
+        }
+    ]
+    preview = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+        fmt="markdown",
+    )
+    assert preview.returncode in (0, 1), preview.stderr
+    assert not marker.exists()
+    dispatch = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+        fmt="jsonl",
+    )
+    assert dispatch.returncode in (0, 1), dispatch.stderr
+    log = marker.read_text()
+    assert log.startswith("patch:9001\n"), log
     assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
