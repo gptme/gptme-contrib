@@ -15,6 +15,8 @@ the Timeline without editing any harness configuration.
 
 Rows copied into a resumed session's transcript keep the earlier ``sessionId``;
 they are skipped, since the transcript named after that id already emitted them.
+Rows copied into a forked session get the new ``sessionId`` and keep only their
+``uuid``, so a scan gives each ``uuid`` to one transcript and skips it in the others.
 
 A cursor per transcript records how many blocks were emitted. The trailing
 block is held back until it is older than ``gap_s``, so it is emitted once,
@@ -27,6 +29,8 @@ import hashlib
 import json
 import os
 import sqlite3
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,12 +51,20 @@ def default_projects_dir() -> Path:
     return Path(base) / "projects"
 
 
+def _created_at(stat: os.stat_result) -> float:
+    return float(getattr(stat, "st_birthtime", stat.st_mtime))
+
+
 def transcripts(projects_dir: Path | None = None) -> list[Path]:
-    """All top-level session transcripts, oldest first (subagent logs excluded)."""
+    """All top-level session transcripts, oldest first (subagent logs excluded).
+
+    The creation time puts an original before its fork even when the original was
+    written to last. Where Python does not expose it, the last write has to do.
+    """
     root = projects_dir or default_projects_dir()
     if not root.exists():
         return []
-    return sorted(root.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime)
+    return sorted(root.glob("*/*.jsonl"), key=lambda p: _created_at(p.stat()))
 
 
 @dataclass
@@ -87,6 +99,16 @@ def _parse_ts(ts: Any) -> datetime | None:
     except ValueError:
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _row_uuid(row: dict[str, Any]) -> str | None:
+    uuid = row.get("uuid")
+    return uuid if isinstance(uuid, str) and uuid else None
+
+
+def _row_uuids(rows: Iterable[dict[str, Any]]) -> set[str]:
+    uuids = (_row_uuid(row) for row in rows if row.get("type") in _ROW_TYPES)
+    return {uuid for uuid in uuids if uuid is not None}
 
 
 def _rows_to_blocks(
@@ -147,6 +169,56 @@ def _cursor_path(transcript: Path, server: str = "", hostname: str = "") -> Path
     return core.state_dir() / f"cc-cursor-{digest}.json"
 
 
+@contextmanager
+def _process_lock(lock_path: Path) -> Iterator[bool]:
+    """Hold ``lock_path`` for the block, or yield False if another process has it."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # SQLite provides a cross-platform process lock, released even on a crash.
+    # Keep this separate from the JSON cursor and never unlink the lock file.
+    lock = sqlite3.connect(lock_path, timeout=0)
+    try:
+        acquired = True
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "database is locked":
+                raise
+            acquired = False
+        yield acquired
+    finally:
+        lock.close()
+
+
+def _lock_path(path: Path, client: AWClient, hostname: str) -> Path:
+    return _cursor_path(path, client.server, hostname).with_suffix(".lock.sqlite3")
+
+
+def scan_lock(client: AWClient, hostname: str) -> AbstractContextManager[bool]:
+    """Let one scan at a time decide which transcript each copied row belongs to."""
+    return _process_lock(_lock_path(default_projects_dir(), client, hostname))
+
+
+def scan_order(client: AWClient, hostname: str, paths: Iterable[Path]) -> list[Path]:
+    """Put transcripts with a cursor first: the rows they hold are already accounted for."""
+    return sorted(paths, key=lambda p: not _cursor_path(p, client.server, hostname).exists())
+
+
+def _read_copied_uuids(transcript: Path, *, server: str, hostname: str) -> set[str]:
+    """The rows this transcript was found to have copied when it was first scanned.
+
+    A cursor written before forks were recognized has no such list. It counted the
+    copied rows as its own, so it keeps them.
+    """
+    try:
+        data = json.loads(_cursor_path(transcript, server, hostname).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    copied = data.get("copied_uuids", []) if isinstance(data, dict) else []
+    if not isinstance(copied, list) or not all(isinstance(uuid, str) for uuid in copied):
+        raise ValueError("Invalid Claude Code cursor: copied_uuids must be a list of strings")
+    return set(copied)
+
+
 def _read_emitted(
     transcript: Path,
     gap_s: float = DEFAULT_GAP_S,
@@ -189,16 +261,20 @@ def _write_emitted(
     server: str = "",
     hostname: str = "",
     prefix_digest: str | None = None,
+    copied_uuids: Iterable[str] = (),
 ) -> None:
     path = _cursor_path(transcript, server, hostname)
     path.parent.mkdir(parents=True, exist_ok=True)
     # The caller holds the transcript lock, so one fixed sibling temp is safe.
     temporary = path.with_suffix(".tmp")
     try:
-        temporary.write_text(
-            json.dumps({"emitted_blocks": count, "gap_s": gap_s, "prefix_digest": prefix_digest}),
-            encoding="utf-8",
-        )
+        cursor = {
+            "emitted_blocks": count,
+            "gap_s": gap_s,
+            "prefix_digest": prefix_digest,
+            "copied_uuids": sorted(copied_uuids),
+        }
+        temporary.write_text(json.dumps(cursor), encoding="utf-8")
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -212,6 +288,7 @@ def emit_file(
     gap_s: float = DEFAULT_GAP_S,
     now: datetime | None = None,
     owner: str | None = None,
+    claimed: set[str] | None = None,
 ) -> int:
     """Emit the finished, not-yet-emitted blocks of one transcript.
 
@@ -224,22 +301,49 @@ def emit_file(
     session) pass ``path.stem`` so rows copied in from an earlier session are
     skipped. Leave it ``None`` for a user-supplied file, whose name carries no
     such meaning: filtering there would silently drop every row.
+
+    ``claimed`` holds the row uuids of the transcripts already visited by this
+    scan, and gains the ones of this transcript. The first time a transcript is
+    scanned, its rows found there are copies made by a fork: they are skipped, and
+    recorded in its cursor so that later runs skip the same rows even if the
+    original is gone. Leave it ``None`` to process the transcript on its own.
     """
-    lock_path = _cursor_path(path, client.server, hostname).with_suffix(".lock.sqlite3")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # SQLite provides a cross-platform process lock, released even on a crash.
-    # Keep this separate from the JSON cursor and never unlink the lock file.
-    lock = sqlite3.connect(lock_path, timeout=0)
-    try:
-        try:
-            lock.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as exc:
-            if str(exc) == "database is locked":
-                return 0
-            raise
-        return _emit_file_locked(client, hostname, path, gap_s=gap_s, now=now, owner=owner)
-    finally:
-        lock.close()
+    with _process_lock(_lock_path(path, client, hostname)) as acquired:
+        if not acquired:
+            if claimed is not None and _cursor_path(path, client.server, hostname).exists():
+                claimed |= _row_uuids(read_transcript_source(path, owner=owner).rows)
+            return 0
+        return _emit_file_locked(
+            client, hostname, path, gap_s=gap_s, now=now, owner=owner, claimed=claimed
+        )
+
+
+def _claim_rows(
+    client: AWClient,
+    hostname: str,
+    path: Path,
+    rows: list[dict[str, Any]],
+    *,
+    gap_s: float,
+    claimed: set[str],
+) -> set[str]:
+    """Add the uuids of ``rows`` to ``claimed`` and return the ones ``path`` copied.
+
+    Rows are claimed only once a cursor records it. If that write fails, a fork may
+    still take them; otherwise both transcripts would skip them for good.
+    """
+    uuids = _row_uuids(rows)
+    if uuids and not _cursor_path(path, client.server, hostname).exists():
+        _write_emitted(
+            path,
+            0,
+            gap_s,
+            server=client.server,
+            hostname=hostname,
+            copied_uuids=uuids & claimed,
+        )
+    claimed |= uuids
+    return _read_copied_uuids(path, server=client.server, hostname=hostname)
 
 
 def _emit_file_locked(
@@ -250,11 +354,16 @@ def _emit_file_locked(
     gap_s: float,
     now: datetime | None,
     owner: str | None,
+    claimed: set[str] | None,
 ) -> int:
     now = now or datetime.now(timezone.utc)
     source = read_transcript_source(path, owner=owner)
     incomplete = source.incomplete_trailing_row
-    blocks = _rows_to_blocks(source.rows, gap_s=gap_s, owner=owner)
+    copied: set[str] = set()
+    if claimed is not None:
+        copied = _claim_rows(client, hostname, path, source.rows, gap_s=gap_s, claimed=claimed)
+    rows = [row for row in source.rows if _row_uuid(row) not in copied]
+    blocks = _rows_to_blocks(rows, gap_s=gap_s, owner=owner)
     # A partially written row may extend the last parsed block. Earlier blocks
     # already have a complete successor establishing their idle boundary.
     candidates = blocks[:-1] if incomplete else blocks
@@ -282,5 +391,6 @@ def _emit_file_locked(
             server=client.server,
             hostname=hostname,
             prefix_digest=prefix_digests[emitted - 1],
+            copied_uuids=copied,
         )
     return len(new)
