@@ -1,7 +1,26 @@
 """Bounded data-reader recognition for transcript write-signal extraction."""
 
 import re
+import shlex
 from collections.abc import Collection
+
+
+def _shell_tokens(segment: str) -> list[str]:
+    """Shell words of a segment, with unquoted grouping/redirect punctuation
+    split into tokens of its own (``(gh ... -X GET)`` -> ``GET``, ``)``).
+
+    shlex's own comment handling is disabled: it treats a mid-word ``#`` as a
+    comment (``-H X-Issue:#5 -f body=x`` would lose ``-f``), whereas bash
+    only starts a comment at a word boundary. Segments come from
+    ``_split_shell_segments``, which already drops real comments.
+    """
+    lexer = shlex.shlex(segment, posix=True, punctuation_chars="();<>|&")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return segment.split()
 
 
 def is_syntax_only_shell(words: list[str], shells: Collection[str]) -> bool:
@@ -24,17 +43,23 @@ def is_syntax_only_shell(words: list[str], shells: Collection[str]) -> bool:
     return False
 
 
-def head_forwards_prefix(words: list[str]) -> bool:
-    """Whether head forwards a non-empty prefix of stdin without file operands."""
+def head_prefix(words: list[str], body: bytes) -> bytes | None:
+    """Retained stdin bytes for bounded head forms; None for unknown forms."""
     if not words or words[0].rsplit("/", 1)[-1] != "head":
-        return False
-    count = 10
+        return None
+    unit, count = "n", 10
     if words[1:]:
-        match = re.fullmatch(r"-(?:n|c)\s*(\d+)", " ".join(words[1:]))
+        match = re.fullmatch(r"-(n|c)\s*(\d+)", " ".join(words[1:]))
         if match is None:
-            return False
-        count = int(match.group(1))
-    return count > 0
+            return None
+        unit, number = match.groups()
+        count = int(number)
+    if unit == "c":
+        return body[:count]
+    # head counts LF bytes, not Python's broader splitlines boundaries.
+    return b"\n".join(body.split(b"\n")[:count]) + (
+        b"\n" if count and body.count(b"\n") >= count else b""
+    )
 
 
 def cat_first_source(words: list[str]) -> str | None:

@@ -165,6 +165,75 @@ def test_head_of_exact_copy_preserves_prefix_provenance(tmp_path, monkeypatch, t
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
 
 
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("delimiter", ["'E'", "E"])
+@pytest.mark.parametrize(
+    "later", ["bash s.sh", "cat s.sh | bash", "cat s.sh > run.sh; bash run.sh"]
+)
+def test_substitution_script_runs_after_outer_heredoc(
+    tmp_path, monkeypatch, tree_sitter, delimiter, later
+):
+    command = (
+        "cat > a.md <<EOF\n$(cat > s.sh <<"
+        + delimiter
+        + "\ncat > b.md <<X\nhi\nX\nE\n)\nEOF\n"
+        + later
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.md", "b.md", "s.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("reader", "runs"),
+    [
+        ("head -c 3 | bash", False),
+        ("head -c 3 | tee run.sh; bash run.sh", False),
+        ("head -c 3 | cat > run.sh; bash run.sh", False),
+        ("head -c 3 | tee run.sh; cp run.sh copy.sh; bash copy.sh", False),
+        ("head -c 3 | cat > run.sh; cat run.sh | head -n 100 | bash", False),
+        ("head -c 0 | bash", False),
+        ("head -n 0 | bash", False),
+        ("head -c 3 | head -n 100 | bash", False),
+        ("head -n 100 | head -c 3 | bash", False),
+        ("head -c 17 | bash", True),
+        ("head -c 3 | bash; bash a.sh", True),
+    ],
+)
+def test_head_executes_only_retained_bytes(tmp_path, monkeypatch, tree_sitter, reader, runs):
+    command = "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\ncat a.sh | " + reader
+    _check_execution(
+        tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"] if runs else ["a.sh"]
+    )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_head_does_not_execute_later_commands(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "cat > a.sh <<'EOF'\n# first line\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("reader", ["head -n 1", "head -c 11", "head -c 12"])
+def test_head_counts_script_bytes_after_tab_stripping(tmp_path, monkeypatch, tree_sitter, reader):
+    command = (
+        "cat > a.sh <<-'EOF'\n\t# café\n\tcat > b.md <<X\n\thi\n\tX\nEOF\n"
+        "cat a.sh | " + reader + " | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_head_retains_only_first_write(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\ncat > c.md <<Y\nbye\nY\nEOF\n"
+        "cat a.sh | head -n 3 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
 def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
     if not shutil.which("bash"):
         pytest.skip("Bash is required for the execution oracle")

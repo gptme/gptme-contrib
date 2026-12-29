@@ -35,9 +35,10 @@ from typing import Any
 from .gh_api_args import _gh_api_endpoint as _gh_api_endpoint
 from .gh_api_args import _gh_api_parse as _gh_api_parse
 from .gh_api_args import _gh_api_writes as _gh_api_writes
+from .shell_readers import _shell_tokens as _shell_tokens
 from .shell_readers import (
     cat_first_source,
-    head_forwards_prefix,
+    head_prefix,
     is_syntax_only_shell,
     tee_appends,
 )
@@ -637,7 +638,7 @@ def _is_clearly_data_consumer(before: str, pipeline: str, body: str) -> bool:
     return _all_segments_are_data(f"{before} {pipeline}", body)
 
 
-def _drop_unrun_heredoc_bodies(cmd: str) -> str:
+def _drop_unrun_heredoc_bodies(cmd: str, later_context: str = "") -> str:
     """Drop the lines of here-documents that are clearly data, keeping ``<<EOF`` and ``EOF``.
 
     A comment or a script that is only being written can contain a line such as
@@ -692,7 +693,7 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             # scripts written here and executed later in this command.
             pipeline_stop = re.search(r";|&&|\|\|", _mask_quoted(after))
             pipeline = after[: pipeline_stop.start() if pipeline_stop else len(after)]
-            later = line[m.end() :] + "\n" + "\n".join(lines[end + 1 :])
+            later = line[m.end() :] + "\n" + "\n".join(lines[end + 1 :]) + "\n" + later_context
             # Associate this body with its own command, not other writes on the
             # same line. Preserve quotes in the redirect's target.
             suffix = line[m.end() :]
@@ -703,19 +704,26 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
                 + suffix[: stop.start() if stop else len(suffix)]
             )
             unquoted = m.group(5) is not None and not m.group(4)
-            if not _is_clearly_data_consumer(before, pipeline, body) or _written_script_may_run(
-                header, later
-            ):
+            literal_body = (
+                "\n".join(part.lstrip("\t") for part in body.split("\n")) if m.group(1) else body
+            )
+            executed = (
+                len((literal_body + "\n").encode())
+                if not _is_clearly_data_consumer(before, pipeline, body)
+                else _written_script_prefix(header, later, literal_body, literal=not unquoted)
+            )
+            if executed:
+                body = (literal_body + "\n").encode()[:executed].decode(errors="replace")
                 if unquoted:
                     # An unquoted outer heredoc expands ``$(...)`` before the
                     # consumer runs, even inside inner quoted heredocs. Keep the
                     # body verbatim so nested substitutions are not stripped.
                     out.append(body)
                 else:
-                    out.append(_drop_unrun_heredoc_bodies(body))
+                    out.append(_drop_unrun_heredoc_bodies(body, later))
             elif unquoted:
                 out.extend(
-                    f"$({_drop_unrun_heredoc_bodies(sub)})"
+                    f"$({_drop_unrun_heredoc_bodies(sub, later)})"
                     for sub in _command_substitutions(body, heredoc=True)
                 )
             out.append(lines[end])
@@ -764,74 +772,85 @@ def _reader_copy_paths(
     return paths
 
 
-def _written_script_may_run(header: str, later: str) -> bool:
-    """Keep a written script's body unless later references are clearly read-only."""
+def _written_script_prefix(header: str, later: str, body: str, *, literal: bool = True) -> int:
+    """Longest executed byte prefix; unknown consumers conservatively keep the body."""
+    source = (body + "\n").encode()
     paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
-    prefix_paths: set[str] = set()
-    # The body filter must also know destinations that the AST extractor sees
-    # but the legacy regex misses (quoted words and alternate redirect order).
+    prefixes: dict[str, int] = {}
+    # Include destinations missed by the legacy regex (quotes/redirect order).
     for segment in _split_shell_segments(header):
         words = _command_words(segment, keep_interpreter=True)
         paths |= _reader_copy_paths(segment, words)
-        prefix_paths |= _reader_copy_paths(segment, words, truncating_only=True)
-    if not paths:
-        return False
-    # Text in another here-document is not a later invocation of this script.
+        if literal:
+            prefixes.update(
+                dict.fromkeys(_reader_copy_paths(segment, words, truncating_only=True), len(source))
+            )
     later = _strip_heredoc_bodies(later)
-    if not _segment_mentions_path(later, paths):
-        return False
-    if any(_written_script_may_run(header, sub) for sub in _command_substitutions(later)):
-        return True
-    fed: str | None = None  # What `cat FILE |` hands to the next command, also through tee
-    fed_is_prefix = False
+    if not paths or not _segment_mentions_path(later, paths):
+        return 0
+    executed = max(
+        (
+            _written_script_prefix(header, sub, body, literal=literal)
+            for sub in _command_substitutions(later)
+        ),
+        default=0,
+    )
+    fed: str | None = None
+    fed_count: int | None = None  # None means the stream has unknown preceding content.
     for segment, separator in _split_shell_segments_with_separators(later):
         words = _command_words(segment, keep_interpreter=True)
         name = words[0].rsplit("/", 1)[-1] if words else ""
         piped, fed = fed, None
-        piped_is_prefix, fed_is_prefix = fed_is_prefix, False
+        piped_count, fed_count = fed_count, None
         if name == "cat" and separator == "|" and not _reader_copy_paths(segment, words):
             fed = next((word for word in words[1:] if os.path.normpath(word) in paths), None)
             first_src = cat_first_source(words)
-            fed_is_prefix = first_src is not None and os.path.normpath(first_src) in prefix_paths
+            fed_count = prefixes.get(os.path.normpath(first_src)) if first_src is not None else None
         if piped and os.path.normpath(piped) in paths:
-            # A piped script is safe only if the consumer is a known reader or
-            # syntax-only shell.
-            name = words[0].rsplit("/", 1)[-1] if words else ""
-            if name in _SHELLS:
-                if _shell_reads_stdin(segment):
-                    return True
-            elif name not in _DATA_FILE_READERS:
-                return True
+            if (name in _SHELLS and _shell_reads_stdin(segment)) or (
+                name not in _SHELLS and name not in _DATA_FILE_READERS
+            ):
+                executed = max(executed, len(source) if piped_count is None else piped_count)
             paths |= _reader_copy_paths(segment, words)
-            if piped_is_prefix:
-                prefix_paths |= _reader_copy_paths(segment, words, truncating_only=True)
+            if piped_count is not None:
+                prefixes.update(
+                    dict.fromkeys(
+                        _reader_copy_paths(segment, words, truncating_only=True), piped_count
+                    )
+                )
             if separator == "|":
                 if name == "tee" or (name == "cat" and words[1:] in ([], ["-"])):
-                    fed, fed_is_prefix = piped, piped_is_prefix
-                elif piped_is_prefix and head_forwards_prefix(words):
-                    fed, fed_is_prefix = piped, True
+                    fed, fed_count = piped, piped_count
+                elif piped_count is not None:
+                    retained = head_prefix(words, source[:piped_count])
+                    if retained is not None:
+                        fed, fed_count = piped, len(retained)
         if not _segment_mentions_path(segment, paths):
             continue
         if not words:
-            return True
-        name = words[0].rsplit("/", 1)[-1]
+            return len(source)
         if name in _DATA_FILE_READERS:
             paths |= _reader_copy_paths(segment, words)
             first_src = cat_first_source(words)
-            if first_src is not None and os.path.normpath(first_src) in prefix_paths:
-                prefix_paths |= _reader_copy_paths(segment, words, truncating_only=True)
+            if first_src is not None and os.path.normpath(first_src) in prefixes:
+                prefixes.update(
+                    dict.fromkeys(
+                        _reader_copy_paths(segment, words, truncating_only=True),
+                        prefixes[os.path.normpath(first_src)],
+                    )
+                )
             sources = {os.path.normpath(word) for word in words[1:-1]} & paths
-            if name in ("cp", "mv") and sources:  # The copy may run instead.
+            if name in ("cp", "mv") and sources:
                 dests = {
                     os.path.normpath(words[-1]),
                     *(
-                        os.path.normpath(os.path.join(words[-1], os.path.basename(source)))
-                        for source in sources
+                        os.path.normpath(os.path.join(words[-1], os.path.basename(src)))
+                        for src in sources
                     ),
                 }
                 paths |= dests
-                if sources & prefix_paths:
-                    prefix_paths |= dests
+                if sources <= prefixes.keys():
+                    prefixes.update(dict.fromkeys(dests, max(prefixes[src] for src in sources)))
             continue
         if is_syntax_only_shell(words, _SHELLS):
             continue
@@ -841,8 +860,9 @@ def _written_script_may_run(header: str, later: str) -> bool:
             if script_words and any(
                 opt.startswith("-") and not opt.startswith("--") and "c" in opt for opt in options
             ):
-                if _written_script_may_run(header, script_words[0]):
-                    return True
+                executed = max(
+                    executed, _written_script_prefix(header, script_words[0], body, literal=literal)
+                )
                 continue
             # Shell with a different script operand (e.g. ``bash c.sh < a.sh``)
             # does not execute ``a.sh``; ``bash < a.sh`` reads stdin and does.
@@ -852,9 +872,11 @@ def _written_script_may_run(header: str, later: str) -> bool:
                 and os.path.normpath(script_words[0]) not in paths
             ):
                 continue
-            return True
-        return True
-    return False
+        mentioned = {path for path in paths if _segment_mentions_path(segment, {path})}
+        executed = max(
+            executed, max((prefixes.get(path, len(source)) for path in mentioned), default=0)
+        )
+    return executed
 
 
 def _re_heredoc_write_paths(cmd: str) -> list[str]:
@@ -1436,24 +1458,6 @@ def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
             continue
         i += 1
     return bodies
-
-
-def _shell_tokens(segment: str) -> list[str]:
-    """Shell words of a segment, with unquoted grouping/redirect punctuation
-    split into tokens of its own (``(gh ... -X GET)`` -> ``GET``, ``)``).
-
-    shlex's own comment handling is disabled: it treats a mid-word ``#`` as a
-    comment (``-H X-Issue:#5 -f body=x`` would lose ``-f``), whereas bash
-    only starts a comment at a word boundary. Segments come from
-    ``_split_shell_segments``, which already drops real comments.
-    """
-    lexer = shlex.shlex(segment, posix=True, punctuation_chars="();<>|&")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        return list(lexer)
-    except ValueError:
-        return segment.split()
 
 
 def _mask_substitutions(segment: str) -> str:
