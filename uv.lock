@@ -1733,7 +1733,7 @@ version = "0.1.0"
 source = { editable = "packages/gptme-agent-events" }
 dependencies = [
     { name = "click" },
-    { name = "gptme-sessions" },
+    { name = "gptme-sessions", extra = ["shell-parse"] },
 ]
 
 [package.optional-dependencies]
@@ -1749,7 +1749,7 @@ test = [
 requires-dist = [
     { name = "click", specifier = ">=8.0" },
     { name = "gptme-agent-events", extras = ["test"], marker = "extra == 'dev'" },
-    { name = "gptme-sessions", editable = "packages/gptme-sessions" },
+    { name = "gptme-sessions", extras = ["shell-parse"], editable = "packages/gptme-sessions" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
 ]
