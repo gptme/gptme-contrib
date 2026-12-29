@@ -167,6 +167,49 @@ def test_def(sample_file):
     assert d["found"]
 
 
+def test_def_single_file_multiple_matches(tmp_path):
+    """Test codegraph_def in single-file mode returns all matches, not just the first."""
+    fp = tmp_path / "multi.py"
+    fp.write_text(
+        "class A:\n    def run(self):\n        pass\n\n"
+        "class B:\n    def run(self):\n        pass\n",
+        encoding="utf-8",
+    )
+
+    async def _check():
+        r = await _MOD.mcp.call_tool(
+            "codegraph_def", {"name": "run", "filepath": str(fp)}
+        )
+        return json.loads(_content(r))
+
+    d = _run(_check())
+    assert d["found"] is True
+    assert d["definitions"] == 2
+    assert len(d["matches"]) == 2
+    assert [m["parent_class"] for m in d["matches"]] == ["A", "B"]
+
+
+def test_def_single_file_caps_at_20_matches(tmp_path):
+    """Test codegraph_def in single-file mode caps returned matches at 20 like directory mode."""
+    fp = tmp_path / "many.py"
+    fp.write_text(
+        "\n\n".join(f"class C{i}:\n    def run(self):\n        pass" for i in range(25))
+        + "\n",
+        encoding="utf-8",
+    )
+
+    async def _check():
+        r = await _MOD.mcp.call_tool(
+            "codegraph_def", {"name": "run", "filepath": str(fp)}
+        )
+        return json.loads(_content(r))
+
+    d = _run(_check())
+    assert d["found"] is True
+    assert d["definitions"] == 25
+    assert len(d["matches"]) == 20
+
+
 def test_def_missing(sample_file):
     """Test codegraph_def returns not-found for nonexistent symbol."""
 
