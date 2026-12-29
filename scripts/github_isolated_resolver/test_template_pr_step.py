@@ -49,17 +49,18 @@ def test_deployed_generate_job_gets_no_github_token():
 
 
 @pytest.mark.parametrize(
-    ("key", "model", "expected"),
+    ("key", "model", "requested", "expected"),
     [
-        ("sk-or-x", "", "openrouter.ai /api deepseek/deepseek-v4-flash"),
-        ("sk-or-x", "openrouter/a/b", "openrouter.ai /api a/b"),
-        ("sk-ant-x", "", "api.anthropic.com  claude-sonnet-4-6"),
-        ("sk-ant-x", "anthropic/claude-x", "api.anthropic.com  claude-x"),
-        ("sk-other", "", None),
-        ("", "", None),
+        ("sk-or-x", "", "7", "openrouter.ai /api deepseek/deepseek-v4-flash"),
+        ("sk-or-x", "openrouter/a/b", "7", "openrouter.ai /api a/b"),
+        ("sk-ant-x", "", "7", "api.anthropic.com  claude-sonnet-4-6"),
+        ("sk-ant-x", "anthropic/claude-x", "7", "api.anthropic.com  claude-x"),
+        ("sk-other", "", "7", None),
+        ("", "", "7", None),
+        ("sk-or-x", "", "8", None),
     ],
 )
-def test_deployed_generate_routes_by_key(tmp_path, key, model, expected):
+def test_deployed_generate_routes_by_key(tmp_path, key, model, requested, expected):
     out = tmp_path / "out"
     fake = tmp_path / "python3"
     fake.write_text(
@@ -75,6 +76,8 @@ def test_deployed_generate_routes_by_key(tmp_path, key, model, expected):
             "GITHUB_SHA": "0" * 40,
             "ISOLATED_RESOLVER_UPSTREAM_KEY": key,
             "MODEL": model,
+            "REQUESTED_ISSUE": requested,
+            "EVENT_ISSUE": "7",
         },
         capture_output=True,
     )

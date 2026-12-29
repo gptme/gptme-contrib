@@ -35,6 +35,10 @@ on:
     types: [created]
   workflow_call:
     inputs:
+      issue-number:
+        description: "Deprecated: the issue comes from the triggering event. Any other number is refused."
+        required: false
+        type: number
       model:
         description: "Model at the key's provider, e.g. claude-sonnet-4-6 or deepseek/deepseek-v4-flash."
         required: false
@@ -116,7 +120,13 @@ jobs:
           # holds it; the sandbox never sees it.
           ISOLATED_RESOLVER_UPSTREAM_KEY: ${{ secrets.gptme-provider-key || secrets.ISOLATED_RESOLVER_SCOPED_INFERENCE_KEY }}
           MODEL: ${{ inputs.model }}
+          REQUESTED_ISSUE: ${{ inputs.issue-number || github.event.issue.number }}
+          EVENT_ISSUE: ${{ github.event.issue.number }}
         run: |
+          if [ "$REQUESTED_ISSUE" != "$EVENT_ISSUE" ]; then
+            echo "::error::issue-number is not the issue that triggered this run"
+            exit 1
+          fi
           # The proxy speaks the Anthropic Messages API, which these two serve.
           case "$ISOLATED_RESOLVER_UPSTREAM_KEY" in
             sk-ant-*)
@@ -184,7 +194,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          [ "$(jq -r .status publish.json)" = published ] || exit 0
+          if [ "$(jq -r .status publish.json)" != published ]; then
+            echo "::notice::The agent changed nothing, so there is no PR."
+            exit 0
+          fi
           branch=$(jq -r .branch publish.json)
           jq -r .pr_body publish.json > pr-body.md
           # --head matches the branch name only, so a fork PR from a branch of the
