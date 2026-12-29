@@ -178,7 +178,8 @@ those, the page stays in its static mode.
 `--templates DIR` replaces the bundled templates (`src/gptme_dashboard/templates/`). `index.html`
 receives every top-level key of the JSON dump — `workspace_name`, `gh_repo_url`, `agent_urls`,
 `readme`, `guidance`, `lessons`, `skills`, `plugins`, `packages`, `tasks` (non-terminal unless
-`--include-terminal-tasks`), `journals`, `summaries`, `sessions`, `stats`, `lesson_categories`,
+`--include-terminal-tasks`), `skipped_tasks` (unreadable or invalid task files, each with `name`
+and `reason`), `journals`, `summaries`, `sessions`, `stats`, `lesson_categories`,
 `kpi`, `community_plugins`, `core_files`, `submodules`, `sources` — plus `readme_html` and
 `feed_url`. `deferred_rows` names the tables (`tasks`, `guidance`) with more than 100 rows. The
 bundled `index.html` opens those with their first rows and loads all of them from
