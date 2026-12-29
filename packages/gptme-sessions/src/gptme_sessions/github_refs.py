@@ -393,18 +393,15 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
 
     found: list[dict[str, str]] = []
     compound = False
-    previous: list[str] = []
     for i, segment in enumerate(segments):
         tokens = _shell_tokens(_mask_substitutions(segment))
         compound = compound or not _COMPOUND_WORDS.isdisjoint(tokens)
         words = _command_words(segment)
-        after_and = operators[i].startswith("&&")
+        # Even ``cd && R=o/r`` may be skipped; a command after a later
+        # semicolon/newline can still read the inherited value of R.
         skippable = (
-            compound
-            or (operators[i].startswith(("|", "&&")) and not (after_and and previous[:1] == ["cd"]))
-            or _in_subshell(operators[i + 1 :])
+            compound or operators[i].startswith(("|", "&&")) or _in_subshell(operators[i + 1 :])
         )
-        previous = words
         repos: dict[str, str] = {}
         # With command words, `R=o/r gh ...` sets R for that command only.
         if not words and not skippable and _REPO_ASSIGNMENT_RE.search(segment):
@@ -471,6 +468,10 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
         if end is None or nested or (not m.group(2) and _command_substitutions(text, heredoc=True)):
             out.append(m.group(0))
             continue
+        if not m.group(2) and ("$" in text or "`" in text):
+            # Unquoted heredocs expand parameters/arithmetic as well. Keep
+            # the argument opaque, but do not infer links from its raw text.
+            text = ""
         marker = f"__REFS_HEREDOC_{len(texts)}__"
         texts[marker] = text
         out.append(marker)
@@ -672,6 +673,22 @@ def _extract_non_body_refs(tokens: list[str]) -> list[ParsedRef]:
     return refs
 
 
+def _stdin_heredoc(segment: str, bodies: dict[str, str]) -> str:
+    """Literal heredoc text only when it remains the command's final stdin."""
+    marker: str | None = None
+    syntax = _mask_quoted(_mask_substitutions(segment))
+    for match in re.finditer(
+        r"__REFS_STDIN_\d+__|(?:(?<![^\s()])(?P<fd>\d+))?(?P<op>[<>]+)", syntax
+    ):
+        if match["op"] is None:
+            marker = match[0]
+        elif int(match["fd"] or ("0" if match["op"].startswith("<") else "1")) == 0:
+            # A later file, here-string, or fd duplication/close supersedes it,
+            # including an output redirect explicitly applied to descriptor 0.
+            marker = None
+    return bodies.get(marker, "") if marker is not None else ""
+
+
 def _extract_from_shell(
     cmd: str,
     *,
@@ -741,7 +758,7 @@ def _extract_from_shell(
     )
     for seg, assigned in zip(segments, certain_repos):
         all_markers = re.findall(r"__REFS_(?:STDIN|FD)_\d+__", _mask_substitutions(seg))
-        stdin_markers = [marker for marker in all_markers if marker.startswith("__REFS_STDIN_")]
+        stdin_body = _stdin_heredoc(seg, heredocs)
         for marker in all_markers:
             seg = seg.replace(marker, "")
         tokens = _shell_tokens(seg)
@@ -920,8 +937,8 @@ def _extract_from_shell(
                     if repo_flag
                     else resolve_repo_from_dir(cur_cwd, repo_cache)
                 )
-                if _reads_body_from_stdin(rest):
-                    bodies += [heredocs[marker] for marker in stdin_markers[-1:]]
+                if stdin_body and _reads_body_from_stdin(rest):
+                    bodies.append(stdin_body)
                 bodies = [
                     re.sub(r"__REFS_HEREDOC_\d+__", lambda m: heredocs.get(m[0], m[0]), body)
                     for body in bodies

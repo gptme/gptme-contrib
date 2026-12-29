@@ -155,7 +155,7 @@ def test_a_variable_repo_is_not_replaced_by_the_checkout(tmp_path: Path) -> None
     "command, repo",
     [
         ('REPO=O/R; gh pr view 12 -R "$REPO"', "o/r"),
-        ("cd /x && R='o/r'\ngh pr view 12 --repo ${R}", "o/r"),
+        ("cd /x && R='o/r'\ngh pr view 12 --repo ${R}", None),
         ('R=o/r N=12; gh api "repos/$R/pulls/12"', "o/r"),
         ("R=o/r; (gh pr view 12 -R $R)", "o/r"),
         ("R=o/r; echo $(gh pr view 12 -R $R)", "o/r"),
@@ -223,6 +223,68 @@ def test_a_cat_heredoc_example_in_a_subshell_comment_hides_no_command() -> None:
 def test_only_the_last_stdin_heredoc_is_a_comment_body(redirects: str, expected: list) -> None:
     command = f"gh pr comment 5 -R o/r -F - {redirects}\nCloses #1\nA\nCloses #2\nB\n"
     assert refs(command, "") == [("o/r", 5, "commented", 1)] + expected
+
+
+@pytest.mark.parametrize("separator", ["; ", "\n", " && "])
+@pytest.mark.parametrize("inherited", ["", "R=x/y; "])
+def test_a_cd_guarded_assignment_is_not_an_unconditional_repo(
+    separator: str, inherited: str
+) -> None:
+    command = inherited + "cd /does-not-exist && R=o/r" + separator + 'gh pr view 12 -R "$R"'
+    assert refs(command) == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("source", ["cat", "stdin"])
+@pytest.mark.parametrize("expansion", ["$N", "${N}", "$((N))", "$?", "$$", "$1"])
+def test_dynamic_unquoted_heredoc_links_are_not_literal(source: str, expansion: str) -> None:
+    body = f"Closes #12{expansion}\n"
+    argument = (
+        f'--body "$(cat <<EOF\n{body}EOF\n)"' if source == "cat" else f"-F - <<EOF\n{body}EOF\n"
+    )
+    assert refs(f"N=3; gh pr comment 5 -R o/r {argument}", "") == [("o/r", 5, "commented", None)]
+
+
+@pytest.mark.parametrize("source", ["cat", "stdin"])
+def test_quoted_heredoc_dollars_remain_literal(source: str) -> None:
+    body = "Closes #12$N\n"
+    argument = (
+        f"--body \"$(cat <<'EOF'\n{body}EOF\n)\""
+        if source == "cat"
+        else f"-F - <<'EOF'\n{body}EOF\n"
+    )
+    assert refs(f"gh pr comment 5 -R o/r {argument}", "") == [("o/r", 5, "commented", 1), LINKED]
+
+
+@pytest.mark.parametrize(
+    "redirect, linked",
+    [
+        ("</dev/null", False),
+        ("0</dev/null", False),
+        ("<&3", False),
+        ("0<&3", False),
+        ("0>&3", False),
+        ("0>/dev/null", False),
+        ("<&-", False),
+        ("<>/dev/null", False),
+        ("<<<'empty'", False),
+        ("3</dev/null", True),
+        ("3<&0", True),
+        ("2>/dev/null", True),
+        ("--title x3</dev/null", False),
+        ("--title '3'</dev/null", False),
+        ("--title '</dev/null'", True),
+        (r"--title \</dev/null", True),
+    ],
+)
+@pytest.mark.parametrize("later", [True, False])
+def test_a_later_stdin_redirect_replaces_a_heredoc(
+    redirect: str, linked: bool, later: bool
+) -> None:
+    redirects = f"<<'EOF' {redirect}" if later else f"{redirect} <<'EOF'"
+    command = f"gh pr comment 5 -R o/r -F - {redirects}\nCloses #12\nEOF\n"
+    assert refs(command, "") == [("o/r", 5, "commented", 1)] + (
+        [LINKED] if linked or not later else []
+    )
 
 
 @pytest.mark.parametrize("builtin", ["readarray -t R < repos.txt", "getopts ab R -a"])

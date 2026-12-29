@@ -1747,7 +1747,10 @@ def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
                     body.append(line.lstrip("\t") if strip_tabs else line)
                 if stdin is not None and not script:
                     marker = f"__REFS_{'STDIN' if reads_stdin else 'FD'}_{len(stdin)}__"
-                    stdin[marker] = "\n".join(body)
+                    text = "\n".join(body)
+                    # These bodies are restored as literal comment text. An
+                    # unquoted delimiter permits expansions that change links.
+                    stdin[marker] = text if quoted or not ("$" in text or "`" in text) else ""
                     out[operator] = f" {marker} "
                 if script:
                     script_body = "\n".join(body)
