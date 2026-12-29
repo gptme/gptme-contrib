@@ -59,6 +59,21 @@ def _reflog_ts(epoch: str, tz_h: str, tz_m: str) -> str:
     return normalize_ts(dt.isoformat())
 
 
+def _is_gone(path: Path) -> bool:
+    """True if ``path`` was removed, not if it only cannot be read right now.
+
+    ``Path.exists()`` cannot tell the two apart from Python 3.14 on: it answers
+    ``False`` for every ``OSError``.
+    """
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
 class GitWatcher:
     def __init__(
         self,
@@ -379,7 +394,7 @@ class GitWatcher:
             epoch, seen = guard
             if not old.is_relative_to(root) or old.relative_to(root).parts[1:] != branch:
                 continue
-            if epoch >= self._reported.get(log, (0, set()))[0] and not old.exists():
+            if epoch >= self._reported.get(log, (0, set()))[0] and _is_gone(old):
                 self._guard(log, epoch, set(seen))
 
     def _session_of(self, common: Path, sha: str) -> str:
@@ -427,11 +442,7 @@ class GitWatcher:
             # Drop offsets and replay guards for removed reflogs on the full
             # scan. The hot poll still reads only the changed remote refs.
             for log in tuple(self._logs):
-                try:
-                    exists = log.exists()
-                except OSError:
-                    continue  # retain cursors when temporarily unreadable, not removed
-                if not exists:
+                if _is_gone(log):  # retain cursors when temporarily unreadable
                     del self._logs[log]
                     if log in self._reported:
                         self._pruned[log] = self._reported.pop(log)

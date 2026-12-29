@@ -7,6 +7,12 @@ from pathlib import Path
 
 from gptodo.utils import load_cache, save_cache, update_cache
 
+# From Python 3.14 on, Linux no longer forks by default, and a fresh interpreter
+# cannot import this test module.
+MP_CTX = multiprocessing.get_context(
+    "fork" if "fork" in multiprocessing.get_all_start_methods() else "spawn"
+)
+
 
 def _update(cache_path: str, key: str) -> None:
     update_cache(Path(cache_path), {key: {"state": "open"}})
@@ -15,7 +21,7 @@ def _update(cache_path: str, key: str) -> None:
 def test_update_cache_preserves_concurrent_updates(tmp_path: Path) -> None:
     cache_path = tmp_path / "state" / "issue-cache.json"
     processes = [
-        multiprocessing.Process(target=_update, args=(str(cache_path), key))
+        MP_CTX.Process(target=_update, args=(str(cache_path), key))
         for key in ("first", "second", "third")
     ]
 

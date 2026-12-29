@@ -9,6 +9,12 @@ from pathlib import Path
 
 from gptmail.lib import AgentEmail
 
+# From Python 3.14 on, Linux no longer forks by default, and a fresh interpreter
+# cannot import this test module.
+MP_CTX = multiprocessing.get_context(
+    "fork" if "fork" in multiprocessing.get_all_start_methods() else "spawn"
+)
+
 
 def _make_workspace(root: Path) -> AgentEmail:
     for folder in ("inbox", "sent", "archive", "drafts", "filters"):
@@ -38,10 +44,10 @@ def _sync_update(
 
 def test_sync_state_transactions_preserve_concurrent_updates(tmp_path: Path) -> None:
     email = _make_workspace(tmp_path)
-    entered: multiprocessing.Queue = multiprocessing.Queue()
-    release = multiprocessing.Event()
+    entered: multiprocessing.Queue = MP_CTX.Queue()
+    release = MP_CTX.Event()
     processes = [
-        multiprocessing.Process(target=_sync_update, args=(str(tmp_path), entry, entered, release))
+        MP_CTX.Process(target=_sync_update, args=(str(tmp_path), entry, entered, release))
         for entry in ("first", "second")
     ]
 

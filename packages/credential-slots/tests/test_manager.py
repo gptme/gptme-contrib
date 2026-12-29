@@ -634,7 +634,7 @@ class TestHealDriftTo:
         )
         for sub in mgr.subscriptions:
             _write_slot(mgr.slot_path(sub), stale_ms)
-        live = mgr.live_path
+        live: Path = mgr.live_path
         if live_present:
             if live_is_symlink:
                 # Broken symlink — detect_live_slot_drift reports drift with
@@ -1095,9 +1095,17 @@ class TestExpiryAndJsonGuards:
         assert heal_res.ok is False
         assert "missing expiresAt" in heal_res.reason
 
-    def test_heal_drift_to_handles_deeply_nested_json(self, tmp_path: Path) -> None:
+    def test_heal_drift_to_handles_deeply_nested_json(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # How deep the decoder can go depends on the C stack from Python 3.15 on,
+        # so no nesting depth is sure to overflow it. Raise what it raises instead.
+        def loads(s: bytes, *args: object, **kwargs: object) -> object:
+            raise RecursionError("maximum recursion depth exceeded")
+
         mgr = SlotManager(creds_dir=tmp_path, subscriptions=["bob"])
-        mgr.live_path.write_bytes(b"[" * 10000 + b"]" * 10000)
+        mgr.live_path.write_bytes(b"[]")
+        monkeypatch.setattr(json, "loads", loads)
         res = mgr.heal_drift_to("bob")
         assert res.ok is False
         assert "malformed JSON" in res.reason

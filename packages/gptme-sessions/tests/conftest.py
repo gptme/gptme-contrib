@@ -216,7 +216,9 @@ def allocated_bytes(monkeypatch: pytest.MonkeyPatch):
             allocation = allocations.get((st.st_dev, st.st_ino))
             if allocation is None:
                 return st
-            attrs = {name: getattr(st, name) for name in dir(st) if name.startswith("st_")}
+            # Python 3.15 refuses a name whose value the tuple already gives.
+            extra = {n for n in dir(st) if n.startswith("st_")} - {*os.stat_result.__match_args__}
+            attrs = {name: getattr(st, name) for name in extra}
             attrs["st_blocks"] = allocation // 512
             return os.stat_result(tuple(st), attrs)
 
