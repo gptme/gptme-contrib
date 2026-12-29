@@ -29,6 +29,12 @@ if TYPE_CHECKING:
 
 _EXIT_CODE_RE = re.compile(r"(?:Exit code|exit code):\s*(\d+)")
 
+# gptme's shell tool ends the result of a failed command with a line
+# "Return code: N" (it writes none for 0), after the command's output, which
+# sits in fenced blocks and is skipped so a printed "Return code:" is not read.
+_GPTME_RETURN_CODE_RE = re.compile(r"^Return code: (-?\d+)[ \t]*$", re.MULTILINE)
+_FENCED_BLOCK_RE = re.compile(r"^(`{3,})[^\n]*\n.*?^\1[ \t]*$", re.MULTILINE | re.DOTALL)
+
 # codex exec_command annotates the subprocess exit in its plaintext output as
 # "Process exited with code N".
 _CODEX_EXIT_CODE_RE = re.compile(r"Process exited with code (\d+)")
@@ -94,6 +100,12 @@ def _exit_code(content: object) -> int | None:
     text = _output_text(content)
     m = _EXIT_CODE_RE.search(text)
     return int(m.group(1)) if m else None
+
+
+def _gptme_exit_code(content: str) -> int | None:
+    """Exit code of a gptme shell result: its last ``Return code:`` line, else ``_exit_code``."""
+    matches = _GPTME_RETURN_CODE_RE.findall(_FENCED_BLOCK_RE.sub("", content))
+    return int(matches[-1]) if matches else _exit_code(content)
 
 
 def _as_int(value: object) -> int | None:
@@ -679,7 +691,7 @@ def extract_spans_from_gptme_jsonl(
                 except TypeError:
                     pass  # mixed tz-aware/naive timestamps – leave sentinel
 
-            exit_code = _exit_code(content) if tool_name == "shell" else None
+            exit_code = _gptme_exit_code(content) if tool_name == "shell" else None
             # Shell success: explicit nonzero exit code overrides text heuristic;
             # missing exit code means "successful exit 0" (gptme only annotates nonzero)
             if tool_name == "shell" and exit_code is not None:

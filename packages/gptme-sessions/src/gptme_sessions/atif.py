@@ -423,6 +423,24 @@ def _compaction_v2(info: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _normalizer_view(action: Any) -> Any:
+    """The action as the ATIF normalizer should read it.
+
+    A gptme call written as a fenced ``shell`` block records its command as
+    ``content`` (``_block_input``), a key the normalizer does not read as a
+    command. Its copy gets ``command`` too; the recorded arguments stay as they are.
+    """
+    args = action.arguments
+    if (
+        action.name == "shell"
+        and isinstance(args, dict)
+        and "command" not in args
+        and isinstance(args.get("content"), str)
+    ):
+        return action.model_copy(update={"arguments": {**args, "command": args["content"]}})
+    return action
+
+
 def session_transcript_to_atif_v2(
     transcript: SessionTranscript,
     *,
@@ -700,7 +718,7 @@ def session_transcript_to_atif_v2(
             actions = [v2.Action.model_validate(a) for a in rs["actions"]]
             for action in actions:
                 # Derived from name and arguments, which stay as recorded.
-                action.canonical = normalizer.normalize(action)
+                action.canonical = normalizer.normalize(_normalizer_view(action))
             step_kwargs["actions"] = actions
         if rs.get("model"):
             step_kwargs["model"] = v2.ModelMetadata(name=rs["model"])

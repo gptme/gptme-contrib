@@ -840,10 +840,15 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 latest_usage = merge_usage(prev_target.usage, usage)
                 if prev_target.is_reasoning and non_reasoning is not None:
                     prev_target.usage = None
+                    prev_target.usage_carried = True
                     non_reasoning.usage = latest_usage
                     usage_target_by_msg_id[msg_id] = non_reasoning
                 elif usage is not None:
                     prev_target.usage = latest_usage
+                # A later record of the reply: its usage sits on an earlier message.
+                carried_by = usage_target_by_msg_id[msg_id]
+                for message in emitted:
+                    message.usage_carried = message is not carried_by
             else:
                 pending_entry = pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None
                 effective_usage = merge_usage(pending_entry[1] if pending_entry else None, usage)
@@ -851,6 +856,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                     if emitted:
                         target = non_reasoning if non_reasoning is not None else emitted[0]
                         target.usage = effective_usage
+                        for message in emitted:
+                            message.usage_carried = message is not target
                         if msg_id is not None:
                             usage_target_by_msg_id[msg_id] = target
                             pending_usage_by_msg_id.pop(msg_id, None)

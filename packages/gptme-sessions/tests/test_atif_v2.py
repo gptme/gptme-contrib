@@ -556,6 +556,52 @@ def test_v2_call_after_a_result_is_a_new_step_unless_it_is_the_same_reply(same_r
     assert [a.output[0].text for s in steps for a in s.actions] == ["a", "b"]
 
 
+def test_v2_claude_reply_split_by_its_results_is_one_step():
+    # Claude Code writes one record per block; results can come between them.
+    from gptme_sessions.transcript import _normalize_cc
+
+    def call(block_id: str) -> dict:
+        return {
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "tool_use", "id": block_id, "name": "Read", "input": {}}],
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        }
+
+    def result(block_id: str) -> dict:
+        return {
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": block_id}]},
+        }
+
+    messages = _normalize_cc([call("a"), result("a"), call("b"), result("b")])
+    doc = session_transcript_to_atif_v2(_make_transcript(messages, harness="claude-code"))
+    assert atif.validate_document(doc) == []
+    steps = [s for s in doc.trajectories[0].steps if s.source == "agent"]
+    assert [[a.action_id for a in s.actions] for s in steps] == [["a", "b"]]
+    assert (steps[0].metrics.input_tokens, steps[0].metrics.output_tokens) == (10, 5)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["```shell\nls -la\n```", '@shell(c1): {"command": "ls -la"}'],
+    ids=["fenced", "native"],
+)
+def test_gptme_adapter_canonical_shell_command(content):
+    raw = json.dumps({"role": "assistant", "content": content}).encode()
+    output = io.BytesIO()
+    GptmeAdapter().import_stream(io.BytesIO(raw), output)
+    (action,) = atif.loads(output.getvalue()).trajectories[0].steps[0].actions
+    assert action.canonical.shell_command.command == "ls -la"
+    # The recorded arguments stay as gptme's reader gave them.
+    assert action.arguments == (
+        {"content": "ls -la"} if content.startswith("```") else {"command": "ls -la"}
+    )
+
+
 @pytest.mark.parametrize("separate_steps", [False, True])
 @pytest.mark.parametrize("unknown_first", [False, True])
 @pytest.mark.parametrize("unknown_usage", [{"input_tokens": 20}, None, {}])
