@@ -826,7 +826,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
             if separator == "|" and name == "tee":
                 fed, fed_content = piped, content
         if name in ("cp", "mv") and len(words) > 2:
-            track_copies(words, paths, contents)
+            track_copies(words, paths, contents, segment)
             continue
         if not _segment_mentions_path(segment, paths):
             continue

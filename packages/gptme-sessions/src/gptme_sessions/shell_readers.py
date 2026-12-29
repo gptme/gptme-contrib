@@ -203,8 +203,16 @@ def copied_contents(
     return result
 
 
-def track_copies(words: list[str], paths: set[str], contents: dict[str, bytes]) -> None:
+def track_copies(
+    words: list[str], paths: set[str], contents: dict[str, bytes], segment: str
+) -> None:
     """Update tracked cp/mv destinations, invalidating stale bytes even for unknown sources."""
+    if re.search(r"""(['"])[<>|&]+\1|\\[<>|&]|\b\d+\s+>""", segment):
+        contents.clear()  # Quote-stripped operators or spaced numeric operands are ambiguous.
+        return
+    words, _ = _without_redirects(words)
+    if len(words) < 3:
+        return
     sources = {os.path.normpath(word) for word in words[1:-1] if not word.startswith("-")}
     dests = {
         os.path.normpath(words[-1]),

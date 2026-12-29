@@ -504,8 +504,9 @@ def test_untracked_copy_overwrites_a_short_prefix(
 @pytest.mark.parametrize("tree_sitter", [True, False])
 @pytest.mark.parametrize("copier", ["cp", "mv"])
 @pytest.mark.parametrize("extra_source", ["", "short.sh "])
+@pytest.mark.parametrize("redirect", ["", "2>/dev/null", ">/dev/null", "< /dev/null", "2>&1"])
 def test_untracked_directory_copy_overwrites_a_short_prefix(
-    tmp_path, monkeypatch, tree_sitter, copier, extra_source
+    tmp_path, monkeypatch, tree_sitter, copier, extra_source, redirect
 ):
     (tmp_path / "inputs").mkdir()
     (tmp_path / "copies").mkdir()
@@ -513,7 +514,22 @@ def test_untracked_directory_copy_overwrites_a_short_prefix(
     command = (
         "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
         "head -n 1 a.sh > short.sh; head -n 1 a.sh > copies/run.sh; "
-        f"{copier} {extra_source}inputs/run.sh copies; bash copies/run.sh"
+        f"{copier} {extra_source}inputs/run.sh copies {redirect}; bash copies/run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize(("source", "dest"), [("alias.sh", "1"), ("'>'", "run.sh")])
+def test_copy_with_ambiguous_operator_or_numeric_operand(
+    tmp_path, monkeypatch, tree_sitter, copier, source, dest
+):
+    (tmp_path / "alias.sh").symlink_to("a.sh")
+    (tmp_path / ">").symlink_to("a.sh")
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        f"head -n 1 a.sh > {dest}; {copier} {source} {dest} > /dev/null; bash {dest}"
     )
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
 
