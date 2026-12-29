@@ -24,7 +24,7 @@ downstream step.
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -64,9 +64,13 @@ _FORMULA_REGEX = re.compile(
 # (``+HYPERLINK(...)``, ``@SUM(...)``) or a DDE reference
 # (``-2+3+cmd|' /C calc'!A0``).
 _PAYLOAD_REQUIRED_TRIGGERS = frozenset({"+", "-", "@"})
-# Formula syntax puts ``(`` directly after the function name. The lookbehind
-# keeps a unit suffix like ``5ms(`` from reading as a call to ``ms``.
-_FUNCTION_CALL_REGEX = re.compile(r"(?<![\w.])[A-Za-z_][\w.]*\(")
+# Formula syntax puts ``(`` directly after the function name, and the first
+# call in a formula follows the trigger, an operator or ``(``. That keeps prose
+# like ``@alice please check parse_args()`` and a unit suffix like ``5ms(``
+# out. The call is looked for on the rest of the line, not only up to the next
+# ``|``: a pipe inside a string literal (``+0&"|"&WEBSERVICE(...)``) would
+# otherwise end the scan before the call.
+_FUNCTION_CALL_REGEX = re.compile(r"[-+*/^&=<>(@][^\S\n]*[A-Za-z_][\w.]*\(")
 # DDE is ``app|topic!item``. In a Markdown table the ``|`` also ends the cell,
 # so the app name is the cell's last token (optionally pipe-escaped, optionally
 # padded by the table serializer) and the ``!item`` part sits later on the same
@@ -82,9 +86,11 @@ _DDE_ITEM_REGEX = re.compile(r"![^\s|=\[]")
 def _formula_matches(text: str) -> list[re.Match[str]]:
     """Formula-trigger matches whose cell can execute when re-imported.
 
-    Each cell is scanned once, and DDE items are located by bisecting a
-    precomputed position list, so the scan stays linear in ``len(text)``.
+    Function calls and DDE items are located by bisecting position lists
+    computed once, and each line's end is found once, so the scan stays
+    linear in ``len(text)``.
     """
+    calls: list[int] | None = None
     dde_items: list[int] | None = None
     matches: list[re.Match[str]] = []
     line_end = -1
@@ -101,7 +107,10 @@ def _formula_matches(text: str) -> list[re.Match[str]]:
         cell_end = text.find("|", start, line_end)
         if cell_end == -1:
             cell_end = line_end
-        if _FUNCTION_CALL_REGEX.search(text, start, cell_end):
+        if calls is None:
+            calls = [m.start() for m in _FUNCTION_CALL_REGEX.finditer(text)]
+        i = bisect_left(calls, start)
+        if i < len(calls) and calls[i] < line_end:
             matches.append(match)
             continue
         if cell_end == line_end or not _DDE_APP_BEFORE_PIPE_REGEX.search(

