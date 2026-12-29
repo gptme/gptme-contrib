@@ -509,3 +509,38 @@ def test_opaque_shell_calls_invalidate_repo_inference(intervening: str) -> None:
 
 def test_a_new_assignment_after_an_opaque_call_is_known() -> None:
     assert refs('change_repo; R=o/r; gh pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]
+
+
+@pytest.mark.parametrize(
+    "earlier",
+    [
+        "cat > notes.md <<'X'\nIt's ready\nX\n",
+        "gh pr comment 5 -R o/r -F - <<'X'\nIt's ready\nX\n",
+        "cat > notes.md <<'X'\nAn open \" quote\nX\n",
+        "cat > notes.md <<'X'\nIt's $(not a command)\nX\n",
+        "gh pr comment 5 -R o/r --body \"$(cat <<'X'\nIt's ready\nX\n)\"\n",
+    ],
+)
+def test_earlier_heredoc_quotes_do_not_hide_a_later_body(earlier: str) -> None:
+    command = earlier + "gh pr create -R o/r --title t --body \"$(cat <<'EOF'\nCloses #12\nEOF\n)\""
+    assert ("o/r", 12, "linked", None) in refs(command)
+
+
+@pytest.mark.parametrize(
+    "intervening",
+    [
+        "for n in 1 2; do echo $n; done",
+        "if true; then echo ready; fi",
+        "case x in x) echo ready;; esac",
+        "{ echo ready; }",
+    ],
+)
+def test_closing_reserved_words_preserve_a_known_repo(intervening: str) -> None:
+    assert refs(f'R=o/r; {intervening}; gh pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]
+
+
+def test_double_bracket_test_can_change_a_repo_variable() -> None:
+    # Bash overwrites BASH_REMATCH for a regex comparison, with no visible assignment.
+    assert refs('BASH_REMATCH=o/r; [[ x/y =~ .+ ]]; gh pr view 12 -R "$BASH_REMATCH"') == [
+        (None, 12, "viewed", None)
+    ]

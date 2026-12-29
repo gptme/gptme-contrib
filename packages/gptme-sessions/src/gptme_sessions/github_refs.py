@@ -466,11 +466,13 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
     """
     out: list[str] = []
     pos = 0
-    executable = _mask_quoted(cmd)
     while m := _CAT_HEREDOC_RE.search(cmd, pos):
         out.append(cmd[pos : m.start()])
         pos = m.end()
-        if executable[m.start() : m.start() + 2] != "$(":
+        # Earlier heredoc bodies have their own quote scope. Include the opener
+        # in the stripped prefix so a match inside such a body is dropped too.
+        executable = _mask_quoted(_strip_heredoc_bodies(cmd[: m.start() + 2]))
+        if not executable.endswith("$("):
             out.append(m.group(0))
             continue
         tabs = r"\t*" if m.group(1) else ""
@@ -490,7 +492,7 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
         # Only a quoted substitution preserves the text as one body argument.
         # An unquoted result undergoes field splitting and globbing; retain the
         # opaque argument but do not claim its complete text as a literal body.
-        prefix = "".join(out)
+        prefix = _strip_heredoc_bodies("".join(out))
         # A surrounding substitution starts a fresh shell quote context:
         # echo "$(gh ... --body $(cat ...))" does not quote the cat result.
         while True:
@@ -858,6 +860,10 @@ def _extract_from_shell(
             and command_words[0]
             not in _COMPOUND_WORDS
             | {
+                "fi",
+                "done",
+                "esac",
+                "}",
                 "gh",
                 "cd",
                 "echo",
