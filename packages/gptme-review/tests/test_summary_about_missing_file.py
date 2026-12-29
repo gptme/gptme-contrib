@@ -114,6 +114,9 @@ def test_summary_that_could_not_read_its_input_is_still_caught(summary):
         "Verification was not possible when the diff was missing.",
         "The changes couldn't be assessed when the diff was missing.",
         "Coverage is uncertain when the diff was missing.",
+        "When the diff was missing, review was impossible.",
+        "Review was impossible when the diff was missing.",
+        "When the diff was missing, verification was infeasible.",
     ],
 )
 @pytest.mark.parametrize("policy", ["suppress", "informational"])

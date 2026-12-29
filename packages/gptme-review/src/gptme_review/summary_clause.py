@@ -45,7 +45,8 @@ _CONDITION_BEFORE_RE = re.compile(
 #: also rejects ambiguous code descriptions such as "No warning is printed
 #: when the diff is missing"; repeating a review is safer than a false 5/5.
 _INABILITY_BEFORE_RE = re.compile(
-    r"\b(?:no|not|never|zero|cannot|unable|unclear|uncertain|unknown|unverified)\b"
+    r"\b(?:no|not|never|zero|cannot|unable|unclear|uncertain|unknown|unverified"
+    r"|impossible|infeasible)\b"
     r"|\bnothing\s+(?:can|could|was|were|is|has|had)\b"
     r"|\b\w+n['’]t\b",
     re.I,
