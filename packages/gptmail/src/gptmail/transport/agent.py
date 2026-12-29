@@ -527,19 +527,35 @@ def _stamp_lock_file(inbox: Path) -> Path:
 
     ``FileLock`` creates files as 0600. In an inbox shared by several users, that
     would lock out everyone but the first one to stamp a message.
+
+    In a sticky inbox that others can write to, they can add messages but not
+    replace each other's. Only the inbox owner (or root) can stamp them all, so only
+    they may stamp. Their lock is private and sits beside the inbox, where the others
+    can neither hold it nor create it first.
     """
-    lock = inbox / ".stamp.lock"
     # Write bits only: ``flock`` works on a read-only descriptor, so a read bit
     # would let any local user who can read the file hold the lock forever. Whoever
     # may replace a message (write on the inbox) gets read and write on the lock.
     access = inbox.stat()
-    writers = stat.S_IMODE(access.st_mode) & 0o222
-    mode = writers | (writers << 1)
+    sticky = bool(access.st_mode & stat.S_ISVTX and access.st_mode & 0o022)
+    if sticky:
+        if os.geteuid() not in (0, access.st_uid):
+            raise PermissionError(f"only the owner of the sticky inbox {inbox} can stamp its mail")
+        # Resolved, so a symlink to the inbox leads to the same lock.
+        real = inbox.resolve()
+        lock = real.parent / f".{real.name}.stamp.lock"
+        mode = 0o600
+    else:
+        lock = inbox / ".stamp.lock"
+        writers = stat.S_IMODE(access.st_mode) & 0o222
+        mode = writers | (writers << 1)
     # Build the file with its final mode first and link it into place, so a
     # stamper from another uid never opens a lock that is still 0600.
-    fd, tmp_name = tempfile.mkstemp(dir=inbox, prefix=".stamp.lock.")
+    fd, tmp_name = tempfile.mkstemp(dir=lock.parent, prefix=f"{lock.name}.")
     try:
         try:
+            if sticky and os.geteuid() != access.st_uid:
+                os.fchown(fd, access.st_uid, -1)  # root stamped first; the owner needs it too
             _share_lock(fd, access.st_gid, mode)
         finally:
             os.close(fd)
@@ -556,6 +572,8 @@ def _stamp_lock_file(inbox: Path) -> Path:
                 st = os.fstat(lock_fd)
                 if not stat.S_ISREG(st.st_mode):
                     raise OSError(f"{lock} is not a regular file")
+                if sticky and st.st_uid != access.st_uid:
+                    raise OSError(f"{lock} does not belong to the owner of {inbox}")
                 if st.st_uid == os.getuid() and (
                     stat.S_IMODE(st.st_mode) != mode or st.st_gid != access.st_gid
                 ):
