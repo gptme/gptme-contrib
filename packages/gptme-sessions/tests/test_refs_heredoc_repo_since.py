@@ -479,3 +479,33 @@ def test_since_refuses_what_it_cannot_read(
     assert "--since" in out.output
     with pytest.raises(json.JSONDecodeError):
         json.loads(out.output)
+
+
+@pytest.mark.parametrize("write", ["R[0]=x/y", "R[1]=x/y", "R[0]+=suffix", "R[A[0]]=x/y"])
+def test_array_writes_invalidate_a_repo_variable(write: str) -> None:
+    assert refs(f'R=o/r; {write}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("delimiter", ["EOF", "'EOF'"])
+def test_cat_tab_heredoc_strips_tabs_before_trimming_newlines(delimiter: str) -> None:
+    command = (
+        f'gh pr create -R o/r --title x --body "Closes #1$(cat <<-{delimiter}\n\t2\n\t\n\tEOF\n)"'
+    )
+    assert refs(command) == [CREATED, LINKED]
+
+
+@pytest.mark.parametrize("substitution", ["<(cat notes.md)", ">(cat notes.md)"])
+def test_process_substitution_cannot_supply_a_created_url(substitution: str) -> None:
+    command = f"gh pr create -R o/r --title x --body y 2> {substitution}"
+    assert not [r for r in refs(command) if r[2] == "created"]
+
+
+@pytest.mark.parametrize(
+    "intervening", ["source config.sh", ". config.sh", 'eval "$SETUP"', "change_repo"]
+)
+def test_opaque_shell_calls_invalidate_repo_inference(intervening: str) -> None:
+    assert refs(f'R=o/r; {intervening}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+def test_a_new_assignment_after_an_opaque_call_is_known() -> None:
+    assert refs('change_repo; R=o/r; gh pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]

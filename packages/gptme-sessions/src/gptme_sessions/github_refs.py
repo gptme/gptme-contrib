@@ -367,7 +367,7 @@ def _times_set(cmd: str, name: str) -> int:
         cmd,
     ):
         return 2
-    return len(re.findall(rf"(?<![\w$-]){name}\+?=", cmd))
+    return len(re.findall(rf"(?<![\w$-]){name}(?:\[[^\]\n]*\])?\+?=", cmd))
 
 
 def _in_subshell(following: list[str]) -> bool:
@@ -507,6 +507,8 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
             prefix = enclosing
         quoted = _mask_quoted_with_status(prefix)[1]
         marker = f"__REFS_HEREDOC_{len(texts)}__"
+        if m.group(1):
+            text = "\n".join(line.lstrip("\t") for line in text.split("\n"))
         texts[marker] = text.rstrip("\n") if quoted else ""
         out.append(marker)
         pos = end.end()
@@ -767,7 +769,10 @@ def _extract_from_shell(
     if (
         len(segments) > 1
         or subshells
-        or not all(_is_plain_cat(sub) for sub in _command_substitutions(stripped))
+        or not all(
+            stripped[start] == "$" and _is_plain_cat(sub)
+            for start, sub in _command_substitution_positions(stripped)
+        )
     ):
         paired_result = None
 
@@ -844,6 +849,33 @@ def _extract_from_shell(
                         repos=sub_repos,
                     )
                 )
+        # Unknown commands may be shell functions; source/eval can also change
+        # variables without a visible assignment. Keep inference only across
+        # standard builtins whose parent-shell variable effects are known here.
+        if (
+            command_words
+            and not assigned
+            and command_words[0]
+            not in _COMPOUND_WORDS
+            | {
+                "gh",
+                "cd",
+                "echo",
+                "printf",
+                "read",
+                "readarray",
+                "mapfile",
+                "unset",
+                "getopts",
+                "true",
+                "false",
+                "test",
+                "[",
+                ":",
+                "exit",
+            }
+        ):
+            repos.clear()
         repos.update(assigned)
         expanded_seg = _expand_repos(_mask_substitutions(seg), repos)
         command_words = _command_words(expanded_seg, keep_interpreter=True)
