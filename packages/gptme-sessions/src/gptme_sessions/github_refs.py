@@ -364,6 +364,10 @@ def _times_set(cmd: str, name: str) -> int:
                 re.fullmatch(rf"{re.escape(name)}(?:\[.*\])?", word) for word in destination
             ):
                 return 2
+        if words[:1] == ["read"] and any(
+            re.fullmatch(rf"-[^-]*a{re.escape(name)}", word) for word in words[1:]
+        ):
+            return 2
         if words[:1] and words[0] in {"read", "readarray", "mapfile", "unset", "getopts"}:
             # Tokenization removes quotes around builtin destinations. Treat any
             # matching argument conservatively rather than interpret all options.
@@ -887,6 +891,7 @@ def _extract_from_shell(
         if (
             command_words
             and not assigned
+            and Path(command_words[0]).name != "gh"
             and command_words[0]
             not in _COMPOUND_WORDS
             | {

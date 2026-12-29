@@ -632,3 +632,13 @@ def test_printf_writing_a_different_variable_preserves_a_known_repo() -> None:
     assert refs('R=o/r; printf -v "OTHER" x/y; gh pr view 12 -R "$R"') == [
         ("o/r", 12, "viewed", None)
     ]
+
+
+@pytest.mark.parametrize("read", ["read -aR", 'read -a"R"', "command read -aR", "read -raR"])
+def test_attached_read_array_destination_invalidates_a_repo(read: str) -> None:
+    assert refs(f'R=o/r; {read} <<< x/y; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("executable", ["/usr/bin/gh", "./gh", "command /usr/bin/gh"])
+def test_located_gh_preserves_a_known_repo(executable: str) -> None:
+    assert refs(f'R=o/r; {executable} pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]
