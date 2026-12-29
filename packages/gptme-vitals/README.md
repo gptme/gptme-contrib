@@ -9,11 +9,12 @@ gptme-contrib catalog on GitHub Pages.
 
 ## Install
 
-From a gptme-contrib checkout:
+Requires Python 3.11 or newer.
 
 ```bash
+# From a gptme-contrib checkout
 uv pip install -e packages/gptme-vitals
-# or
+# Or straight from GitHub
 pip install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-vitals"
 ```
 

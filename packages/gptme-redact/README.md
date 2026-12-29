@@ -7,6 +7,8 @@ distribution is renamed because PyPI `redact` 0.1.1 is an unrelated
 config-template renderer; importing `redact` still works, so a bare
 `redact` requirement is a trap that resolves to the wrong project.
 
+Requires Python 3.11 or newer.
+
 ```bash
 uv tool install gptme-redact        # provides the `redact` CLI
 uv pip install "gptmail[secrets]"   # gptmail's outbound scanner extra
