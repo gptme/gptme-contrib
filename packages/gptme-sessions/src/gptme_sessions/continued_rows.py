@@ -52,26 +52,26 @@ def prepare(
     if before & after:
         if not prefix:
             return None  # original file restored, before any continuation
-        # Locate this segment using any timestamped turn, including when its
-        # first turn has no timestamp. A shorter restored segment must not erase
-        # the archived turns that follow it.
+        # Skip only a matching leading run, not the remaining prefix's length:
+        # a restored older segment can immediately be followed by new turns.
+        # A nonmatching head is live text even if a later turn is archived.
         positions: dict[tuple[str | None, str, str | None, str], int] = {}
         for seq, ts, role, tool, text in stored[:prefix]:
             positions.setdefault((ts, role, tool, text), seq)
         identities = [(m.timestamp, m.role, m.tool_name, text) for _, m, text in rendered]
-        start = next(
-            (
-                positions[identity] - i
-                for i, identity in enumerate(identities)
-                if identity in positions
-            ),
-            0,
-        )
+        start = positions.get(identities[0]) if identities else None
         if len(identities) >= prefix and identities[:prefix] == [
             (ts, role, tool, text) for _, ts, role, tool, text in stored[:prefix]
         ]:
             return None  # complete original prefix restored
-        skip = min(len(turns), max(0, prefix - start))
+        if start is not None:
+            archived = [(ts, role, tool, text) for _, ts, role, tool, text in stored[:prefix]]
+            while (
+                skip < len(identities)
+                and start + skip < prefix
+                and identities[skip] == archived[start + skip]
+            ):
+                skip += 1
     else:
         if not prefix:
             if not before or not after or min(after) <= max(before):

@@ -270,3 +270,27 @@ def test_upgrade_keeps_archived_rows_when_the_file_already_reappeared(tmp_path: 
     session_index.build_index(index, paths=[path], archives=[bundles])
     assert _turns(index)[:2] == before
     assert [text for _, text in _turns(index)[2:]] == ["find the walrus"]
+
+
+@pytest.mark.parametrize("new_head", [False, True])
+def test_restored_segment_does_not_hide_new_turns(tmp_path: Path, new_head: bool) -> None:
+    path, index, bundles = _pruned(tmp_path)
+    _write(path, "find the walrus", 2)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    before = _turns(index)
+    (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
+    prune_local_bundles([bundle], index=index, apply=True)
+    if new_head:
+        _write(path, "find the otter", 3)
+        _write(path, "find the zebra", 0, append=True)
+    else:
+        _write(path, "find the zebra", 0)
+        _write(path, "zebra found", 1, append=True)
+        _write(path, "find the otter", 3, append=True)
+    session_index.build_index(index, paths=[path])
+    assert _turns(index)[:3] == before
+    assert "find the otter" in [text for _, text in _turns(index)[3:]]
+    _write(path, "find the lynx", 4, append=True)
+    session_index.build_index(index, paths=[path])
+    assert "find the otter" in [text for _, text in _turns(index)[3:]]
+    assert "find the lynx" in [text for _, text in _turns(index)[3:]]
