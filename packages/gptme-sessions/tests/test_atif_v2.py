@@ -883,6 +883,57 @@ def test_claude_reply_boundary_before_tool_results(
     assert tokens == expected_tokens
 
 
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("trailing", [False, True], ids=["mid-session", "at-end"])
+@pytest.mark.parametrize("fragments", [1, 2])
+@pytest.mark.parametrize(
+    "second_id, expected_tokens",
+    [("msg_2", [10, 20]), ("msg_1", [10])],
+    ids=["different-reply", "same-reply"],
+)
+def test_claude_usage_only_reply_keeps_its_own_step(
+    version, trailing, fragments, second_id, expected_tokens
+):
+    """gptme/gptme-contrib#4206: a reply that showed nothing keeps its ID."""
+    from gptme_sessions.transcript import _normalize_cc
+
+    def reply(msg_id, content, tokens):
+        return {
+            "type": "assistant",
+            "message": {
+                "id": msg_id,
+                "model": "same-model",
+                "content": content,
+                "usage": {"input_tokens": tokens},
+            },
+        }
+
+    # A second fragment of the empty reply (hidden thinking) repeats its usage.
+    empty = [reply("msg_1", [], 10), reply("msg_1", [{"type": "thinking", "thinking": "x"}], 10)]
+    records = [
+        *empty[:fragments],
+        reply(second_id, [{"type": "text", "text": "done"}], 20 if second_id == "msg_2" else 10),
+    ]
+    if trailing:
+        # The empty reply comes last: its placeholder is placed at the end.
+        records.reverse()
+        expected_tokens = expected_tokens[::-1]
+    transcript = _make_transcript(_normalize_cc(records), harness="claude-code")
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        texts = [s["message"] for s in steps]
+        tokens = [s.get("metrics", {}).get("prompt_tokens", 0) for s in steps]
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        steps = doc.trajectories[0].steps
+        texts = ["".join(p.text or "" for p in s.content) for s in steps]
+        tokens = [s.metrics.input_tokens if s.metrics else 0 for s in steps]
+    assert tokens == expected_tokens
+    assert "done" in texts
+    assert sum(tokens) == sum(expected_tokens)
+
+
 @pytest.mark.parametrize(
     "content",
     ["```shell\nls -la\n```", '@shell(c1): {"command": "ls -la"}'],
