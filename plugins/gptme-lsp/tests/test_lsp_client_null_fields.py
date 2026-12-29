@@ -140,3 +140,38 @@ def test_parse_code_actions_null_diagnostics(tmp_path: Path) -> None:
     assert actions[0].diagnostics is None
     assert actions[1].diagnostics is None
     assert actions[2].diagnostics == []
+
+
+def test_parse_hover_null_range(tmp_path: Path) -> None:
+    server = _make_server(tmp_path)
+    hover = server._parse_hover({"contents": "x", "range": None})
+    assert hover is not None
+    assert hover.contents == "x"
+    assert hover.range_start is None
+    assert hover.range_end is None
+
+
+def test_parse_hover_null_range_bounds(tmp_path: Path) -> None:
+    server = _make_server(tmp_path)
+    hover = server._parse_hover(
+        {"contents": "x", "range": {"start": None, "end": {"line": 2}}}
+    )
+    assert hover is not None
+    assert hover.range_start == (1, 1)
+    assert hover.range_end == (3, 1)
+
+
+def test_parse_hover_range_still_parsed(tmp_path: Path) -> None:
+    server = _make_server(tmp_path)
+    hover = server._parse_hover(
+        {
+            "contents": "x",
+            "range": {
+                "start": {"line": 1, "character": 2},
+                "end": {"line": 1, "character": 5},
+            },
+        }
+    )
+    assert hover is not None
+    assert hover.range_start == (2, 3)
+    assert hover.range_end == (2, 6)
