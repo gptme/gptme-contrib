@@ -37,6 +37,7 @@ TRANSCRIPT_LAYER = {
     "cursor",
     "config",
     "discovery",
+    "gh_api_args",
     "github_refs",
     "gptme_fences",
     "gptme_xml",
