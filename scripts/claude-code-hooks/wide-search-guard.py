@@ -111,7 +111,7 @@ _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 # Programs that run the rest as a command: options with an argument, positionals before it.
 _WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
     "sudo": (frozenset({"-u", "-g", "-h", "-p", "--user", "--group"}), 0),
-    "env": (frozenset({"-u", "--unset", "-C", "--chdir"}), 0),
+    "env": (frozenset({"-u", "--unset"}), 0),
     "timeout": (frozenset({"-s", "-k", "--signal", "--kill-after"}), 1),
     "gtimeout": (frozenset({"-s", "-k", "--signal", "--kill-after"}), 1),
     "nice": (frozenset({"-n", "--adjustment"}), 0),
@@ -269,7 +269,10 @@ def _unwrap(words: list[str]) -> tuple[list[str], float | None]:
         with_value, positionals = _WRAPPERS[head]
         args.pop(0)
         while args and args[0].startswith("-"):
-            if args.pop(0) in with_value and args:
+            option = args.pop(0)
+            if head == "env" and option.startswith(("-C", "--chdir")):
+                return [], limit  # runs in another folder: not judged
+            if option in with_value and args:
                 args.pop(0)
         for _ in range(min(positionals, len(args))):
             m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", args.pop(0))
@@ -402,6 +405,16 @@ def _is_big_repo(path: str | None) -> bool:
         return False
 
 
+def _reads_script(args: list[str]) -> bool:
+    """True for a shell whose commands come from its input, not from ``-c`` or a file."""
+    if not args or posixpath.basename(args[0]) not in _SHELLS:
+        return False
+    options = [a for a in args[1:] if a.startswith("-")]
+    if any(re.fullmatch(r"-[a-z]*c", a) for a in options):
+        return False
+    return len(options) == len(args) - 1 or "-s" in options
+
+
 def _find_wide(
     command: str,
     cwd: str | None,
@@ -456,7 +469,7 @@ def _find_wide(
             at = next(
                 (i for i, a in enumerate(rest) if re.fullmatch(r"-[a-z]*c", a)), None
             )
-            script = fed
+            script = fed if _reads_script(args) else None
             if at is not None:
                 script = _INNER_RE.sub("$_", "".join(rest[at + 1 : at + 2]))
             if script and (
@@ -469,8 +482,7 @@ def _find_wide(
                 i += 2 if rest[i] in _VALUES["ssh"] else 1
             remote = _INNER_RE.sub("$_", " ".join(rest[i + 1 :]))  # those ran here
             run, _ = _unwrap(remote.split())
-            there = posixpath.basename(run[0]) if run else "sh"
-            if fed and there in _SHELLS and "-c" not in run:
+            if fed and (not run or _reads_script(run)):
                 remote = fed  # the heredoc is the script, not data
             # A timeout around ssh ends ssh, not what it started on the other host.
             if hit := _find_wide(

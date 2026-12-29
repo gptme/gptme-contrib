@@ -121,6 +121,8 @@ guard = _load_guard()
         "grep -rFf <(cut -d, -f1 ids.csv) ~",
         "2>/dev/null sudo find / -name x",
         ">/tmp/log timeout 300 du -sh /",
+        "bash -s one two <<'EOF'\nfind / -name x\nEOF",
+        "env FOO=1 grep -r -C 3 foo ~",
         # One part that can't be read doesn't hide the rest.
         "bash -c 'echo \"' ; find / -name x",
     ],
@@ -176,6 +178,10 @@ def test_denied(command: str) -> None:
         "git log --grep find / -- .",
         "echo 'unbalanced; find / -name x",
         "cd ~ && command -v fd rg",
+        "bash import.sh <<'EOF'\nfind / -name x\nEOF",
+        "ssh host 'bash import.sh' <<'EOF'\nfind / -name x\nEOF",
+        "cd ~ && env -C code/app grep -rn foo .",
+        "cd ~ && env --chdir=code/app grep -rn foo .",
         "cd ~ && grep -rn '2>&1' code/app",
         # The shell here runs a "$(...)" before ssh or bash sees it.
         'ssh host "echo $(find . -name x)"',
