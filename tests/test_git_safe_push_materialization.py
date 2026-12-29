@@ -677,34 +677,69 @@ def test_marker_is_written_only_under_its_own_lock(sandbox):
     # so a settle in one must not read-modify-write while another publisher appends.
     _prepare(sandbox, "subject", "file", "updated")
     marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    attempted = sandbox.root / "marker-lock-attempted"
+    injection = sandbox.root / "injection"
+    injection.mkdir()
+    # Observe the real blocking flock call, not elapsed time before publish has
+    # even fetched. No production-only synchronization hook is needed.
+    (injection / "sitecustomize.py").write_text(
+        "import fcntl, os, pathlib\n"
+        "original_flock = fcntl.flock\n"
+        "def observed_flock(fd, operation):\n"
+        f"    lock = {str(marker) + '.lock'!r}\n"
+        "    if operation == fcntl.LOCK_EX and os.path.exists(lock):\n"
+        "        number = fd.fileno() if hasattr(fd, 'fileno') else fd\n"
+        "        actual, expected = os.fstat(number), os.stat(lock)\n"
+        "        if (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino):\n"
+        f"            pathlib.Path({str(attempted)!r}).touch()\n"
+        "    return original_flock(fd, operation)\n"
+        "fcntl.flock = observed_flock\n"
+    )
+    sandbox.env["PYTHONPATH"] = str(injection)
     appeared = []
     with open(str(marker) + ".lock", "ab") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
 
         def release_later() -> None:
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                appeared.append(marker.exists())
+            deadline = time.monotonic() + 15
+            while not attempted.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
+            if attempted.exists():
+                deadline = time.monotonic() + 0.2
+                while time.monotonic() < deadline:
+                    appeared.append(marker.exists())
+                    time.sleep(0.01)
             fcntl.flock(handle, fcntl.LOCK_UN)
 
         releaser = threading.Thread(target=release_later)
         releaser.start()
-        sandbox.publish()
-        releaser.join()
+        try:
+            sandbox.publish()
+        finally:
+            releaser.join()
+    assert attempted.exists(), "publisher never attempted the marker lock"
     assert appeared and not any(appeared)
     assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
     assert not marker.exists()
 
 
-def test_ctrl_c_clears_the_rows_of_restored_files(sandbox):
+@pytest.mark.parametrize("nth", [1, 2])
+def test_ctrl_c_clears_the_rows_of_restored_files(sandbox, nth):
     _prepare(sandbox, "subject", "file", "updated")
-    # The file being restored when the signal lands keeps its row; the one before
-    # it ("clean-control") must not.
-    _signal_parent(sandbox, "SIGINT", nth=2)
+    # The wrapper sends SIGINT after git restore succeeds, before Python records
+    # that success. Even this interrupted root must have its marker cleared.
+    _signal_parent(sandbox, "SIGINT", nth=nth)
     sandbox.publish()
-    marker = (sandbox.local / ".git" / "gsc-unreconciled.tsv").read_text()
-    assert [line.split("\t")[0] for line in marker.splitlines()] == ["subject"]
+    marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    if nth == 1:
+        assert marker.exists()
+        assert [line.split("\t")[0] for line in marker.read_text().splitlines()] == [
+            "subject"
+        ]
+        assert (sandbox.local / "subject").read_bytes() == b"base\n"
+    else:
+        assert not marker.exists()
+        assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
 
 
 @pytest.mark.parametrize("name", ["subject", "subject\nwith newline.txt"])
@@ -726,3 +761,58 @@ def test_row_of_a_skipped_name_that_ends_like_a_restored_one_survives(sandbox):
     assert (sandbox.local / name).read_bytes() == b"session edit\n"
     marker = (sandbox.local / ".git" / "gsc-unreconciled.tsv").read_text()
     assert marker == f"{name}\t{before}\t{after}\n"
+
+
+def test_concurrent_append_survives_settlement(sandbox):
+    """Another worktree's complete block stays intact when this run settles."""
+    _prepare(sandbox, "subject", "file", "updated")
+    real_git = shutil.which("git", path=sandbox.env["PATH"])
+    assert real_git is not None
+    marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    wrapper_dir = sandbox.root / "git-wrapper"
+    wrapper_dir.mkdir()
+    wrapper = wrapper_dir / "git"
+    # A separate process appends under the shared lock after the last restore,
+    # while the materializer's original block is still pending settlement.
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import fcntl, pathlib, subprocess, sys\n"
+        f"rc = subprocess.run([{real_git!r}, *sys.argv[1:]]).returncode\n"
+        "if sys.argv[1:2] == ['restore'] and sys.argv[-1] == ':(literal)subject':\n"
+        f"    marker = pathlib.Path({str(marker)!r})\n"
+        "    with open(str(marker) + '.lock', 'ab') as lock:\n"
+        "        fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "        assert b'subject\\t' in marker.read_bytes()\n"
+        "        with marker.open('ab') as handle:\n"
+        "            handle.write(b'other-worktree\\tbefore\\tafter\\n')\n"
+        "sys.exit(rc)\n"
+    )
+    wrapper.chmod(0o755)
+    sandbox.env["PATH"] = f"{wrapper_dir}{os.pathsep}{sandbox.env['PATH']}"
+    sandbox.publish()
+    assert marker.read_bytes() == b"other-worktree\tbefore\tafter\n"
+    assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
+
+
+def test_failed_marker_replace_cleans_temporary_file(sandbox):
+    _prepare(sandbox, "subject", "file", "updated")
+    marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    marker.write_bytes(b"older\tbefore\tafter\n")
+    injection = sandbox.root / "injection"
+    injection.mkdir()
+    # Inject an actual filesystem failure into the running materializer, not a
+    # reimplementation of its marker code. Other os.replace calls are unchanged.
+    (injection / "sitecustomize.py").write_text(
+        "import os\n"
+        "original_replace = os.replace\n"
+        "def fail_marker_replace(src, dst, *args, **kwargs):\n"
+        f"    if os.path.abspath(dst) == {str(marker)!r}:\n"
+        "        raise OSError('injected marker replace failure')\n"
+        "    return original_replace(src, dst, *args, **kwargs)\n"
+        "os.replace = fail_marker_replace\n"
+    )
+    sandbox.env["PYTHONPATH"] = str(injection)
+    result = sandbox.publish()
+    assert "injected marker replace failure" in result.stderr
+    assert marker.read_bytes().startswith(b"older\tbefore\tafter\n")
+    assert not Path(str(marker) + ".tmp").exists()

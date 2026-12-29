@@ -316,11 +316,41 @@ def settle_marker(roots, restored, before, after):
             if not head + left + tail:
                 os.unlink(marker)
                 return
-            with open(marker + ".tmp", "wb") as handle:
-                handle.write(head + left + tail)
-            os.replace(marker + ".tmp", marker)
+            temporary = marker + ".tmp"
+            try:
+                with open(temporary, "wb") as handle:
+                    handle.write(head + left + tail)
+                os.replace(temporary, marker)
+            finally:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
     except OSError as error:
         print(f"warning: could not clear reconciled paths: {error}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def finish_root_before_interrupt():
+    """Record a successful restore before honoring a parent-only Ctrl-C.
+
+    Git children still receive SIGINT normally. If git itself is interrupted,
+    restore_root fails and its row stays pending; if it succeeds, we must append
+    to restored before KeyboardInterrupt can run the atexit settlement.
+    """
+    interrupted = False
+
+    def defer(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, defer)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if interrupted:
+            raise KeyboardInterrupt
 
 
 def phantom_deletions(old, new):
@@ -432,16 +462,17 @@ def main():
                         or not ancestors_clean or not disk_matches(root, expected))
 
         try:
-            # Literal root includes all leaves of a type transition. Unlike
-            # checkout, restore also handles paths deleted from the source tree.
-            if restore_root(after, root, can_restore):
-                materialized += 1
-                restored.append(root)
-            else:
-                # Keeps its marker row: the pre-update base is still on disk, and
-                # committing that file would publish a revert of what upstream just
-                # landed (the journal line alone never reaches the editing session).
-                skipped += 1
+            with finish_root_before_interrupt():
+                # Literal root includes all leaves of a type transition. Unlike
+                # checkout, restore also handles paths deleted from the source tree.
+                if restore_root(after, root, can_restore):
+                    materialized += 1
+                    restored.append(root)
+                else:
+                    # Keeps its marker row: the pre-update base is still on disk, and
+                    # committing that file would publish a revert of what upstream just
+                    # landed (the journal line alone never reaches the editing session).
+                    skipped += 1
         except (OSError, subprocess.CalledProcessError) as error:
             failed += 1
             detail = (getattr(error, "stderr", b"") or b"").decode(errors="replace").strip()
