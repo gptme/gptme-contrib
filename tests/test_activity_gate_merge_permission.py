@@ -1197,11 +1197,20 @@ def test_failed_permission_check_does_not_arm_cooldown(tmp_path: Path) -> None:
     assert marker.read_text().startswith("patch:9001\n")
 
 
-def test_note_that_only_mentions_the_maintainer_gets_the_marker(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "line",
+    [
+        "CI green, ready to merge @maintainer",
+        "CI-green and mergeable — ready to merge when convenient.",
+        "CI-green and mergeable — waiting only on a maintainer merge click.",
+        "CI-green and mergeable — blocked by missing MergePullRequest permission.",
+    ],
+)
+def test_one_line_note_is_replaced_for_the_new_head(tmp_path: Path, line: str) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     marker = tmp_path / "comment_marker"
-    note = _gate_note(HEAD_A) | {"body": "CI green, ready to merge @maintainer"}
+    note = _gate_note(HEAD_A) | {"body": line}
     result = _run_gate(
         tmp_path,
         state_dir,
@@ -1213,7 +1222,7 @@ def test_note_that_only_mentions_the_maintainer_gets_the_marker(tmp_path: Path) 
     assert result.returncode in (0, 1), result.stderr
     log = marker.read_text()
     assert log.startswith("patch:9001\nMergeable, with no Actions run"), log
-    assert "CI green" not in log, log
+    assert line not in log, log
     assert f"bob-pm-human-merge-required head={HEAD_B}" in log, log
 
 

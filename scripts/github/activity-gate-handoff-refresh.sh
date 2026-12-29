@@ -92,7 +92,7 @@ refresh_maintainer_waiting_comment_marker() {
     # may explain what changed, so it keeps its text and only gets the marker.
     local visible own_line
     visible=$(printf '%s' "$old_body" | sed -E "s|<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[^>]*-->||g" | tr -d '\r' | sed '/^[[:space:]]*$/d')
-    own_line='^ci[- ]green( and mergeable)?( \(greptile [0-9]+/5\))?(,| —| -) (\*\*)?(waiting only on a maintainer (merge )?click|ready to merge when convenient|ready (to|for) merge @[a-z0-9_-]+)(\*\*)?\.?[[:space:]]*$'
+    own_line='^ci[- ]green( and mergeable)?( \(greptile [0-9]+/5\))?(,| —| -) (\*\*)?(waiting only on a maintainer (merge )?click|ready to merge when convenient|blocked by missing mergepullrequest permission|ready (to|for) merge @[a-z0-9_-]+)(\*\*)?\.?[[:space:]]*$'
 
     local new_body
     if [ -n "$current_note" ] && [[ "$old_body" == *"but the bot has pull-only access to this repo"* || "${visible,,}" =~ $own_line ]]; then
