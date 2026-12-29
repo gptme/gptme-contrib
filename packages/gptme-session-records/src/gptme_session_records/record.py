@@ -794,14 +794,19 @@ class SessionRecord:
         producer_version: str,
         model: str | None = None,
         prior: float | str | None = None,
+        transcript_revision: str | None = None,
     ) -> None:
         """Queue a computed grade for the grade history.
 
         Call this before overwriting the stored value and pass the old one as
         ``prior``, so a first overwrite keeps it as an "unknown version" row.
+
+        Pass the ``transcript_revision`` read before the transcript was graded.
+        Without it the file is looked at now, which names content the grader
+        never saw if the session wrote more in between.
         """
-        revision = None
-        if self.trajectory_path:
+        revision = transcript_revision
+        if revision is None and self.trajectory_path:
             revision = trajectory_revision_for(Path(self.trajectory_path))
         self._grade_events.append(
             GradeEvent(
@@ -816,7 +821,7 @@ class SessionRecord:
             )
         )
 
-    def record_outcome(self, outcome: str) -> None:
+    def record_outcome(self, outcome: str, *, transcript_revision: str | None = None) -> None:
         """Queue the extractor's outcome for this record (see :meth:`record_grade`)."""
         self.record_grade(
             DIM_OUTCOME,
@@ -824,9 +829,12 @@ class SessionRecord:
             producer_kind=KIND_EXTRACTOR,
             producer_version=extractor_version(),
             prior=self.outcome if self.outcome != "unknown" else None,
+            transcript_revision=transcript_revision,
         )
 
-    def record_transcript_grade(self, result: dict[str, Any]) -> None:
+    def record_transcript_grade(
+        self, result: dict[str, Any], *, transcript_revision: str | None = None
+    ) -> None:
         """Queue the grade in ``extract_from_path`` output; no stored field changes."""
         grade = result.get("grade")
         if isinstance(grade, (int, float)):
@@ -835,9 +843,12 @@ class SessionRecord:
                 float(grade),
                 producer_kind=KIND_EXTRACTOR,
                 producer_version=extractor_version(),
+                transcript_revision=transcript_revision,
             )
 
-    def set_productivity_grade(self, score: float) -> None:
+    def set_productivity_grade(
+        self, score: float, *, transcript_revision: str | None = None
+    ) -> None:
         """Store the productivity dimension alongside the legacy scalar field."""
         self.record_grade(
             DIM_PRODUCTIVITY,
@@ -845,6 +856,7 @@ class SessionRecord:
             producer_kind=KIND_EXTRACTOR,
             producer_version=extractor_version(),
             prior=self.grades.get(DIM_PRODUCTIVITY, self.trajectory_grade),
+            transcript_revision=transcript_revision,
         )
         self.grades["productivity"] = score
         self.trajectory_grade = score

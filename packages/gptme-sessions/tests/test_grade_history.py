@@ -479,3 +479,141 @@ def test_diff_ignores_a_session_regraded_by_the_older_version_afterwards() -> No
     d = diff_versions(events, "outcome", "v1", "v2")
     assert (d.compared, d.changed) == (1, 1)
     assert d.transitions == {"noop -> productive": 1}
+
+
+def _concurrent_regrade(tmp_path: Path, outcome: str) -> None:
+    """Another writer stores ``outcome`` and its history row."""
+    store = SessionStore(sessions_dir=tmp_path)
+    with store.lock():
+        [latest] = store.load_all()
+        latest.record_outcome(outcome)
+        latest.outcome = outcome
+        store.rewrite([latest])
+
+
+@pytest.mark.parametrize("own_verdict", [True, False])
+def test_regrade_that_loses_a_race_does_not_become_the_current_row(
+    tmp_path: Path, monkeypatch, own_verdict: bool
+) -> None:
+    # own_verdict True: this run rewrites the record. False: its verdict equals
+    # the value it read, so only the history is appended to.
+    store = _seed(tmp_path, 1)
+    [seeded] = store.load_all()
+    # Nothing left to backfill, or the record is rewritten in both cases.
+    seeded.category, seeded.duration_seconds = "code", 10
+    store.rewrite([seeded])
+    other = "failed" if own_verdict else "productive"
+
+    def _extract_while_another_writes(path):
+        _concurrent_regrade(tmp_path, other)
+        return _extract(own_verdict)(path)
+
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract_while_another_writes)
+    rc, out = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
+    assert rc == 0, out
+
+    [record] = store.load_all()
+    assert record.outcome == other
+    assert current(store.grade_history().load())[("s0", "outcome")].value == other
+
+
+def test_sync_that_loses_a_race_does_not_become_the_current_row(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = SessionStore(sessions_dir=tmp_path)
+    traj = tmp_path / "pi.jsonl"
+    traj.write_bytes((FIXTURES / "pi" / "productive-codex.jsonl").read_bytes())
+    store.append(
+        SessionRecord(session_id="s0", harness="pi", outcome="noop", trajectory_path=str(traj))
+    )
+
+    def _extract_while_another_writes(path, **_):
+        _concurrent_regrade(tmp_path, "failed")
+        return _extract(True)(path)
+
+    monkeypatch.setattr("gptme_sessions.discovery.discover_pi_sessions", lambda start, end: [traj])
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract_while_another_writes)
+    rc, out = _invoke(["sync", "--harness", "pi", "--signals"], tmp_path)
+    assert rc == 0, out
+
+    [record] = store.load_all()
+    assert record.outcome == "failed"
+    assert current(store.grade_history().load())[("s0", "outcome")].value == "failed"
+
+
+@pytest.mark.parametrize("command", ["regrade", "sync"])
+def test_history_names_the_transcript_that_was_graded(
+    tmp_path: Path, monkeypatch, command: str
+) -> None:
+    """Lines the session writes during extraction are not part of what was graded."""
+    from gptme_sessions.record import trajectory_revision_for
+
+    store = SessionStore(sessions_dir=tmp_path)
+    traj = tmp_path / "pi.jsonl"
+    traj.write_bytes((FIXTURES / "pi" / "productive-codex.jsonl").read_bytes())
+    store.append(
+        SessionRecord(session_id="s0", harness="pi", outcome="noop", trajectory_path=str(traj))
+    )
+    graded = trajectory_revision_for(traj)
+
+    def _extract_then_session_writes(path, **_):
+        result = {**_extract(True)(path), "grade": 0.5}
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("{}\n")
+        return result
+
+    monkeypatch.setattr("gptme_sessions.discovery.discover_pi_sessions", lambda start, end: [traj])
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract_then_session_writes)
+    args = ["--signals"] if command == "sync" else ["--outcome", "all"]
+    rc, out = _invoke([command, "--harness", "pi", *args], tmp_path)
+    assert rc == 0, out
+
+    rows = [e for e in store.grade_history().load() if e.at > "2000"]
+    assert rows and {e.transcript_revision for e in rows} == {graded}
+
+
+def test_post_session_stamps_the_transcript_it_read(tmp_path: Path, monkeypatch) -> None:
+    """A later stamp would make sync skip the lines written during extraction."""
+    from gptme_sessions.record import trajectory_revision_for
+
+    module = importlib.import_module("gptme_session_records.post_session")
+    traj = tmp_path / "codex.jsonl"
+    traj.write_text("{}\n", encoding="utf-8")
+    read = trajectory_revision_for(traj)
+
+    def _extract_then_session_writes(path):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("{}\n")
+        return {
+            **_extract(True)(path),
+            "tool_calls": {},
+            "error_count": 0,
+            "retry_count": 0,
+            "grade": 0.5,
+        }
+
+    monkeypatch.setattr(module, "extract_from_path", _extract_then_session_writes)
+    store = SessionStore(sessions_dir=tmp_path)
+    module.post_session(store=store, harness="codex", model="m", trajectory_path=traj)
+
+    assert [r.trajectory_revision for r in store.load_all()] == [read]
+    rows = {e.dimension: e.transcript_revision for e in store.grade_history().load()}
+    assert rows["transcript_grade"] == rows["productivity"] == read
+
+
+def test_an_annotation_during_regrade_keeps_the_graders_row(tmp_path: Path, monkeypatch) -> None:
+    """An operator's outcome wins on the record but is not a grader's verdict."""
+    store = _seed(tmp_path, 1)
+
+    def _extract_while_operator_annotates(path):
+        rc, out = _invoke(["annotate", "s0", "--outcome", "failed"], tmp_path)
+        assert rc == 0, out
+        return _extract(True)(path)
+
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract_while_operator_annotates)
+    rc, out = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
+    assert rc == 0, out
+
+    assert [r.outcome for r in store.load_all()] == ["failed"]
+    rows = [e for e in store.grade_history().load() if e.dimension == "outcome"]
+    assert [e.value for e in rows] == ["noop", "productive"]  # the prior value, then the verdict
