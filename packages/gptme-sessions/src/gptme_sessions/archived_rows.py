@@ -388,19 +388,20 @@ def replaced_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     ).fetchall()
 
 
-def _is_sealed_session(conn: sqlite3.Connection, path: str, entry: SealedMember) -> bool:
+def _is_sealed_session(conn: sqlite3.Connection, path: str, entry: SealedMember) -> bool | None:
     """Whether the row at *path* and *entry* are one session, by the rule for a
     changed file on disk: a gptme path can be reused by an unrelated chat.
 
-    True when the member cannot be read: the rows may be the last readable copy.
+    None when the member cannot be read: keep the rows, but retry the identity
+    check before replacing their fingerprint or reading sealed text into them.
     """
     for _, data in iter_verified(entry.bundle, {entry.member.arcname: entry.member.sha256}):
         try:
             transcript = read_transcript(Path(path), data=data, mtime_ns=entry.member.mtime_ns)
         except Exception:  # noqa: BLE001 — as in _index_file: one bad member must not stop the build
-            return True
+            return None
         return session_index._carried_join(conn, Path(path), transcript) is not None
-    return True
+    return None
 
 
 def fall_back_to_sealed(
@@ -434,15 +435,30 @@ def fall_back_to_sealed(
             not found
             or sealed_as(path, known[path], sealed)
             or not conn.execute(
-                "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NULL", (path,)
+                "SELECT 1 FROM sessions WHERE path = ?"
+                " AND (archived_at IS NULL OR archived_at LIKE ?)",
+                (path, UNVERIFIED + "%"),
             ).fetchone()
         ):
             paths.append(path)
             continue
         newest = max(found, key=lambda m: m.member.mtime_ns)
-        if target == path and not _is_sealed_session(conn, path, newest):
-            paths.append(path)
-            continue
+        if target == path:
+            same = _is_sealed_session(conn, path, newest)
+            if same is None:
+                # The rows may be the last readable copy. Mark them for keeping,
+                # not as a match: the original fingerprint forces a fresh check.
+                now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                conn.execute(
+                    "UPDATE sessions SET archived_at = ? WHERE path = ?",
+                    (UNVERIFIED + now, path),
+                )
+                paths.append(path)
+                continue
+            if not same:
+                conn.execute("UPDATE sessions SET archived_at = NULL WHERE path = ?", (path,))
+                paths.append(path)
+                continue
         member = newest.member
         file_id = f"0:{member.ino}"  # the device is not recorded, and not compared
         token = session_index._stamp_token(f"{member.mtime_ns}:{file_id}")

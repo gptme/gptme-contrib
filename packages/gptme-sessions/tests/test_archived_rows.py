@@ -589,6 +589,56 @@ def test_unrelated_transcript_of_the_same_size_does_not_pass_for_the_sealed_one(
     assert not _citations(index, "llama") and not _citations(index, "zebra")
 
 
+@pytest.mark.parametrize("related", [True, False])
+@pytest.mark.parametrize("damage", ["missing", "garbage", "truncated", "parse"])
+def test_restored_copy_identity_is_retried_after_bundle_recovery(
+    env: dict, related: bool, damage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index, victim = env["index"], env["paths"][0]
+    original = victim.read_text()
+    victim.unlink()
+    copy = (
+        original
+        if related
+        else original.replace("zebra", "llama").replace("2026-03-01", "2026-06-01")
+    )
+    victim.write_text(copy)
+    build_index(index, paths=env["paths"])
+    fingerprint = _rows(index, "SELECT size, mtime_ns, file_id FROM files ORDER BY path")
+    victim.unlink()
+    (bundle,) = env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    bundle.unlink()
+    if damage == "parse":
+        bundle.write_bytes(good)
+
+        def fail_parse(*args: object, **kwargs: object) -> None:
+            raise ValueError("unreadable transcript")
+
+        monkeypatch.setattr(archived_rows, "read_transcript", fail_parse)
+    elif damage != "missing":
+        bundle.write_bytes(b"not an xz stream" if damage == "garbage" else good[: len(good) // 2])
+
+    for rebuild in (False, True):
+        stats = build_index(
+            index, paths=env["paths"][1:], archives=[env["bundles"]], rebuild=rebuild
+        )
+        assert (stats.unverified, stats.removed) == (1, 0)
+        assert _citations(index, "zebra" if related else "llama")
+        assert (
+            _rows(index, "SELECT size, mtime_ns, file_id FROM files ORDER BY path") == fingerprint
+        )
+    build_index(index, paths=env["paths"][1:])  # no bundle still keeps the only readable rows
+    assert _citations(index, "zebra" if related else "llama")
+
+    monkeypatch.undo()
+    bundle.write_bytes(good)
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.archived, stats.removed) == ((1, 0) if related else (0, 1))
+    assert bool(_citations(index, "zebra")) is related
+    assert not _citations(index, "llama")
+
+
 def test_restored_copy_stays_while_the_bundle_cannot_be_read(env: dict) -> None:
     index, victim = env["index"], env["paths"][0]
     original = victim.read_bytes()

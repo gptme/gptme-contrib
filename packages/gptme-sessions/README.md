@@ -450,7 +450,10 @@ reappears on disk is re-read and is no longer archived; when an unchanged copy r
 the bundle is deleted again, the next `index --archive` marks it archived again. The same goes for a sealed Codex rollout
 that Codex later compresses to `.jsonl.zst`, or back when it is resumed: it stays one session. An unreadable manifest is an error rather
 than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
-damaged file) the rows stay and the next run checks again.
+damaged file) the rows stay and the next run checks again. For a restored copy whose identity
+cannot yet be checked, its indexed fingerprint stays unchanged until the bundle is readable.
+The next `index --archive` checks identity before accepting the sealed member: a restored session
+is archived, and an unrelated session at the same path is dropped without mixing their rows.
 
 An `--archive` directory with no manifest (an unmounted drive, or a `seal --out` directory that has
 sealed nothing yet) cannot vouch for anything. While any indexed session has no transcript on disk
