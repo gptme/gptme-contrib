@@ -33,25 +33,34 @@ class _ImportPolicy(EmailPolicy):
 IMPORT_POLICY = cast("EmailPolicy[EmailMessage]", _ImportPolicy())
 
 
-def generated_message_id(message: Message, raw: bytes, maildir_name: str = "") -> str:
+def generated_message_id(message: Message, raw: bytes, delivery: str = "") -> str:
     """A Message-ID for a mail that came without one, the same in each run.
 
-    ``Received`` and ``Date`` distinguish repeat deliveries of the same text.
-    When neither is present (e.g. a local script writing directly into a
-    maildir without an MTA), fall back to ``maildir_name`` (the maildir unique
-    prefix before ``:``) so separate files do not collide while resyncing the
-    same file stays idempotent.
+    ``Received`` is part of it: a device that sends the same text again, without
+    a Date, has sent a second mail. ``delivery`` tells apart two such mails that
+    have no ``Received`` either.
     """
     names = ("received", "from", "to", "date", "subject")
     fields = [f"{k.lower()}:{v}" for k, v in message.raw_items() if k.lower() in names]
-    if maildir_name and not any(
-        k.lower() in ("received", "date") and v.strip() for k, v in message.raw_items()
-    ):
-        fields.append(f"maildir:{maildir_name}")
+    if delivery:
+        fields.append(f"delivery:{delivery}")
     body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")[2]
     head = "\n".join(fields).replace("\r\n", "\n").encode("utf-8", errors="surrogateescape")
     digest = hashlib.sha256(hashlib.sha256(head).digest() + body).hexdigest()
     return f"<no-id-{digest[:32]}@gptmail.invalid>"
+
+
+def has_delivery_time(message: Message) -> bool:
+    """Whether a repeat of this mail would differ in ``Received`` or ``Date``."""
+    return any(k.lower() in ("received", "date") and v.strip() for k, v in message.raw_items())
+
+
+def maildir_unique_name(name: str) -> str:
+    """The part of a maildir filename that stays when flags or mbsync's UID change.
+
+    ``;`` and ``!`` replace ``:`` before the flags where filenames cannot have it.
+    """
+    return re.split(r"[:;!]2,|,U=", name, maxsplit=1)[0]
 
 
 def _is_harmless(defect: Exception) -> bool:

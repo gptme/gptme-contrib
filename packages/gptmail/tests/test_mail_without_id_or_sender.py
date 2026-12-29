@@ -74,22 +74,61 @@ def test_same_text_delivered_twice_without_id_or_date_is_two_mails(agent: AgentE
     assert len(_sync(agent)) == 2
 
 
-def test_same_text_delivered_twice_without_id_date_or_received_is_two_mails(
-    agent: AgentEmail,
-) -> None:
-    body = f"From: alice@example.com\n{HEAD}Subject: disk full\n\n/var is 100%\n"
-    _drop(agent, "1704103200.1.host", body)
-    _drop(agent, "1704103260.2.host", body)
+UNDATED = f"From: alice@example.com\n{HEAD}Subject: disk full\n\n/var is 100%\n"
 
-    first = _sync(agent)
-    assert len(first) == 2
 
-    # Moving a file to cur/ with flags and losing sync state stays idempotent.
-    (agent.external_maildir_inbox / "new" / "1704103200.1.host").rename(
-        agent.external_maildir_inbox / "cur" / "1704103200.1.host:2,S"
-    )
+@pytest.mark.parametrize("same_run", [True, False])
+def test_undated_text_delivered_twice_is_two_mails(agent: AgentEmail, same_run: bool) -> None:
+    """A local script that writes to the maildir adds neither Date nor Received."""
+    _drop(agent, "1704103200.1.host", UNDATED)
+    if not same_run:
+        assert len(_sync(agent)) == 1
+    _drop(agent, "1704103260.2.host", UNDATED)
+
+    both = _sync(agent)
+    assert len(both) == 2
+    assert _sync(agent) == both
     (agent.email_dir / ".sync_state_inbox.json").unlink()
+    assert _sync(agent) == both
+
+
+def test_undated_text_repeated_after_archiving_is_a_new_mail(agent: AgentEmail) -> None:
+    _drop(agent, "1704103200.1.host", UNDATED)
+    first = _sync(agent)
+    stored = next((agent.email_dir / "inbox").glob("*.md"))
+    stored.rename(agent.email_dir / "archive" / stored.name)
+
+    _drop(agent, "1704103260.2.host", UNDATED)
+    second = _sync(agent)
+    assert len(second) == 1
+    assert second != first
+
+
+@pytest.mark.parametrize(
+    "renamed",
+    ["1704103200.1.host,U=7:2,S", "1704103200.1.host,U=9:2,", "1704103200.1.host;2,S"],
+)
+@pytest.mark.parametrize("lost_state", [True, False])
+def test_renamed_undated_mail_stays_one_mail(
+    agent: AgentEmail, renamed: str, lost_state: bool
+) -> None:
+    """Reading a mail or a new mbsync UID renames its file."""
+    _drop(agent, "1704103200.1.host,U=7", UNDATED)
+    first = _sync(agent)
+    (agent.external_maildir_inbox / "new" / "1704103200.1.host,U=7").rename(
+        agent.external_maildir_inbox / "cur" / renamed
+    )
+    if lost_state:
+        (agent.email_dir / ".sync_state_inbox.json").unlink()
     assert _sync(agent) == first
+
+
+def test_undated_mail_keeps_the_id_it_was_stored_under(agent: AgentEmail) -> None:
+    """Reply state is kept by ID: a new one would have the mail answered again."""
+    _drop(agent, "1704103200.1.host", UNDATED)
+    _sync(agent)
+    names = [p.name for p in (agent.email_dir / "inbox").glob("*.md")]
+    assert names == ["no-id-8e7443ebea67418b523567567ed98e7f_at_gptmail.invalid.md"]
 
 
 @pytest.mark.parametrize("wildcard", [False, True])

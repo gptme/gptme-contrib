@@ -81,7 +81,13 @@ from gptmail.dedup import (
     _strip_send_audit,
 )
 from gptmail.from_header import single_sender
-from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
+from gptmail.maildir_headers import (
+    IMPORT_POLICY,
+    generated_message_id,
+    has_delivery_time,
+    imported_from_headers,
+    maildir_unique_name,
+)
 from gptmail.message_ids import bare_message_id, header_message_ids
 
 logger = logging.getLogger(__name__)
@@ -2670,6 +2676,8 @@ class AgentEmail:
         # OPTIMIZATION 1: Load sync state to skip already-processed files
         processed_files = self._load_sync_state(folder)
         initial_processed_count = len(processed_files)
+        known_deliveries = {maildir_unique_name(name) for name in processed_files}
+        imported_now: set[str] = set()
 
         # OPTIMIZATION 2: Pre-load existing markdown filenames into a set
         # This avoids N filesystem existence checks (O(1) set lookup instead)
@@ -2710,7 +2718,24 @@ class AgentEmail:
                     message_id = _single_line_header(raw_message_id) if raw_message_id else ""
                     if not message_id:
                         # Common from devices, scripts and web forms.
-                        message_id = generated_message_id(email_msg, msg_bytes, maildir_filename)
+                        message_id = generated_message_id(email_msg, msg_bytes)
+                        stored_name = self._format_filename(message_id).replace("/", "_")
+                        delivery = maildir_unique_name(msg_path.name)
+                        # The same text again, with nothing in it to tell the two
+                        # apart. It is a second mail if we know this file is new;
+                        # after a lost sync state we do not, and keep one copy.
+                        if (
+                            not has_delivery_time(email_msg)
+                            and (
+                                stored_name in existing_files
+                                or (self.email_dir / "archive" / stored_name).is_file()
+                            )
+                            and (
+                                stored_name in imported_now
+                                or (known_deliveries and delivery not in known_deliveries)
+                            )
+                        ):
+                            message_id = generated_message_id(email_msg, msg_bytes, delivery)
                         del email_msg["Message-ID"]
                         email_msg["Message-ID"] = message_id
 
@@ -2808,6 +2833,7 @@ class AgentEmail:
                     # Track successful sync for incremental optimization
                     processed_files.add(maildir_filename)
                     existing_files.add(filename)
+                    imported_now.add(filename)
 
                     # Store flags for future use
                     if flags:
