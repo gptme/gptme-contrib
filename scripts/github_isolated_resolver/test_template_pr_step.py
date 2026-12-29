@@ -85,7 +85,9 @@ def test_deployed_generate_routes_by_key(tmp_path, key, model, requested, expect
     assert (proc.returncode == 0) is (expected is not None)
 
 
-def run_step(tmp_path: Path, listed: list[dict], *, list_exit: int = 0) -> list[str]:
+def run_step(
+    tmp_path: Path, listed: list[dict], *, list_exit: int = 0, status: str = "published"
+) -> list[str]:
     """Run the step; return the `gh pr create` calls it made."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -104,7 +106,7 @@ def run_step(tmp_path: Path, listed: list[dict], *, list_exit: int = 0) -> list[
     (tmp_path / "publish.json").write_text(
         json.dumps(
             {
-                "status": "published",
+                "status": status,
                 "branch": "gptme-bot/issue-7",
                 "pr_title": "t",
                 "pr_body": "b",
@@ -170,3 +172,13 @@ def test_pr_list_failure_fails_step_without_creating_pr(tmp_path):
         run_step(tmp_path, [], list_exit=17)
     assert exc.value.returncode == 17
     assert not (tmp_path / "calls").exists()
+
+
+@needs_jq
+def test_no_change_is_green_without_a_pr_and_other_statuses_fail(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    assert run_step(tmp_path / "a", [], status="no-change") == []
+    with pytest.raises(subprocess.CalledProcessError):
+        run_step(tmp_path / "b", [], status="other")
+    assert not (tmp_path / "b" / "calls").exists()
