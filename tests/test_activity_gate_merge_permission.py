@@ -26,6 +26,8 @@ SCRIPT = REPO_ROOT / "scripts" / "github" / "activity-gate.sh"
 TEST_REPO = "testorg/testrepo"
 TEST_PR = 42
 TEST_HEAD_SHA = "deadbeef1234"
+# A full-length head, so the head-scoped PM handoff marker is written.
+TEST_FULL_HEAD_SHA = "8cc026a3e2c8e1f8fd05a0243f99452351611161"
 
 # Fake gh: drives check_merge_ready. Permission is env-controlled (TEST_CAN_MERGE),
 # the PR is CLEAN/MERGEABLE, there are no prior bot comments (so the existing
@@ -115,6 +117,7 @@ def _run_gate(
     comments: list[dict] | None = None,
     updated_at: str | None = None,
     rollup: list[dict] | None = None,
+    head_sha: str = TEST_HEAD_SHA,
 ) -> subprocess.CompletedProcess[str]:
     fake_gh = tmp / "gh"
     fake_gh.write_text(FAKE_GH)
@@ -123,7 +126,7 @@ def _run_gate(
     env = os.environ.copy()
     env["TEST_REPO"] = TEST_REPO
     env["TEST_PR_NUMBER"] = str(TEST_PR)
-    env["TEST_HEAD_SHA"] = TEST_HEAD_SHA
+    env["TEST_HEAD_SHA"] = head_sha
     env["TEST_CAN_MERGE"] = can_merge
     env["COMMENT_MARKER"] = str(marker)
     if comments is not None:
@@ -167,6 +170,39 @@ def test_pull_only_repo_suppresses_merge_ready_and_posts_comment() -> None:
         assert "merge_ready" not in result.stdout, result.stdout
         assert marker.exists(), "expected a maintainer-waiting comment to be posted"
         assert marker.read_text().count("comment:") == 1, marker.read_text()
+        # A short/unknown head cannot be head-scoped, so no marker is claimed.
+        assert (
+            "bob-pm-human-merge-required" not in marker.read_text()
+        ), marker.read_text()
+
+
+def test_pull_only_handoff_carries_head_marker() -> None:
+    """The handoff comment ends with the head-scoped PM marker.
+
+    PM dispatch recovery recognises a handoff only by
+    ``<!-- bob-pm-human-merge-required head=<40-char sha> -->``. The anchor
+    phrase alone suppresses this gate but left recovery re-arming the slot and
+    relaunching workers at a handed-off head (ActivityWatch/aw-webui#1604,
+    2026-12-29).
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        marker = tmp / "comment_marker"
+
+        result = _run_gate(
+            tmp,
+            state_dir,
+            can_merge="false",
+            marker=marker,
+            head_sha=TEST_FULL_HEAD_SHA,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        body = marker.read_text()
+        assert (
+            f"<!-- bob-pm-human-merge-required head={TEST_FULL_HEAD_SHA} -->" in body
+        ), body
 
 
 def test_mergeable_repo_still_emits_merge_ready() -> None:
