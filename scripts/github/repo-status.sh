@@ -480,7 +480,12 @@ else
     trap 'rm -rf "$TMPDIR"' EXIT
 
     # Fetch repo lists in parallel
-    gh repo list gptme --no-archived --json nameWithOwner --jq '.[].nameWithOwner' --limit 30 > "$TMPDIR/org_repos.txt" 2>/dev/null &
+    # GitHub lists each security advisory's temporary private fork
+    # (<repo>-ghsa-xxxx-xxxx-xxxx) as an org repo. Those forks run no Actions
+    # (404, shown as Unavailable) and, under a fixed limit, pushed real repos
+    # out of the list, so drop them before the limit applies.
+    gh repo list gptme --no-archived --json nameWithOwner --limit 200 \
+        --jq '.[].nameWithOwner | select(test("-ghsa(-[a-z0-9]{4}){3}$") | not)' > "$TMPDIR/org_repos.txt" 2>/dev/null &
     gh repo list "${GH_USER:-ErikBjare}" --no-archived --source --json nameWithOwner,pushedAt --limit 10 > "$TMPDIR/personal_repos.json" 2>/dev/null &
     wait
 

@@ -153,7 +153,9 @@ def _update_ledger(key: str | None, path: Path | None, now: datetime | None) -> 
         path.parent.mkdir(parents=True, exist_ok=True)
         # Lock a stable sidecar, not the ledger inode replaced below. Independent
         # timers must serialize the entire read/merge/replace to retain every ack.
-        with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+        with path.with_suffix(path.suffix + ".lock").open(
+            "a", encoding="utf-8"
+        ) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             acks = load_acks(path)
             if key is None and _parse_ts(acks.get("_since")) is not None:

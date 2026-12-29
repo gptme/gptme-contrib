@@ -64,7 +64,7 @@ def sample_delta_file(temp_dir):
     }
 
     delta_file = delta_dir / "delta_123abc456def.json"
-    with open(delta_file, "w") as f:
+    with open(delta_file, "w", encoding="utf-8") as f:
         json.dump(delta_data, f)
 
     return delta_dir
@@ -113,7 +113,7 @@ def multiple_deltas(temp_dir):
 
     for delta_data in deltas_data:
         delta_file = delta_dir / f"{delta_data['delta_id']}.json"
-        with open(delta_file, "w") as f:
+        with open(delta_file, "w", encoding="utf-8") as f:
             json.dump(delta_data, f)
 
     return delta_dir
@@ -285,7 +285,7 @@ class TestLoadDeltas:
             "rationale": "test",
             "review_status": "pending",
         }
-        with open(delta_dir / "valid.json", "w") as f:
+        with open(delta_dir / "valid.json", "w", encoding="utf-8") as f:
             json.dump(valid_delta, f)
 
         deltas = _load_deltas(delta_dir)

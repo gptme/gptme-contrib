@@ -242,7 +242,7 @@ def _load_daily_summary_dict(daily_path_base: str) -> dict[str, object] | None:
     json_path = Path(daily_path_base).with_suffix(".json")
     if json_path.exists():
         try:
-            with open(json_path) as f:
+            with open(json_path, encoding="utf-8") as f:
                 data: dict[str, object] = json.load(f)
                 return data
         except (json.JSONDecodeError, OSError):
@@ -251,9 +251,10 @@ def _load_daily_summary_dict(daily_path_base: str) -> dict[str, object] | None:
     # Fall back to markdown parsing
     md_path = Path(daily_path_base).with_suffix(".md")
     if md_path.exists():
-        content = md_path.read_text()
+        content = md_path.read_text(encoding="utf-8")
         return {
             "date": Path(daily_path_base).stem,
+            "narrative": extract_narrative_from_md(content),
             "accomplishments": extract_list_from_md(content, "Accomplishments"),
             "themes": extract_list_from_md(content, "Themes"),
             "key_insight": extract_single_from_md(content, "Key Insight"),
@@ -264,6 +265,19 @@ def _load_daily_summary_dict(daily_path_base: str) -> dict[str, object] | None:
     return None
 
 
+def _load_daily_summaries(start: date, end: date) -> list[dict[str, object]]:
+    """Load the saved daily summaries from start to end, both included."""
+    summaries = []
+    current = start
+    while current <= end:
+        summary = _load_daily_summary_dict(str(SUMMARIES_DIR / "daily" / current.isoformat()))
+        if summary:
+            summary.setdefault("date", current.isoformat())
+            summaries.append(summary)
+        current += timedelta(days=1)
+    return summaries
+
+
 def _load_weekly_summary_dict(weekly_path_base: str) -> dict[str, object] | None:
     """Try to load a weekly summary as a dict, preferring JSON over markdown parsing."""
     from pathlib import Path
@@ -272,7 +286,7 @@ def _load_weekly_summary_dict(weekly_path_base: str) -> dict[str, object] | None
     json_path = Path(weekly_path_base).with_suffix(".json")
     if json_path.exists():
         try:
-            with open(json_path) as f:
+            with open(json_path, encoding="utf-8") as f:
                 data: dict[str, object] = json.load(f)
                 return data
         except (json.JSONDecodeError, OSError):
@@ -281,7 +295,7 @@ def _load_weekly_summary_dict(weekly_path_base: str) -> dict[str, object] | None
     # Fall back to markdown parsing
     md_path = Path(weekly_path_base).with_suffix(".md")
     if md_path.exists():
-        content = md_path.read_text()
+        content = md_path.read_text(encoding="utf-8")
         milestones = extract_list_from_md(content, "Major Milestones")
         if not milestones:
             milestones = extract_list_from_md(content, "Milestones")
@@ -294,9 +308,16 @@ def _load_weekly_summary_dict(weekly_path_base: str) -> dict[str, object] | None
             "trends": extract_list_from_md(content, "Observed Trends"),
             "patterns": extract_list_from_md(content, "Observed Trends"),
             "key_decisions": [],
+            "narrative": extract_narrative_from_md(content),
             "weekly_insight": "",
         }
     return None
+
+
+def _require_summary(result: dict, period: str) -> None:
+    """Refuse a failed reply, so that it is not saved over an earlier good summary."""
+    if result.get("_cc_failed"):
+        raise ValueError(f"The model returned no usable summary for {period}; nothing was saved")
 
 
 def generate_daily_with_cc(
@@ -312,7 +333,7 @@ def generate_daily_with_cc(
         raise ValueError(f"No entries for {target_date}")
 
     # Load content for each entry
-    entry_contents = [(p, p.read_text()) for p in entries]
+    entry_contents = [(p, p.read_text(encoding="utf-8")) for p in entries]
 
     # Fetch data once, use for both prompt context and metrics
     if verbose:
@@ -324,6 +345,7 @@ def generate_daily_with_cc(
 
     # Get summary from Claude Code
     result = summarize_daily_with_cc(entry_contents, str(target_date), extra_context=extra_context)
+    _require_summary(result, str(target_date))
 
     # Build interactions from LLM + GitHub reviews
     interactions = _build_interactions_from_result(result)
@@ -404,19 +426,7 @@ def generate_weekly_summary_cc(
     start_date = first_monday + timedelta(weeks=week_num - 1)
     end_date = start_date + timedelta(days=6)
 
-    # Load daily summaries — prefer JSON, fall back to markdown
-    daily_summaries = []
-    current_date = start_date
-    while current_date <= end_date:
-        daily_path_base = str(SUMMARIES_DIR / "daily" / current_date.isoformat())
-        summary_dict = _load_daily_summary_dict(daily_path_base)
-        if summary_dict:
-            # Ensure date is set
-            if "date" not in summary_dict:
-                summary_dict["date"] = current_date.isoformat()
-            daily_summaries.append(summary_dict)
-        current_date += timedelta(days=1)
-
+    daily_summaries = _load_daily_summaries(start_date, end_date)
     if not daily_summaries:
         raise ValueError(f"No daily summaries found for {week}")
 
@@ -430,6 +440,7 @@ def generate_weekly_summary_cc(
 
     # Call Claude Code backend with full daily context
     cc_result = summarize_weekly_with_cc(daily_summaries, week, extra_context=extra_context)
+    _require_summary(cc_result, week)
 
     # Convert to WeeklySummary schema
     decisions = []
@@ -503,13 +514,34 @@ def extract_single_from_md(content: str, section: str) -> str:
     return ""
 
 
+def extract_narrative_from_md(content: str) -> str:
+    """Extract the prose that ``to_markdown()`` writes between the metrics and the first section."""
+    import re
+
+    # What comes before the prose: title, date range, metrics lines and the model table.
+    header = re.compile(
+        r"# |\*\d{4}-\d\d-\d\d to \d{4}-\d\d-\d\d\*$|## Model Usage$|\|"
+        r"|\*\*(Sessions|Commits|PRs merged|Issues closed|Models|Tokens|Cost)\*\*: "
+    )
+    # The first section, also in the older "**Section**:" style that the list parser reads.
+    section = re.compile(r"##+ |\*\*[^*]+\*\*:?\s*$|\*\*Key Insight\*\*")
+    prose: list[str] = []
+    for line in content.splitlines():
+        if not prose and (not line.strip() or header.match(line)):
+            continue
+        if section.match(line):
+            break
+        prose.append(line)
+    return "\n".join(prose).strip()
+
+
 def generate_monthly_summary_cc(
     month: str,
     verbose: bool = False,
     repos: list[str] | None = None,
 ):
     """Generate monthly summary using Claude Code backend."""
-    from .cc_backend import summarize_monthly_with_cc
+    from .cc_backend import _has_text, summarize_monthly_with_cc
     from .schemas import Decision, Metrics
 
     # Parse month to get weeks
@@ -520,24 +552,27 @@ def generate_monthly_summary_cc(
     else:
         last_day = date(year, month_num + 1, 1) - timedelta(days=1)
 
-    # Load weekly summaries — prefer JSON, fall back to markdown
-    weekly_summaries = []
+    # Load each week that touches the month. The last one is often not summarised
+    # yet on the 1st, so use its days in the month instead.
+    weekly_summaries: list[dict[str, object]] = []
     current = first_day
-    weeks_processed: set[str] = set()
     while current <= last_day:
         week = current.strftime("%G-W%V")
-        if week not in weeks_processed:
-            weeks_processed.add(week)
-            weekly_path_base = str(SUMMARIES_DIR / "weekly" / week)
-            summary_dict = _load_weekly_summary_dict(weekly_path_base)
-            if summary_dict:
-                if "week" not in summary_dict:
-                    summary_dict["week"] = week
-                weekly_summaries.append(summary_dict)
-        current += timedelta(days=1)
+        week_end = min(current + timedelta(days=6 - current.weekday()), last_day)
+        summary_dict = _load_weekly_summary_dict(str(SUMMARIES_DIR / "weekly" / week))
+        # A saved file that says nothing is not a summary: the pre-fix path wrote
+        # exactly those when the model failed, and they must not hide their days.
+        if summary_dict and _has_text(
+            [summary_dict.get(key) for key in ("narrative", "top_accomplishments", "milestones")]
+        ):
+            summary_dict.setdefault("week", week)
+            weekly_summaries.append(summary_dict)
+        elif days := _load_daily_summaries(current, week_end):
+            weekly_summaries.append({"week": week, "daily_summaries": days})
+        current = week_end + timedelta(days=1)
 
     if not weekly_summaries:
-        raise ValueError(f"No weekly summaries found for {month}")
+        raise ValueError(f"No weekly or daily summaries found for {month}")
 
     # Fetch data once, use for both prompt context and metrics
     if verbose:
@@ -549,6 +584,7 @@ def generate_monthly_summary_cc(
 
     # Call Claude Code backend with full weekly context
     cc_result = summarize_monthly_with_cc(weekly_summaries, month, extra_context=extra_context)
+    _require_summary(cc_result, month)
 
     # Convert to MonthlySummary schema
     decisions = []
@@ -1142,6 +1178,8 @@ def backfill(
         current += timedelta(days=1)
 
     click.echo(f"\nBackfill complete: {generated} generated, {skipped} skipped, {failed} failed")
+    if failed:
+        ctx.exit(1)
 
 
 @cli.command()

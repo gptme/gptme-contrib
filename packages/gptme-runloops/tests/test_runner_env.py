@@ -409,7 +409,9 @@ def test_run_work_file_backend_paths_follow_runner_home(
             if "/fake/run.sh" in argv:
                 transcript = Path(plan.trajectory_path)
                 transcript.parent.mkdir(parents=True, exist_ok=True)
-                transcript.write_text("x" * (run_item.CC_TRAJECTORY_MIN_BYTES + 1))
+                transcript.write_text(
+                    "x" * (run_item.CC_TRAJECTORY_MIN_BYTES + 1), encoding="utf-8"
+                )
                 # Avoid sleeping to cross the resolver's integer-second floor.
                 import time
 

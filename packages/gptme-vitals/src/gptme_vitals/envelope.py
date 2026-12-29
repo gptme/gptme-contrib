@@ -101,6 +101,8 @@ class PageEnvelope:
     :param detail: un-projected payload. **Private root only.**
     :param core: explicit allowlisted projection (enums and numbers). The only
         field that may reach a served tree or a ``core.json`` dimension.
+    :param page_status: the status of the page a card links to, when that is not what
+        this envelope reports to ``core.json``. It only affects what is shown.
     """
 
     slug: str
@@ -110,6 +112,7 @@ class PageEnvelope:
     lines: tuple[str, ...] = ()
     detail: dict | None = None
     core: dict | None = None
+    page_status: Status | None = None
 
     def __post_init__(self) -> None:
         if not self.slug or not self.slug.strip():
@@ -118,6 +121,8 @@ class PageEnvelope:
         # out of JSON, say): Status(...) raises on an unrecognised value rather
         # than letting it reach a rollup that would silently skip it.
         object.__setattr__(self, "status", Status(self.status))
+        if self.page_status is not None:
+            object.__setattr__(self, "page_status", Status(self.page_status))
         if not isinstance(self.headline, str):
             raise TypeError(
                 f"headline must be a str, got {type(self.headline).__name__}"
@@ -141,6 +146,24 @@ class PageEnvelope:
         """Whether this status carries severity (vs. being an absence of signal)."""
         return self.status in RANKABLE_STATUSES
 
+    @property
+    def shown_status(self) -> Status:
+        """The status a card or page shows: never better than ``status``.
+
+        The worse of ``status`` and ``page_status``, so that marking an old envelope
+        stale still shows on a card whose ``page_status`` is healthy.
+        """
+        problems = [
+            s
+            for s in (self.status, self.page_status)
+            if s in RANKABLE_STATUSES and s is not Status.HEALTHY
+        ]
+        if problems:
+            return min(problems, key=RANKABLE_STATUSES.index)
+        if self.page_status is None or self.status is not Status.HEALTHY:
+            return self.status
+        return self.page_status
+
     def to_public(self) -> dict[str, object]:
         """The served-tree representation. ``detail`` is structurally absent."""
         payload: dict[str, object] = {
@@ -151,6 +174,8 @@ class PageEnvelope:
             "headline": self.headline,
             "lines": list(self.lines),
         }
+        if self.page_status is not None:
+            payload["page_status"] = str(self.page_status)
         if self.core is not None:
             payload["core"] = self.core
         return payload

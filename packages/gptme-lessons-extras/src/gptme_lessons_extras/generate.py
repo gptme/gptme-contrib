@@ -73,7 +73,7 @@ def save_lesson_draft(lesson_markdown: str, title: str, output_dir: Path) -> Pat
     # Replace placeholder keywords in YAML frontmatter
     updated_markdown = replace_placeholder_keywords(clean_markdown, keywords)
 
-    with open(filepath, "w") as f:
+    with open(filepath, "w", encoding="utf-8") as f:
         f.write(updated_markdown)
 
     return filepath
@@ -172,7 +172,7 @@ def generate_lessons_with_evolution(
     Returns:
         List of paths to generated lesson files
     """
-    with open(analysis_file) as f:
+    with open(analysis_file, encoding="utf-8") as f:
         analysis = json.load(f)
 
     # Support both formats: top-level "experiences" or nested "learnable_moments"

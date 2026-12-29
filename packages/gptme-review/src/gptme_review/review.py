@@ -3,8 +3,10 @@
 Writer-port slice 3c. The reviewer identity comes from
 ``AI_REVIEW_REVIEWER_LOGIN`` and ``AI_REVIEW_MARKER_NAMESPACE``; both are
 required, because there is no package-default identity to post under.
-Routing is OpenRouter-only with the package REVIEW key, and the advertised
-maintainer commands are review-only (:func:`gptme_review.writer.default_io`).
+Routing is OpenRouter-only with the package REVIEW key, unless
+``AI_REVIEW_CLAUDE_MODEL`` moves it to the host's own Claude Code login
+(:mod:`gptme_review.claude_host`). The advertised maintainer commands are
+review-only (:func:`gptme_review.writer.default_io`).
 Hosts with a subscription panel, agent engine, verifier or ledgers keep their
 own entry point and bind :mod:`gptme_review.writer` with their own namespace.
 """
@@ -15,7 +17,7 @@ import os
 import sys
 from collections.abc import Sequence
 
-from gptme_review import lifecycle, writer
+from gptme_review import claude_host, lifecycle, writer
 from gptme_review.core import ReviewError
 from gptme_review.shard import EXIT_DEFERRED
 from gptme_review.sweep import sweep_identity
@@ -39,7 +41,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    bound = writer.bind_io(writer.default_io(identity))
+    io = writer.default_io(identity)
+    if claude_model := os.environ.get(claude_host.MODEL_ENV, "").strip():
+        io = claude_host.use_claude(io, claude_model)
+    bound = writer.bind_io(io)
     with lifecycle.lifecycle_context() as run:
         try:
             result: int = bound.review_main(argv, description=__doc__)

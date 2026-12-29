@@ -2442,25 +2442,37 @@ class TestRegradeCommand:
         assert persisted.outcome == "noop"
         assert "reset to unknown" not in out
 
-    def test_regrade_no_trajectory_resets_to_unknown(self, tmp_path: Path) -> None:
-        """Records with missing trajectory files are reset to outcome=unknown."""
+    @pytest.mark.parametrize(
+        "outcome", ["productive", "noop", "unknown", "failed", "violated_policy"]
+    )
+    @pytest.mark.parametrize("trajectory_path", [None, "nonexistent.jsonl"])
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_regrade_missing_transcript_preserves_record(
+        self, tmp_path: Path, outcome: str, trajectory_path: str | None, dry_run: bool
+    ) -> None:
+        """A pruned or unavailable transcript is no evidence for a new outcome."""
         store = SessionStore(sessions_dir=tmp_path)
         store.append(
             SessionRecord(
                 session_id="missing-traj",
                 harness="codex",
-                outcome="noop",
-                trajectory_path=str(tmp_path / "nonexistent.jsonl"),
+                outcome=outcome,
+                trajectory_path=str(tmp_path / trajectory_path) if trajectory_path else None,
             )
         )
 
-        rc, out = _invoke(["regrade", "--outcome", "noop"], tmp_path)
+        before = store.path.read_bytes()
+        args = ["regrade", "--outcome", "all"] + (["--dry-run"] if dry_run else [])
+        rc, out = _invoke(args, tmp_path)
 
         assert rc == 0, out
-        assert "Regraded 1 record(s)" in out
-
         persisted = store.load_all()[0]
-        assert persisted.outcome == "unknown"
+        assert persisted.outcome == outcome
+        assert store.path.read_bytes() == before
+        assert "not regraded: transcript missing" in out
+        assert ("missing-traj" in out) == dry_run
+        assert f"{'Would regrade' if dry_run else 'Regraded'} 0 record(s)" in out
+        assert "reset to unknown" not in out
 
     def test_regrade_harness_filter_skips_other_harnesses(
         self, tmp_path: Path, monkeypatch
@@ -2550,7 +2562,7 @@ class TestRegradeCommand:
         assert "→ noop" not in out
 
     def test_regrade_all_does_not_erase_failed(self, tmp_path: Path, monkeypatch) -> None:
-        """--outcome all flips false-noops but leaves failed records intact."""
+        """--outcome all keeps failed and missing-transcript records while updating others."""
         store = SessionStore(sessions_dir=tmp_path)
         traj = self._make_codex_traj(tmp_path)
         store.append(
@@ -2578,6 +2590,15 @@ class TestRegradeCommand:
                 trajectory_path=str(traj),
             )
         )
+        missing = SessionRecord(
+            session_id="pruned-productive",
+            harness="codex",
+            outcome="productive",
+            trajectory_path=str(tmp_path / "pruned.jsonl"),
+            deliverables=["fix: kept (abc1234)"],
+            trajectory_grade=0.8,
+        )
+        store.append(missing)
 
         monkeypatch.setattr(
             "gptme_sessions.cli.extract_from_path",
@@ -2600,6 +2621,7 @@ class TestRegradeCommand:
         assert records["false-noop"].outcome == "productive"
         assert records["still-failed"].outcome == "failed"
         assert records["policy-hit"].outcome == "violated_policy"
+        assert records["pruned-productive"].to_dict() == missing.to_dict()
 
     def test_regrade_missing_trajectory_preserves_failed(self, tmp_path: Path) -> None:
         """A missing trajectory must not reset process-derived failed to unknown."""

@@ -38,7 +38,6 @@ on Linux and macOS. It copes with the ways harnesses write their logs:
 from __future__ import annotations
 
 import fnmatch as _fnmatch
-import json
 import os
 import re
 import stat as _stat
@@ -47,6 +46,8 @@ from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from gptme_sessions.trajectory import parse_trajectory
 
 from .event import AgentEvent
 from .extractors import EXTRACTORS, Extractor
@@ -722,11 +723,12 @@ class Follower:
                 if b'"session_meta"' not in line and b'"turn_context"' not in line:
                     continue
                 try:
-                    rec = json.loads(line)
+                    records = parse_trajectory(path, data=line)
                 except ValueError:
                     continue
-                if isinstance(rec, dict) and rec.get("type") in ("session_meta", "turn_context"):
-                    ex.feed(rec)
+                for rec in records:
+                    if rec.get("type") in ("session_meta", "turn_context"):
+                        ex.feed(rec)
 
     def _read(self, f: _File) -> list[AgentEvent]:
         try:
@@ -757,10 +759,10 @@ class Follower:
             if not line.strip():
                 continue
             try:
-                rec = json.loads(line)
+                records = parse_trajectory(f.path, data=line)
             except ValueError:
                 continue
-            if isinstance(rec, dict):
+            for rec in records:
                 events += ex.feed(rec)
 
         if f.skip_until:
@@ -917,12 +919,51 @@ class Follower:
             if self._emitted(common, e):
                 continue  # a duplicate shell report, or the reflog already won
             if now - seen >= hold:
+                if self._adds_nothing(common, e):
+                    continue
                 self._mark_emitted(now, common, e)
                 kept.append(e)
             else:
                 waiting.append((seen, common, e))
         self._git_shell = waiting
         return kept
+
+    def _adds_nothing(self, common: Path, e: AgentEvent) -> bool:
+        """Whether an unpaired shell landing without a hash is no landing of its own.
+
+        A commit in a checkout with a HEAD reflog is always in that reflog. If
+        none was left to pair with, it was reported already (a slow command), or
+        it never happened (a refusal hidden by ``| tail``). A push may go to a
+        URL that has no reflog, so it is dropped only for the one receipt of its
+        own ref or remote (one of each ref if it names several), and never when
+        neither is known.
+        """
+        assert self.git is not None
+        if e.detail.get("sha"):
+            return False
+        if e.kind == "commit":
+            directory = e.detail.get("dir")  # without it, the checkout is a guess
+            return isinstance(directory, str) and self.git.has_head_reflog(directory)
+        refs = self._push_refs(e)
+        remote = e.detail.get("remote")
+        if not refs and not remote:
+            return False
+        receipts = [
+            item
+            for item in self._git_emitted
+            if item[1] == common
+            and item[2] == e.kind
+            and item[4]
+            and (refs & item[5] if refs else any(r.startswith(f"{remote}/") for r in item[5]))
+        ]
+        # A quiet push of several branches names them all: one receipt for each
+        # accounts for the whole push.
+        named = sorted(ref for item in receipts for ref in item[5])
+        if not receipts or (len(receipts) > 1 and named != sorted(refs)):
+            return False
+        for receipt in receipts:
+            self._git_emitted.remove(receipt)
+        return True
 
     def _same_tip(self, common: Path, e: AgentEvent, shell: AgentEvent) -> bool:
         """Whether a reflog event and a shell event name the same commit."""

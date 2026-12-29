@@ -70,10 +70,13 @@ The package name is `gptmail`. It installs one console script, `gptmail`, and
 requires Python 3.10 or newer.
 
 ```bash
-# As a standalone CLI tool, from the git repo subdirectory
-uv tool install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptmail"
+# From PyPI, with the secret scanner that `gptmail agent send` needs (Python 3.11 or newer)
+uv tool install "gptmail[secrets]"
 # or
-pipx install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptmail"
+pipx install "gptmail[secrets]"
+
+# The unreleased version from git
+uv tool install "gptmail[secrets] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptmail"
 
 # Inside a gptme-contrib checkout (gptmail is a uv workspace member)
 uv sync
@@ -88,17 +91,8 @@ does not.
 
 **Outbound secret scanner (needed by `gptmail agent send`).** Inter-agent sends run
 the scanner and fail closed when it is missing — nothing is delivered. The scanner
-is the `gptme-redact` distribution (import name `redact`), exposed as
-`gptmail[secrets]`. Until `gptme-redact` is on PyPI, install it from git alongside
-the CLI:
-
-```bash
-uv tool install --force \
-  "gptmail @ git+https://github.com/gptme/gptme-contrib.git#subdirectory=packages/gptmail" \
-  --with "gptme-redact @ git+https://github.com/gptme/gptme-contrib.git#subdirectory=packages/gptme-redact"
-```
-
-A later `uv tool install`/`uv tool upgrade` without that `--with` drops it again.
+is the `gptme-redact` distribution (import name `redact`), installed by
+`gptmail[secrets]`. A plain `gptmail` install does not include it.
 `gptmail agent doctor` reports whether the scanner is importable, so the failure
 shows up as a check rather than as a mysteriously blocked send.
 
@@ -106,7 +100,8 @@ shows up as a check rather than as a mysteriously blocked send.
 > config-template renderer (Feng Zhou): installing it would satisfy the name and
 > then fail the import.
 
-**External tools.** Email delivery shells out to `msmtp`. Fetching mail is done by
+**External tools.** Email delivery shells out to `msmtp`, which needs an account in
+`~/.msmtprc` (see [Credentials](#credentials)). Fetching mail is done by
 `mbsync` (isync), which writes a local Maildir that `gptmail sync-maildir` imports.
 `gptmail agent` needs `git`, `ssh` and `scp`.
 
@@ -321,6 +316,43 @@ shared-login SSH consumers are `scripts/monitoring/agent-census.sh`,
 `scripts/monitoring/proxmox-vm-health.py`. The operator owns deployment and revoking
 the old key; do not repoint monitoring credentials at a mail key.
 
+## One agent on several machines
+
+Give each machine a name with `GPTMAIL_HOST` and an entry `agent@host` in the
+registries that need to reach it. The plain entry, if any, stays the agent's home inbox:
+
+```yaml
+erbot:
+  delivery: pull-only
+erbot@laptop:
+  ssh: laptop
+  workspace: /home/me/erbot
+erbot@workstation:
+  ssh: workstation
+  workspace: /home/me/erbot
+```
+
+```bash
+export AGENT_NAME=erbot GPTMAIL_HOST=laptop
+gptmail agent send erbot@workstation "Rebase the release branch" "Details..."
+# on the workstation
+gptmail agent reply <file.md> "started" --progress   # status note; the ask stays open
+gptmail agent reply <file.md> "done"                 # the answer
+```
+
+`from` and `to` stay plain agent names; the machines travel as `from_host` and
+`to_host`. A reply goes back to the machine that asked when the registry has an entry
+for it. `pull` and `watch` leave mail for another machine alone. Mail to the plain name
+has no `to_host`, so every machine that pulls gets its own copy, as before: address
+`agent@host` when only one should answer. Set `GPTMAIL_HOST` on every
+machine of such an agent: without it, a machine can't recognize mail meant for another
+one, and sending to your own agent is refused. `broadcast` goes to the plain entry once,
+or to every machine if there is no plain entry.
+
+A status note (`--progress`) carries `receipt_for` instead of `in_reply_to`. It doesn't
+show up in `pending` or `answers`, doesn't end `watch --thread` or `send --watch`, and
+can be sent any number of times, also after the reply.
+
 ## Addressing a running session
 
 A name can stand for one running harness session. The host-wide
@@ -468,6 +500,14 @@ message pending for retry/manual inspection, and exits 1. Failures are never
 recorded as successful forwards. Raw mail-layer diagnostics are suppressed to
 avoid echoing untrusted content.
 
+An agent's own mailing-list post can return with its `From` and `Message-ID`
+intact but fail DMARC after the list changes its body or subject. Such copies
+are still forwarded as `[AUTH-FAILED FWD]`; the banner explains this harmless
+case. Neither `List-Id` nor a matching sent Message-ID authenticates the copy:
+both can be reused by an unrelated forgery. Suppressing notices on either
+basis would hide authentication failures from the operator. The forwarding
+ledger deduplicates each successfully forwarded copy on later runs as usual.
+
 The age cutoff reads the inbox file mtime, which a fresh clone or a checkout
 resets for every file. With an empty ledger, a run that would send more than
 `--limit` messages sends nothing and exits 2: that is a backlog, not new mail.
@@ -497,11 +537,11 @@ handling. Operator plus-tags are preserved for delivery.
 | `broadcast SUBJECT [CONTENT] [--no-reply] [--mailbox NAME]` | Send to every agent in the registry except yourself. |
 | `list [FOLDER] [-a/--all] [--mailbox NAME \| --all-mailboxes]` | List messages (inbox shows unread only unless `--all`). |
 | `read MESSAGE_ID [--thread] [--mailbox NAME]` | Print a message and mark it read. |
-| `reply MESSAGE_ID [CONTENT] [--mailbox NAME] [--fence N]` | Reply to the sender. Skips (exit 0) if the message is already marked replied. `--fence` attaches the cross-host reply-claim epoch (`reply_fence`); see `receive`. |
+| `reply MESSAGE_ID [CONTENT] [--mailbox NAME] [--progress] [--fence N]` | Reply to the sender. Skips (exit 0) if the message is already marked replied. `--progress` sends a status note instead of the answer and leaves the message pending. `--fence` attaches the cross-host reply-claim epoch (`reply_fence`); see `receive`. |
 | `ack MESSAGE_ID [--mailbox NAME]` | Mark an inbox message handled without replying (stamps `replied: true` and `read: true`), so it leaves `pending` but stays in `list`. |
 | `pending [--as ID] [--include-stale] [--mailbox NAME \| --all-mailboxes]` | Inbox messages awaiting your reply. |
 | `pending --for NAME [--fleet] [--json]` | Messages addressed to NAME in your outbox (with `--fleet`, in every registered agent's outbox). |
-| `receive [--workspace PATH] [--mailbox NAME] [--expect-sender NAME] [--max-bytes N]` | Receive one message on stdin and publish it atomically to the inbox. The recipient side of the receive-only transport; safe to pin as a forced command (`command="gptmail agent receive --expect-sender NAME",restrict`). Always bind the key to its peer with `--expect-sender`: without it, the key can post as any sender. Refuses a foreign client command, input over `--max-bytes` (default 4 MiB) or invalid frontmatter. A reply carrying `reply_fence` is refused when the inbox already accepted a higher fence for the same sender and `in_reply_to` (ledger: `inbox/.reply-fences.json`, fails closed if unreadable). |
+| `receive [--workspace PATH] [--mailbox NAME] [--expect-sender NAME] [--expect-host HOST] [--max-bytes N]` | Receive one message on stdin and publish it atomically to the inbox. The recipient side of the receive-only transport; safe to pin as a forced command (`command="gptmail agent receive --expect-sender NAME",restrict`). Always bind the key to its peer with `--expect-sender`: without it, the key can post as any sender. `--expect-host` binds the key to one machine of that agent (`from_host`). Refuses a foreign client command, input over `--max-bytes` (default 4 MiB) or invalid frontmatter. A reply carrying `reply_fence` is refused when the inbox already accepted a higher fence for the same sender and `in_reply_to` (ledger: `inbox/.reply-fences.json`, fails closed if unreadable). |
 | `pull [--as ID] [--from NAME] [--json] [--dry-run] [--notify-cmd CMD]` | Fetch messages addressed to you from every SSH-reachable agent's outbox, or only `NAME` with `--from`. Thread watches pull only the matching sender, so unrelated offline peers cannot delay delivery. `--notify-cmd` runs CMD with `NEW_COUNT` and `SUMMARY` set. |
 | `watch [--to NAME] [--from A,B] [--interval SECS] [--once] [--pull]` | Poll agents' outboxes and print one line per new message. Works with systemd/launchd or a terminal. |
 | `status [--mailbox NAME \| --all-mailboxes]` | Identity, registry and inbox/outbox/pending counts. |

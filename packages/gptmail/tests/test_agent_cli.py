@@ -81,7 +81,7 @@ def test_doctor_fails_loudly_without_scanner(monkeypatch: pytest.MonkeyPatch) ->
     result = CliRunner().invoke(agent, ["doctor"])
     assert result.exit_code != 0
     assert "redact" in result.output
-    assert "--with" in result.output
+    assert "gptmail[secrets]" in result.output
 
 
 def test_doctor_explains_incompatible_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -89,12 +89,12 @@ def test_doctor_explains_incompatible_scanner(monkeypatch: pytest.MonkeyPatch) -
     result = CliRunner().invoke(agent, ["doctor"])
     assert result.exit_code == 1
     assert "Outbound secret scanner unavailable" in result.output
-    assert "subdirectory=packages/gptme-redact" in result.output
+    assert "gptmail[secrets]" in result.output
     assert "unrelated" in result.output
 
 
 def _frontmatter(path: Path) -> dict:
-    return yaml.safe_load(path.read_text().split("---", 2)[1])
+    return yaml.safe_load(path.read_text(encoding="utf-8").split("---", 2)[1])
 
 
 def _only_outbox_msg(workspace: Path) -> Path:
@@ -1740,7 +1740,7 @@ def test_forbidden_cli_output_never_delivered_or_marked_replied(
     result = CliRunner().invoke(agent, args)
     assert result.exit_code != 0
     assert secret not in result.output
-    assert isinstance(result.exception, ValueError)
+    assert isinstance(result.exception, SystemExit)  # one error line, no traceback
     assert secret not in str(result.exception)
     assert not list((workspace / "messages" / "outbox").glob("*.md"))
     assert not list((workspace / "bob" / "messages" / "inbox").glob("*.md"))
@@ -2599,7 +2599,7 @@ def test_watch_pull_only_contacts_the_matching_sender(
 
     def _run(cmd: list[str], **kwargs: object) -> None:
         if cmd[0] == "scp":
-            Path(cmd[-1]).write_text(f"---\n{yaml.dump(reply)}---\nbody\n")
+            Path(cmd[-1]).write_text(f"---\n{yaml.dump(reply)}---\nbody\n", encoding="utf-8")
         else:
             # Exercise the real pull CLI, including its registry iteration.
             result = CliRunner().invoke(agent, cmd[cmd.index("pull") :])
@@ -2693,11 +2693,13 @@ def test_ssh_push_publishes_only_complete_messages(
         assert cmd[0] == "scp"
         remote = cmd[-1].split(":", 1)[1]
         destination = Path(shlex.split(remote)[0])
-        destination.write_text("---\nfrom: bob\nto: alice\nin_reply_to: ask.md\n---\n")
+        destination.write_text(
+            "---\nfrom: bob\nto: alice\nin_reply_to: ask.md\n---\n", encoding="utf-8"
+        )
         assert not list(inbox.glob("*.md")), "partial SCP must not be an inbox message"
         if failure:
             raise agent_cli.subprocess.CalledProcessError(1, cmd)
-        destination.write_text(source.read_text())
+        destination.write_text(source.read_text(), encoding="utf-8")
         return agent_cli.subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(agent_cli.subprocess, "run", _run)

@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .config import format_server_error, load_config
+from .workspace_files import tracked_files
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +295,7 @@ class LSPServer:
     _responses: dict[int, Any] = field(default_factory=dict, init=False)
     _initialized: bool = field(default=False, init=False)
     _diagnostics: dict[str, list[Diagnostic]] = field(default_factory=dict, init=False)
+    _opened_file: bool = field(default=False, init=False)
 
     def start(self) -> bool:
         """Start the language server process."""
@@ -360,7 +362,15 @@ class LSPServer:
         return False
 
     def _send_request(self, method: str, params: dict) -> Any:
-        """Send a JSON-RPC request and wait for response."""
+        """Send a JSON-RPC request and return its result, None on failure."""
+        response = self._send_request_raw(method, params)
+        return None if response is None else response.get("result")
+
+    def _send_request_raw(self, method: str, params: dict) -> dict | None:
+        """Send a JSON-RPC request and return the response, None on failure.
+
+        Unlike ``_send_request`` this tells a null result from an error or timeout.
+        """
         if self.process is None or self.process.stdin is None:
             return None
 
@@ -380,11 +390,11 @@ class LSPServer:
         start = time.time()
         while time.time() - start < timeout:
             if self.request_id in self._responses:
-                response = self._responses.pop(self.request_id)
+                response: dict = self._responses.pop(self.request_id)
                 if "error" in response:
                     logger.error(f"LSP error: {response['error']}")
                     return None
-                return response.get("result")
+                return response
             time.sleep(0.1)
 
         logger.warning(f"Request {method} timed out")
@@ -463,9 +473,9 @@ class LSPServer:
         method = message.get("method", "")
         if method == "textDocument/publishDiagnostics":
             # Store diagnostics for later retrieval
-            params = message.get("params", {})
-            uri = params.get("uri", "")
-            raw_diagnostics = params.get("diagnostics", [])
+            params = message.get("params") or {}
+            uri = params.get("uri") or ""
+            raw_diagnostics = params.get("diagnostics") or []
             logger.debug(f"Received {len(raw_diagnostics)} diagnostics for {uri}")
 
             # Parse URI to file path
@@ -532,7 +542,7 @@ class LSPServer:
         """Ensure a file is open in the language server. Returns URI."""
         uri = file.as_uri()
         try:
-            content = file.read_text()
+            content = file.read_text(encoding="utf-8")
         except Exception as e:
             logger.error(f"Cannot read file {file}: {e}")
             raise
@@ -548,7 +558,23 @@ class LSPServer:
                 }
             },
         )
+        self._opened_file = True
         return uri
+
+    def open_any_file(self, patterns: list[str]) -> None:
+        """Open one tracked file matching ``patterns``, unless one is open already.
+
+        Servers such as pyright only search a project once a file is open.
+        """
+        if self._opened_file:
+            return
+        for path in tracked_files(self.workspace, patterns):
+            try:
+                self._ensure_file_open(path)
+            except (OSError, UnicodeError) as e:
+                logger.debug(f"Could not open {path} for {self.name}: {e}")
+                continue
+            return
 
     def get_definition(self, file: Path, line: int, column: int) -> list[Location]:
         """Get definition location(s) for a symbol.
@@ -754,7 +780,7 @@ class LSPServer:
         except Exception:
             return None
 
-        result = self._send_request(
+        response = self._send_request_raw(
             "textDocument/formatting",
             {
                 "textDocument": {"uri": uri},
@@ -765,10 +791,10 @@ class LSPServer:
             },
         )
 
-        if not result:
+        if response is None:
             return None
-
-        return self._parse_text_edits(file, result)
+        # Null and an empty list both mean there is nothing to change.
+        return self._parse_text_edits(file, response.get("result") or [])
 
     def get_signature_help(
         self, file: Path, line: int, column: int
@@ -831,7 +857,7 @@ class LSPServer:
         # Read file to get line count if end_line not specified
         if end_line is None:
             try:
-                with open(file) as f:
+                with open(file, encoding="utf-8") as f:
                     end_line = sum(1 for _ in f)
             except Exception:
                 end_line = 1000  # Default to large range
@@ -1180,7 +1206,7 @@ class LSPServer:
 
             # Parse parameters
             params: list[SignatureParameter] = []
-            for param_data in sig_data.get("parameters", []):
+            for param_data in sig_data.get("parameters") or []:
                 param_label = param_data.get("label", "")
                 if isinstance(param_label, list) and len(param_label) == 2:
                     # Label is [start, end] indices into signature label
@@ -1199,7 +1225,7 @@ class LSPServer:
 
         return SignatureInfo(
             signatures=signatures,
-            active_signature=result.get("activeSignature", 0),
+            active_signature=result.get("activeSignature") or 0,
             active_parameter=result.get("activeParameter"),
         )
 
@@ -1211,7 +1237,7 @@ class LSPServer:
         edits: list[TextEdit] = []
 
         # Handle "changes" format: { uri: TextEdit[] }
-        changes = result.get("changes", {})
+        changes = result.get("changes") or {}
         for uri, text_edits in changes.items():
             # Parse URI to file path
 
@@ -1236,7 +1262,7 @@ class LSPServer:
                 )
 
         # Handle "documentChanges" format (more complex, includes versioning)
-        doc_changes = result.get("documentChanges", [])
+        doc_changes = result.get("documentChanges") or []
         for doc_change in doc_changes:
             # TextDocumentEdit
             if "textDocument" in doc_change and "edits" in doc_change:
@@ -1552,13 +1578,13 @@ class LSPServer:
 
                 # Parse associated diagnostics
                 action_diags = None
-                if "diagnostics" in action:
+                if action.get("diagnostics") is not None:
                     action_diags = [
                         d
                         for d in diagnostics
                         if any(
                             ad.get("message") == d.message
-                            for ad in action.get("diagnostics", [])
+                            for ad in action["diagnostics"]
                         )
                     ]
 

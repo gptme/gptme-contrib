@@ -74,7 +74,7 @@ class MetricsAggregator:
             return None
 
         try:
-            with open(history_file) as f:
+            with open(history_file, encoding="utf-8") as f:
                 history = json.load(f)
         except (json.JSONDecodeError, OSError):
             return None
@@ -156,7 +156,7 @@ class MetricsAggregator:
 
         # Cache network metrics
         cache_file = self.metrics_dir / "network_metrics.json"
-        with open(cache_file, "w") as f:
+        with open(cache_file, "w", encoding="utf-8") as f:
             json.dump(
                 {
                     "timestamp": datetime.now().isoformat(),
@@ -210,7 +210,7 @@ class MetricsAggregator:
 
         # Cache best practices
         cache_file = self.metrics_dir / "best_practices.json"
-        with open(cache_file, "w") as f:
+        with open(cache_file, "w", encoding="utf-8") as f:
             json.dump(
                 {
                     "timestamp": datetime.now().isoformat(),

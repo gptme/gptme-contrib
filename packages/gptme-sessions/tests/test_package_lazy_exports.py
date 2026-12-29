@@ -34,12 +34,13 @@ sys.meta_path.insert(0, Refuse())
 
 
 def _reader_modules() -> set[str]:
-    """``TRANSCRIPT_LAYER`` from the static guard, so the two lists cannot drift."""
+    """``TRANSCRIPT_LAYER`` from the static guard (plus the alias), so the lists cannot drift."""
     tree = ast.parse((Path(__file__).parent / "test_transcript_layer_imports.py").read_text())
     for node in tree.body:
         if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "TRANSCRIPT_LAYER":
             layer: set[str] = ast.literal_eval(node.value)
-            return layer
+            # The package init installs the moved-module alias; it imports nothing itself.
+            return layer | {"_moved"}
     raise AssertionError("TRANSCRIPT_LAYER not found")
 
 

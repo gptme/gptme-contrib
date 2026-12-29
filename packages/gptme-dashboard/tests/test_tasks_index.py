@@ -242,7 +242,7 @@ def test_carriage_return_tag_matches_its_task_and_round_trips(tmp_path: Path):
     )
     output = tmp_path / "site"
     generate(workspace, output)
-    with open(output / "tasks" / "index.html", newline="") as f:
+    with open(output / "tasks" / "index.html", newline="", encoding="utf-8") as f:
         raw = f.read()
     # HTML preprocessing normalizes newlines; attribute parsing replaces literal NUL.
     # JSON's escaped NUL survives both steps, unlike NUL in raw attribute values.

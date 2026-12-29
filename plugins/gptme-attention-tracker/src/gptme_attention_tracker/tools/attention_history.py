@@ -135,7 +135,7 @@ def record_turn(
         metadata=metadata or {},
     )
 
-    with open(HISTORY_FILE, "a") as f:
+    with open(HISTORY_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry.to_dict()) + "\n")
 
     return f"Recorded turn {turn_number}: {len(hot_files)} HOT, {len(warm_files or [])} WARM files"
@@ -155,7 +155,7 @@ def query_session(session_id: str | None = None) -> list[dict]:
     target_session = session_id or _get_session_id()
     entries = []
 
-    with open(HISTORY_FILE) as f:
+    with open(HISTORY_FILE, encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 try:
@@ -188,7 +188,7 @@ def query_file(file_path: str, limit: int = 50) -> dict:
     sessions: set[str] = set()
     recent: list[dict] = []
 
-    with open(HISTORY_FILE) as f:
+    with open(HISTORY_FILE, encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 try:
@@ -252,7 +252,7 @@ def query_coactivation(limit: int = 20) -> list[dict]:
     _ensure_history_file()
     cooccurrence: dict[tuple[str, str], int] = {}
 
-    with open(HISTORY_FILE) as f:
+    with open(HISTORY_FILE, encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 try:
@@ -292,7 +292,7 @@ def query_keyword_effectiveness(limit: int = 20) -> list[dict]:
     keyword_counts: dict[str, int] = {}
     keyword_files: dict[str, set[str]] = {}
 
-    with open(HISTORY_FILE) as f:
+    with open(HISTORY_FILE, encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 try:
@@ -337,7 +337,7 @@ def get_summary(last_n_sessions: int = 5) -> dict:
     total_hot_files = 0
     total_warm_files = 0
 
-    with open(HISTORY_FILE) as f:
+    with open(HISTORY_FILE, encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 try:
@@ -387,7 +387,7 @@ def find_underutilized(min_appearances: int = 10) -> list[dict]:
     _ensure_history_file()
     file_stats: dict[str, dict] = {}
 
-    with open(HISTORY_FILE) as f:
+    with open(HISTORY_FILE, encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 try:
@@ -442,7 +442,7 @@ def clear_history(older_than_days: int | None = None) -> str:
 
     if older_than_days is None:
         # Clear all
-        with open(HISTORY_FILE, "w") as f:
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
             pass
         return "Cleared all attention history"
 
@@ -450,7 +450,7 @@ def clear_history(older_than_days: int | None = None) -> str:
     cutoff = datetime.now(timezone.utc).timestamp() - (older_than_days * 86400)
     kept = []
 
-    with open(HISTORY_FILE) as f:
+    with open(HISTORY_FILE, encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 try:
@@ -463,7 +463,7 @@ def clear_history(older_than_days: int | None = None) -> str:
                 except (json.JSONDecodeError, KeyError, ValueError):
                     continue
 
-    with open(HISTORY_FILE, "w") as f:
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
         f.writelines(kept)
 
     return (

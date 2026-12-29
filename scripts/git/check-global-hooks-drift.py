@@ -85,7 +85,9 @@ def workspace_config_problem() -> str | None:
     if not config_path.is_file():
         return None
     try:
-        configured = json.loads(config_path.read_text()).get("overlays") or {}
+        configured = (
+            json.loads(config_path.read_text(encoding="utf-8")).get("overlays") or {}
+        )
     except (OSError, ValueError, AttributeError) as exc:
         return f"{config_path} is unreadable or not a JSON object: {exc}"
     if not isinstance(configured, dict) or not all(
@@ -106,7 +108,9 @@ def overlays() -> dict[str, tuple[str, str, str]]:
     config_path = WORKSPACE_DIR / WORKSPACE_CONFIG
     if not config_path.is_file():
         return table
-    configured = json.loads(config_path.read_text()).get("overlays") or {}
+    configured = (
+        json.loads(config_path.read_text(encoding="utf-8")).get("overlays") or {}
+    )
     for key, (default, dest, label) in DEFAULT_OVERLAYS.items():
         source = (configured.get(key) or {}).get("source") or default
         table[key] = (source if isinstance(source, str) else default, dest, label)
@@ -297,7 +301,7 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
         return findings, info
 
     try:
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         findings.append(("CRITICAL", f"cannot read install manifest: {exc}"))
         return findings, info

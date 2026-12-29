@@ -51,13 +51,15 @@ Files that do not match these shapes are skipped silently.
 
 Summaries build on each other: `weekly` reads the saved daily summaries for the week
 and `monthly` reads the saved weekly summaries for each ISO week touching the month
-(the `.json` file when present, else the `.md`). Generate the dailies first (`smart`
+(the `.json` file when present, else the `.md`). For a week without a weekly summary,
+such as the one still running on the 1st, `monthly` reads its daily summaries for the
+days in the month. Generate the dailies first (`smart`
 or `backfill`); `weekly` with no dailies saved exits with an error.
 
 ## Install
 
 The package depends on other gptme-contrib workspace packages
-(`gptme-sessions`), so install it from a gptme-contrib checkout:
+(`gptme-sessions`, `gptme-session-records`), so install it from a gptme-contrib checkout:
 
 ```bash
 git clone https://github.com/gptme/gptme-contrib

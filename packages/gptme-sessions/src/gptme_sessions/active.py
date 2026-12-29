@@ -90,7 +90,7 @@ class ActiveSession:
 
 def _boot_time() -> float | None:
     try:
-        for line in Path("/proc/stat").read_text().splitlines():
+        for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
             if line.startswith("btime "):
                 return float(line.split()[1])
     except (OSError, ValueError):
@@ -399,7 +399,7 @@ def _gptme_server_chats(proc: Proc, window: float, now: float) -> list[ActiveSes
 def _cc_registry(pid: int) -> dict[str, Any]:
     home = _get_claude_home() or Path.home() / ".claude"
     try:
-        data = json.loads((home / "sessions" / f"{pid}.json").read_text())
+        data = json.loads((home / "sessions" / f"{pid}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) and data.get("pid") == pid else {}
@@ -434,7 +434,7 @@ def _agy_conversation(log: Path) -> str | None:
     on resume); it keeps no fd on its transcript, so the log is the join.
     """
     try:
-        text = log.read_text(errors="replace")
+        text = log.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     ids = _AGY_CONVERSATION_RE.findall(text)

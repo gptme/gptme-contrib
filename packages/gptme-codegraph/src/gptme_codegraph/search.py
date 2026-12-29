@@ -88,7 +88,7 @@ def _extract_snippet(symbol_lines: list[str]) -> str:
 def _read_symbol_body(filepath: Path, start_line: int, end_line: int) -> list[str]:
     """Read source lines for a symbol from file."""
     try:
-        with open(filepath) as f:
+        with open(filepath, encoding="utf-8") as f:
             lines = f.readlines()
         # start_line and end_line are 1-based, inclusive
         return lines[start_line - 1 : end_line]

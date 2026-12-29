@@ -42,6 +42,7 @@ import yaml
 from bs4 import BeautifulSoup  # type: ignore[import-untyped]
 from dotenv import load_dotenv
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 # Load environment variables from .env file
@@ -89,7 +90,7 @@ def load_search_history(
         return []
 
     try:
-        with open(cache_path) as f:
+        with open(cache_path, encoding="utf-8") as f:
             data = json_lib.load(f)
         return [SearchHistoryEntry(**entry) for entry in data]
     except (json_lib.JSONDecodeError, TypeError):
@@ -125,7 +126,7 @@ def save_to_search_history(
     history = history[-max_entries:]
 
     # Save to file
-    with open(history_path, "w") as f:
+    with open(history_path, "w", encoding="utf-8") as f:
         json_lib.dump(
             [
                 {
@@ -177,7 +178,9 @@ def search_entries(
     try:
         pattern = re.compile(query, re.IGNORECASE)
     except re.error as e:
-        console.print(f"[red]Invalid regex pattern: {e}[/red]")
+        console.print(
+            f"[red]Invalid regex pattern: {escape(str(e))}[/red]", emoji=False
+        )
         return entries
 
     filtered = []
@@ -265,7 +268,10 @@ class FeedCache:
             with open(cache_path, "wb") as f:
                 pickle.dump(cached, f)
         except Exception as e:
-            console.print(f"[yellow]Warning: Failed to cache feed: {e}[/yellow]")
+            console.print(
+                f"[yellow]Warning: Failed to cache feed: {escape(str(e))}[/yellow]",
+                emoji=False,
+            )
 
     def clear(self) -> int:
         """Clear all cached feeds. Returns number of files removed."""
@@ -314,7 +320,10 @@ def format_entry(
     try:
         return template.format(**values)
     except KeyError as e:
-        console.print(f"[red]Error: Invalid placeholder in format template: {e}[/red]")
+        console.print(
+            f"[red]Error: Invalid placeholder in format template: {escape(str(e))}[/red]",
+            emoji=False,
+        )
         sys.exit(1)
 
 
@@ -338,7 +347,10 @@ def apply_filters(
                 if pattern.search(entry.title)
             ]
         except re.error as e:
-            console.print(f"[red]Error: Invalid title filter regex: {e}[/red]")
+            console.print(
+                f"[red]Error: Invalid title filter regex: {escape(str(e))}[/red]",
+                emoji=False,
+            )
             sys.exit(1)
 
     # Filter by source
@@ -346,10 +358,15 @@ def apply_filters(
         try:
             pattern = re.compile(filter_source, re.IGNORECASE)
             filtered = [
-                (dt, src, entry) for dt, src, entry in filtered if pattern.search(src)
+                (dt, src, entry)
+                for dt, src, entry in filtered
+                if pattern.search(str(src))
             ]
         except re.error as e:
-            console.print(f"[red]Error: Invalid source filter regex: {e}[/red]")
+            console.print(
+                f"[red]Error: Invalid source filter regex: {escape(str(e))}[/red]",
+                emoji=False,
+            )
             sys.exit(1)
 
     return filtered
@@ -359,25 +376,122 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
     """Load RSS feeds configuration from YAML file."""
     path = Path(config_path)
     if not path.exists():
-        console.print(f"[red]Error: Config file not found: {config_path}[/red]")
+        console.print(
+            f"[red]Error: Config file not found: {escape(str(config_path))}[/red]",
+            emoji=False,
+        )
         sys.exit(1)
 
-    with open(path) as f:
-        config: dict[str, Any] = yaml.safe_load(f)
-        return config
+    try:
+        with open(path, encoding="utf-8") as f:
+            config = yaml.safe_load(f)
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
+        console.print(
+            f"[red]Error: Failed to load config file {escape(str(config_path))}: {escape(str(e))}[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+
+    if not isinstance(config, dict):
+        console.print(
+            f"[red]Error: Invalid config file {escape(str(config_path))}: expected a YAML mapping[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+
+    return config
+
+
+def _get_domains(config: dict[str, Any]) -> dict[str, Any]:
+    """Return validated domains mapping from config."""
+    domains = config.get("domains")
+    if domains is None:
+        return {}
+    if not isinstance(domains, dict):
+        console.print(
+            "[red]Error: Invalid 'domains' section in config: expected a mapping[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    return domains
+
+
+def _get_domain_sources(domain_name: str, domain_config: Any) -> list[dict[str, Any]]:
+    """Return validated list of source entries for a domain."""
+    if domain_config is None:
+        return []
+    if not isinstance(domain_config, dict):
+        console.print(
+            f"[red]Error: Invalid config for domain '{escape(str(domain_name))}': expected a mapping[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    sources = domain_config.get("sources")
+    if sources is None:
+        return []
+    if not isinstance(sources, list):
+        console.print(
+            f"[red]Error: Invalid 'sources' for domain '{escape(str(domain_name))}': expected a list[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    validated: list[dict[str, Any]] = []
+    for source in sources:
+        if not isinstance(source, dict) or "name" not in source or "url" not in source:
+            console.print(
+                f"[red]Error: Invalid source entry in domain '{escape(str(domain_name))}': expected mapping with 'name' and 'url'[/red]",
+                emoji=False,
+            )
+            sys.exit(1)
+        name = source["name"]
+        url = source["url"]
+        if (
+            name is None
+            or isinstance(name, dict | list)
+            or not isinstance(url, str)
+            or not url.strip()
+        ):
+            console.print(
+                f"[red]Error: Invalid source entry in domain '{escape(str(domain_name))}': expected valid 'name' and non-empty string 'url'[/red]",
+                emoji=False,
+            )
+            sys.exit(1)
+        validated.append(source)
+    return validated
+
+
+def _get_source_keywords(domain_name: str, source: dict[str, Any]) -> list[str]:
+    """Return validated list of keyword strings for a source entry."""
+    keywords = source.get("keywords")
+    if keywords is None:
+        return []
+    if not isinstance(keywords, list) or not all(isinstance(k, str) for k in keywords):
+        console.print(
+            f"[red]Error: Invalid 'keywords' for source '{escape(str(source['name']))}' in domain '{escape(str(domain_name))}': expected a list of strings[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    return keywords
 
 
 def get_feeds_for_domain(config: dict[str, Any], domain: str) -> dict[str, str]:
     """Extract feed URLs for a specific domain."""
-    domains = config.get("domains", {})
+    domains = _get_domains(config)
     if domain not in domains:
-        console.print(f"[red]Error: Domain '{domain}' not found in config[/red]")
-        console.print(f"Available domains: {', '.join(domains.keys())}")
+        console.print(
+            f"[red]Error: Domain '{escape(domain)}' not found in config[/red]",
+            emoji=False,
+        )
+        console.print(
+            f"Available domains: {', '.join(str(k) for k in domains.keys())}",
+            markup=False,
+            emoji=False,
+        )
         sys.exit(1)
 
     # Convert sources list to feeds dict
     feeds = {}
-    for source in domains[domain].get("sources", []):
+    for source in _get_domain_sources(domain, domains[domain]):
         feeds[source["name"]] = source["url"]
     return feeds
 
@@ -385,8 +499,8 @@ def get_feeds_for_domain(config: dict[str, Any], domain: str) -> dict[str, str]:
 def get_all_feeds(config: dict[str, Any]) -> dict[str, str]:
     """Get all feeds across all domains."""
     all_feeds = {}
-    for domain_config in config.get("domains", {}).values():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             all_feeds[source["name"]] = source["url"]
     return all_feeds
 
@@ -399,10 +513,10 @@ def get_all_tags(config: dict[str, Any]) -> dict[str, list[str]]:
     """
     tag_map: dict[str, list[str]] = {}
 
-    for _domain_name, domain_config in config.get("domains", {}).items():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             source_name = source["name"]
-            keywords = source.get("keywords", [])
+            keywords = _get_source_keywords(domain_name, source)
 
             for keyword in keywords:
                 tag = keyword.lower()  # Normalize to lowercase
@@ -430,11 +544,13 @@ def get_feeds_by_tags(
     feeds: dict[str, str] = {}
     normalized_tags = [t.lower() for t in tags]
 
-    for _domain_name, domain_config in config.get("domains", {}).items():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             source_name = source["name"]
             source_url = source["url"]
-            source_keywords = [k.lower() for k in source.get("keywords", [])]
+            source_keywords = [
+                k.lower() for k in _get_source_keywords(domain_name, source)
+            ]
 
             # Check if source matches tags
             if match_mode == "any":
@@ -469,7 +585,7 @@ def list_tags_info(config: dict[str, Any]) -> str:
         lines.append(
             f"  {tag}: {source_count} source{'s' if source_count != 1 else ''}"
         )
-        lines.append(f"    Sources: {', '.join(sources)}")
+        lines.append(f"    Sources: {', '.join(str(s) for s in sources)}")
 
     return "\n".join(lines)
 
@@ -601,25 +717,25 @@ def format_validation_result(
     else:
         status = "[red]✗ INVALID[/red]"
 
-    lines.append(f"{status}: {result.url}")
+    lines.append(f"{status}: {escape(result.url)}")
 
     # Info
     if verbose and result.info:
         lines.append("\nInfo:")
         for key, value in result.info.items():
-            lines.append(f"  {key}: {value}")
+            lines.append(f"  {escape(str(key))}: {escape(str(value))}")
 
     # Errors
     if result.errors:
         lines.append("\nErrors:")
         for error in result.errors:
-            lines.append(f"  • {error}")
+            lines.append(f"  • {escape(str(error))}")
 
     # Warnings
     if result.warnings:
         lines.append("\nWarnings:")
         for warning in result.warnings:
-            lines.append(f"  • {warning}")
+            lines.append(f"  • {escape(str(warning))}")
 
     return "\n".join(lines)
 
@@ -656,14 +772,16 @@ def fetch_feed_safe(
     try:
         if not validate_url(url):
             console.print(
-                f"[yellow]Warning: Invalid URL for {source_name}: {url}[/yellow]"
+                f"[yellow]Warning: Invalid URL for {escape(str(source_name))}: {escape(url)}[/yellow]",
+                emoji=False,
             )
             return source_name, None
 
         feed = feedparser.parse(url)
         if feed.bozo:
             console.print(
-                f"[yellow]Warning: {describe_feed_failure(feed)} ({source_name})[/yellow]"
+                f"[yellow]Warning: {escape(describe_feed_failure(feed))} ({escape(str(source_name))})[/yellow]",
+                emoji=False,
             )
             return source_name, None
 
@@ -673,7 +791,10 @@ def fetch_feed_safe(
 
         return source_name, feed
     except Exception as e:
-        console.print(f"[yellow]Warning: Error fetching {source_name}: {e}[/yellow]")
+        console.print(
+            f"[yellow]Warning: Error fetching {escape(str(source_name))}: {escape(str(e))}[/yellow]",
+            emoji=False,
+        )
         return source_name, None
 
 
@@ -723,12 +844,14 @@ def fetch_feed(url: str, cache: FeedCache | None = None) -> feedparser.FeedParse
             return cached_feed
 
     if not validate_url(url):
-        console.print(f"[red]Error: Invalid URL: {url}[/red]")
+        console.print(f"[red]Error: Invalid URL: {escape(url)}[/red]", emoji=False)
         sys.exit(1)
 
     feed = feedparser.parse(url)
     if feed.bozo:  # feedparser sets this for malformed feeds AND fetch errors
-        console.print(f"[red]Error: {describe_feed_failure(feed)}[/red]")
+        console.print(
+            f"[red]Error: {escape(describe_feed_failure(feed))}[/red]", emoji=False
+        )
         sys.exit(1)
 
     # Cache successful fetch
@@ -924,7 +1047,10 @@ def discover_feeds(url: str, timeout: int = 10) -> list[str]:
                     pass  # Skip failed attempts
 
     except requests.RequestException as e:
-        console.print(f"[yellow]Warning: Failed to fetch {url}: {e}[/yellow]")
+        console.print(
+            f"[yellow]Warning: Failed to fetch {escape(url)}: {escape(str(e))}[/yellow]",
+            emoji=False,
+        )
 
     return discovered
 
@@ -946,19 +1072,13 @@ def format_multi_feed_output(
     domain_feeds: dict[str, list[tuple[str, feedparser.FeedParserDict]]] = {}
     for source_name, feed in feeds.items():
         # Find which domain this source belongs to
-        domain_name = None
-        for d_name, d_config in config.get("domains", {}).items():
-            for source in d_config.get("sources", []):
-                if source["name"] == source_name:
-                    domain_name = d_name
-                    break
-            if domain_name:
+        for d_name, d_config in _get_domains(config).items():
+            if any(
+                source_config["name"] == source_name
+                for source_config in _get_domain_sources(d_name, d_config)
+            ):
+                domain_feeds.setdefault(d_name, []).append((source_name, feed))
                 break
-
-        if domain_name:
-            if domain_name not in domain_feeds:
-                domain_feeds[domain_name] = []
-            domain_feeds[domain_name].append((source_name, feed))
 
     # Collect all entries with source info
     all_entries: list[tuple[str, feedparser.FeedParserDict]] = []
@@ -1032,10 +1152,10 @@ def format_by_tag_groups(
     """
     # Build source -> tags mapping
     source_tags: dict[str, list[str]] = {}
-    for _domain_name, domain_config in config.get("domains", {}).items():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             source_name = source["name"]
-            keywords = [k.lower() for k in source.get("keywords", [])]
+            keywords = [k.lower() for k in _get_source_keywords(domain_name, source)]
             source_tags[source_name] = keywords if keywords else ["untagged"]
 
     # Group entries by tag
@@ -1279,13 +1399,15 @@ def main(
             console.print("[red]Error: --discover requires a website URL[/red]")
             sys.exit(1)
 
-        console.print(f"[cyan]Discovering feeds from {url}...[/cyan]\n")
+        console.print(
+            f"[cyan]Discovering feeds from {escape(url)}...[/cyan]\n", emoji=False
+        )
         discovered_feeds = discover_feeds(url)
 
         if discovered_feeds:
             console.print(f"[green]Found {len(discovered_feeds)} feed(s):[/green]\n")
             for i, feed_url in enumerate(discovered_feeds, 1):
-                console.print(f"  {i}. {feed_url}")
+                console.print(f"  {i}. {feed_url}", markup=False, emoji=False)
 
             # Optionally validate discovered feeds
             if validate or validate_verbose:
@@ -1295,7 +1417,7 @@ def main(
                     formatted = format_validation_result(
                         result, verbose=validate_verbose
                     )
-                    console.print(formatted)
+                    console.print(formatted, emoji=False)
                     console.print("")
         else:
             console.print("[yellow]No feeds discovered[/yellow]")
@@ -1345,7 +1467,7 @@ def main(
                 issues = len(result.errors) + len(result.warnings)
 
                 table.add_row(
-                    source_name,
+                    escape(str(source_name)),
                     status,
                     entries,
                     age,
@@ -1353,15 +1475,17 @@ def main(
                     str(issues) if issues > 0 else "-",
                 )
 
-            console.print(table)
+            console.print(table, emoji=False)
 
             # Show detailed results if verbose
             if validate_verbose:
                 console.print("\n[bold]Detailed Results:[/bold]\n")
                 for source_name, result in results:
-                    console.print(f"\n[bold]{source_name}[/bold]")
+                    console.print(
+                        f"\n[bold]{escape(str(source_name))}[/bold]", emoji=False
+                    )
                     formatted = format_validation_result(result, verbose=True)
-                    console.print(formatted)
+                    console.print(formatted, emoji=False)
                     console.print("")
 
         else:
@@ -1376,7 +1500,7 @@ def main(
 
             result = validate_feed(url, cache=None)
             formatted = format_validation_result(result, verbose=validate_verbose)
-            console.print(formatted)
+            console.print(formatted, emoji=False)
 
             if not result.is_valid:
                 sys.exit(1)
@@ -1386,7 +1510,7 @@ def main(
     # Show search history if requested
     if search_history_flag:
         history = load_search_history(cache_dir)
-        console.print(format_search_history(history))
+        console.print(format_search_history(history), markup=False, emoji=False)
         return
 
     # Multi-feed mode (config-based)
@@ -1396,7 +1520,7 @@ def main(
         # Handle --list-tags
         if list_tags:
             tags_info = list_tags_info(cfg)
-            console.print(tags_info)
+            console.print(tags_info, markup=False, emoji=False)
             return
 
         # Handle --tags filtering
@@ -1405,7 +1529,8 @@ def main(
             feeds = get_feeds_by_tags(cfg, tag_list, tag_match)
             if not feeds:
                 console.print(
-                    f"[yellow]No feeds found matching tags: {', '.join(tag_list)} (match mode: {tag_match})[/yellow]"
+                    f"[yellow]No feeds found matching tags: {escape(', '.join(tag_list))} (match mode: {escape(tag_match)})[/yellow]",
+                    emoji=False,
                 )
                 return
         elif all_domains:
@@ -1440,7 +1565,12 @@ def main(
                         )
                     ],
                 }
-            console.print(json_lib.dumps(output_data, indent=2))
+            console.print(
+                json_lib.dumps(output_data, indent=2),
+                markup=False,
+                emoji=False,
+                soft_wrap=True,  # wrapping would put raw newlines inside JSON strings
+            )
         else:
             # Text output with grouping
             if group_by == "tag":
@@ -1461,7 +1591,8 @@ def main(
                             search, search_in, len(all_entries), cache_dir
                         )
                     console.print(
-                        f"[dim]Found {len(all_entries)}/{original_count} entries matching '{search}' in {search_in}[/dim]\n"
+                        f"[dim]Found {len(all_entries)}/{original_count} entries matching '{escape(search)}' in {escape(search_in)}[/dim]\n",
+                        emoji=False,
                     )
 
                 # Convert back to (source, entry) format for format_by_tag_groups
@@ -1498,7 +1629,8 @@ def main(
                         )
 
                     console.print(
-                        f"[dim]Found {len(all_entries)}/{original_count} entries matching '{search}' in {search_in}[/dim]\n"
+                        f"[dim]Found {len(all_entries)}/{original_count} entries matching '{escape(search)}' in {escape(search_in)}[/dim]\n",
+                        emoji=False,
                     )
 
                     # Convert back to fetched_feeds structure
@@ -1525,7 +1657,7 @@ def main(
                     filter_title,
                     filter_source,
                 )
-            console.print(output)
+            console.print(output, markup=False, emoji=False)
 
         if show_cache_stats and cache:
             stats = cache.get_stats()
@@ -1565,7 +1697,7 @@ def main(
             },
             indent=2,
         )
-        console.print(output)
+        console.print(output, markup=False, emoji=False, soft_wrap=True)
     else:
         # Text output
         from typing import cast
@@ -1587,7 +1719,8 @@ def main(
                 )
 
             console.print(
-                f"[dim]Found {len(searchable_entries)}/{original_count} entries matching '{search}' in {search_in}[/dim]\n"
+                f"[dim]Found {len(searchable_entries)}/{original_count} entries matching '{escape(search)}' in {escape(search_in)}[/dim]\n",
+                emoji=False,
             )
 
             # Convert back to feed structure
@@ -1605,7 +1738,7 @@ def main(
             filter_title,
             filter_source,
         )
-        console.print(output)
+        console.print(output, markup=False, emoji=False)
 
     if show_cache_stats and cache:
         stats = cache.get_stats()

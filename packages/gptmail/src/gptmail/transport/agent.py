@@ -100,6 +100,25 @@ def current_session_id() -> str | None:
     return None
 
 
+HOST_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def current_host() -> str | None:
+    """This machine's name in agent addresses (``GPTMAIL_HOST``), or ``None``.
+
+    Never guessed from the system hostname: sends carry it to other agents, and
+    it has to match the ``agent@host`` keys in their registries.
+    """
+    host = os.environ.get("GPTMAIL_HOST", "").strip().lower()
+    if not host:
+        return None
+    if not HOST_NAME.fullmatch(host):
+        raise ValueError(
+            f"invalid GPTMAIL_HOST {host!r}: use lowercase letters, digits, '.', '-' or '_'"
+        )
+    return host
+
+
 class _FrontmatterLoader(yaml.SafeLoader):
     """SafeLoader that keeps an impossible date (``2026-02-30``) as a string."""
 
@@ -376,7 +395,7 @@ def meta_of(path: Path) -> dict | None:
                         pass
 
     try:
-        content = path.read_text()
+        content = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):  # one bad file must not abort a scan
         return None
     meta = split_frontmatter(content)[0]
@@ -408,7 +427,7 @@ def local_delivery_time(path: Path) -> float:
     cannot backdate arrival. Metadata-only updates preserve this filesystem
     timestamp rather than trusting a field in the message itself.
     """
-    with path.open() as source:
+    with path.open(encoding="utf-8") as source:
         return os.fstat(source.fileno()).st_mtime
 
 
@@ -473,12 +492,12 @@ def stamp_frontmatter_flags(content: str, flags: dict[str, bool]) -> str | None:
 
 def write_inbox_metadata(path: Path, content: str) -> None:
     """Publish read/replied stamps without losing the original arrival time."""
-    with path.open() as source:
+    with path.open(encoding="utf-8") as source:
         original = os.fstat(source.fileno())
     arrival = original.st_mtime
     fd, name = tempfile.mkstemp(prefix=".metadata-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as output:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(content)
             os.fchmod(output.fileno(), stat.S_IMODE(original.st_mode))
         os.utime(name, (arrival, arrival))
@@ -570,12 +589,12 @@ def stamp_inbox_flags(path: Path, flags: dict[str, bool]) -> str:
     Raises ``OSError`` when the flags cannot be written, ``TimeoutError`` if the
     lock stays taken.
     """
-    content = path.read_text()
+    content = path.read_text(encoding="utf-8")
     if stamp_frontmatter_flags(content, flags) in (None, content):
         return content  # nothing to write, so a read-only inbox stays readable
     try:
         with FileLock(_stamp_lock_file(path.parent), timeout=STAMP_LOCK_TIMEOUT):
-            content = path.read_text()
+            content = path.read_text(encoding="utf-8")
             stamped = stamp_frontmatter_flags(content, flags)
             if stamped is None or stamped == content:
                 return content
@@ -670,6 +689,9 @@ class AgentTransport:
         session_id: str | None = None,
         to_session: str | None = None,
         reply_fence: int | None = None,
+        from_host: str | None = None,
+        to_host: str | None = None,
+        receipt_for: str | None = None,
     ) -> str:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         meta: dict[str, object] = {
@@ -681,8 +703,17 @@ class AgentTransport:
             "read": False,
             "mailbox": mailbox,
         }
+        # Which machine of an agent that runs on several; ``from``/``to`` stay plain.
+        if from_host:
+            meta["from_host"] = from_host
+        if to_host:
+            meta["to_host"] = to_host
         if in_reply_to:
             meta["in_reply_to"] = in_reply_to
+        if receipt_for:
+            # A status note about that message. Deliberately not ``in_reply_to``,
+            # which would mark the original answered.
+            meta["receipt_for"] = receipt_for
         if session_id:
             # Cross-agent session lineage: a receiver that replies can link its
             # session to this one (reply.in_reply_to -> original.session_id).
@@ -738,6 +769,8 @@ class AgentTransport:
         reply_expected: bool = True,
         to_session: str | None = None,
         reply_fence: int | None = None,
+        to_host: str | None = None,
+        receipt_for: str | None = None,
     ) -> str:
         """Write a message to the outbox and (optionally) deliver it.
 
@@ -748,7 +781,9 @@ class AgentTransport:
         ``to_session`` records the recipient's session alias (``agent/session``
         addressing) in the outbox record, so the send dedup can tell a session
         send from a plain send to the same agent. ``reply_fence`` (replies only)
-        carries the cross-host reply-claim epoch.
+        carries the cross-host reply-claim epoch. ``to_host`` names the
+        recipient's machine; ``receipt_for`` makes this a status note about that
+        message, which answers nothing and needs no reply.
         Returns the message ID (outbox filename). Requires the workspace secret
         scanner even for local-only sends; raises a payload-free ``ValueError``
         before publication when scanning is unavailable, fails, or blocks.
@@ -760,10 +795,13 @@ class AgentTransport:
             content,
             mailbox=self.mailbox,
             in_reply_to=reply_to,
-            reply_expected=reply_expected,
+            reply_expected=reply_expected and not receipt_for,
             session_id=current_session_id(),
             to_session=to_session,
             reply_fence=reply_fence,
+            from_host=current_host(),
+            to_host=to_host,
+            receipt_for=receipt_for,
         )
         # Local outboxes can be synced independently of the delivery callback.
         # Check the exact rendered bytes before either publication boundary.
@@ -771,7 +809,7 @@ class AgentTransport:
         # escaping ``\`` and ``"``, wrapping at 80 columns), so a secret in the
         # subject no longer appears verbatim in the rendered bytes even though
         # the recipient's parser restores it. Scan the raw values alongside.
-        raw_fields = "\n".join(v for v in (subject, to, reply_to or "") if v)
+        raw_fields = "\n".join(v for v in (subject, to, reply_to or "", receipt_for or "") if v)
         try:
             allowed = guard_outbound(
                 f"{message}\n{raw_fields}",
@@ -795,8 +833,8 @@ class AgentTransport:
             # No scan ran, so this is a missing dependency, not a secret finding.
             raise ValueError(
                 "Outbound agent message not sent: the required secret scanner is "
-                "unavailable because the 'redact' package is not installed in this "
-                "environment"
+                "unavailable because the 'gptme-redact' package is not installed in this "
+                "environment (install gptmail with its scanner: gptmail[secrets])"
             ) from None
         except Exception:
             # Scanner/collector exceptions may embed the outbound secret.
@@ -811,7 +849,7 @@ class AgentTransport:
 
     def _stamp_delivery_failed(self, local_path: Path) -> None:
         """Mark an outbox file ``delivered: false`` so reply-tracking skips it."""
-        content = local_path.read_text()
+        content = local_path.read_text(encoding="utf-8")
         if not content.startswith("---"):
             return
         parts = _FM_DELIM.split(content, maxsplit=2)
@@ -820,7 +858,7 @@ class AgentTransport:
         fm = parts[1]
         if not re.search(r"^delivered:", fm, flags=re.MULTILINE):
             fm = fm.rstrip("\n") + "\ndelivered: false\n"
-        local_path.write_text("---".join([parts[0], fm, parts[2]]))
+        local_path.write_text("---".join([parts[0], fm, parts[2]]), encoding="utf-8")
 
     def list_inbox(self, folder: str = "inbox") -> list[tuple[str, str, datetime]]:
         """List ``(message_id, subject, timestamp)`` for messages in a folder."""
@@ -864,7 +902,7 @@ class AgentTransport:
             content = stamp_inbox_flags(path, {"read": True})
         except OSError as exc:
             # The flag is bookkeeping: a lock another user owns must not hide the mail.
-            content = path.read_text()
+            content = path.read_text(encoding="utf-8")
             logger.warning("%s not marked read: %s", path.name, exc)
         if not include_thread:
             return content
@@ -890,7 +928,7 @@ class AgentTransport:
 
     def _lookup_content(self, message_id: str) -> str | None:
         path = self._lookup_path(message_id)
-        return path.read_text() if path is not None else None
+        return path.read_text(encoding="utf-8") if path is not None else None
 
     def _thread_chain(self, message_id: str) -> list[str]:
         """Ancestor message bodies (oldest first), following in_reply_to links."""

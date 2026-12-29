@@ -66,7 +66,7 @@ def parse_conversation_log(log_path: Path) -> List[Dict]:
     """Parse a JSONL conversation log file."""
     messages = []
     try:
-        with open(log_path) as f:
+        with open(log_path, encoding="utf-8") as f:
             for line in f:
                 if line.strip():
                     msg = json.loads(line)
@@ -360,7 +360,7 @@ def main(days: int, min_occurrences: int, output: Path | None, verbose: bool):
 
     # Write output
     if output:
-        output.write_text(output_text)
+        output.write_text(output_text, encoding="utf-8")
         print(f"✅ Results written to: {output}")
     else:
         print(output_text)

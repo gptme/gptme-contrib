@@ -572,3 +572,24 @@ def test_public_write_creates_all_missing_parents_without_changing_existing_mode
     assert stat.S_IMODE(existing.stat().st_mode) == 0o750
     assert stat.S_IMODE(target.parent.stat().st_mode) == 0o755
     assert stat.S_IMODE(target.parent.parent.stat().st_mode) == 0o755
+
+
+def test_page_status_survives_the_round_trip(
+    registry: RouteRegistry, tmp_path: Path
+) -> None:
+    route = registry.get_by_slug("pub")
+    assert route is not None
+    path = tmp_path / str(route.summary_source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    env = PageEnvelope(
+        slug="pub",
+        status=Status.HEALTHY,
+        headline="h",
+        page_status=Status.DEGRADED,
+    )
+    path.write_text(json.dumps(env.to_public()))
+    loaded = load_envelope(route, tmp_path)
+    assert loaded is not None
+    assert loaded.page_status is Status.DEGRADED
+    path.write_text(json.dumps({**env.to_public(), "page_status": "critical"}))
+    assert load_envelope(route, tmp_path) is None

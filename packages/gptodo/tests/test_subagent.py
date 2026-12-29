@@ -14,6 +14,7 @@ from gptodo.subagent import (
     AgentSession,
     _setup_coordination,
     check_session,
+    get_session_output,
     cleanup_sessions,
     list_sessions,
     load_session,
@@ -774,3 +775,25 @@ def test_spawn_agent_foreground_dispatch_kind_overrides_inherited(sessions_dir, 
 
     assert captured_env.get("AGENT_DISPATCH_KIND") == "gptodo-spawn"
     assert captured_env.get("BOB_DISPATCH_KIND") == "gptodo-spawn"
+
+
+def test_check_session_reads_output_cut_inside_a_character(sessions_dir):
+    """A timeout can kill the child halfway through a multi-byte character."""
+    output_file = sessions_dir / "state" / "sessions" / "agent_cut.output"
+    output_file.write_bytes("done —".encode()[:-1] + b"\nEXIT_CODE=124\n")
+    save_session(
+        _make_session(
+            session_id="agent_cut",
+            tmux_session="gptodo_agent_cut",
+            output_file=str(output_file),
+        ),
+        sessions_dir,
+    )
+
+    with patch("gptodo.subagent.subprocess.run", return_value=MagicMock(returncode=1)):
+        updated = check_session("agent_cut", sessions_dir)
+        output = get_session_output("agent_cut", sessions_dir)
+
+    assert updated is not None
+    assert updated.status == "failed"
+    assert "EXIT_CODE=124" in output

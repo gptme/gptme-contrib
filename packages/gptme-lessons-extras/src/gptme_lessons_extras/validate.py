@@ -118,7 +118,7 @@ class LessonValidator:
             filepath: Path to lesson/skill file to validate
         """
         self.filepath = filepath
-        self.content = filepath.read_text()
+        self.content = filepath.read_text(encoding="utf-8")
         self.errors: List[str] = []
         self.warnings: List[str] = []
         self.format_type: str | None = None

@@ -44,6 +44,13 @@ pip install "gptme-ace[embeddings] @ git+https://github.com/gptme/gptme-contrib.
 pip install "gptme-ace[full] @ git+https://github.com/gptme/gptme-contrib.git#subdirectory=plugins/gptme-ace"
 ```
 
+If gptme was installed with pipx, a plain `pip install` does not reach it. Add
+the plugin to gptme's own environment instead:
+
+```bash
+pipx inject gptme "gptme-ace @ git+https://github.com/gptme/gptme-contrib.git#subdirectory=plugins/gptme-ace"
+```
+
 Inside a gptme-contrib checkout it is a uv workspace member
 (`uv sync --all-packages`).
 

@@ -61,6 +61,7 @@ if [ "$(basename "$COMMON_DIR")" = ".git" ] &&
   echo "Git may be showing another worktree's files as this checkout's changes." >&2
   echo "Do not restore those files or bypass hooks with --no-verify." >&2
   echo "Preserve the config and coordinate with other sessions before repair." >&2
+  echo "A known cause is uv older than 0.11.8 in a commit hook: check 'uv --version' and upgrade first." >&2
   printf 'After confirming this is an unintended redirect, repair with:\n  git config --file %q --unset-all core.worktree\n' "$COMMON_DIR/config" >&2
   exit 1
 fi

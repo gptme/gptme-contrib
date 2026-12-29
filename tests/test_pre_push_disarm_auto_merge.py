@@ -216,7 +216,9 @@ REDRAFT = "pr ready 42 --undo --repo gptme/gptme"
 
 def _redraft_env(tmp_path: Path, **fake: str) -> dict[str, str]:
     env = {**_fake_gh(tmp_path), "ARMED_BY": "", "OWN_READY": "true", **fake}
-    Path(env["GIT_CONFIG_GLOBAL"]).write_text("[pre-push]\n\tredraftOwnPr = true\n")
+    Path(env["GIT_CONFIG_GLOBAL"]).write_text(
+        "[pre-push]\n\tredraftOwnPr = true\n", encoding="utf-8"
+    )
     return env
 
 
@@ -251,3 +253,45 @@ def test_a_refused_push_leaves_the_pr_ready(tmp_path: Path) -> None:
     result = _run(_redraft_env(tmp_path, QUEUE_ENTRY='{"id":"MQE_x"}'))
     assert result.returncode == 1
     assert REDRAFT not in _calls(tmp_path)
+
+
+OTHER = "git@github.com:gptme/gptme-other.git"
+
+
+def _other_env(tmp_path: Path, **fake: str) -> dict[str, str]:
+    env = _redraft_env(tmp_path, **fake)
+    with open(env["GIT_CONFIG_GLOBAL"], "a", encoding="utf-8") as config:
+        config.write("\tredraftRepo = gptme/unrelated\n")
+        config.write("\tredraftRepo = gptme/gptme-other\n")
+    return env
+
+
+def test_a_configured_repo_only_gets_its_ready_pr_redrafted(tmp_path: Path) -> None:
+    result = _run(_other_env(tmp_path), url=OTHER)
+    assert result.returncode == 0, result.stderr
+    calls = _calls(tmp_path)
+    assert "repos/gptme/gptme-other/pulls -f head=gptme:fix/x" in calls[0]
+    assert calls[-1] == "pr ready 42 --undo --repo gptme/gptme-other"
+    assert len(calls) == 3  # no merge-queue or auto-merge question
+
+
+@pytest.mark.parametrize("failure", ["LOOKUP_RC", "OWN_RC", "READY_RC"])
+def test_a_configured_repo_never_has_a_push_refused(
+    tmp_path: Path, failure: str
+) -> None:
+    result = _run(_other_env(tmp_path, **{failure: "1"}), url=OTHER)
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" in result.stderr
+
+
+def test_a_repo_nobody_configured_is_left_alone(tmp_path: Path) -> None:
+    assert _run(_redraft_env(tmp_path), url=OTHER).returncode == 0
+    assert _calls(tmp_path) == []
+
+
+def test_a_configured_repo_needs_redrafting_switched_on(tmp_path: Path) -> None:
+    env = _other_env(tmp_path)
+    config = Path(env["GIT_CONFIG_GLOBAL"])
+    config.write_text(config.read_text().replace("= true", "= false"))
+    assert _run(env, url=OTHER).returncode == 0
+    assert _calls(tmp_path) == []

@@ -219,8 +219,8 @@ def load_prices(path: Path | None = None) -> dict[str, dict[str, tuple[float, fl
     if path is None:
         return {}
     try:
-        raw = tomllib.loads(path.read_text())
-    except (OSError, tomllib.TOMLDecodeError):
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return {}
     out: dict[str, dict[str, tuple[float, float]]] = {}
     for backend, models in (raw.get("prices") or {}).items():
@@ -410,8 +410,20 @@ def codex_transport(
 
 
 def _cc_env() -> dict[str, str]:
+    """The environment for ``claude -p``: no parent session, no metered API key.
+
+    Claude Code prefers an API key in the environment over its login, so an
+    inherited one would bill the review instead of using the subscription.
+    """
     env = os.environ.copy()
-    for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CC_SESSION_ID", "CC_MODEL"):
+    for k in (
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CC_SESSION_ID",
+        "CC_MODEL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+    ):
         env.pop(k, None)
     return env
 

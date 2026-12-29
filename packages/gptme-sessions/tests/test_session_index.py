@@ -10,11 +10,12 @@ import stat
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import session_index
+from gptme_sessions import index_stage, session_index
 from gptme_sessions.cli import cli
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.store import SessionStore
@@ -35,7 +36,7 @@ from gptme_sessions.session_index import (
 
 def _write(path: Path, records: list[dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
     return path
 
 
@@ -245,6 +246,332 @@ def test_corrupt_and_outdated_indexes_are_rebuilt(
     with pytest.raises(IndexMissing):
         open_reader()
     assert build_index(paths=corpus).indexed == 3
+
+
+def _downgrade(path: Path, version: int) -> None:
+    """Make the index at *path* look like one built by an older release.
+
+    Version 15 changed which messages are turns, not a table or a column.
+    """
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'version'", (str(version),))
+        conn.commit()
+
+
+def test_older_index_keeps_answering_during_and_until_the_rebuild(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    path = default_index_path()
+    _downgrade(path, session_index.INDEX_VERSION - 1)
+    before = _digest_older()
+
+    with pytest.raises(IndexMissing, match=rf"built by version {session_index.INDEX_VERSION - 1}"):
+        open_reader()
+    assert session_index.stale_index_note() is not None
+    # A library caller must ask for an older index: its turn numbers change at the rebuild.
+    with pytest.raises(IndexMissing, match="built by version"):
+        search_index("websocket")
+    with pytest.raises(IndexMissing, match="built by version"):
+        read_turns("2026-03-01-alpha")
+    assert search_index("websocket", allow_older=True).results
+    assert read_turns("2026-03-01-alpha", allow_older=True)[1] == 3
+    for refused in (
+        lambda: run_sql("SELECT count(*) FROM sessions"),
+        lambda: session_index.describe(),
+        lambda: session_index.refs_for("gptme/gptme#1"),
+        lambda: session_index.refs_of("2026-03-01-alpha"),
+    ):
+        with pytest.raises(IndexMissing, match="built by version"):
+            refused()
+    assert run_sql("SELECT count(*) FROM sessions", allow_older=True)[1] == [(3,)]
+    assert any(t["table"] == "sessions" for t in session_index.describe(allow_older=True))
+
+    seen: list[object] = []
+
+    def during(done: int, total: int) -> None:
+        # The build is under way: the old index is still the one readers get.
+        assert (path.parent / (path.name + ".new")).exists()
+        assert run_sql("SELECT count(*) FROM sessions", allow_older=True)[1] == [(3,)]
+        seen.append(search_index("websocket", allow_older=True).results)
+
+    assert build_index(paths=corpus, progress=during).indexed == 3
+    assert seen and all(seen)
+    assert session_index.stale_index_note() is None
+    assert not path.with_name(path.name + ".new").exists()
+    assert _digest() == before
+    with closing(open_reader()) as conn:
+        assert session_index._stored_version(conn) == session_index.INDEX_VERSION
+
+
+def test_interrupted_rebuild_is_continued_after_an_unsealed_transcript_is_deleted(
+    corpus: list[Path],
+) -> None:
+    """Harnesses clean up old transcripts all the time; that must not restart a long rebuild."""
+    build_index(paths=corpus)
+
+    def stop(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(paths=corpus, rebuild=True, progress=stop)
+    stage = default_index_path().with_name(default_index_path().name + session_index.STAGE_SUFFIX)
+    inode = stage.stat().st_ino
+    corpus[-1].unlink()
+
+    build_index(paths=corpus[:-1])
+
+    assert default_index_path().stat().st_ino == inode
+    assert run_sql("SELECT count(*) FROM sessions")[1] == [(len(corpus) - 1,)]
+
+
+def test_note_about_an_older_index_survives_a_swap_during_the_query(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    _downgrade(default_index_path(), session_index.INDEX_VERSION - 1)
+    real = session_index.read_turns
+
+    def swapped(*args: Any, **kwargs: Any) -> Any:
+        answer = real(*args, **kwargs)
+        build_index(paths=corpus)
+        return answer
+
+    monkeypatch.setattr(session_index, "read_turns", swapped)
+    result = CliRunner().invoke(cli, ["read", "2026-03-01-alpha"])
+
+    assert result.exit_code == 0, result.output
+    assert "the session index is from version" in result.stderr
+
+
+@pytest.mark.parametrize("start", ["version bump", "interrupted rebuild"])
+def test_a_narrow_run_does_not_swap_in_a_narrower_index(corpus: list[Path], start: str) -> None:
+    build_index(paths=corpus)
+    before = _digest()
+    if start == "version bump":
+        _downgrade(default_index_path(), session_index.INDEX_VERSION - 1)
+    else:
+
+        def stop(done: int, total: int) -> None:
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            build_index(paths=corpus, rebuild=True, progress=stop)
+
+    assert build_index(paths=corpus[:1]).discovered == len(corpus)
+    assert _digest() == before
+    assert build_index(paths=corpus[:1], rebuild=True).discovered == 1  # asked for
+
+
+def test_older_index_is_refused_for_calls_scoped_to_sources(corpus: list[Path]) -> None:
+    """Their callers match ``seq`` against the current reader, and a version can renumber turns."""
+    build_index(paths=corpus)
+    sources = {p.resolve(): session_index.source_fingerprint(p.resolve()) for p in corpus}
+    assert search_index("websocket", sources=sources).results
+    _downgrade(default_index_path(), session_index.INDEX_VERSION - 1)
+
+    with pytest.raises(IndexMissing):
+        search_index("websocket", sources=sources)
+    with pytest.raises(IndexMissing):
+        read_turns("2026-03-01-alpha", sources=sources)
+    with pytest.raises(IndexMissing):
+        search_index("websocket", sources=sources, allow_older=True)
+    assert search_index("websocket", allow_older=True).results
+
+
+def _digest_older() -> str:
+    with closing(open_reader(allow_older=True)) as conn:
+        return content_digest(conn)
+
+
+def test_index_too_old_to_read_is_refused_with_its_version(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    path = default_index_path()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE meta SET value = '10' WHERE key = 'version'")
+        conn.commit()
+    with pytest.raises(IndexMissing, match="built by version 10"):
+        open_reader(allow_older=True)
+    with pytest.raises(IndexMissing, match="built by version 10"):
+        run_sql("SELECT 1")
+    path.write_bytes(b"not a database" * 500)
+    with pytest.raises(IndexMissing, match="unreadable"):
+        open_reader(allow_older=True)
+
+
+def test_interrupted_rebuild_leaves_the_old_index_and_is_continued(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    path = default_index_path()
+    stage = path.with_name(path.name + ".new")
+    _downgrade(path, session_index.INDEX_VERSION - 1)
+    old_bytes = path.read_bytes()
+
+    def crash(done: int, total: int) -> None:
+        if done == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(session_index, "COMMIT_EVERY", 1)
+    with pytest.raises(KeyboardInterrupt):
+        build_index(paths=corpus, progress=crash)
+    assert stage.exists()
+    assert path.read_bytes() == old_bytes
+    assert run_sql("SELECT count(*) FROM sessions", allow_older=True)[1] == [(3,)]
+
+    # Only what the first run had not committed is read again.
+    assert 0 < build_index(paths=corpus).indexed < 3
+    assert not stage.exists()
+    with closing(open_reader()) as conn:
+        assert conn.execute("SELECT count(*) FROM sessions").fetchone() == (3,)
+
+    # An explicit rebuild discards a half-finished one instead of continuing it.
+    shutil.copyfile(path, stage)
+    _downgrade(stage, session_index.INDEX_VERSION - 1)
+    assert build_index(paths=corpus, rebuild=True).indexed == 3
+    assert not stage.exists()
+
+
+def test_finished_rebuild_that_could_not_be_swapped_in_is_kept(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+
+    def killed(src: Path, dst: Path) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session_index.os, "replace", killed)
+        with pytest.raises(KeyboardInterrupt):
+            build_index(paths=corpus, rebuild=True)
+
+    stage = default_index_path().with_name(default_index_path().name + ".new")
+    finished = stage.stat().st_ino
+    stats = build_index(paths=corpus)
+    assert (stats.indexed, stats.unchanged) == (0, 3)
+    assert not stage.exists()
+    assert default_index_path().stat().st_ino == finished
+
+
+def test_finished_rebuild_waits_for_a_reader_that_holds_the_wal(corpus: list[Path]) -> None:
+    """The old index is only complete with its WAL, so it is not swapped out from under a reader."""
+    build_index(paths=corpus)
+    path = default_index_path()
+    stage = path.with_name(path.name + ".new")
+    # An open reader keeps the last writer from emptying the WAL.
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM meta").fetchone()
+        writer.execute("INSERT INTO meta VALUES ('later', '1')")
+        writer.commit()
+        with pytest.raises(SessionIndexError, match="is being read"):
+            build_index(paths=corpus, rebuild=True)
+        finished = stage.stat().st_ino
+        assert run_sql("SELECT value FROM meta WHERE key = 'later'")[1] == [("1",)]
+
+    stats = build_index(paths=corpus)
+    assert (stats.indexed, stats.unchanged) == (0, 3)
+    assert path.stat().st_ino == finished
+
+
+def test_old_index_is_whole_without_its_wal_when_the_swap_fails(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    path = default_index_path()
+
+    def killed(src: Path, dst: Path) -> None:
+        raise KeyboardInterrupt
+
+    # A writer that died: its rows are only in the WAL, and nobody has the index open.
+    wal = path.with_name(path.name + "-wal")
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("INSERT INTO meta VALUES ('later', '1')")
+        writer.commit()
+        main_bytes, wal_bytes = path.read_bytes(), wal.read_bytes()
+    assert wal_bytes
+    path.write_bytes(main_bytes)
+    wal.write_bytes(wal_bytes)
+    with monkeypatch.context() as patch:
+        patch.setattr(index_stage.os, "replace", killed)
+        with pytest.raises(KeyboardInterrupt):
+            build_index(paths=corpus, rebuild=True)
+    assert not wal.exists()
+    assert run_sql("SELECT value FROM meta WHERE key = 'later'")[1] == [("1",)]
+
+
+def test_finished_rebuild_waits_for_an_idle_reader(corpus: list[Path]) -> None:
+    """A reader that outlived the swap would share the WAL files of the new index."""
+    build_index(paths=corpus)
+    path = default_index_path()
+    old = path.stat().st_ino
+    with closing(session_index.open_reader()) as reader:
+        with pytest.raises(SessionIndexError, match="is being read"):
+            build_index(paths=corpus, rebuild=True)
+        assert path.stat().st_ino == old
+        assert reader.execute("SELECT count(*) FROM sessions").fetchone() == (3,)
+    assert build_index(paths=corpus).unchanged == 3
+    assert path.stat().st_ino != old
+
+
+def test_reader_that_opens_just_before_the_swap_leaves_nothing_beside_the_new_index(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    path = default_index_path()
+    readers: list[sqlite3.Connection] = []
+    real = index_stage.os.replace
+
+    def replace(src: Path, dst: Path) -> None:
+        readers.append(session_index.open_reader())
+        real(src, dst)
+
+    monkeypatch.setattr(index_stage.os, "replace", replace)
+    build_index(paths=corpus, rebuild=True)
+    with closing(readers[0]) as reader:
+        assert not [p for p in path.parent.iterdir() if p.name.endswith(("-wal", "-shm"))]
+        assert reader.execute("SELECT count(*) FROM sessions").fetchone() == (3,)
+
+
+@pytest.mark.parametrize("index_exists", [True, False])
+def test_unrelated_file_with_the_name_of_an_unfinished_build_is_kept(
+    corpus: list[Path], index_exists: bool
+) -> None:
+    path = default_index_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if index_exists:
+        build_index(paths=corpus)
+    other = path.with_name(path.name + ".new")
+    other.write_bytes(b"a backup")
+    with pytest.raises(SessionIndexError, match="move it aside"):
+        build_index(paths=corpus)
+    assert other.read_bytes() == b"a backup"
+
+
+def test_refused_index_is_not_said_to_be_answering(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    for version in (session_index.MIN_READABLE_VERSION - 1, session_index.INDEX_VERSION + 1):
+        _downgrade(default_index_path(), version)
+        result = CliRunner().invoke(cli, ["sql", "SELECT 1"])
+        assert result.exit_code != 0
+        assert f"was built by version {version}" in result.output
+        assert "answering from it" not in result.output
+
+
+def test_failed_query_on_an_older_index_says_that_it_is_older(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    with closing(sqlite3.connect(default_index_path())) as conn:
+        conn.execute("ALTER TABLE sessions RENAME COLUMN archived_at TO not_there_yet")
+        conn.commit()
+    _downgrade(default_index_path(), session_index.INDEX_VERSION - 1)
+
+    result = CliRunner().invoke(cli, ["sql", "SELECT archived_at FROM sessions"])
+
+    assert result.exit_code != 0
+    assert "no such column" in result.output
+    assert "the session index is from version" in result.output
 
 
 def test_nested_tool_input_rendering_rebuilds_version_10_index(
@@ -829,7 +1156,7 @@ def test_sql_stops_runaway_queries(corpus: list[Path]) -> None:
 
 @pytest.fixture
 def run(corpus: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(session_index, "discover_paths", lambda days=None, roots=None: corpus)
+    monkeypatch.setattr(session_index, "discover_paths", lambda days=None, roots=None, **_: corpus)
 
     def invoke(*args: str):
         return CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path / "store"), *args])

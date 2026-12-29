@@ -133,3 +133,135 @@ def test_cli_non_git_directory_is_a_clean_error(
     assert isinstance(result.exception, SystemExit), result.exception
     assert "git ls-files failed" in result.output
     assert "not a git repository" in result.output
+
+
+def test_hooks_on_indirect_subclasses_are_not_dead(tmp_path: Path) -> None:
+    source = """
+import logging
+from http.server import BaseHTTPRequestHandler
+
+class Base(BaseHTTPRequestHandler):
+    pass
+
+class Api(Base):
+    def do_GET(self):
+        pass
+
+class Formatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        return ""
+
+print(Api, Formatter)
+"""
+    root = _repo(tmp_path, {"a.py": source})
+    assert [c["name"] for c in scan(root)["candidates"]] == []
+
+
+@pytest.mark.parametrize("plain_base", ["", "(object)"])
+def test_same_named_classes_do_not_share_external_bases(tmp_path: Path, plain_base: str) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "a.py": (
+                "import logging\n"
+                "from http.server import BaseHTTPRequestHandler\n"
+                "class Handler(BaseHTTPRequestHandler):\n"
+                "    def do_GET(self): pass\n"
+                "class Formatter(logging.Formatter):\n"
+                "    def formatTime(self, record): pass\n"
+                "class ExternalChild(Formatter):\n"
+                "    def formatException(self, exc): pass\n"
+            ),
+            "b.py": (
+                f"class Handler{plain_base}:\n"
+                "    def dead_handler(self): pass\n"
+                f"class Formatter{plain_base}:\n"
+                "    def dead_formatter(self): pass\n"
+                "class LocalChild(Formatter):\n"
+                "    def dead_child(self): pass\n"
+            ),
+        },
+    )
+    report = scan(root)
+    assert {(c["path"], c["name"]) for c in report["candidates"]} == {
+        ("b.py", "dead_handler"),
+        ("b.py", "dead_formatter"),
+        ("b.py", "dead_child"),
+    }
+    assert report["skipped"]["external_override"] == 3
+
+
+def test_cross_file_unique_base_is_followed_but_ambiguous_base_is_not(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "a.py": "class Base(External): pass\nclass Shared(External): pass\n",
+            "b.py": "class Shared: pass\n",
+            "c.py": (
+                "from a import Base\n"
+                "class Child(Base):\n"
+                "    def callback(self): pass\n"
+                "class Ambiguous(Shared):\n"
+                "    def dead_ambiguous(self): pass\n"
+            ),
+        },
+    )
+    report = scan(root)
+    assert [c["name"] for c in report["candidates"]] == ["dead_ambiguous"]
+    assert report["skipped"]["external_override"] == 1
+
+
+def test_same_named_definitions_in_one_file_have_separate_cache_entries(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "a.py": (
+                "class Handler(External):\n"
+                "    def callback(self): pass\n"
+                "class Handler:\n"
+                "    def dead_handler(self): pass\n"
+            ),
+        },
+    )
+    report = scan(root)
+    assert [c["name"] for c in report["candidates"]] == ["dead_handler"]
+    assert report["skipped"]["external_override"] == 1
+
+
+def test_redefined_class_can_inherit_its_previous_local_definition(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "a.py": (
+                "class Formatter:\n"
+                "    def dead_base(self): pass\n"
+                "class Formatter(Formatter):\n"
+                "    def dead_sub(self): pass\n"
+            ),
+        },
+    )
+    report = scan(root)
+    assert {c["name"] for c in report["candidates"]} == {"dead_base", "dead_sub"}
+    assert report["skipped"]["external_override"] == 0
+
+
+def test_indirect_plain_and_cyclic_bases_stay_reportable(tmp_path: Path) -> None:
+    source = """
+class Plain(object):
+    pass
+
+class Child(Plain):
+    def dead_child(self):
+        pass
+
+class A(B):
+    def dead_cycle(self):
+        pass
+
+class B(A):
+    pass
+
+print(Child, A, B)
+"""
+    root = _repo(tmp_path, {"a.py": source})
+    assert sorted(c["name"] for c in scan(root)["candidates"]) == ["dead_child", "dead_cycle"]

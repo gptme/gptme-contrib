@@ -47,7 +47,7 @@ def _load_check_module():
 def _is_interactive(pid: int) -> bool:
     """Best-effort: does the harness own a terminal?"""
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
         tty_nr = int(stat.rsplit(")", 1)[1].split()[4])
         return tty_nr != 0
     except (OSError, ValueError, IndexError):

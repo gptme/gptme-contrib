@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 import pytest
+from gptme_consortium.tools import consortium
 from gptme_consortium.tools.consortium import (
     ConsortiumResult,
     _synthesize_consensus,
@@ -228,6 +229,65 @@ class TestSynthesizeConsensus:
             assert result["confidence"] == 0.5  # Default
             assert result["reasoning"] == "No reasoning provided"  # Default
 
+    @pytest.mark.parametrize(
+        "raw_confidence",
+        [
+            "null",
+            '"high"',
+            '""',
+            "true",
+            "[]",
+            "{}",
+            '"nan"',
+            '"inf"',
+            "1" + "0" * 400,
+            "-0.1",
+            "-1",
+            "1.1",
+            "85",
+        ],
+    )
+    def test_synthesis_invalid_confidence_falls_back_to_default(self, raw_confidence):
+        """Test synthesis falls back to default confidence for null/non-numeric values."""
+        responses = {"model1": "Response"}
+
+        with patch(
+            "gptme_consortium.tools.consortium._query_single_model"
+        ) as mock_query:
+            mock_query.return_value = (
+                f'{{"consensus": "Answer", "confidence": {raw_confidence}, '
+                f'"reasoning": "Reason"}}'
+            )
+
+            result = _synthesize_consensus(
+                question="Test",
+                responses=responses,
+                arbiter="test-arbiter",
+                threshold=0.8,
+            )
+
+            assert result["consensus"] == "Answer"
+            assert result["confidence"] == 0.5
+            assert result["reasoning"] == "Reason"
+
+    def test_synthesis_zero_confidence_preserved(self):
+        """Test that explicit 0.0 confidence is preserved and not replaced by default."""
+        responses = {"model1": "Response"}
+
+        with patch(
+            "gptme_consortium.tools.consortium._query_single_model"
+        ) as mock_query:
+            mock_query.return_value = '{"consensus": "Answer", "confidence": 0.0, "reasoning": "No agreement"}'
+
+            result = _synthesize_consensus(
+                question="Test",
+                responses=responses,
+                arbiter="test-arbiter",
+                threshold=0.8,
+            )
+
+            assert result["confidence"] == 0.0
+
 
 class TestConsortiumResult:
     """Tests for ConsortiumResult dataclass."""
@@ -304,3 +364,25 @@ class TestConsortiumIntegration:
             >= 2
         )
         assert len(result.synthesis_reasoning) > 100  # Substantive reasoning
+
+
+def test_missing_api_key_is_not_retried_and_makes_no_consensus():
+    """A key that is not set fails at once, and errors are never synthesized."""
+
+    def no_key(model, prompt):
+        raise Exception(f"Failed to query {model}") from KeyError("no key")
+
+    with (
+        patch.object(consortium, "_query_single_model", side_effect=no_key) as query,
+        patch.object(consortium, "_synthesize_consensus") as synthesize,
+    ):
+        result = consortium.query_consortium(
+            "q", models=["a/one", "b/two"], arbiter="a/one", query_delay=0
+        )
+
+    assert query.call_count == 2
+    synthesize.assert_not_called()
+    assert result.consensus.startswith("No model answered")
+    assert "Failed to query b/two" in result.consensus
+    assert result.confidence == 0.0
+    assert result.agreement_score == 0.0

@@ -114,7 +114,7 @@ class ConversationTracker:
             return None
 
         with file_lock(self._get_lock_file(conversation_id)):
-            with open(state_file) as f:
+            with open(state_file, encoding="utf-8") as f:
                 data = json.load(f)
 
             message_data = data.get("messages", {}).get(message_id)
@@ -147,7 +147,7 @@ class ConversationTracker:
         with file_lock(self._get_lock_file(conversation_id)):
             # Load existing state
             if state_file.exists():
-                with open(state_file) as f:
+                with open(state_file, encoding="utf-8") as f:
                     data = json.load(f)
             else:
                 data = {"conversation_id": conversation_id, "messages": {}}
@@ -198,7 +198,7 @@ class ConversationTracker:
         with file_lock(self._get_lock_file(conversation_id)):
             # Load existing state
             if state_file.exists():
-                with open(state_file) as f:
+                with open(state_file, encoding="utf-8") as f:
                     data = json.load(f)
             else:
                 data = {"conversation_id": conversation_id, "messages": {}}
@@ -234,7 +234,7 @@ class ConversationTracker:
             return []
 
         with file_lock(self._get_lock_file(conversation_id)):
-            with open(state_file) as f:
+            with open(state_file, encoding="utf-8") as f:
                 data = json.load(f)
 
             messages = []
@@ -261,7 +261,7 @@ class ConversationTracker:
             return []
 
         with file_lock(self._get_lock_file(conversation_id)):
-            with open(state_file) as f:
+            with open(state_file, encoding="utf-8") as f:
                 data = json.load(f)
 
             messages = []

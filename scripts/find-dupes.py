@@ -187,7 +187,7 @@ def find_near_duplicates(
             # jscpd exits 0 even with dupes
             report_path = Path(jscpd_outdir) / "jscpd-report.json"
             if report_path.exists():
-                with open(report_path) as f:
+                with open(report_path, encoding="utf-8") as f:
                     data: dict[str, object] = json.load(f)
                     return data
         except (

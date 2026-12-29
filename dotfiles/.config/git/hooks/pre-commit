@@ -38,6 +38,9 @@ _read_hook_conf() {
     # notice. Inside a subshell the worst case is an empty serialization, which
     # is exactly the fail-closed signal the callers act on.
     local name="$1" var="$2"
+    # A machine without the optional file is normal; don't let `source` print
+    # "No such file or directory" on every run. Other read errors stay visible.
+    [ -e "$HOOK_CONF_DIR/$name" ] || return 1
     local _serialized
     _serialized="$(
         set +e
@@ -189,7 +192,7 @@ if [ "$BRANCH" = "master" ] || [ "$BRANCH" = "main" ]; then
     is_allowed=false
 
     # Check 1: Explicit allowlist patterns
-    for pattern in "${ALLOWED_PATTERNS[@]}"; do
+    for pattern in ${ALLOWED_PATTERNS[@]+"${ALLOWED_PATTERNS[@]}"}; do
         if [ -n "$pattern" ] && [[ "$REMOTE_URL" == *"$pattern"* ]]; then
             is_allowed=true
             break

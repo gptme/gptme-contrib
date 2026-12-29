@@ -588,7 +588,12 @@ def test_fetch_greptile_status_paginates_review_threads() -> None:
     ) as mock_run_gh:
         result = self_merge_check.fetch_greptile_status("gptme/gptme-contrib", 504)
 
-    assert result == {"has_review": True, "unresolved": 1, "total": 2}
+    assert result == {
+        "has_review": True,
+        "unresolved": 1,
+        "total": 2,
+        "unresolved_blocking": 0,
+    }
     assert mock_run_gh.call_count == 2
     # Query is now passed as "-f", "query=<body>" — extract body from index 3
     first_args = mock_run_gh.call_args_list[0].args[0]
@@ -2783,6 +2788,21 @@ def test_gptme_core_new_click_option_routes() -> None:
         "fix(cli): add --no-verify escape hatch", "", file_shapes
     )
     assert any("New CLI surface" in r for r in reasons)
+
+
+def test_gptme_core_edited_click_command_does_not_route() -> None:
+    """A changed help text on a decorator line adds no command."""
+    shape = {
+        "path": "gptme/cli/cmd_stats.py",
+        "status": "modified",
+        "patch": (
+            '@@ -233,3 +235,3 @@\n-@click.command("stats")\n'
+            '+@click.command("stats", help="Usage stats")\n @click.option(\n'
+        ),
+    }
+    assert not self_merge_check.gptme_core_route_to_erik_reasons(
+        "fix(cli): describe the stats command", "", [shape]
+    )
 
 
 def test_gptme_core_click_command_in_a_test_file_does_not_route() -> None:

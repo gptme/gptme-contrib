@@ -52,7 +52,7 @@ def backend(indexer, monkeypatch):
 
 def _indexed_then_moved(indexer, src: Path, dest: Path, text: str) -> IndexEventHandler:
     src.parent.mkdir(parents=True, exist_ok=True)
-    src.write_text(text)
+    src.write_text(text, encoding="utf-8")
     handler = IndexEventHandler(indexer)
     handler._update_file(src.resolve())
     assert _contents_for(indexer, src.resolve())

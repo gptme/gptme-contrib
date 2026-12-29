@@ -6,7 +6,8 @@ requires-python = ">=3.10"
 dependencies = [
     "click>=8.0.0",
     "gptme-block-registry",
-    "gptme-sessions>=0.2.0",
+    "gptme-session-records>=0.1.0",
+    "gptme-sessions>=0.3.0",
     "pyyaml>=6.0.0",
     "tomli>=2.0.0; python_version < '3.11'",
 ]
@@ -24,6 +25,7 @@ gptme-claude-watchdog = "gptme_runloops.claude_watchdog:main"
 run-loops = "gptme_runloops.cli:main"  # deprecated
 
 [tool.uv.sources]
+gptme-session-records = { workspace = true }
 gptme-block-registry = { workspace = true }
 gptme-sessions = { workspace = true }
 

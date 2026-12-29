@@ -52,7 +52,8 @@ def _make_cred_file(path: Path, expires_in_seconds: int = 3600) -> None:
                     "scopes": ["user:inference"],
                 }
             }
-        )
+        ),
+        encoding="utf-8",
     )
 
 

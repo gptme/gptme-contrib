@@ -67,7 +67,10 @@ def test_no_work_run_leaves_no_calendar_entry(
     assert run.has_work_calls == 1
     assert run.lock.lock_fd is None
     # A check-only run holds the lock quietly: no ACQUIRED/RELEASED history.
-    assert not isolate_lock_history.exists() or isolate_lock_history.read_text() == ""
+    assert (
+        not isolate_lock_history.exists()
+        or isolate_lock_history.read_text(encoding="utf-8") == ""
+    )
     # ... and releases it, so the next run can take it.
     assert RunLoopLock(ws / "logs", "test").acquire(wait=False)
 
@@ -85,7 +88,7 @@ def test_working_run_records_calendar_entry_with_description(
         ):
             assert run.run() == 0
         pre_run.assert_called_once_with()
-    lines = isolate_lock_history.read_text().splitlines()
+    lines = isolate_lock_history.read_text(encoding="utf-8").splitlines()
     assert [line.split("|")[1] for line in lines] == ["ACQUIRED", "RELEASED"]
     assert lines[0].split("|")[5] == "item#1"
 

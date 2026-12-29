@@ -67,7 +67,7 @@ def workspace(tmp_path: Path) -> Path:
             "deliverables": ["commit:abc123"],
         },
     ]
-    with open(sessions_dir / "session-records.jsonl", "w") as f:
+    with open(sessions_dir / "session-records.jsonl", "w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
 
@@ -2212,9 +2212,9 @@ def test_api_org_aggregates_agents(workspace: Path, org_toml: Path) -> None:
         elif "/api/tasks" in url:
             return [{"id": "task-1", "title": "Do something", "state": "active"}]
         elif "/api/services" in url:
-            return {"services": [{"name": "gptme.service", "active": True}]}
+            return {"services": [{"name": "gptme.service", "active": "active"}]}
         elif "/api/sessions" in url:
-            return {"sessions": [{"date": "2026-03-11"}], "total": 1}
+            return {"sessions": [{"timestamp": "2026-03-11"}], "total": 1}
         return {}
 
     app = create_app(workspace, org_config=org_toml)
@@ -2335,8 +2335,8 @@ def test_api_org_service_missing_name(workspace: Path, org_toml: Path) -> None:
             # One malformed entry (no 'name') mixed with a valid one
             return {
                 "services": [
-                    {"active": True},  # missing 'name' — must not raise KeyError
-                    {"name": "gptme.service", "active": True},
+                    {"active": "active"},  # missing 'name' — must not raise KeyError
+                    {"name": "gptme.service", "active": "active"},
                 ]
             }
         elif "/api/sessions" in url:
@@ -2512,7 +2512,7 @@ def test_api_org_service_entry_non_dict(workspace: Path, org_toml: Path) -> None
             return []
         elif "/api/services" in url:
             # Remote agent returns a null entry inside services list
-            return {"services": [None, {"name": "gptme", "active": True}]}
+            return {"services": [None, {"name": "gptme", "active": "active"}]}
         elif "/api/sessions" in url:
             return {"sessions": [], "total": 0}
         return {}

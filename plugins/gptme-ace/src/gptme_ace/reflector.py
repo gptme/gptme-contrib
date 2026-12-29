@@ -390,7 +390,7 @@ def analyze(
     output_path = Path(output) if output else None
 
     # Load insights from Generator output
-    with open(insights_path) as f:
+    with open(insights_path, encoding="utf-8") as f:
         insights_data = json.load(f)
 
     click.echo(f"Loaded {len(insights_data)} insights from {insights_file}")
@@ -398,7 +398,7 @@ def analyze(
     # Load existing patterns if provided
     existing_patterns_data = None
     if existing_patterns:
-        with open(existing_patterns) as f:
+        with open(existing_patterns, encoding="utf-8") as f:
             existing_patterns_data = json.load(f)
         click.echo(f"Loaded {len(existing_patterns_data)} existing patterns")
 
@@ -423,7 +423,7 @@ def analyze(
     # Save patterns
     if output_path:
         patterns_dict = [asdict(p) for p in patterns]
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             json.dump(patterns_dict, f, indent=2)
         click.echo(f"\nPatterns saved to {output_path}")
 
@@ -453,13 +453,13 @@ def refine(
     output_path = Path(output) if output else None
 
     # Load insights
-    with open(insights_path) as f:
+    with open(insights_path, encoding="utf-8") as f:
         insights_data = json.load(f)
 
     # Load patterns if provided
     patterns = []
     if patterns_path:
-        with open(patterns_path) as f:
+        with open(patterns_path, encoding="utf-8") as f:
             patterns_data = json.load(f)
         patterns = [Pattern(**p) for p in patterns_data]
         click.echo(f"Loaded {len(patterns)} patterns from {patterns_path}")
@@ -490,7 +490,7 @@ def refine(
     # Save refined insights
     if output_path:
         refined_dict = [asdict(r) for r in refined]
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             json.dump(refined_dict, f, indent=2)
         click.echo(f"\nRefined insights saved to {output_path}")
 

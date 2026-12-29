@@ -1,6 +1,6 @@
 [project]
 name = "gptme-rag"
-version = "0.6.0"
+version = "0.7.0"
 description = "ChromaDB-based RAG (Retrieval-Augmented Generation) for gptme agents"
 authors = [
     {name = "gptme contributors", email = "gptme@superuserlabs.org"}
@@ -38,16 +38,22 @@ full = [
     "watchdog>=3.0.0",
     "psutil>=6.1.0",
     "tqdm>=4.67.1",
-    "sentence-transformers>=3.3.1",
     # onnxruntime (transitive via chromadb) dropped cp310 wheels in 1.24;
     # constrain it on 3.10 so the package stays installable there.
     "onnxruntime<1.24; python_version < '3.11'",
+    # tokenizers 1.0 removed Tokenizer.enable_truncation(), which chromadb's
+    # ONNXMiniLM_L6_V2 default embedding function calls.
+    "tokenizers<1.0",
     # 1.0 introduced pathspec.patterns.gitignore.spec.GitIgnoreSpecPattern,
     # which indexer.py imports at module scope; 0.12 has no such module.
     "pathspec>=1.0",
 ]
-dev = [
+torch = [
     "gptme-rag[full]",
+    "sentence-transformers>=3.3.1",
+]
+dev = [
+    "gptme-rag[torch]",
     "mypy>=1.0.0",
     "pytest>=7.0",
     "pytest-cov>=4.0",
@@ -56,7 +62,7 @@ dev = [
 mcp = ["gptme-rag[full]", "mcp>=1.0,<2.0"]
 lexical = ["scikit-learn>=1.3", "tiktoken>=0.7"]
 test = [
-    "gptme-rag[full]",
+    "gptme-rag[torch]",
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "tomli>=2; python_version < '3.11'",

@@ -104,7 +104,7 @@ def check_credential_file(path: Path, sub: str) -> CredentialInfo:
         return CredentialInfo(sub=sub, path=path, status="missing")
 
     try:
-        raw = path.read_text()
+        raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         return CredentialInfo(sub=sub, path=path, status="unreadable", error=str(exc))
 

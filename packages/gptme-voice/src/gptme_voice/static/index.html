@@ -244,7 +244,12 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
       const startAt = Math.max(playCtx.currentTime + 0.02, playbackScheduledUntil);
       src.start(startAt);
       playing.add(src);
-      src.onended = () => playing.delete(src);
+      src.onended = () => {
+        playing.delete(src);
+        // The goodbye has played. Closing playCtx here could clip its last
+        // moment on slow outputs (Bluetooth), so the next call does that.
+        if (!ws && !playing.size) clearPlayback();
+      };
       playbackScheduledUntil = startAt + buf.duration;
 
       playingIndicator.classList.remove('hidden');
@@ -258,6 +263,12 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
       audioEndTimer = null;
       playbackScheduledUntil = 0;
       playingIndicator.classList.add('hidden');
+    }
+
+    function closePlayback() {
+      clearPlayback();
+      playCtx?.close().catch(() => {});
+      playCtx = null;
     }
 
     function onAudioEnd() {
@@ -275,8 +286,9 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
 
     // --- WebSocket ---
     // Ends the call and leaves *msg* on the page, so a failure stays readable.
-    function endCall(msg, cls = '') {
-      disconnect();
+    // After a normal hangup the goodbye is still queued: *finishSpeech* plays it.
+    function endCall(msg, cls = '', finishSpeech = false) {
+      disconnect(finishSpeech);
       setStatus(msg, cls);
       connectBtn.textContent = 'Connect';
       connectBtn.classList.remove('disconnect');
@@ -286,6 +298,7 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
       connectBtn.textContent = 'Disconnect';
       connectBtn.classList.add('disconnect');
       setStatus('Waiting for the microphone…');
+      closePlayback();  // the last call's goodbye may still be playing
       // Before the call: without a microphone there is nothing to pay for.
       const attempt = ++callAttempt;
       let stream;
@@ -346,7 +359,7 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
             addTranscript(msg.text, msg.role ?? 'assistant', msg.id);
           } else if (msg.type === 'hangup' || msg.type === 'disconnect') {
             addTranscript('Call ended.', 'system');
-            endCall('Call ended.');
+            endCall('Call ended.', '', true);
           }
         } catch { /* binary frame handled above */ }
       };
@@ -355,20 +368,18 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
       ws.onclose = (evt) => {
         if (ws !== socket) return;  // we hung up ourselves
         if (!opened) endCall('Cannot reach the server. Is it running with --enable-browser-transport?', 'error');
-        else if (evt.code === 1000) endCall('Call ended.');
+        else if (evt.code === 1000) endCall('Call ended.', '', true);
         else endCall('The server ended the call unexpectedly. Check the server log.', 'error');
       };
     }
 
-    function disconnect() {
+    function disconnect(finishSpeech = false) {
       callAttempt++;
       const socket = ws;
       ws = null;
       socket?.close();
       stopMic();
-      clearPlayback();
-      playCtx?.close().catch(() => {});
-      playCtx = null;
+      if (!finishSpeech || !playing.size) closePlayback();
     }
 
     connectBtn.addEventListener('click', () => {

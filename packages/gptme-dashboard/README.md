@@ -21,7 +21,8 @@ It plugs into sibling packages when they are installed:
 - [gptodo](../gptodo/README.md) — used to load `tasks/` with proper type coercion (falls back to
   plain frontmatter parsing when absent). Any task files with YAML frontmatter work.
 - [gptme-sessions](../gptme-sessions/README.md) — powers the sessions snapshot (`--sessions`) and
-  the live `/api/sessions*` endpoints.
+  the live `/api/sessions*` endpoints. Without `days` these leave out archived sessions, because
+  reading every archive is slow on a large store; `?days=365` reads the archives of that period.
 
 Design notes and roadmap: [DESIGN.md](./DESIGN.md) and
 [gptme-contrib#382](https://github.com/gptme/gptme-contrib/issues/382).
@@ -34,7 +35,7 @@ Not published on PyPI. Install from the repository:
 uv tool install "gptme-dashboard[serve] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-dashboard"
 ```
 
-Extras: `serve` (Flask + gptme-sessions), `sessions` (gptme-sessions), `tasks` (gptodo).
+Extras: `serve` (Flask + gptme-sessions and gptme-session-records), `sessions` (the same without Flask), `tasks` (gptodo).
 Requires Python 3.10+.
 
 ## Quickstart
@@ -70,7 +71,10 @@ Scanned from the workspace (and from nested git submodules that have gptme-like 
 - **README** of the workspace, rendered as an About section
 - **KPIs** when present: reads `state/sessions/session-records.jsonl`,
   `state/lesson-thompson/loo-results.json` and `state/weekly-goals.yaml`
-- **Community plugins** from `docs/community_plugins.json`, if present
+- **Community plugins** from `docs/community_plugins.json` (or `community_plugins.json`
+  at the workspace root), if present. Only its `entries` list is read; each entry has
+  `name` (`owner/repo`), `type` (`plugin`, `skill` or `mcp-server`), `description`, `url`,
+  `stars`, `language` and `topics`: `{"fetched_at": "...", "entries": [{...}]}`
 - **Sessions** (only with `--sessions`)
 
 ## Deploying to GitHub Pages

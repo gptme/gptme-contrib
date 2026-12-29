@@ -614,3 +614,83 @@ def test_latest_checks_does_not_take_a_sibling_matrix_for_this_one() -> None:
 def test_latest_checks_keeps_a_matrix_job_whose_raw_name_says_nothing() -> None:
     shell = _job("${{ matrix.name }}", "CANCELLED", 1)
     assert shell in latest_checks([shell, _job("Detect changes", "SUCCESS", 2)])
+
+
+def test_latest_checks_drops_a_replaced_matrix_job_with_a_default_name() -> None:
+    # ErikBjare/bob#2614: the matrix job has no `name:`, so GitHub adds the values, and
+    # only once the run gets that far. The green rerun has no plain "package-tests".
+    shell = _job("package-tests", "CANCELLED", 52208184744)
+    jobs = [
+        _job("package-tests (platform, context)", "SUCCESS", 52208207757),
+        _job("package-tests (core, metaproductivity)", "FAILURE", 52208207757),
+    ]
+    for runs in ([shell, *jobs], [*jobs, shell]):
+        kept = latest_checks(runs)
+        assert shell not in kept
+        assert all(job in kept for job in jobs)
+
+
+def test_latest_checks_keeps_a_default_name_that_nothing_replaced() -> None:
+    shell = _job("package-tests", "CANCELLED", 2)
+    # An older run, a run without the jobs yet, another workflow, and a job whose
+    # name only starts the same way.
+    for other in (
+        _job("package-tests (core)", "SUCCESS", 1),
+        _job("Detect changes", "SUCCESS", 3),
+        _job("package-tests (core)", "SUCCESS", 3, workflow="Nightly"),
+        _job("package-tests-slow (core)", "SUCCESS", 3),
+        _job("package-tests lint", "SUCCESS", 3),
+    ):
+        assert shell in latest_checks([shell, other])
+    failed = _job("package-tests", "FAILURE", 2)
+    assert failed in latest_checks([failed, _job("package-tests (core)", "SUCCESS", 3)])
+
+
+def test_latest_checks_does_not_take_another_job_for_a_default_name() -> None:
+    # "lint (docs)" is a job of its own, in both runs: "lint" itself never ran.
+    lint = _job("lint", "CANCELLED", 1)
+    docs = [_job("lint (docs)", "CANCELLED", 1), _job("lint (docs)", "SUCCESS", 2)]
+    assert lint in latest_checks([lint, *docs])
+
+    # And "Test (1/4)" belongs to the matrix that spells out its name, not to "Test".
+    test = _job("Test", "CANCELLED", 1)
+    shell = _job("Test (${{ matrix.shard }}/4)", "CANCELLED", 1)
+    kept = latest_checks([test, shell, _job("Test (1/4)", "SUCCESS", 2)])
+    assert test in kept
+    assert shell not in kept
+
+
+def test_latest_checks_tells_a_default_name_from_a_spelled_out_one() -> None:
+    # "Test (3.12, linux)" also fits "Test ${{ matrix.python }}", but the parentheses
+    # are what GitHub adds to the job called "Test".
+    test = _job("Test", "CANCELLED", 1)
+    loose = _job("Test ${{ matrix.python }}", "CANCELLED", 1)
+    runs = [test, loose, _job("Test (3.12, linux)", "SUCCESS", 2)]
+    kept = latest_checks(runs)
+    assert test not in kept
+    assert loose in kept
+    assert loose not in latest_checks([*runs, _job("Test 3.12", "SUCCESS", 2)])
+
+    # Here both fit equally well: the name that has the parentheses itself is meant.
+    exact = _job("Test (${{ matrix.python }})", "CANCELLED", 1)
+    for order in ([test, exact], [exact, test]):
+        kept = latest_checks([*order, _job("Test (3.12)", "SUCCESS", 2)])
+        assert test in kept
+        assert exact not in kept
+
+
+def test_latest_checks_keeps_a_plain_job_beside_a_matrix_that_changed() -> None:
+    # The matrix is built per run: "test (a)" before, "test (b)" now. The cancelled
+    # "test" is the job that sums them up, and the newer run has not started it yet.
+    total = _job("test", "CANCELLED", 1)
+    runs = [total, _job("test (a)", "SUCCESS", 1), _job("test (b)", "SUCCESS", 2)]
+    assert total in latest_checks(runs)
+    assert total not in latest_checks([*runs, _job("test", "SUCCESS", 2)])
+
+
+def test_latest_checks_drops_two_matrix_jobs_with_the_same_start() -> None:
+    # Neither had its names yet, so the raw one says nothing about "Test".
+    test = _job("Test", "CANCELLED", 1)
+    shell = _job("Test (${{ matrix.shard }}/4)", "CANCELLED", 1)
+    jobs = [_job("Test (3.12)", "SUCCESS", 2), _job("Test (1/4)", "SUCCESS", 2)]
+    assert latest_checks([test, shell, *jobs]) == jobs

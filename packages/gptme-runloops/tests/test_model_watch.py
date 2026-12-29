@@ -156,7 +156,11 @@ def test_a_timed_out_command_kills_what_it_spawned(tmp_path: Path, monkeypatch) 
         try:
             # A killed grandchild may linger as a zombie until its new parent reaps it.
             return (
-                Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+                Path(f"/proc/{pid}/stat")
+                .read_text(encoding="utf-8")
+                .split(")")[-1]
+                .split()[0]
+                != "Z"
             )
         except (FileNotFoundError, ProcessLookupError):
             return False

@@ -129,6 +129,13 @@ uv run --no-sync gptme-voice-server --workspace /path/to/agent-repo
 uv run --no-sync gptme-voice-client
 ```
 
+To give the agent a note before the call starts, use `--context`, for example
+`gptme-voice-client --context "Calling from my laptop, over SSH"`. The client
+decides what to share, and sends nothing without it. The agent is told that the
+note is unverified, and that `/local` callers got in by having access to the
+server's machine, not by an identity check. The note is stored with the call
+record. It is cut at 500 characters.
+
 Use headphones. The local client mutes the mic while audio plays to avoid a
 speaker-to-mic feedback loop, so without headphones you can't interrupt the
 agent mid-sentence.
@@ -156,6 +163,19 @@ page counts as local only if it is served from this machine (its `Origin`), and 
 caller behind a proxy or tunnel only if the proxy names a local address
 (`X-Forwarded-For` and the like). Don't put the server behind one that names nobody,
 such as a plain TCP tunnel: every caller would look local.
+
+### Preflight probe
+
+`gptme-voice-probe` sends the provider the same `session.update` the server
+would (same workspace instructions, provider, model, voice and options) and
+waits for `session.updated` or `error`. No audio is sent, so it costs one
+websocket handshake. Run it before pointing a deployment at a new
+provider or model: it exits 1 on a rejected, timed-out or failed connection.
+
+```bash
+uv run --no-sync gptme-voice-probe --provider openai --model gpt-realtime-2 --voice cedar
+uv run --no-sync gptme-voice-probe --provider grok --json
+```
 
 ## Phone calls via Twilio
 
@@ -348,6 +368,7 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 | `GPTME_VOICE_RESUME_WINDOW_SECONDS` | `300` | Reconnects within this window resume the previous transcript |
 | `GPTME_VOICE_STATE_DIR` | `/tmp/gptme-voice-call-state` | Per-call state and transcript records |
 | `GPTME_VOICE_POST_CALL_COMMAND` | unset | Command run after a call, given the call record paths as arguments and `GPTME_VOICE_POST_CALL_JSON(S)` / `GPTME_VOICE_CALLER_ID` in its environment |
+| `GPTME_VOICE_POST_CALL_EXTERNAL` | unset | Set to `1` when something outside the server owns post-call follow-up (for example a monitor that reads the call archive). Without a command, the live prompt then still says follow-up is automatic and does not ask the caller to re-file requests |
 | `GPTME_VOICE_POST_CALL_DELAY_SECONDS` | resume window | Intended post-call delay. The server runs the command right away and passes this value in the command's environment; the command is responsible for waiting (e.g. by scheduling a timer) |
 | `GPTME_VOICE_GPTME_SERVER_URL` / `_KEY` | unset | Also post call transcripts to a gptme server conversation |
 

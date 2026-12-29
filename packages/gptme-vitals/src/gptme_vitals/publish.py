@@ -311,7 +311,7 @@ def load_envelope(route: DashboardRoute, root: str | Path) -> PageEnvelope | Non
     """
     try:
         path = summary_path(route, Path(root))
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, PublishError, RecursionError):
         return None
     if not isinstance(data, dict) or data.get("schema") != ENVELOPE_SCHEMA:
@@ -333,6 +333,7 @@ def load_envelope(route: DashboardRoute, root: str | Path) -> PageEnvelope | Non
             generated_at=stamp if isinstance(stamp, str) else "",
             lines=tuple(lines),
             core=core,
+            page_status=data.get("page_status"),
         )
     except (KeyError, TypeError, ValueError):
         return None

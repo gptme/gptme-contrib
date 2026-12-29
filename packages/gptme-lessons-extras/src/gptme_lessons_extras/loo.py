@@ -324,9 +324,13 @@ def main() -> None:
     parser.add_argument("--analysis-passes", type=int, default=1)
     args = parser.parse_args()
     try:
-        with args.sessions.open() as stream:
+        with args.sessions.open(encoding="utf-8") as stream:
             records = [json.loads(line) for line in stream if line.strip()]
-        catalog = json.loads(args.catalog.read_text()) if args.catalog else None
+        catalog = (
+            json.loads(args.catalog.read_text(encoding="utf-8"))
+            if args.catalog
+            else None
+        )
         if catalog is not None and not isinstance(catalog, dict):
             raise ValueError("catalog must be an object keyed by current lesson IDs")
         report = analyze(

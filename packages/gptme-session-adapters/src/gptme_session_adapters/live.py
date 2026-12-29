@@ -90,7 +90,7 @@ def _read_object(path: Path) -> dict | None:
     """A JSON object written by someone else, or None if it is not one: a bad
     file is skipped, never allowed to break listing."""
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None

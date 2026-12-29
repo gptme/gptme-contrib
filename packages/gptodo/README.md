@@ -57,6 +57,7 @@ Start in any git repository. The first `add` creates the `tasks/` directory.
 ```bash
 gptodo add "Write the landing page" --priority high
 echo "Run lint and tests on every push." | gptodo add "Set up CI"   # piped text is the body
+gptodo add "Fix the signup form" --next-action "Reproduce it on a phone"
 
 gptodo next       # the one to start with
 gptodo ready      # everything that can be started
@@ -251,7 +252,7 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 | `next [--limit N] [--order priority\|unblock] [--json]` | The highest-priority ready task, or a simulated sequence of N tasks (see [more pages](#more-pages)). |
 | `show <id> [--render]` | One task's metadata and body. |
 | `browse [--all] [--state S] [--project P] [--no-fzf]` | Interactive browser (fzf, or a pager). |
-| `tags [--state S] [--list] [TAG...]` | Tag counts and the tasks under each tag. |
+| `tags [--state S] [--list] [TAG...]` | Tag counts; `--list` also lists the tasks under each tag. |
 | `stale [--days 30] [--state active\|backlog\|waiting\|all]` | Tasks not modified recently. |
 | `effective <id>` / `explain <id>` | Why a task is or isn't ready: its effective state, and each readiness filter in turn. |
 | `plan <id>` | What finishing this task would unblock. |

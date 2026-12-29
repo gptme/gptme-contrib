@@ -194,17 +194,59 @@ def test_short_status_note_is_not_staccato():
 
 
 def test_staccato_cadence_flagged_in_long_prose():
-    """A clipped passage inside a real journal still registers once."""
+    """Recurring clipped passages inside a real journal still register."""
     text = (
         "The first paragraph explains the change in enough words to sound like "
         "ordinary engineering prose about a cache fix. "
         * 6
         + "It had no preference for symmetry. No aesthetic prior. No instinct to "
         "preserve harmony. "
+        + "Then the middle paragraph returns to ordinary sentences of a normal length. "
+        + "No fallback existed. No retry fired. No alert went out. "
         + "Then the closing paragraph returns to ordinary sentences of a normal length."
     )
     report = detect_smells(text)
-    assert report["by_category"].get("staccato") == 1
+    assert report["by_category"].get("staccato") == 2
+
+
+def test_lone_staccato_run_in_short_journal_is_not_flagged(tmp_path: Path):
+    """A single three-sentence status signoff in a short journal is not staccato."""
+    body = (
+        "We changed the loader so that it reads the config file once and "
+        "caches the parsed result for later calls in the same process. "
+        * 5
+        + "Tests pass. CI is green. Merged the PR."
+    )
+    report = detect_smells(body)
+    assert "staccato" not in report["by_category"]
+    assert report["weighted_score"] == 0.0
+    journal = tmp_path / "status.md"
+    journal.write_text(body, encoding="utf-8")
+    assert compute_smell_score(journal) == 0.0
+
+
+def test_negative_parallelism_does_not_cross_sentence_boundary(tmp_path: Path):
+    """Two plain status sentences must not match 'the answer isn't X, it's Y'."""
+    for plain in (
+        "The issue is not fixed yet. It is tracked in the follow-up.",
+        "The issue isn't fixed yet. It's tracked in the follow-up.",
+    ):
+        report = detect_smells(plain)
+        assert "parallelism" not in report["by_category"], plain
+        assert report["weighted_score"] == 0.0, plain
+    journal = tmp_path / "plain.md"
+    journal.write_text(
+        "The issue is not fixed yet. It is tracked in the follow-up.",
+        encoding="utf-8",
+    )
+    assert compute_smell_score(journal) == 0.0
+    # Comma-separated negative parallelism still fires.
+    for smelly in (
+        "The answer isn't speed, it's clarity.",
+        "The problem is not memory, it is latency.",
+    ):
+        labels = {h["label"] for h in detect_smells(smelly)["hits"]}
+        assert "the answer isn't X, it's Y" in labels, smelly
 
 
 def test_section_boundaries_reset_staccato_streak():

@@ -134,7 +134,7 @@ import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
@@ -170,8 +170,10 @@ if TYPE_CHECKING:
     from gptme_review import merge_policy  # noqa: F401
     from gptme_review import release_notes_exemption as _release_notes
     from gptme_review.check_runs import latest_checks  # noqa: F401
+    from gptme_review.click_surface import adds_click_surface
     from gptme_review.config_keys import adds_config_key
     from gptme_review.consensus_gate import consensus_shortfall  # noqa: F401
+    from gptme_review.greptile_blocking import count_open_blocking_threads
     from gptme_review.internal_modules import new_modules_are_internal
     from gptme_review.policy import (  # noqa: F401
         blocking_shortfall,
@@ -189,8 +191,12 @@ else:
     non_blocking_finding_fps = _load_review_module("policy").non_blocking_finding_fps
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
+    adds_click_surface = _load_review_module("click_surface").adds_click_surface
     adds_config_key = _load_review_module("config_keys").adds_config_key
     consensus_shortfall = _load_review_module("consensus_gate").consensus_shortfall
+    count_open_blocking_threads = _load_review_module(
+        "greptile_blocking"
+    ).count_open_blocking_threads
     new_modules_are_internal = _load_review_module(
         "internal_modules"
     ).new_modules_are_internal
@@ -973,6 +979,7 @@ def _fetch_greptile_review_data(
 # each making an independent GraphQL round-trip when evaluate_pr already tried
 # and got None back (e.g. transient GitHub API failure).
 _UNSET: object = object()
+_GREPTILE_P1_REASON = "unresolved Greptile P0/P1 thread(s) — answer and resolve"
 
 
 def fetch_greptile_status(
@@ -996,6 +1003,8 @@ def fetch_greptile_status(
         return {"has_review": False, "unresolved": 0, "total": 0}
 
     reviews, threads = review_data
+    # Counted from the threads alone: Greptile's review may be out of the window.
+    unresolved_blocking = count_open_blocking_threads(threads)
 
     greptile_reviews = [
         r
@@ -1026,9 +1035,15 @@ def fetch_greptile_status(
                 "unresolved": 0,
                 "total": 0,
                 "unknown": True,
+                # Known from the thread snapshot, whatever the lookup did.
+                "unresolved_blocking": unresolved_blocking,
             }
-        has_summary = bool(comments_raw.strip())
-        return {"has_review": has_summary, "unresolved": 0, "total": 0}
+        return {
+            "has_review": bool(comments_raw.strip()),
+            "unresolved": 0,
+            "total": 0,
+            "unresolved_blocking": unresolved_blocking,
+        }
 
     def _parse_ts(ts: str) -> datetime:
         """Parse ISO 8601 timestamp to timezone-aware datetime (handles Z and +00:00)."""
@@ -1049,13 +1064,20 @@ def fetch_greptile_status(
         if "greptile" not in author.lower():
             continue
         created_at = comments[0].get("createdAt", "")
-        if created_at and _parse_ts(created_at) < latest_review_time:
+        # Inline comments precede the review's `submittedAt` by about a second.
+        skew = timedelta(minutes=2)
+        if created_at and _parse_ts(created_at) + skew < latest_review_time:
             continue
         total += 1
         if not thread.get("isResolved", False):
             unresolved += 1
 
-    return {"has_review": True, "unresolved": unresolved, "total": total}
+    return {
+        "has_review": True,
+        "unresolved": unresolved,
+        "total": total,
+        "unresolved_blocking": unresolved_blocking,
+    }
 
 
 # --- Our own AI reviewer's explicit abstention -------------------------------
@@ -3087,17 +3109,6 @@ def _pr_diff_proves_no_gitlinks(repo: str, number: int, file_count: int) -> bool
     return True
 
 
-def _gptme_core_added_lines(patch: str | None) -> list[str]:
-    """Added (`+`-prefixed, non-hunk-header) lines of a unified diff patch."""
-    if not patch:
-        return []
-    return [
-        line[1:]
-        for line in patch.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
-    ]
-
-
 def gptme_core_route_to_erik_reasons(
     title: str,
     body: str,
@@ -3124,17 +3135,13 @@ def gptme_core_route_to_erik_reasons(
     for entry in file_shapes:
         path = str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
         status = entry.get("status", "")
-        added_lines = _gptme_core_added_lines(cast("str | None", entry.get("patch")))
 
         if status == "added" and path.startswith("gptme/cli/"):
             new_cli_files.add(path)
         # A test that builds a throwaway Click command to exercise the real
         # ``--tools`` option type is not new CLI surface. Only product code
         # counts, same exclusion the new-module rule below applies.
-        if not is_test_file(path) and any(
-            "@click.option(" in line or "@click.command(" in line
-            for line in added_lines
-        ):
+        if not is_test_file(path) and adds_click_surface(entry.get("patch")):
             new_click_surface.add(path)
         if path.startswith("gptme/config/") and adds_config_key(
             cast("str | None", entry.get("patch"))
@@ -4923,6 +4930,13 @@ def evaluate_pr(
                 "Greptile review not found (credit-exhausted or dark) — AI review is the gate"
             )
 
+    # Our own reviewer reads only its own threads, so a Greptile P0/P1 left open
+    # (fresh review or not) is checked here (gptme-agent-template#206).
+    if greptile.get("unresolved_blocking") and not (
+        greptile_is_fresh and greptile_unresolved
+    ):
+        result.reasons.append(_GREPTILE_P1_REASON)
+
     # --- AI review (required: own reviewer + consensus gate are the signal) ---
     # `fetch_ai_review_status` covers abstention (score: null → not accepted)
     # and API failure (marker lookup failed → not accepted), so the old
@@ -4985,6 +4999,11 @@ def evaluate_pr(
                     refreshed_greptile_unresolved = int(
                         refreshed_greptile.get("unresolved") or 0
                     )
+                    if (
+                        refreshed_greptile.get("unresolved_blocking")
+                        and _GREPTILE_P1_REASON not in result.reasons
+                    ):
+                        result.reasons.append(_GREPTILE_P1_REASON)
                     # A summary can arrive without inline threads. Always
                     # refresh its score as well as the thread snapshot.
                     signal = _fetch_greptile_summary_signal(repo, number)

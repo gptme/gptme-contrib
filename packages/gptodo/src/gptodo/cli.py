@@ -3309,8 +3309,8 @@ def _resolve_agent_name(repo_root: Path, override: str | None) -> str:
                     )
                     return "agent"
 
-            data = tomllib.loads(gptme_toml.read_text())
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+            data = tomllib.loads(gptme_toml.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
             Console(stderr=True).print(
                 f"[yellow]Warning: Failed to load {gptme_toml}: {exc}. Falling back to 'agent'.[/]"
             )
@@ -5968,6 +5968,11 @@ def import_issues(
     help="Task type (action=single-step, project=multi-step)",
 )
 @click.option(
+    "--next-action",
+    default=None,
+    help="The concrete next step (not for done or cancelled tasks)",
+)
+@click.option(
     "--waiting-for",
     default=None,
     help="What/who blocks the task (required with --state waiting)",
@@ -6008,6 +6013,7 @@ def add(
     assigned_to: str | None,
     state: str,
     task_type: str,
+    next_action: str | None,
     waiting_for: str | None,
     wait_value: str | None,
     probe: str | None,
@@ -6033,6 +6039,9 @@ def add(
 
         # With options
         gptodo add --priority high --tags infra,context "Improve context loading"
+
+        # Ready to pick up, with its first step
+        gptodo add --state todo --next-action "Reproduce it on v2" "Fix the crash"
 
         # Hidden from the queue until a date
         gptodo add --wait 2026-12-01 "Re-check after earnings"
@@ -6069,6 +6078,12 @@ def add(
     probe = probe.strip() if probe else None
     if probe and state != "waiting":
         raise click.UsageError("--probe is only valid with --state waiting")
+    if next_action is not None:
+        next_action = next_action.strip()
+        if not next_action:
+            raise click.UsageError("--next-action must not be empty")
+        if state in ("done", "cancelled"):
+            raise click.UsageError(f"--next-action is not valid with --state {state}")
 
     wait_iso: str | None = None
     if wait_value is not None:
@@ -6130,7 +6145,7 @@ def add(
             "body starts with a '---' block holding task metadata "
             f"({', '.join(inert_keys)}); it would be stored as inert body text. "
             "Pass these as flags (--state, --wait, --priority, --tags, "
-            "--waiting-for, --assigned-to), set them afterwards with "
+            "--next-action, --waiting-for, --assigned-to), set them afterwards with "
             "`gptodo edit --set`, or pass --allow-frontmatter-body to keep the "
             "block as text."
         )
@@ -6163,6 +6178,8 @@ def add(
     lines.append(f"assigned_to: {assigned_yaml}")
     if "tags" in frontmatter_data:
         lines.append(f"tags: {yaml_inline(frontmatter_data['tags'])}")
+    if next_action:
+        lines.append(f"next_action: {yaml_inline(next_action)}")
     stamp = now.isoformat()
     if state == "waiting":
         lines.append(f"waiting_for: {yaml_inline(waiting_for.strip() if waiting_for else '')}")
@@ -6202,7 +6219,7 @@ def add(
             stem = f"{slug}-{timestamp}-{attempt}"
         filepath = tasks_dir / f"{stem}.md"
         try:
-            with filepath.open("x") as f:
+            with filepath.open("x", encoding="utf-8") as f:
                 f.write(content)
             break
         except FileExistsError:
@@ -7219,7 +7236,7 @@ def subtask_cmd(
         content += "## Description\n\n[TODO]\n\n"
         content += "## Acceptance Criteria\n\n- [ ] [TODO]\n"
 
-        subtask_path.write_text(content)
+        subtask_path.write_text(content, encoding="utf-8")
         created_tasks.append(filename.removesuffix(".md"))
         console.print(f"[green]Created subtask: {filename}[/]")
 

@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby, islice
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import nh3
 import yaml  # type: ignore[import-untyped]
@@ -219,7 +219,7 @@ def rewrite_body_links(
         resolved = resolved.rstrip("/")
         page_url = page_map.get(resolved)
         if page_url:
-            return root_prefix + page_url + sep + fragment
+            return root_prefix + quote(page_url) + sep + fragment
         if gh_repo_url:
             return github_blob_url(gh_repo_url, resolved) + sep + fragment
         return None
@@ -424,7 +424,7 @@ def parse_frontmatter(
     The closing fence is a line that is exactly ``---``; a ``---`` inside a
     frontmatter value must not end the block.
     """
-    text = path.read_text(errors="replace")
+    text = path.read_text(encoding="utf-8", errors="replace")
     try:
         fm_text, body = split_frontmatter(text)
     except ValueError:
@@ -733,7 +733,7 @@ def scan_journals(workspace: Path, limit: int = 30) -> list[dict]:
             if len(entries) >= limit:
                 break
             try:
-                body = md_file.read_text(errors="replace")
+                body = md_file.read_text(errors="replace", encoding="utf-8")
             except OSError:
                 body = ""
             preview = text_excerpt(body, limit=120, first_paragraph=True)
@@ -766,7 +766,7 @@ def scan_journals(workspace: Path, limit: int = 30) -> list[dict]:
             except ValueError:
                 continue
             try:
-                body = md_file.read_text(errors="replace")
+                body = md_file.read_text(errors="replace", encoding="utf-8")
             except OSError:
                 body = ""
             preview = text_excerpt(body, limit=120, first_paragraph=True)
@@ -843,6 +843,13 @@ def _format_age(days: int | None) -> str:
     return f"{days // 365}y"
 
 
+def _assignees(value: object) -> str:
+    """``assigned_to`` as text; a list of people is joined with ", "."""
+    if isinstance(value, list):
+        return ", ".join(str(v) for v in value if v)
+    return str(value or "")
+
+
 def _task_to_dict(md_file: Path, store: str = "", workspace: Path | None = None) -> dict | None:
     """Parse a single task file into a dashboard dict (manual fallback)."""
     fm, body = parse_frontmatter(md_file)
@@ -858,7 +865,7 @@ def _task_to_dict(md_file: Path, store: str = "", workspace: Path | None = None)
     elif not isinstance(tags, list):
         tags = []
     tags = [str(t) for t in tags]  # full list; templates cap what they display
-    assigned_to = str(fm.get("assigned_to", "") or "")
+    assigned_to = _assignees(fm.get("assigned_to"))
     next_action = str(fm.get("next_action", "") or "")
     waiting_for = str(fm.get("waiting_for", "") or "")
     created = _parse_date_field(fm.get("created"))
@@ -944,7 +951,7 @@ def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[d
                     continue  # Skip files without YAML frontmatter
                 # Title lives in the markdown body, not in TaskInfo.
                 # Read the file once to avoid a second parse_frontmatter call.
-                content = t.path.read_text(errors="replace")
+                content = t.path.read_text(errors="replace", encoding="utf-8")
                 try:
                     body = split_frontmatter(content)[1]
                 except ValueError:
@@ -970,10 +977,10 @@ def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[d
                         "id": t.name,
                         "store": store_name,
                         "title": title,
-                        "state": (t.state or "backlog").lower(),
-                        "priority": (t.priority or "").lower(),
+                        "state": str(t.state or "backlog").lower(),
+                        "priority": str(t.priority or "").lower(),
                         "tags": tags,
-                        "assigned_to": t.assigned_to or "",
+                        "assigned_to": _assignees(t.assigned_to),
                         "next_action": str(meta.get("next_action", "") or ""),
                         "waiting_for": str(meta.get("waiting_for", "") or ""),
                         "created": created,
@@ -1024,6 +1031,11 @@ def _period_sort_key(period: str) -> str:
         return period
 
 
+def _summary_files(type_dir: Path) -> list[Path]:
+    """The summaries in a folder: every markdown file except its README."""
+    return [p for p in type_dir.glob("*.md") if p.stem.lower() != "readme"]
+
+
 def scan_summaries(workspace: Path, limit: int = 20, period_type: str = "") -> list[dict]:
     """Scan knowledge/summaries for daily, weekly, and monthly summary files.
 
@@ -1051,9 +1063,9 @@ def scan_summaries(workspace: Path, limit: int = 20, period_type: str = "") -> l
         type_dir = summaries_dir / pt
         if not type_dir.is_dir():
             continue
-        for md_file in type_dir.glob("*.md"):
+        for md_file in _summary_files(type_dir):
             try:
-                text = md_file.read_text(errors="replace")
+                text = md_file.read_text(errors="replace", encoding="utf-8")
             except OSError:
                 text = ""
             preview = ""
@@ -1276,7 +1288,7 @@ def scan_packages(workspace: Path, source: str = "") -> list[dict]:
         description = ""
         version = ""
         if pyproject.exists():
-            text = pyproject.read_text()
+            text = pyproject.read_text(encoding="utf-8")
             in_project_section = False
             for line in text.splitlines():
                 stripped = line.strip()
@@ -1295,7 +1307,7 @@ def scan_packages(workspace: Path, source: str = "") -> list[dict]:
                         break
 
         readme = d / "README.md"
-        body = readme.read_text(errors="replace") if readme.exists() else ""
+        body = readme.read_text(errors="replace", encoding="utf-8") if readme.exists() else ""
 
         rel_path = str(d.relative_to(workspace))
         page_url = package_page_path(rel_path)
@@ -1417,7 +1429,7 @@ def scan_community_plugins(workspace: Path) -> list[dict]:
     if json_path is None:
         return []
     try:
-        data = json.loads(json_path.read_text())
+        data = json.loads(json_path.read_text(encoding="utf-8"))
         entries = list(data.get("entries", []))
         for entry in entries:
             if not isinstance(entry, dict) or "url" not in entry:
@@ -1509,7 +1521,7 @@ def scan_core_file_excerpts(workspace: Path, files: list) -> dict[str, str]:
                 continue
             if path.stat().st_size > 1_000_000:
                 continue
-            text = path.read_text(errors="replace")
+            text = path.read_text(errors="replace", encoding="utf-8")
         except OSError:
             continue
         excerpt = text_excerpt(text, markdown=path.suffix.lower() in (".md", ".markdown", ""))
@@ -1579,7 +1591,7 @@ def github_blob_url(gh_repo_url: str, path: str, prefix: str = "") -> str:
     if not gh_repo_url:
         return ""
     full_path = f"{prefix}/{path}" if prefix else path
-    return f"{gh_repo_url}/blob/HEAD/{full_path}"
+    return f"{gh_repo_url}/blob/HEAD/{quote(full_path)}"
 
 
 def github_tree_url(gh_repo_url: str, path: str, prefix: str = "") -> str:
@@ -1591,7 +1603,7 @@ def github_tree_url(gh_repo_url: str, path: str, prefix: str = "") -> str:
     if not gh_repo_url:
         return ""
     full_path = f"{prefix}/{path}" if prefix else path
-    return f"{gh_repo_url}/tree/HEAD/{full_path}"
+    return f"{gh_repo_url}/tree/HEAD/{quote(full_path)}"
 
 
 def generate_sitemap(data: dict, base_url: str) -> str:
@@ -1625,33 +1637,33 @@ def generate_sitemap(data: dict, base_url: str) -> str:
     for lesson in data.get("lessons", []):
         page_url = lesson.get("page_url")
         if page_url and not lesson.get("source"):
-            lines.append(url_entry(base_url + page_url, priority="0.8"))
+            lines.append(url_entry(base_url + quote(page_url), priority="0.8"))
 
     # Skill detail pages
     for skill in data.get("skills", []):
         page_url = skill.get("page_url")
         if page_url and not skill.get("source"):
-            lines.append(url_entry(base_url + page_url, priority="0.8"))
+            lines.append(url_entry(base_url + quote(page_url), priority="0.8"))
 
     # Journal detail pages (with lastmod from date)
     for journal in data.get("journals", []):
         page_url = journal.get("page_url")
         if page_url:
             lastmod = journal.get("date", "")
-            lines.append(url_entry(base_url + page_url, lastmod=lastmod, priority="0.6"))
+            lines.append(url_entry(base_url + quote(page_url), lastmod=lastmod, priority="0.6"))
 
     # Plugin detail pages (only plugins with a body/README)
     for plugin in data.get("plugins", []):
         page_url = plugin.get("page_url")
         if page_url and plugin.get("body") and not plugin.get("source"):
-            lines.append(url_entry(base_url + page_url, priority="0.7"))
+            lines.append(url_entry(base_url + quote(page_url), priority="0.7"))
 
     # Summary detail pages (daily/weekly/monthly)
     for summary in data.get("summaries", []):
         page_url = summary.get("page_url")
         if page_url:
             lastmod = _period_sort_key(summary.get("period", ""))
-            lines.append(url_entry(base_url + page_url, lastmod=lastmod, priority="0.5"))
+            lines.append(url_entry(base_url + quote(page_url), lastmod=lastmod, priority="0.5"))
 
     lines.append("</urlset>")
     return "\n".join(lines) + "\n"
@@ -1692,7 +1704,7 @@ def generate_atom_feed(data: dict, base_url: str, workspace_name: str) -> str:
     ]
 
     for journal in journals[:20]:
-        entry_url = base_url + journal["page_url"]
+        entry_url = base_url + quote(journal["page_url"])
         entry_updated = journal.get("mtime") or journal["date"] + "T00:00:00Z"
         entry_title = html.escape(f"{journal['date']} — {journal['name']}")
         lines += [
@@ -1776,6 +1788,8 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
     Returns a dict with:
     - ``quality_score_7d`` (float | None): rolling 7-day avg LLM-judge score
     - ``quality_score_30d`` (float | None): rolling 30-day avg LLM-judge score
+    - ``quality_note`` (str | None): set when the 30-day average takes in more than
+      one grader (judge alignment and extractor productivity, or two versions of one)
     - ``strategic_fraction_30d`` (float | None): % strategic/research sessions
     - ``goal_completion_rate`` (float | None): fraction of weekly goals done
     - ``lesson_positive_fraction`` (float | None): fraction of lessons with
@@ -1788,6 +1802,7 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
     kpi: dict = {
         "quality_score_7d": None,
         "quality_score_30d": None,
+        "quality_note": None,
         "strategic_fraction_30d": None,
         "goal_completion_rate": None,
         "lesson_positive_fraction": None,
@@ -1836,8 +1851,16 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
                     return float(grade)
                 return None
 
+            def _grade_key(r: SessionRecord) -> tuple[str, str]:
+                # The dimension _grade() read: judge alignment, else extractor productivity.
+                return (
+                    r.session_id,
+                    "alignment" if r.llm_judge_score is not None else "productivity",
+                )
+
             scores_7d = []
             scores_30d = []
+            graded_30d: list[tuple[str, str]] = []
             strategic_count_30d = 0
             total_count_30d = 0
 
@@ -1850,6 +1873,7 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
                     total_count_30d += 1
                     if g is not None:
                         scores_30d.append(g)
+                        graded_30d.append(_grade_key(rec))
                     # Strategic = research, planning, strategy categories
                     cat = (rec.category or "").lower()
                     if any(k in cat for k in ("research", "strategy", "planning", "triage")):
@@ -1862,6 +1886,19 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
                 kpi["quality_score_7d"] = round(sum(scores_7d) / len(scores_7d), 3)
             if scores_30d:
                 kpi["quality_score_30d"] = round(sum(scores_30d) / len(scores_30d), 3)
+            if graded_30d:
+                # The note is extra: a failure here must not cost the KPIs below.
+                try:
+                    from gptme_session_records.grade_history import (
+                        GradeHistory,
+                        averaged_grades_note,
+                        with_unknown,
+                    )
+
+                    events = with_unknown(GradeHistory(records_path.parent).load(), records)
+                    kpi["quality_note"] = averaged_grades_note(events, graded_30d)
+                except Exception as e:
+                    logger.warning("scan_kpi_data: no quality_note: %s", e)
             if total_count_30d > 0:
                 kpi["strategic_fraction_30d"] = round(strategic_count_30d / total_count_30d, 3)
 
@@ -1960,6 +1997,28 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
     return kpi
 
 
+def _add_submodule_items(
+    own: list[dict], own_root: Path, items: list[dict], root: Path, file: str = ""
+) -> None:
+    """Add submodule *items* to *own*, except those already listed through a symlink.
+
+    The listed one then links to its source in the submodule's repo, because
+    GitHub shows a symlink as a file with a path in it.
+
+    *file* names the file to compare in items whose ``path`` is a directory
+    that can be real while its content is linked.
+    """
+    listed = {
+        (own_root / item["path"] / file).resolve(): item for item in own if not item.get("source")
+    }
+    for item in items:
+        linked = listed.get((root / item["path"] / file).resolve())
+        if linked is None:
+            own.append(item)
+        elif "gh_url" in item:
+            linked["gh_url"] = item["gh_url"]
+
+
 def collect_workspace_data(
     workspace: Path,
     include_sessions: bool = False,
@@ -2017,43 +2076,44 @@ def collect_workspace_data(
             if sub_gh_url:
                 for lesson in sub_lessons:
                     lesson["gh_url"] = github_blob_url(sub_gh_url, lesson["path"], prefix="lessons")
-            lessons.extend(sub_lessons)
+            _add_submodule_items(lessons, workspace / "lessons", sub_lessons, sub_path / "lessons")
         if sub["has_skills"]:
             sub_skills = scan_skills(sub_path, source=sub_name)
             if sub_gh_url:
                 for skill in sub_skills:
                     skill["gh_url"] = github_tree_url(sub_gh_url, skill["path"])
-            skills.extend(sub_skills)
+            _add_submodule_items(skills, workspace, sub_skills, sub_path, file="SKILL.md")
         if sub["has_packages"]:
             sub_packages = scan_packages(sub_path, source=sub_name)
             if sub_gh_url:
                 for pkg in sub_packages:
                     pkg["gh_url"] = github_tree_url(sub_gh_url, pkg["path"])
-            packages.extend(sub_packages)
+            _add_submodule_items(packages, workspace, sub_packages, sub_path)
         if sub["has_plugins"]:
             sub_plugins = scan_plugins(sub_path, source=sub_name)
             if sub_gh_url:
                 for plugin in sub_plugins:
                     plugin["gh_url"] = github_tree_url(sub_gh_url, plugin["path"])
-            plugins.extend(sub_plugins)
+            _add_submodule_items(plugins, workspace, sub_plugins, sub_path)
 
     # Detect GitHub repo URL for source links
     gh_repo_url = detect_github_url(workspace)
 
     # Add GitHub source links to main-workspace items only.
-    # Submodule items (source != "") already have gh_url set from their own repo above.
+    # Submodule items (source != "") and items linked from one already have
+    # gh_url set from the submodule's repo above.
     if gh_repo_url:
         for lesson in lessons:
-            if not lesson.get("source"):
+            if "gh_url" not in lesson and not lesson.get("source"):
                 lesson["gh_url"] = github_blob_url(gh_repo_url, lesson["path"], prefix="lessons")
         for plugin in plugins:
-            if not plugin.get("source"):
+            if "gh_url" not in plugin and not plugin.get("source"):
                 plugin["gh_url"] = github_tree_url(gh_repo_url, plugin["path"])
         for pkg in packages:
-            if not pkg.get("source"):
+            if "gh_url" not in pkg and not pkg.get("source"):
                 pkg["gh_url"] = github_tree_url(gh_repo_url, pkg["path"])
         for skill in skills:
-            if not skill.get("source"):
+            if "gh_url" not in skill and not skill.get("source"):
                 skill["gh_url"] = github_tree_url(gh_repo_url, skill["path"])
 
     # Build unified guidance list (lessons + skills together)
@@ -2114,7 +2174,7 @@ def collect_workspace_data(
             summary["gh_url"] = github_blob_url(gh_repo_url, summary["path"])
     summaries_dir = workspace / "knowledge" / "summaries"
     total_summaries_count = sum(
-        len(list((summaries_dir / pt).glob("*.md")))
+        len(_summary_files(summaries_dir / pt))
         for pt in ("daily", "weekly", "monthly")
         if (summaries_dir / pt).is_dir()
     )
@@ -2189,6 +2249,11 @@ def collect_workspace_data(
         "community_plugins": community_plugins,
     }
 
+
+# A longer index table opens with its first rows and loads the rest on demand:
+# with 1,600 hidden rows the index was 1.8 MB and 34,800 elements. Shorter ones keep
+# every row in the page, so a small site also works when opened from disk.
+_MAX_INLINE_ROWS = 100
 
 _KNOWN_PRIORITIES = ("high", "medium", "low")
 
@@ -2352,16 +2417,29 @@ def _generate(
     # Pass tasks_index as tasks so the template's listing only shows non-terminal tasks.
     # data["tasks"] (all tasks) is still used below to generate every task's detail page.
     template_ctx = {k: v for k, v in data.items() if k != "tasks"}
+    row_sets = {"tasks": data["tasks_index"], "guidance": data["guidance"]}
+    deferred_rows = [name for name, rows in row_sets.items() if len(rows) > _MAX_INLINE_ROWS]
     index_html = template.render(
         **template_ctx,
         tasks=data["tasks_index"],
+        deferred_rows=deferred_rows,
         readme_html=readme_html,
         feed_url=feed_url,
         root_prefix="",
     )
 
     output.mkdir(parents=True, exist_ok=True)
-    (output / "index.html").write_text(index_html)
+    (output / "index.html").write_text(index_html, encoding="utf-8")
+    for name, rows in row_sets.items():
+        rows_path = output / f"{name}-rows.html"
+        # A custom index.html that lists every row itself never asks for the file.
+        if name in deferred_rows and f'data-rows-src="{rows_path.name}"' in index_html:
+            rows_html = env.get_template(f"_{name}_rows.html").render(
+                rows=rows, sources=data["sources"], gh_repo_url=data.get("gh_repo_url", "")
+            )
+            rows_path.write_text(rows_html, encoding="utf-8")
+        else:
+            rows_path.unlink(missing_ok=True)
     write_assets(output, stylesheets)
     for rel in extra_files:
         dest = output / rel
@@ -2399,7 +2477,7 @@ def _generate(
         )
         page_path = output / item["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(item_html)
+        page_path.write_text(item_html, encoding="utf-8")
 
     # Dependency IDs are not necessarily generated pages: archived tasks are
     # omitted by the scanner. Prefer emitted pages, then existing source files.
@@ -2433,7 +2511,7 @@ def _generate(
         )
         page_path = output / task["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(task_html)
+        page_path.write_text(task_html, encoding="utf-8")
 
     # Generate the full task listing at tasks/index.html.
     # The dashboard index links here ("Browse all N tasks") because its own listing
@@ -2469,7 +2547,7 @@ def _generate(
             # Filter-control options for the client-side filter/sort toolbar.
             tag_counts=sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0])),
             assignees=sorted(
-                {task["assigned_to"] for task in data["tasks"] if task["assigned_to"]}
+                {name for task in data["tasks"] for name in task["assigned_to"].split(", ") if name}
             ),
             priorities=_priority_options(task["priority"] for task in data["tasks"]),
             stores=sorted({task["store"] for task in data["tasks"] if task.get("store")}),
@@ -2477,7 +2555,7 @@ def _generate(
         )
         tasks_index_path = output / "tasks" / "index.html"
         tasks_index_path.parent.mkdir(parents=True, exist_ok=True)
-        tasks_index_path.write_text(tasks_index_html)
+        tasks_index_path.write_text(tasks_index_html, encoding="utf-8")
 
     # Generate per-journal detail pages
     journal_template = env.get_template("journal.html")
@@ -2500,7 +2578,7 @@ def _generate(
         )
         page_path = output / journal["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(journal_html)
+        page_path.write_text(journal_html, encoding="utf-8")
 
     # Generate per-plugin detail pages (only for plugins with a README)
     plugin_template = env.get_template("plugin.html")
@@ -2523,7 +2601,7 @@ def _generate(
         )
         page_path = output / plugin["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(plugin_html)
+        page_path.write_text(plugin_html, encoding="utf-8")
 
     # Generate per-package detail pages (only for packages with a README)
     package_template = env.get_template("package.html")
@@ -2546,7 +2624,7 @@ def _generate(
         )
         page_path = output / pkg["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(pkg_html)
+        page_path.write_text(pkg_html, encoding="utf-8")
 
     # Generate per-summary detail pages
     summary_template = env.get_template("summary.html")
@@ -2568,19 +2646,19 @@ def _generate(
         )
         page_path = output / summary["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(summary_html)
+        page_path.write_text(summary_html, encoding="utf-8")
 
     # Generate sitemap.xml and Atom feed when a base URL is available.
     # effective_base_url is already resolved above (handles base_url="-" suppression
     # and auto-derivation from gh_repo_url), so reuse it here directly.
     if effective_base_url:
         sitemap_xml = generate_sitemap(data, effective_base_url)
-        (output / "sitemap.xml").write_text(sitemap_xml)
+        (output / "sitemap.xml").write_text(sitemap_xml, encoding="utf-8")
         print(
             f"Generated sitemap at {output / 'sitemap.xml'} ({effective_base_url})", file=sys.stderr
         )
         feed_xml = generate_atom_feed(data, effective_base_url, data["workspace_name"])
-        (output / "feed.xml").write_text(feed_xml)
+        (output / "feed.xml").write_text(feed_xml, encoding="utf-8")
         print(
             f"Generated Atom feed at {output / 'feed.xml'} ({effective_base_url})", file=sys.stderr
         )
@@ -2701,7 +2779,7 @@ def generate_json(
 
     if output is not None:
         output.mkdir(parents=True, exist_ok=True)
-        (output / "data.json").write_text(json_str)
+        (output / "data.json").write_text(json_str, encoding="utf-8")
         print(f"Generated data dump at {output / 'data.json'}", file=sys.stderr)
 
     return json_str

@@ -199,7 +199,7 @@ def test_profile_loads_its_own_tokens(
     def _load(path, override=False):
         import os
 
-        for line in Path(path).read_text().splitlines():
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
                 if override or k not in os.environ:

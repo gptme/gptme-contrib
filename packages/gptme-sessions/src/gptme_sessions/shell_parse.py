@@ -175,8 +175,15 @@ _TS_ARG_TYPES = frozenset(
 _GIT_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
 
 
-def _ts_git_subcommand(cmd_node: Any) -> str | None:
-    """Return git's subcommand — the first positional (non-option) argument.
+def _ts_command_words(cmd_node: Any) -> list[str]:
+    """Arguments of a command node as written, quotes included."""
+    return [
+        str(c.text.decode(errors="replace")) for c in cmd_node.children if c.type in _TS_ARG_TYPES
+    ]
+
+
+def _ts_git_subcommand(cmd_node: Any) -> tuple[str | None, list[str]]:
+    """Return git's subcommand (the first positional argument) and what follows it.
 
     Anchoring on the subcommand avoids false positives that a bare
     ``"commit" in args`` check produces: ``git log commit`` or
@@ -188,9 +195,7 @@ def _ts_git_subcommand(cmd_node: Any) -> str | None:
     # Every argument counts, not just bare words: a quoted option value
     # (`git -C "a b" commit`) is a string node, and dropping it made `-C`
     # consume the subcommand as its value.
-    words = [
-        str(c.text.decode(errors="replace")) for c in cmd_node.children if c.type in _TS_ARG_TYPES
-    ]
+    words = _ts_command_words(cmd_node)
     i = 0
     while i < len(words):
         word = words[i]
@@ -198,38 +203,125 @@ def _ts_git_subcommand(cmd_node: Any) -> str | None:
             # Skip the option, and its value too for value-taking options.
             i += 2 if word in _GIT_VALUE_OPTS else 1
             continue
-        return word
-    return None
+        return word, words[i + 1 :]
+    return None, []
+
+
+# Options of git commit/push whose value is the next word, so that
+# ``git commit -m --help`` is still a commit.
+_COMMIT_VALUE_OPTS = frozenset(
+    {"-m", "--message", "-F", "--file", "-t", "--template", "-C", "-c", "--author", "--date"}
+)
+_PUSH_VALUE_OPTS = frozenset({"-o", "--push-option", "--repo", "--receive-pack", "--exec"})
+
+
+def _literal_words(words: list[str]) -> list[str]:
+    """The words as the command receives them: tree-sitter keeps quotes and escapes."""
+    literal = []
+    for word in words:
+        try:
+            parts = shlex.split(word)
+        except ValueError:
+            parts = []
+        literal.append(parts[0] if len(parts) == 1 else word)
+    return literal
+
+
+def _lands_nothing(words: list[str], push: bool = False) -> bool:
+    """Whether commit/push arguments only preview or explain: a dry run or help.
+
+    ``-n`` is ``--dry-run`` for ``git push`` but ``--no-verify`` for ``git commit``.
+    """
+    words = _literal_words(words)
+    stops = {"--dry-run", "--help"} | (set() if push else {"--short", "--porcelain", "--long"})
+    value_opts = _PUSH_VALUE_OPTS if push else _COMMIT_VALUE_OPTS
+    i = 0
+    while i < len(words) and words[i] != "--":
+        word = words[i]
+        # Git takes a unique prefix too: --dry is --dry-run.
+        if len(word) >= 5 and any(stop.startswith(word) for stop in stops):
+            return True
+        if word.startswith("-") and not word.startswith("--"):
+            for j, flag in enumerate(word[1:], start=1):
+                if flag == "h" or (push and flag == "n"):
+                    return True
+                if "-" + flag in value_opts:
+                    # A trailing value flag consumes the next word; otherwise
+                    # the rest of the cluster is its attached value, not flags.
+                    i += j == len(word) - 1
+                    break
+                if not push and flag == "S":  # optional attached signing key
+                    break
+        elif word in value_opts:
+            i += 1
+        i += 1
+    return False
+
+
+def _ts_commands(cmd: str) -> list:
+    """Tree-sitter: the commands cmd runs, not misled by its heredocs.
+
+    The grammar reads the script of ``bash <<'EOF'`` as text. It also ends a
+    heredoc at a line that only starts with the delimiter (``<<E`` at "Every"):
+    the rest of the body then counts as commands and can hide those after it.
+    ``_strip_heredoc_bodies`` drops bodies and keeps a shell's script as ``$(...)``.
+    """
+    raw = cmd.encode()
+    root = _PARSER.parse(raw).root_node
+    commands = _ts_find_all(root, "command")
+    if "<<" not in cmd:
+        return commands
+    ended_early = any(
+        raw[end.end_byte : end.end_byte + 1] not in (b"", b"\n")
+        for end in _ts_find_all(root, "heredoc_end")
+    )
+    stripped = _PARSER.parse(_strip_heredoc_bodies(cmd).encode()).root_node
+    without_bodies = _ts_find_all(stripped, "command")
+    if ended_early or len(without_bodies) > len(commands):
+        return without_bodies
+    return commands
 
 
 def _ts_has_git_commit(cmd: str) -> bool:
     """Tree-sitter: True when cmd contains a git commit or git-safe-commit."""
-    tree = _PARSER.parse(cmd.encode())
-    root = tree.root_node
-
-    for cmd_node in _ts_find_all(root, "command"):
+    for cmd_node in _ts_commands(cmd):
         name_nodes = [c for c in cmd_node.children if c.type == "command_name"]
         if not name_nodes:
             continue
         name = name_nodes[0].text.decode()
         if name == "git-safe-commit":
-            return True
-        if name == "git" and _ts_git_subcommand(cmd_node) == "commit":
-            return True
+            if not _lands_nothing(_ts_command_words(cmd_node)):
+                return True
+        elif name == "git":
+            subcommand, rest = _ts_git_subcommand(cmd_node)
+            if subcommand == "commit" and not _lands_nothing(rest):
+                return True
     return False
 
 
-def _ts_has_git_push(cmd: str) -> bool:
-    """Tree-sitter: True when cmd contains a git push."""
-    tree = _PARSER.parse(cmd.encode())
-    root = tree.root_node
-
-    for cmd_node in _ts_find_all(root, "command"):
+def _ts_git_pushes(cmd: str) -> list[list[str]]:
+    """Tree-sitter: the arguments of each real ``git push`` in cmd."""
+    pushes = []
+    for cmd_node in _ts_commands(cmd):
         name_nodes = [c for c in cmd_node.children if c.type == "command_name"]
         if not name_nodes:
             continue
         name = name_nodes[0].text.decode()
-        if name == "git" and _ts_git_subcommand(cmd_node) == "push":
+        if name != "git":
+            continue
+        subcommand, rest = _ts_git_subcommand(cmd_node)
+        if subcommand == "push" and not _lands_nothing(rest, push=True):
+            pushes.append(rest)
+    return pushes
+
+
+_PR_PREVIEW = {"--dry-run", "--help", "-h"}
+
+
+def _ts_has_gh_pr_create(cmd: str) -> bool:
+    """Tree-sitter: True when cmd runs ``gh pr create`` for real."""
+    for cmd_node in _ts_commands(cmd):
+        if _segment_runs_pr_create(cmd_node.text.decode(errors="replace")):
             return True
     return False
 
@@ -271,12 +363,11 @@ _CMD_WRAPPERS = r"(?:(?:sudo|time|nice|env|command|exec)\s+|timeout\s+(?:-\S+\s+
 # Compound keywords count only at command position themselves (`echo then
 # git commit` is an argument). Match against _mask_quoted(cmd) so separators
 # and keywords inside quoted arguments are not command position.
-_COMMIT_AT_CMD_POS_RE = re.compile(
+_CMD_POS = (
     r"(?:^|[;&|(\n{!])\s*(?:(?:if|while|until|then|do|else|elif)\s+)*"
-    r"""(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*"""
-    + _CMD_WRAPPERS
-    + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)"
+    r"""(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*""" + _CMD_WRAPPERS
 )
+_COMMIT_AT_CMD_POS_RE = re.compile(_CMD_POS + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)")
 
 
 def _mask_quoted(cmd: str) -> str:
@@ -430,21 +521,217 @@ def bash_heredoc_write_paths(cmd: str) -> list[str]:
 def has_git_commit_command(cmd: str) -> bool:
     """True when *cmd* contains a ``git commit`` or ``git-safe-commit`` call.
 
+    A dry run or ``--help`` commits nothing and does not count.
     Uses tree-sitter-bash when available; falls back to regex otherwise.
     """
     if _TREE_SITTER_AVAILABLE:
         return _ts_has_git_commit(cmd)
-    return bool(_COMMIT_AT_CMD_POS_RE.search(_mask_quoted(cmd)))
+    masked = _mask_quoted(cmd)
+    return any(
+        not _lands_nothing(_words_after(cmd, m.end()))
+        for m in _COMMIT_AT_CMD_POS_RE.finditer(masked)
+    )
 
 
 def has_git_push_command(cmd: str) -> bool:
     """True when *cmd* contains a ``git push`` call.
 
+    A dry run or ``--help`` pushes nothing and does not count.
     Uses tree-sitter-bash when available; falls back to regex otherwise.
     """
+    return bool(_git_pushes(cmd))
+
+
+def git_push_destination(cmd: str) -> str | None:
+    """The remote or URL that the only ``git push`` in *cmd* names.
+
+    Empty when it names none (git's default applies); None when it cannot be
+    told: hidden by a variable, given as ``--repo``, with several pushes, or
+    without tree-sitter (the regex fallback takes ``2>&1`` for an argument).
+    """
+    pushes = _ts_git_pushes(cmd) if _TREE_SITTER_AVAILABLE else []
+    if len(pushes) != 1:
+        return None
+    flags, operands = _push_arguments(pushes[0])
+    if any(flag.startswith("--repo") for flag in flags):
+        return None
+    if not operands:
+        return ""
+    return None if "$" in operands[0] or "`" in operands[0] else operands[0]
+
+
+def _push_arguments(words: list[str]) -> tuple[list[str], list[str]]:
+    """Split ``git push`` arguments into flags (without values) and operands.
+
+    Clusters are taken apart: ``-qo ci.skip`` gives ``-q`` and ``-o``.
+    """
+    flags: list[str] = []
+    operands: list[str] = []
+    rest = iter(_literal_words(words))
+    for word in rest:
+        if word == "--":
+            operands.extend(rest)
+        elif not word.startswith("-"):
+            operands.append(word)
+        elif word.startswith("--"):
+            flags.append(word.split("=", 1)[0])
+            if word in _PUSH_VALUE_OPTS:
+                next(rest, None)
+        else:
+            cluster, option, value = word[1:].partition("o")  # -o takes a value
+            flags.extend(f"-{flag}" for flag in cluster + option)
+            if option and not value:
+                next(rest, None)
+    return flags, operands
+
+
+# Flags that leave a push a plain branch update. Any other flag (``--tags``,
+# ``-d``, an abbreviation such as ``--del``) may push something else.
+_PUSH_BRANCH_FLAGS = frozenset(
+    {
+        "--quiet",
+        "--verbose",
+        "--progress",
+        "--no-progress",
+        "--porcelain",
+        "--force",
+        "--force-with-lease",
+        "--force-if-includes",
+        "--set-upstream",
+        "--verify",
+        "--no-verify",
+        "--thin",
+        "--no-thin",
+        "--atomic",
+        "--no-atomic",
+        "--signed",
+        "--no-signed",
+        "--no-follow-tags",
+        "--ipv4",
+        "--ipv6",
+        *("-q", "-v", "-f", "-u", "-4", "-6"),
+    }
+)
+
+
+def git_push_refspecs(cmd: str) -> list[str] | None:
+    """The refspecs the only ``git push`` in *cmd* names after its destination.
+
+    None when it cannot be told, or when the push is no plain branch update:
+    tags, deletions, mirrors and ``refs/...`` targets (Gerrit's ``refs/for``)
+    leave no ``refs/remotes`` reflog entry to pair with.
+    """
+    pushes = _ts_git_pushes(cmd) if _TREE_SITTER_AVAILABLE else []
+    if len(pushes) != 1:
+        return None
+    flags, operands = _push_arguments(pushes[0])
+    if not _PUSH_BRANCH_FLAGS.union(_PUSH_VALUE_OPTS).issuperset(flags):
+        return None
+    specs = operands[1:]  # the first operand is the destination
+    for spec in specs:
+        dst = spec.lstrip("+").split(":", 1)[-1]
+        if not spec.lstrip("+").split(":", 1)[0] or (
+            dst.startswith("refs/") and not dst.startswith("refs/heads/")
+        ):
+            return None  # `:branch` deletes it
+    return specs
+
+
+def _git_pushes(cmd: str) -> list[list[str]]:
     if _TREE_SITTER_AVAILABLE:
-        return _ts_has_git_push(cmd)
-    return bool(_PUSH_CMD_RE.search(cmd))
+        return _ts_git_pushes(cmd)
+    pushes = [_words_after(cmd, m.end()) for m in _PUSH_CMD_RE.finditer(_mask_quoted(cmd))]
+    return [words for words in pushes if not _lands_nothing(words, push=True)]
+
+
+def _words_after(cmd: str, start: int) -> list[str]:
+    """Words from ``start`` to the end of that simple command (regex fallback)."""
+    # The segment tokenizer strips comments before preview flags are examined.
+    segment = _split_shell_segments(cmd[start:])[0]
+    masked = re.split(r"[;&|\n)]", _mask_quoted(segment), maxsplit=1)[0]
+    # Use masked spans to keep quoted spaces/operators inside one word, but
+    # retain the spelling so preview checks can remove quotes and escapes.
+    return [segment[m.start() : m.end()] for m in re.finditer(r"\S+", masked)]
+
+
+def runs_pr_create(cmd: str) -> bool:
+    """True when *cmd* runs ``gh pr create`` or ``safe-pr-create.sh`` anywhere.
+
+    Unlike :func:`has_pr_create_command` it does not ask whether the output can
+    be trusted to name the new PR, so later steps (``&& gh pr checks``) are fine.
+    Uses tree-sitter-bash when available; falls back to regex otherwise.
+    """
+    if has_pr_create_command(cmd):
+        return True
+    if _TREE_SITTER_AVAILABLE:
+        return _ts_has_gh_pr_create(cmd)
+    stripped = _strip_heredoc_bodies(cmd)
+    return any(
+        _segment_runs_pr_create(segment) for segment in _split_shell_segments(stripped)
+    ) or any(runs_pr_create(body) for body in _command_substitutions(stripped))
+
+
+def _segment_runs_pr_create(segment: str) -> bool:
+    # Reuse the shell tokenizer's wrapper/assignment handling in both modes.
+    # Keep interpreters: `python gh pr create` is not a gh invocation.
+    words = _command_words(segment, keep_interpreter=True)
+    if not words:
+        return False
+    name = words[0].rsplit("/", 1)[-1]
+    if name in _SHELLS:
+        script = _command_words(segment)
+        if not script:
+            return False
+        prefix = words[1 : len(words) - len(script)]
+        if any(opt.startswith("-") and not opt.startswith("--") and "c" in opt for opt in prefix):
+            return runs_pr_create(script[0])  # the literal script supplied to -c
+        if script[0].rsplit("/", 1)[-1] != _PR_CREATE_WRAPPER:
+            return False
+        words, name = script, _PR_CREATE_WRAPPER
+    if name == "gh" and words[1:3] == ["pr", "create"]:
+        return _pr_create_lands(words[3:])
+    if name == _PR_CREATE_WRAPPER:
+        return _pr_create_lands(words[1:])
+    return False
+
+
+def _pr_create_lands(words: list[str]) -> bool:
+    """Reject preview flags, but not preview-looking option values."""
+    args = iter(words)
+    value_opts = {
+        "-a",
+        "--assignee",
+        "-B",
+        "--base",
+        "-b",
+        "--body",
+        "-F",
+        "--body-file",
+        "-H",
+        "--head",
+        "-l",
+        "--label",
+        "-m",
+        "--milestone",
+        "-p",
+        "--project",
+        "-r",
+        "--reviewer",
+        "-T",
+        "--template",
+        "-t",
+        "--title",
+        "-R",
+        "--repo",
+    }
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in value_opts:
+            next(args, None)
+        elif arg in _PR_PREVIEW:
+            return False
+    return True
 
 
 _GIT_C_RE = re.compile(r"""\bgit\s+-C\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s;&|]+))""")
@@ -1023,7 +1310,7 @@ def has_pr_create_command(command: str) -> bool:
     raw = _raw_tokens(command)
     raw_ok = len(raw) == len(tokens)
     for pos in range(len(tokens)):
-        if tokens[pos : pos + 3] == ["gh", "pr", "create"]:
+        if tokens[pos].rsplit("/", 1)[-1] == "gh" and tokens[pos + 1 : pos + 3] == ["pr", "create"]:
             index, width = pos, 3
         elif tokens[pos].rsplit("/", 1)[-1] == _PR_CREATE_WRAPPER:
             # ``bash /path/safe-pr-create.sh`` starts at the interpreter.
@@ -1043,7 +1330,22 @@ def has_pr_create_command(command: str) -> bool:
         ):
             start -= 1
         if not _only_silent_steps(tokens[:start]):
-            continue
+            # Silent command prefixes such as `env` and `timeout` are part of
+            # this invocation, not earlier commands that could print a URL.
+            boundary = index
+            while boundary and tokens[boundary - 1].strip("\n") not in _CMD_BOUNDARIES:
+                boundary -= 1
+            invoked = _command_words(
+                shlex.join(tokens[boundary : index + width]), keep_interpreter=True
+            )
+            if (
+                not invoked
+                or invoked[0].rsplit("/", 1)[-1] != "gh"
+                or invoked[1:] != ["pr", "create"]
+                or any(_has_substitution(token) for token in tokens[boundary:index])
+                or not _only_silent_steps(tokens[:boundary])
+            ):
+                continue
         end = index + width
         while end < len(tokens) and (
             _is_redirect_amp(tokens, end) or tokens[end].strip("\n") not in _CMD_BOUNDARIES
@@ -1059,7 +1361,7 @@ def has_pr_create_command(command: str) -> bool:
                 trimmer_end += 1  # the trimmer's own arguments
             if raw_ok and _trimmer_uses_stdin_only(trimmer, raw[end + 2 : trimmer_end]):
                 rest = tokens[trimmer_end:]
-        if "--dry-run" not in tokens[index:cmd_end] and all(
+        if _pr_create_lands(tokens[index + width : cmd_end]) and all(
             not token.strip(";\n") for token in rest
         ):
             return True

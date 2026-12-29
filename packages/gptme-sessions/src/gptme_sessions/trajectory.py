@@ -8,11 +8,15 @@ analytics modules (``signals``, ``judge``, ``store``); see
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import re
 from datetime import datetime
 from pathlib import Path
+
+from .codex_results import decode_codex_result
+from .compressed import is_compressed, read_session_bytes
 
 from .agy import (
     is_agy_native,
@@ -56,50 +60,17 @@ _CODEX_EXEC_COMMAND_HEADER_RE = re.compile(r"^Process exited with code \d+(?:\nO
 def _codex_output_metadata(
     output: str, *, allow_legacy_exec_command: bool = False
 ) -> tuple[str, int | None]:
-    """Decode nested command output and exit code from a Codex wrapper."""
-    header_match = _CODEX_SCRIPT_WRAPPER_HEADER_RE.match(output)
-    if header_match is None and allow_legacy_exec_command:
-        header_match = _CODEX_EXEC_COMMAND_HEADER_RE.match(output)
-    code_match = (
-        re.search(r"Process exited with code (\d+)", header_match.group(0))
-        if header_match
-        else None
-    )
-    wrapper_exit_code = int(code_match.group(1)) if code_match else None
-    nested_parts: list[str] = []
-    nested_exit_codes: list[int] = []
-    if header_match:
-        remainder = output[header_match.end() :].lstrip("\n")
-        for line in remainder.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if not stripped.startswith("{"):
-                break
-            try:
-                value = json.loads(stripped)
-            except (json.JSONDecodeError, TypeError):
-                break
-            if not isinstance(value, dict):
-                break
-            nested_output = value.get("output")
-            nested_code = value.get("exit_code")
-            if isinstance(nested_output, str) and isinstance(nested_code, int):
-                nested_parts.append(nested_output)
-                nested_exit_codes.append(nested_code)
-            else:
-                break
-    # Raw JSON has escaped newlines that make commit regexes consume the whole
-    # object as a message. Prefer decoded command output when it is available,
-    # but never let command output override an explicit wrapper status.
-    exit_code = (
-        wrapper_exit_code
-        if wrapper_exit_code is not None
-        else nested_exit_codes[-1]
-        if nested_exit_codes
-        else None
-    )
-    return ("\n".join(nested_parts) if nested_parts else output, exit_code)
+    """Compatibility view of the shared Codex result decoder.
+
+    Legacy process headers are trusted only for a known shell tool. A script
+    failure or any failed command counts as failure; cut output cannot prove
+    that all commands succeeded.
+    """
+    result = decode_codex_result(output, allow_legacy_shell_result=allow_legacy_exec_command)
+    code = 1 if result.script_failed or result.could_not_run else result.exit_code
+    if code == 0 and result.cut:
+        code = None
+    return result.text, code
 
 
 # Record types that identify a harness by their header line alone. A header
@@ -161,8 +132,11 @@ def _torn_prefix_is_format_header(raw_line: bytes, end: int) -> bool:
     return bool(_HEADER_PREFIX_RE.match(prefix))
 
 
-def parse_trajectory(jsonl_path: Path) -> list[dict]:
+def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
     """Parse a JSONL trajectory file into a list of records.
+
+    ``data`` is the file's content when it is no longer on disk (a sealed
+    bundle member): *jsonl_path* then only names it.
 
     A line that is not valid UTF-8 is skipped like a malformed JSON line: a
     process killed mid-append leaves a partial multi-byte sequence, and the
@@ -173,6 +147,21 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
     loss is never silent. When records survive, the count is logged as a
     warning, because the same symptom also covers a file that is not UTF-8 at
     all (for example a Latin-1 log), where real non-ASCII records are lost.
+    """
+    if data is None and is_compressed(jsonl_path):
+        data = read_session_bytes(jsonl_path)
+    msgs, _ = _parse_trajectory_with_tail(jsonl_path, data)
+    return msgs
+
+
+def _parse_trajectory_with_tail(
+    jsonl_path: Path, data: bytes | None = None
+) -> tuple[list[dict], str | None]:
+    """Parse a JSONL trajectory and return any incomplete trailing line.
+
+    The second element is the stripped text of the final physical line when the
+    file does not end with ``\\n`` and that line failed to decode/parse as a
+    JSON object (indicating a writer may still be appending to it).
     """
     msgs: list[dict] = []
     pi_session = False
@@ -187,8 +176,10 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
     # up later, the file is Pi and that skip must surface instead of returning
     # partial records.
     skipped_malformed: tuple[int, str] | None = None
-    with open(jsonl_path, "rb") as f:
+    incomplete_trailing_line: str | None = None
+    with io.BytesIO(data) if data is not None else open(jsonl_path, "rb") as f:
         for line_number, raw_line in enumerate(f, start=1):
+            incomplete_trailing_line = None
             record: dict | None = None
             try:
                 line = raw_line.decode("utf-8").strip()
@@ -199,6 +190,10 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                 decode_error = exc
                 undecodable_lines += 1
                 last_bad_line = line_number
+                if not raw_line.endswith(b"\n"):
+                    decoded = raw_line.decode("utf-8", errors="replace").strip()
+                    if decoded:
+                        incomplete_trailing_line = decoded
                 # The torn bytes may be a format header. Dropping it would
                 # silently reclassify the file as another harness, so recognize
                 # it and stay strict, as for any undecodable header before this
@@ -224,6 +219,8 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                         ) from exc
                     if skipped_malformed is None:
                         skipped_malformed = (line_number, exc.msg)
+                    if not raw_line.endswith(b"\n"):
+                        incomplete_trailing_line = line
                     continue
                 except (ValueError, RecursionError) as exc:
                     if pi_session:
@@ -232,6 +229,8 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                         ) from exc
                     if skipped_malformed is None:
                         skipped_malformed = (line_number, str(exc))
+                    if not raw_line.endswith(b"\n"):
+                        incomplete_trailing_line = line
                     continue
                 if not isinstance(record, dict):
                     # A bare array/string/number line is not a trajectory
@@ -243,6 +242,8 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                         )
                     if skipped_malformed is None:
                         skipped_malformed = (line_number, "non-object record")
+                    if not raw_line.endswith(b"\n"):
+                        incomplete_trailing_line = line
                     continue
             msgs.append(record)
             # Only the first parsed record can make the file Pi: _detect_format
@@ -271,11 +272,11 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
             undecodable_lines,
             last_bad_line,
         )
-    if is_agy_native(msgs):
+    if data is None and is_agy_native(msgs):
         msgs = restore_truncated_fields(msgs, jsonl_path)
     elif msgs and is_agy_wrapper_meta(msgs[0]):
         msgs = restore_cut_commands(msgs)
-    return msgs
+    return msgs, incomplete_trailing_line
 
 
 def _detect_format(msgs: list[dict]) -> str:
@@ -324,6 +325,14 @@ def _detect_format(msgs: list[dict]) -> str:
                 "codex_cli_rs",
             ):
                 return "codex"
+            # The client name is not the format: alternate clients may record
+            # another originator while emitting the same Codex envelope.
+            if any(
+                row.get("type") in ("response_item", "event_msg", "turn_context")
+                and isinstance(row.get("payload"), dict)
+                for row in msgs[1:]
+            ):
+                return "codex"
         # Copilot: first line is always session.start
         if first.get("type") == "session.start":
             data = first.get("data") or {}
@@ -334,9 +343,18 @@ def _detect_format(msgs: list[dict]) -> str:
             return "grok"
 
     for msg in msgs:
+        # Ignore metadata preambles, but stop at the first recognizable
+        # harness record so later tool-shaped rows cannot reclassify it.
+        kind = msg.get("type")
+        if (
+            (kind == "message" and "role" in msg and "content" in msg)
+            or (kind == "tool_call" and "name" in msg and "input" in msg)
+            or (kind == "tool_result" and "output" in msg)
+        ):
+            return "codex"
         if "role" in msg:
             return "gptme"
-        if msg.get("type") in ("user", "assistant", "result"):
+        if kind in ("user", "assistant", "result"):
             return "claude_code"
     return "gptme"  # default
 
@@ -348,6 +366,55 @@ def detect_format(msgs: list[dict]) -> str:
     internal callers and backward compatibility.
     """
     return _detect_format(msgs)
+
+
+def parse_trajectory_tail(text: str) -> list[dict] | None:
+    """Parse the last part of a JSONL trajectory, or return None if it is not one.
+
+    For callers that hold only the end of a file and don't know whether it is a
+    trajectory or a plain log. The first line may be a fragment cut mid-record
+    and is then dropped. Any later line that is not a JSON object means the text
+    is not a trajectory. :func:`parse_trajectory` skips such lines instead, so it
+    cannot tell the two apart.
+    """
+    lines = [line for line in text.split("\n") if line.strip()]
+    records: list[dict] = []
+    for index, line in enumerate(lines):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            if index == 0:
+                continue
+            return None
+        if not isinstance(record, dict):
+            return None
+        records.append(record)
+    return records or None
+
+
+def read_trajectory_tail(jsonl_path: Path, block_size: int = 4096) -> list[dict] | None:
+    """Return the records in the last *block_size* bytes, without reading the whole file.
+
+    The read grows backwards to the start of the record it cuts into, so a last
+    record longer than *block_size* is returned whole. Returns None when the tail
+    is not a trajectory, see :func:`parse_trajectory_tail`.
+    """
+    if block_size < 1:
+        raise ValueError(f"block_size must be positive, got {block_size}")
+    with jsonl_path.open("rb") as f:
+        start = max(0, f.seek(0, io.SEEK_END) - block_size)
+        f.seek(start)
+        chunks = [f.read()]
+        while start:
+            previous = max(0, start - block_size)
+            f.seek(previous)
+            prefix = f.read(start - previous)
+            if b"\n" in prefix:
+                chunks.append(prefix.rsplit(b"\n", 1)[-1])
+                break
+            chunks.append(prefix)
+            start = previous
+    return parse_trajectory_tail(b"".join(reversed(chunks)).decode("utf-8", errors="replace"))
 
 
 def _parse_timestamp(ts_str: str) -> datetime | None:

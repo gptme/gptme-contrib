@@ -113,13 +113,13 @@ def save_summary(summary: DailySummary | WeeklySummary | MonthlySummary) -> Path
     output_path: Path = output_dir / filename
 
     # Write markdown
-    output_path.write_text(summary.to_markdown())
+    output_path.write_text(summary.to_markdown(), encoding="utf-8")
 
     # Also write JSON for programmatic access
     import json
     from dataclasses import asdict
 
     json_path = output_path.with_suffix(".json")
-    json_path.write_text(json.dumps(asdict(summary), default=str, indent=2))
+    json_path.write_text(json.dumps(asdict(summary), default=str, indent=2), encoding="utf-8")
 
     return output_path

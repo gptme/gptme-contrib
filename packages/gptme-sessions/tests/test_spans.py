@@ -787,6 +787,96 @@ def test_gptme_multiple_tools_fifo_pairing(tmp_path: Path) -> None:
     assert 0 <= spans[2].duration_ms <= 1000
 
 
+def _gptme_turn(content: str, results: list[tuple[dict, str, int]]) -> list[dict]:
+    records = [{"role": "assistant", "content": content, "timestamp": "2026-12-03T10:00:00Z"}]
+    for link, text, second in results:
+        records.append(
+            {
+                "role": "system",
+                "content": text,
+                "timestamp": f"2026-12-03T10:00:{second:02d}Z",
+                **link,
+            }
+        )
+    return records
+
+
+def test_gptme_unlinked_results_follow_gptme_run_order(tmp_path: Path) -> None:
+    # gptme runs the fenced call before the native one, whatever the text order.
+    records = _gptme_turn(
+        '@read(c1): {"path": "x"}\n\n```shell\nfalse\n```\n',
+        [
+            ({}, "Ran command: `false`\n\nExit code: 1", 1),
+            ({}, "file contents", 2),
+        ],
+    )
+    log = tmp_path / "conversation.jsonl"
+    log.write_text("".join(json.dumps(r) + "\n" for r in records))
+    spans = {s.tool_name: s for s in extract_spans_from_gptme_jsonl(log)}
+    assert spans["shell"].success is False and spans["shell"].exit_code == 1
+    assert spans["read"].success is True
+    assert spans["read"].output_size == len("file contents")
+
+
+def test_gptme_results_are_paired_by_call_id(tmp_path: Path) -> None:
+    # c1 never got a result, c2 has a note before its two messages, and a hook
+    # message names no call.
+    records = _gptme_turn(
+        '@shell(c1): {"command": "a"}\n@shell(c2): {"command": "b"}\n@read(c3): {"path": "x"}',
+        [
+            ({}, "hook output", 1),
+            ({"call_id": "c2"}, "Shellcheck found potential issues: x", 1),
+            ({"call_id": "c2"}, "Error: failed", 2),
+            ({"call_id": "c2"}, "more", 3),
+            ({"call_id": "c3"}, "text", 5),
+        ],
+    )
+    log = tmp_path / "conversation.jsonl"
+    log.write_text("".join(json.dumps(r) + "\n" for r in records))
+    spans = extract_spans_from_gptme_jsonl(log)
+    assert [(s.tool_name, s.duration_ms, s.success) for s in spans] == [
+        ("shell", 2000, False),
+        ("read", 5000, True),
+    ]
+
+
+def test_gptme_fenced_calls_are_paired_by_stamp(tmp_path: Path) -> None:
+    records = _gptme_turn(
+        "```shell\nls\n```\n```bash\nsample\n```\n",
+        [({"metadata": {"tool_call": 0}}, "ok", 1)],
+    )
+    # The unknown ```bash block makes positions uncertain: no span is better than a wrong one.
+    log = tmp_path / "conversation.jsonl"
+    log.write_text("".join(json.dumps(r) + "\n" for r in records))
+    assert extract_spans_from_gptme_jsonl(log) == []
+
+    records = _gptme_turn(
+        "```shell\nls\n```\n```save a.md\nx\n```\n",
+        [
+            ({"metadata": {"tool_call": 0}}, "ok", 1),
+            ({"metadata": {"tool_call": 1}}, "Saved", 4),
+        ],
+    )
+    log.write_text("".join(json.dumps(r) + "\n" for r in records))
+    spans = extract_spans_from_gptme_jsonl(log)
+    assert [(s.tool_name, s.duration_ms) for s in spans] == [("shell", 1000), ("save", 4000)]
+
+
+def test_gptme_fence_keeps_its_result_in_a_log_that_links_only_native_calls(tmp_path: Path) -> None:
+    # gptme wrote call_id on native results before it stamped the others.
+    records = [
+        *_gptme_turn('@shell(c1): {"command": "a"}', [({"call_id": "c1"}, "ok", 1)]),
+        *_gptme_turn("```shell\nls\n```\n", [({}, "ok", 2)]),
+        *_gptme_turn('@shell(c2): {"command": "a"}', [({}, "hook output", 3)]),
+        # Resumed with a gptme that stamps results.
+        *_gptme_turn("```shell\nls\n```\n", [({"metadata": {"tool_call": 0}}, "ok", 4)]),
+        *_gptme_turn("```shell\nls\n```\n", [({}, "hook output", 5)]),
+    ]
+    log = tmp_path / "conversation.jsonl"
+    log.write_text("".join(json.dumps(r) + "\n" for r in records))
+    assert [s.duration_ms for s in extract_spans_from_gptme_jsonl(log)] == [1000, 2000, 4000]
+
+
 def test_gptme_unpaired_dispatch_drops_span(tmp_path: Path) -> None:
     """A dispatch without a following result produces no span."""
     records = [

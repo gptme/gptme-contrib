@@ -44,7 +44,7 @@ class ReviewPromptGenerator:
             print(f"⚠ Staleness report not found: {self.staleness_report}")
             return lessons
 
-        content = self.staleness_report.read_text()
+        content = self.staleness_report.read_text(encoding="utf-8")
 
         # Parse lesson entries from markdown
         # Format: ### lessons/category/lesson-name.md
@@ -67,7 +67,7 @@ class ReviewPromptGenerator:
             return {}
 
         try:
-            data = json.loads(self.analytics_report.read_text())
+            data = json.loads(self.analytics_report.read_text(encoding="utf-8"))
             return {lesson["lesson"]: lesson for lesson in data.get("lessons", [])}
         except Exception as e:
             print(f"⚠ Error parsing analytics: {e}")
@@ -227,7 +227,7 @@ def main():
     # Save report
     output_path = workspace_root / "knowledge/meta/lesson-review-prompts.md"
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(report)
+    output_path.write_text(report, encoding="utf-8")
 
     print(f"✅ Generated {len(prompts)} review prompts")
     print(f"📄 Report saved to: {output_path}\n")

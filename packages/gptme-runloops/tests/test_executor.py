@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -226,6 +227,24 @@ def test_execute_gptme_persists_trajectory_and_removes_isolated_logs(
     assert not list(tmp_path.glob(".gptme-prompt-*.txt"))
 
 
+def test_execute_gptme_sends_the_prompt_text(tmp_path, monkeypatch):
+    """gptme includes a file only when it is written as @path."""
+    monkeypatch.setattr(execution_mod, "GLOBAL_LOG_DIR", tmp_path)
+    monkeypatch.setattr(execution_mod.shutil, "which", lambda _: "/usr/bin/gptme")
+    included: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        words = shlex.split(cmd[-1])  # the line that bash runs
+        included.extend(
+            Path(w[1:]).read_text(encoding="utf-8") for w in words if w.startswith("@")
+        )
+        return _FinishedPopen()
+
+    monkeypatch.setattr(execution_mod.subprocess, "Popen", fake_run)
+    execution_mod.execute_gptme("Test prompt", workspace=tmp_path, timeout=60)
+    assert included == ["Test prompt"]
+
+
 def test_execute_gptme_logs_duplicate_conversation_files(tmp_path, monkeypatch):
     """Unexpected duplicate conversation.jsonl files are visible in the run log."""
     global_log_dir = tmp_path / "global-logs"
@@ -413,7 +432,9 @@ def test_claude_code_executor_system_prompt():
     """Test system prompt file is passed to claude CLI."""
     executor = ClaudeCodeExecutor()
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".md", delete=False, encoding="utf-8"
+    ) as f:
         f.write("You are a helpful assistant.")
         f.flush()
         tmp_path = f.name
@@ -759,7 +780,9 @@ def test_grok_build_executor_basic_execution():
 def test_grok_build_executor_system_prompt():
     executor = GrokBuildExecutor()
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".md", delete=False, encoding="utf-8"
+    ) as f:
         f.write("You are a helpful assistant.")
         f.flush()
         tmp_path = f.name

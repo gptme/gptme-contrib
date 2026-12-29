@@ -27,9 +27,11 @@ Issues = "https://github.com/gptme/gptme-contrib/issues"
 
 [tool.uv.sources]
 gptme-agent-utils = { workspace = true }
+gptme-session-records = { workspace = true }
 
 [project.optional-dependencies]
 sessions = [
+    "gptme-session-records",
     "gptme-sessions",
 ]
 tasks = [
@@ -40,6 +42,7 @@ deadcode = [
 ]
 serve = [
     "flask>=3.0",
+    "gptme-session-records",
     "gptme-sessions",
 ]
 dev = [

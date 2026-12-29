@@ -109,7 +109,7 @@ def make_headline(
 def _atomic_write(path: Path, content: str) -> None:
     """Write ``content`` atomically via a temp file in the same directory."""
     tmp = path.parent / (path.name + ".tmp")
-    tmp.write_text(content)
+    tmp.write_text(content, encoding="utf-8")
     tmp.rename(path)
 
 

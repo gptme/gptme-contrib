@@ -233,7 +233,7 @@ def is_token_expired() -> bool:
         return True
 
     try:
-        tokens = json.loads(TOKENS_FILE.read_text())
+        tokens = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
         expires_at = float(tokens.get("expiresAt", 0))
         # Convert from milliseconds if needed
         if expires_at > 1e12:
@@ -257,7 +257,7 @@ def load_tokens() -> dict[str, Any]:
         raise AuthenticationError(f"No tokens file found at {TOKENS_FILE}")
 
     try:
-        result: dict[str, Any] = json.loads(TOKENS_FILE.read_text())
+        result: dict[str, Any] = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
         return result
     except json.JSONDecodeError as e:
         raise AuthenticationError(f"Invalid tokens file: {e}")
@@ -306,7 +306,7 @@ def refresh_token() -> None:
                 (time.time() + new_tokens.get("expires_in", 86400)) * 1000
             ),
         }
-        TOKENS_FILE.write_text(json.dumps(save_tokens, indent=2))
+        TOKENS_FILE.write_text(json.dumps(save_tokens, indent=2), encoding="utf-8")
         print(
             f"✓ Token refreshed, expires in {new_tokens.get('expires_in', 0) // 3600}h"
         )
@@ -395,7 +395,7 @@ def do_auth() -> None:
             "expiresAt": int((time.time() + data.get("expires_in", 36000)) * 1000),
         }
 
-        TOKENS_FILE.write_text(json.dumps(tokens, indent=2))
+        TOKENS_FILE.write_text(json.dumps(tokens, indent=2), encoding="utf-8")
         linear_oauth_state.clear_pending_oauth_state()
         print(f"✓ Tokens saved to {TOKENS_FILE}")
         print(f"  Expires in {data.get('expires_in', 0) // 3600}h")
@@ -415,7 +415,7 @@ def token_status() -> None:
         return
 
     try:
-        tokens = json.loads(TOKENS_FILE.read_text())
+        tokens = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
         expires_at = tokens.get("expiresAt", 0)
         if expires_at > 1e12:
             expires_at = expires_at / 1000
@@ -455,7 +455,7 @@ def get_access_token() -> str:
     # Check tokens file
     if TOKENS_FILE.exists():
         try:
-            tokens = json.loads(TOKENS_FILE.read_text())
+            tokens = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
             # Support both camelCase and snake_case keys
             if access_token := (
                 tokens.get("accessToken") or tokens.get("access_token")
@@ -624,12 +624,12 @@ def emit_activity(
     """
 
     data = _graphql_request(mutation, {"input": input_obj})
-    result = data.get("agentActivityCreate", {})
+    result = data.get("agentActivityCreate") or {}
 
     if not result.get("success"):
         raise APIError(f"Failed to emit activity: {data}")
 
-    activity_id: str = result.get("agentActivity", {}).get("id", "unknown")
+    activity_id: str = (result.get("agentActivity") or {}).get("id") or "unknown"
     print(
         f"✓ Emitted {activity_type_str} to session {session_id} (activity: {activity_id})"
     )
@@ -684,7 +684,7 @@ def get_issue(identifier: str) -> dict[str, Any]:
         print(f"Assignee: {issue['assignee']['displayName']}")
     if issue.get("team"):
         print(f"Team: {issue['team']['name']} ({issue['team']['key']})")
-    if issue.get("labels", {}).get("nodes"):
+    if (issue.get("labels") or {}).get("nodes"):
         labels = [label["name"] for label in issue["labels"]["nodes"]]
         print(f"Labels: {', '.join(labels)}")
     if issue.get("description"):
@@ -727,7 +727,7 @@ def get_comments(identifier: str) -> list[dict[str, Any]]:
     if not issue:
         raise NotFoundError(f"Issue {identifier} not found")
 
-    comments = issue.get("comments", {}).get("nodes", [])
+    comments = (issue.get("comments") or {}).get("nodes") or []
     print(f"Comments on {issue['identifier']} - {issue['title']}:\n")
 
     if not comments:
@@ -774,7 +774,7 @@ def get_states(team_key: str | None = None) -> list[dict[str, Any]]:
         team = data.get("team")
         if not team:
             raise NotFoundError(f"Team {team_key} not found")
-        states = team.get("states", {}).get("nodes", [])
+        states = (team.get("states") or {}).get("nodes") or []
         print(f"Workflow states for {team['name']}:")
     else:
         query = """
@@ -790,11 +790,12 @@ def get_states(team_key: str | None = None) -> list[dict[str, Any]]:
         }
         """
         data = _graphql_request(query)
-        states = data.get("workflowStates", {}).get("nodes", [])
+        states = (data.get("workflowStates") or {}).get("nodes") or []
         print("Workflow states:")
 
     for s in sorted(
-        states, key=lambda x: (x.get("team", {}).get("key", ""), x.get("position", 0))
+        states,
+        key=lambda x: ((x.get("team") or {}).get("key") or "", x.get("position") or 0),
     ):
         team_info = f" [{s['team']['key']}]" if s.get("team") else ""
         print(f"  {s['id']}: {s['name']} ({s['type']}){team_info}")
@@ -825,13 +826,13 @@ def get_notifications() -> list[dict[str, Any]]:
     }
     """
     data = _graphql_request(query)
-    notifications = data.get("notifications", {}).get("nodes", [])
+    notifications = (data.get("notifications") or {}).get("nodes") or []
 
     unread = [n for n in notifications if not n.get("readAt")]
     print(f"Unread notifications: {len(unread)}\n")
 
     for n in unread[:10]:
-        issue = n.get("issue", {})
+        issue = n.get("issue") or {}
         if issue:
             print(
                 f"- [{n['type']}] {issue.get('identifier', 'N/A')}: {issue.get('title', 'N/A')}"
@@ -864,7 +865,7 @@ def list_users() -> list[dict[str, Any]]:
     }
     """
     data = _graphql_request(query)
-    users: list[dict[str, Any]] = data.get("users", {}).get("nodes", [])
+    users: list[dict[str, Any]] = (data.get("users") or {}).get("nodes") or []
 
     print(f"Users in workspace ({len(users)}):\n")
     for user in sorted(users, key=lambda u: u.get("name", "")):
@@ -904,7 +905,7 @@ def get_user_issues(user: str, include_completed: bool = False) -> list[dict[str
     }
     """
     data = _graphql_request(users_query)
-    users = data.get("users", {}).get("nodes", [])
+    users = (data.get("users") or {}).get("nodes") or []
 
     # Try to find user by ID first, then by name (case-insensitive partial match)
     matching_user = None
@@ -965,7 +966,9 @@ def get_user_issues(user: str, include_completed: bool = False) -> list[dict[str
     if not user_data:
         raise NotFoundError(f"User {user_id} not found")
 
-    issues: list[dict[str, Any]] = user_data.get("assignedIssues", {}).get("nodes", [])
+    issues: list[dict[str, Any]] = (user_data.get("assignedIssues") or {}).get(
+        "nodes"
+    ) or []
 
     # Group by team
     by_team: dict[str, list[dict]] = {}
@@ -1068,18 +1071,18 @@ def update_issue(
     }
     """
     data = _graphql_request(mutation, {"id": issue_id, "input": update_input})
-    result = data.get("issueUpdate", {})
+    result = data.get("issueUpdate") or {}
 
     if not result.get("success"):
         raise APIError("Failed to update issue")
 
-    updated = result.get("issue", {})
+    updated = result.get("issue") or {}
     print(f"✓ Updated {updated.get('identifier', identifier)}")
     if state_id:
-        print(f"  State: {updated.get('state', {}).get('name', 'unknown')}")
+        print(f"  State: {(updated.get('state') or {}).get('name', 'unknown')}")
     if assignee_id:
         print(
-            f"  Assignee: {updated.get('assignee', {}).get('displayName', 'unassigned')}"
+            f"  Assignee: {(updated.get('assignee') or {}).get('displayName', 'unassigned')}"
         )
 
     return dict(updated) if updated else {}
@@ -1125,13 +1128,13 @@ def add_comment(identifier: str, body: str) -> dict[str, Any]:
     }
     """
     data = _graphql_request(mutation, {"input": {"issueId": issue["id"], "body": body}})
-    result = data.get("commentCreate", {})
+    result = data.get("commentCreate") or {}
 
     if not result.get("success"):
         raise APIError("Failed to add comment")
 
     print(f"✓ Added comment to {identifier}")
-    comment: dict[str, Any] = result.get("comment", {})
+    comment: dict[str, Any] = result.get("comment") or {}
     return comment
 
 

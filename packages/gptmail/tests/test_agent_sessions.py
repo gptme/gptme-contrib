@@ -86,7 +86,7 @@ def _dead_pid() -> int:
     any real PID.
     """
     try:
-        pid = int(Path("/proc/sys/kernel/pid_max").read_text().strip())
+        pid = int(Path("/proc/sys/kernel/pid_max").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         pid = agent_sessions.MAX_PID
     assert 0 < pid <= agent_sessions.MAX_PID

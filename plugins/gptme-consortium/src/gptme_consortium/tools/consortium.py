@@ -8,6 +8,7 @@ consensus responses with confidence scoring.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -104,6 +105,10 @@ def _retry_with_backoff(
         try:
             return func()
         except Exception as e:
+            # gptme raises KeyError for an API key that is not set: waiting
+            # will not set it.
+            if isinstance(e.__cause__, KeyError):
+                raise
             last_exception = e
             error_msg = str(e).lower()
 
@@ -183,9 +188,18 @@ def query_consortium(
     agreement_score = _calculate_response_similarity(successful_responses)
 
     # Synthesize consensus using arbiter (pass successful responses for better synthesis)
-    synthesis = _synthesize_consensus(
-        question, successful_responses or responses, arbiter, confidence_threshold
-    )
+    if successful_responses:
+        synthesis = _synthesize_consensus(
+            question, successful_responses, arbiter, confidence_threshold
+        )
+    else:
+        agreement_score = 0.0
+        synthesis = {
+            "consensus": "No model answered, so there is no consensus:\n"
+            + "\n".join(responses.values()),
+            "confidence": 0.0,
+            "reasoning": "Every model query failed.",
+        }
 
     # Adjust confidence based on success rate and agreement
     # Higher agreement = more reliable consensus
@@ -231,6 +245,17 @@ def _query_single_model(model: str, prompt: str) -> str:
     except Exception as e:
         error_msg = str(e) if str(e) else "Unknown error - model query failed"
         raise Exception(f"Failed to query {model}: {error_msg}") from e
+
+
+def _parse_confidence(raw: Any, default: float = 0.5) -> float:
+    """Parse confidence score from arbiter JSON, falling back to default on invalid values."""
+    if isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else default
 
 
 def _synthesize_consensus(
@@ -324,7 +349,7 @@ Respond in JSON format:
     if result:
         return {
             "consensus": result.get("consensus", "Unable to reach consensus"),
-            "confidence": float(result.get("confidence", 0.5)),
+            "confidence": _parse_confidence(result.get("confidence", 0.5)),
             "reasoning": result.get("reasoning", "No reasoning provided"),
         }
     else:

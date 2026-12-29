@@ -11,6 +11,7 @@ exist only in that directory, and both ``git worktree remove --force`` and the
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -297,3 +298,31 @@ def test_delete_keeps_standalone_when_head_oid_is_not_a_sha(tmp_path: Path) -> N
         raise AssertionError("checkout with an invalid headRefOid was removed")
     if "missing or invalid PR headRefOid" not in res.stdout:
         raise AssertionError("checkout with an invalid headRefOid was removed")
+
+
+def test_delete_keeps_standalone_that_other_worktrees_live_off(tmp_path: Path) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "standalone-host"
+    _init(standalone)
+    head_oid = _git(standalone, "rev-parse", "HEAD")
+    linked = tmp_path / "elsewhere" / "open work"
+    _git(standalone, "worktree", "add", "-b", "open-work", str(linked))
+
+    res = _run(roots, _fake_gh(tmp_path, head_oid))
+    assert res.returncode == 0, res.stderr
+    assert f"used by worktree(s): {linked.resolve()}" in res.stdout
+    assert _git(linked, "status", "--porcelain") == ""
+
+    # A locked worktree counts while its directory is away (an unmounted drive).
+    _git(standalone, "worktree", "lock", "--reason", "on a USB drive", str(linked))
+    shutil.rmtree(linked)
+    res = _run(roots, _fake_gh(tmp_path, head_oid))
+    assert res.returncode == 0, res.stderr
+    assert f"used by worktree(s): {linked.resolve()}" in res.stdout
+    assert standalone.is_dir()
+
+    # Unlocked, a worktree whose directory is gone doesn't hold the clone back.
+    _git(standalone, "worktree", "unlock", str(linked))
+    res = _run(roots, _fake_gh(tmp_path, head_oid))
+    assert res.returncode == 0, res.stderr
+    assert not standalone.exists()

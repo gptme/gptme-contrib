@@ -27,7 +27,8 @@ Security properties enforced here (the receiver is the trust boundary):
 - **Per-key sender binding.** ``expected_sender`` (from a forced command such as
   ``command="gptmail agent receive --expect-sender alice"``, or
   ``GPTMAIL_SENDER`` when ``PermitUserEnvironment`` is enabled) must match the
-  message's ``from``.
+  message's ``from``. ``expected_host`` (``--expect-host``) does the same for
+  ``from_host``, for an agent whose machines each have their own key.
 - **Addressed-to-self.** When the recipient knows its own name, a message
   addressed elsewhere is refused rather than silently filed.
 - **Atomic, no-clobber publication.** The message is written to a dot-prefixed
@@ -62,7 +63,7 @@ from pathlib import Path
 import yaml
 
 from gptmail.communication_utils.private_io import ensure_private_dir
-from gptmail.transport.agent import _FM_DELIM, meta_of, split_frontmatter
+from gptmail.transport.agent import _FM_DELIM, HOST_NAME, meta_of, split_frontmatter
 
 #: A single message, not a bulk import. Guards the receiver against a stream.
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
@@ -164,7 +165,9 @@ def validate_message(
     raw: str,
     *,
     expected_sender: str | None = None,
+    expected_host: str | None = None,
     self_name: str | None = None,
+    self_host: str | None = None,
 ) -> dict:
     """Validate one received message and return its frontmatter mapping.
 
@@ -209,6 +212,12 @@ def validate_message(
     parent = meta.get("in_reply_to")
     if parent is not None and not isinstance(parent, str):
         raise ReceiveError("refused: 'in_reply_to' must be a string")
+    for field in ("from_host", "to_host", "receipt_for"):
+        if meta.get(field) is not None and not isinstance(meta[field], str):
+            raise ReceiveError(f"refused: '{field}' must be a string")
+    for field in ("from_host", "to_host"):
+        if meta.get(field) and not HOST_NAME.fullmatch(meta[field].lower()):
+            raise ReceiveError(f"refused: '{field}' is not a valid host name")
     fence = meta.get("reply_fence")
     if fence is not None:
         # bool is an int subclass; YAML ``true`` is not a fence.
@@ -241,8 +250,16 @@ def validate_message(
         raise ReceiveError(
             f"refused: this key is bound to sender {expected_sender!r}, message claims {sender!r}"
         )
+    from_host = (meta.get("from_host") or "").lower()
+    if expected_host and from_host != expected_host.strip().lower():
+        raise ReceiveError(
+            f"refused: this key is bound to host {expected_host!r}, message claims {from_host!r}"
+        )
     if self_name and recipient != self_name.strip().lower():
         raise ReceiveError(f"refused: message is addressed to {recipient!r}, not {self_name!r}")
+    to_host = (meta.get("to_host") or "").lower()
+    if self_host and to_host and to_host != self_host.strip().lower():
+        raise ReceiveError(f"refused: message is addressed to host {to_host!r}, not {self_host!r}")
     return meta
 
 
@@ -267,7 +284,9 @@ def publish_message(
     inbox: Path,
     *,
     expected_sender: str | None = None,
+    expected_host: str | None = None,
     self_name: str | None = None,
+    self_host: str | None = None,
 ) -> Path:
     """Validate ``raw`` and publish it into ``inbox`` atomically.
 
@@ -277,7 +296,13 @@ def publish_message(
     # Match readers' universal-newline handling before both validation and
     # storage. Older senders can still deliver CRLF or lone-CR messages safely.
     raw = raw.replace("\r\n", "\n").replace("\r", "\n")
-    meta = validate_message(raw, expected_sender=expected_sender, self_name=self_name)
+    meta = validate_message(
+        raw,
+        expected_sender=expected_sender,
+        expected_host=expected_host,
+        self_name=self_name,
+        self_host=self_host,
+    )
     raw_id = meta.get("message_id")
     logical_id = raw_id if isinstance(raw_id, str) and raw_id else None
     fence = meta.get("reply_fence")
@@ -289,7 +314,7 @@ def publish_message(
     # miss each other in the scan and both publish (the second as ``-2.md``).
     with _inbox_publish_lock(inbox):
         if logical_id is not None:
-            existing = _find_delivered(inbox, logical_id, meta["from"])
+            existing = _find_delivered(inbox, logical_id, meta["from"], meta.get("from_host"))
             if existing is not None:
                 # A legacy pull or previous push already delivered this logical
                 # message. Keep its local read/replied stamps; do not republish.
@@ -302,8 +327,15 @@ def publish_message(
         return _stage_and_link(raw, inbox, meta)
 
 
-def _find_delivered(inbox: Path, logical_id: str, sender: str) -> Path | None:
-    """Return the inbox file already holding ``logical_id`` from ``sender``."""
+def _find_delivered(
+    inbox: Path, logical_id: str, sender: str, from_host: object = None
+) -> Path | None:
+    """Return the inbox file already holding ``logical_id`` from ``sender``.
+
+    The same agent on another machine is another sender: its ``from_host`` has to
+    match too, and an absent one only matches an absent one.
+    """
+    host = str(from_host or "").strip().lower()
     for existing in sorted(inbox.glob("*.md")):
         prior = meta_of(existing) or {}
         prior_sender = prior.get("from")
@@ -311,6 +343,7 @@ def _find_delivered(inbox: Path, logical_id: str, sender: str) -> Path | None:
             prior.get("message_id", existing.name) == logical_id
             and isinstance(prior_sender, str)
             and prior_sender.lower() == sender.lower()
+            and str(prior.get("from_host") or "").strip().lower() == host
         ):
             return existing
     return None
@@ -337,7 +370,7 @@ def _inbox_publish_lock(inbox: Path) -> Iterator[None]:
     The lock file keeps its historical reply-fence name so receivers running
     an older gptmail still exclude each other during an upgrade.
     """
-    with open(inbox / (REPLY_FENCES_FILE + ".lock"), "a") as lock:
+    with open(inbox / (REPLY_FENCES_FILE + ".lock"), "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 

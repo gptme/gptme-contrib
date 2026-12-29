@@ -44,7 +44,7 @@ def check_naming_conventions(filepath: str) -> List[str]:
     if not path.suffix == ".py":
         return [f"Not a Python file: {filepath}"]
 
-    content = path.read_text()
+    content = path.read_text(encoding="utf-8")
     lines = content.split("\n")
 
     for i, line in enumerate(lines, 1):
@@ -101,7 +101,7 @@ def detect_code_smells(filepath: str) -> List[str]:
     if not path.exists():
         return [f"File not found: {filepath}"]
 
-    content = path.read_text()
+    content = path.read_text(encoding="utf-8")
     lines = content.split("\n")
 
     current_function = None
@@ -210,7 +210,7 @@ def analyze_complexity(filepath: str) -> int:
     if not path.exists():
         return 0
 
-    content = path.read_text()
+    content = path.read_text(encoding="utf-8")
     complexity = 1  # Base complexity
 
     # Count decision points (including boolean operators)
@@ -296,7 +296,7 @@ def find_duplicate_code(directory: str) -> List[str]:
     functions: dict[str, str] = {}
 
     for py_file in dir_path.rglob("*.py"):
-        content = py_file.read_text()
+        content = py_file.read_text(encoding="utf-8")
         lines = content.split("\n")
 
         for i, line in enumerate(lines, 1):
@@ -358,7 +358,7 @@ def check_test_coverage(test_dir: str, source_dir: str) -> List[str]:
             )
         else:
             test_file = test_files[expected_test]
-            test_lines = len(test_file.read_text().split("\n"))
+            test_lines = len(test_file.read_text(encoding="utf-8").split("\n"))
             if test_lines < 10:
                 issues.append(
                     f"Test file {expected_test} is very short ({test_lines} lines). "

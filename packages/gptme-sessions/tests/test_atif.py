@@ -503,8 +503,57 @@ def test_new_tool_call_reopens_implicit_window_after_explicit_result():
             NormalizedMessage(role="tool_result", content="second"),
         ]
     )
-    step = session_transcript_to_atif(t)["steps"][0]
-    assert [r["content"] for r in step["observation"]["results"]] == ["first", "second"]
+    steps = session_transcript_to_atif(t)["steps"]
+    assert [[r["content"] for r in s["observation"]["results"]] for s in steps] == [
+        ["first"],
+        ["second"],
+    ]
+
+
+def test_call_after_a_result_is_a_new_turn_with_its_own_usage():
+    t = _make_transcript(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                tool_call_id=call_id,
+                usage={"input_tokens": tokens},
+            )
+            if tokens
+            else NormalizedMessage(role="tool_result", content="ok", tool_call_id=call_id)
+            for call_id, tokens in [("a", 10), ("a", 0), ("b", 20), ("b", 0)]
+        ]
+    )
+    steps = session_transcript_to_atif(t)["steps"]
+    assert [s["metrics"]["prompt_tokens"] for s in steps] == [10, 20]
+
+
+def test_fragment_of_one_reply_stays_in_its_step_after_an_early_result():
+    """A harness can log the first parallel call's result before the second call."""
+    t = _make_transcript(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Read",
+                tool_call_id="a",
+                usage={"input_tokens": 10},
+            ),
+            NormalizedMessage(role="tool_result", content="A", tool_call_id="a"),
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Read",
+                tool_call_id="b",
+                usage_carried=True,
+            ),
+            NormalizedMessage(role="tool_result", content="B", tool_call_id="b"),
+        ]
+    )
+    (step,) = session_transcript_to_atif(t)["steps"]
+    assert [c["tool_call_id"] for c in step["tool_calls"]] == ["a", "b"]
+    assert [r["content"] for r in step["observation"]["results"]] == ["A", "B"]
 
 
 def test_new_tool_call_refreshes_implicit_target_after_text():
@@ -799,7 +848,7 @@ def test_gptme_prose_preserved_alongside_markdown_tool_call(tmp_path):
         {"role": "user", "content": "list files", "timestamp": "2026-10-18T00:00:01+00:00"},
         {
             "role": "assistant",
-            "content": "Listing files.\n\n```bash\nls\n```",
+            "content": "Listing files.\n\n```shell\nls\n```",
             "timestamp": "2026-10-18T00:00:02+00:00",
             "metadata": {"usage": {"input_tokens": 10, "output_tokens": 6}},
         },
@@ -829,7 +878,7 @@ def test_gptme_prose_preserved_alongside_markdown_tool_call(tmp_path):
     tool_steps = [s for s in agent_steps if s.get("tool_calls")]
     assert tool_steps, "markdown fenced block must be parsed into a tool call"
     tc = tool_steps[0]["tool_calls"][0]
-    assert tc["function_name"] == "shell"  # bash -> shell canonicalization
+    assert tc["function_name"] == "shell"
     assert "ls" in tc["arguments"].get("content", "")
 
 

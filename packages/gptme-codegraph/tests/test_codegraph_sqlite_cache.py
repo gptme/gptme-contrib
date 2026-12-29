@@ -18,7 +18,7 @@ def _rewrite(path: Path, text: str) -> None:
     nanosecond increment that can disappear during conversion to float.
     """
     before = path.stat().st_mtime_ns
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     st = path.stat()
     os.utime(path, ns=(st.st_atime_ns, before + 1_000_000_000))
 
@@ -263,7 +263,7 @@ def _write_undecodable_name(directory: Path, body: str) -> Path:
     """Create ``bad\\xff.py``, a name that is not valid UTF-8."""
     raw = os.fsencode(directory) + b"/bad\xff.py"
     try:
-        with open(raw, "w") as f:
+        with open(raw, "w", encoding="utf-8") as f:
             f.write(body)
     except OSError:
         pytest.skip("filesystem rejects non-UTF-8 file names")

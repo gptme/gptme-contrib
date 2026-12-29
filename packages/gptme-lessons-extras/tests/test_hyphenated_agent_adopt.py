@@ -329,7 +329,7 @@ def test_import_cli_bare_filename_checks_existing_metadata_destination(
 
     imp = _load_import()
     monkeypatch.chdir(tmp_path)
-    Path("quoting.md").write_text(LESSON)
+    Path("quoting.md").write_text(LESSON, encoding="utf-8")
     lessons = tmp_path / "lessons"
     lessons.mkdir()
     runner = CliRunner()

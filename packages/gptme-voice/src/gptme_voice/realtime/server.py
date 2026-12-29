@@ -61,6 +61,7 @@ from .conversation_link import (  # noqa: F401
 )
 from .latency import latency_trace_from_env
 from .live_client import GPTLiveClient
+from .local_caller import build_local_call_instructions, client_context_from
 from .local_client import (
     _is_local_client,
     _is_loopback_host,
@@ -329,7 +330,7 @@ def _lookup_caller_identity(
         if people_dir.is_dir():
             for md_file in people_dir.glob("*.md"):
                 try:
-                    text = md_file.read_text()
+                    text = md_file.read_text(encoding="utf-8")
                     if from_number in text:
                         first_h1 = next(
                             (
@@ -939,6 +940,11 @@ class VoiceServer:
             or self.resume_window_seconds
         )
         self.post_call_command = _get_config_env("GPTME_VOICE_POST_CALL_COMMAND")
+        # Set when something outside this server (e.g. a monitor that reads the
+        # call archive) owns post-call follow-up, so the live prompt may promise it.
+        self.post_call_external = (
+            _get_config_env("GPTME_VOICE_POST_CALL_EXTERNAL") or ""
+        ).lower() in ("1", "true", "yes")
         self.gptme_server_url = _get_config_env("GPTME_VOICE_GPTME_SERVER_URL") or ""
         self.gptme_server_key = _get_config_env("GPTME_VOICE_GPTME_SERVER_KEY") or ""
         # Set by gptme-server when it runs this process as its voice sidecar:
@@ -1512,7 +1518,8 @@ class VoiceServer:
                 ),
                 indent=2,
                 sort_keys=True,
-            )
+            ),
+            encoding="utf-8",
         )
         return path
 
@@ -1535,7 +1542,7 @@ class VoiceServer:
                 continue
 
             try:
-                payload = json.loads(path.read_text())
+                payload = json.loads(path.read_text(encoding="utf-8"))
                 transcript = [
                     TranscriptTurn(
                         role=item["role"],
@@ -1781,7 +1788,12 @@ class VoiceServer:
         return call_group_id
 
     def _post_call_configured(self) -> bool:
-        """Whether hangup dispatches a post-call command (same test as the dispatcher)."""
+        """Whether post-call follow-up runs: an external owner, or a dispatchable command.
+
+        The command test matches the dispatcher's own emptiness check.
+        """
+        if self.post_call_external:
+            return True
         try:
             return bool(shlex.split(self.post_call_command or ""))
         except ValueError:
@@ -1851,7 +1863,7 @@ class VoiceServer:
             return None
 
         try:
-            payload = json.loads(path.read_text())
+            payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:
             logger.warning("Failed to load handoff bootstrap %s: %s", path, exc)
             return None
@@ -3636,6 +3648,7 @@ class VoiceServer:
         )
         # A probe must not consume a real caller's pending handoff bootstrap.
         handoff_id = None if probe else self._get_local_handoff_id(websocket)
+        client_context = client_context_from(websocket)
         realtime_client: OpenAIRealtimeClient | None = None
         tool_bridge: GptmeToolBridge | None = None
         vision_bridge: VisionSessionBridge | None = None
@@ -3646,6 +3659,7 @@ class VoiceServer:
                 caller_id=caller_id,
                 handoff_id=handoff_id,
             )
+            instructions += "\n\n" + build_local_call_instructions(client_context)
             body_adapter = self._body_adapter_for_websocket(
                 websocket, transport="local"
             )
@@ -3779,6 +3793,9 @@ class VoiceServer:
                         "caller_id": caller_id,
                         "provider": self.provider,
                         **({"handoff_id": handoff_id} if handoff_id else {}),
+                        **(
+                            {"client_context": client_context} if client_context else {}
+                        ),
                     },
                     tool_bridge=tool_bridge,
                     started_at=started_at,

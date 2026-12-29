@@ -140,7 +140,7 @@ def find_lesson_files(lessons_dir: Path) -> Dict[str, Tuple[str, str, List[str]]
 
         # Parse file with frontmatter support
         try:
-            with open(lesson_file) as f:
+            with open(lesson_file, encoding="utf-8") as f:
                 post = frontmatter.load(f)
 
                 # Extract keywords from frontmatter if present
@@ -155,7 +155,7 @@ def find_lesson_files(lessons_dir: Path) -> Dict[str, Tuple[str, str, List[str]]
         except Exception:
             # Fallback to old behavior if parsing fails
             try:
-                with open(lesson_file) as f:
+                with open(lesson_file, encoding="utf-8") as f:
                     content = f.read()
                     match = re.search(r"^# (.+)$", content, re.MULTILINE)
                     title = match.group(1) if match else lesson_file.stem
@@ -185,7 +185,7 @@ def extract_lesson_references(
     conversation_id = conversation_file.parent.name
 
     try:
-        with open(conversation_file) as f:
+        with open(conversation_file, encoding="utf-8") as f:
             for line in f:
                 try:
                     msg = json.loads(line)
@@ -443,7 +443,7 @@ def generate_report(
 
     # Save detailed report if requested
     if output_file:
-        with open(output_file, "w") as f:
+        with open(output_file, "w", encoding="utf-8") as f:
             f.write("# Lesson Usage Report\n\n")
             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
 

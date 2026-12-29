@@ -254,7 +254,9 @@ def codex_default_model() -> str | None:
             import tomllib
         else:  # pragma: no cover
             import tomli as tomllib
-        model = tomllib.loads((home / "config.toml").read_text()).get("model")
+        model = tomllib.loads((home / "config.toml").read_text(encoding="utf-8")).get(
+            "model"
+        )
     except (OSError, ValueError):
         return None
     return model if isinstance(model, str) else None
@@ -305,7 +307,7 @@ def codex_run_once(
                 ran = True
             elif ev.get("type") in ("error", "turn.failed"):
                 err = json.dumps(ev.get("error") or ev.get("message") or ev)[:2000]
-        text = last.read_text().strip() if last.exists() else ""
+        text = last.read_text(encoding="utf-8").strip() if last.exists() else ""
     failed = r.returncode != 0 or not text
     return RunOnceResult(
         backend="codex",

@@ -13,7 +13,7 @@ from gptme_sessions.store import SessionStore
 
 
 def _write_jsonl(path: Path, records: list[dict]) -> Path:
-    path.write_text("\n".join(json.dumps(record) for record in records) + "\n")
+    path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
     return path
 
 
@@ -180,7 +180,7 @@ def test_replay_logs_when_existing_path_wins_over_session_id_prefix(
     from gptme_sessions.replay import resolve_replay_target
 
     shadow_path = tmp_path / "abcd1234"
-    shadow_path.write_text(codex_replay_jsonl.read_text())
+    shadow_path.write_text(codex_replay_jsonl.read_text(encoding="utf-8"))
 
     sessions_dir = tmp_path / "sessions"
     store = SessionStore(sessions_dir=sessions_dir)
@@ -193,7 +193,7 @@ def test_replay_logs_when_existing_path_wins_over_session_id_prefix(
     )
 
     monkeypatch.chdir(tmp_path)
-    with caplog.at_level(logging.DEBUG, logger="gptme_sessions.replay"):
+    with caplog.at_level(logging.DEBUG, logger="gptme_session_records.replay"):
         transcript = resolve_replay_target("abcd1234", sessions_dir=sessions_dir)
 
     assert transcript.trajectory_path == str(shadow_path.resolve())

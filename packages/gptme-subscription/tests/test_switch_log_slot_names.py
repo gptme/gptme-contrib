@@ -49,3 +49,15 @@ def test_infer_active_slot_from_log_with_hyphenated_slots(make_manager) -> None:
     sm = make_manager(subscriptions=["work-main", "work-alt"])
     _write_log(sm, [(8, "work-main", "init"), (1, "work-alt", "x")])
     assert sm.infer_active_slot_from_log() == "work-alt"
+
+
+def test_switch_log_written_in_a_locale_encoding_stays_readable(make_manager) -> None:
+    """Older logs were written in the locale encoding: cp1252 stores the dash as 0x97."""
+    sm = make_manager(subscriptions=["work-main", "work-alt"])
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sm.config.switch_log.write_bytes(
+        f"{stamp} switched to work-alt — x\n".encode("cp1252")
+    )
+
+    assert sm.infer_active_slot_from_log() == "work-alt"
+    assert sm.seconds_since_last_switch_to("work-alt") is not None

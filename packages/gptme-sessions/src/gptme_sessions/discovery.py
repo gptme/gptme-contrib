@@ -24,6 +24,15 @@ from typing import Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
+from .compressed import (
+    CODEX_ROLLOUT_PATTERNS,
+    decompressor_available,
+    is_compressed,
+    open_session_text,
+    read_session_head,
+    session_stem,
+)
+from .config import ROOT_HARNESSES, configured_roots
 from .pi import (
     PiSessionFormatError,
     active_pi_records,
@@ -99,21 +108,19 @@ def _get_cc_extra_projects_dirs() -> list[Path]:
     separated) so discovery and session-id lookups keep seeing them.
     """
     raw = os.environ.get("GPTME_CC_EXTRA_PROJECTS_DIRS", "")
-    return [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
+    dirs = [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
+    return dirs + configured_roots("claude-code")
+
+
+def _unique(roots: Sequence[Path]) -> list[Path]:
+    return list(dict.fromkeys(roots))
 
 
 def _cc_roots(cc_dir: Path | None, extra_dirs: Sequence[Path] | None) -> list[Path]:
     """Live projects dir first, then archive roots; duplicates removed."""
-    roots: list[Path] = [cc_dir if cc_dir is not None else _get_cc_projects_dir()]
-    roots.extend(extra_dirs if extra_dirs is not None else _get_cc_extra_projects_dirs())
-    seen: set[Path] = set()
-    out: list[Path] = []
-    for root in roots:
-        if root in seen:
-            continue
-        seen.add(root)
-        out.append(root)
-    return out
+    live = cc_dir if cc_dir is not None else _get_cc_projects_dir()
+    extra = extra_dirs if extra_dirs is not None else _get_cc_extra_projects_dirs()
+    return _unique([live, *extra])
 
 
 def find_cc_session_file(
@@ -287,7 +294,7 @@ def _quick_datetime_from_jsonl(
     names the per-line field (agy step events use ``created_at``).
     """
     try:
-        with open(jsonl_path, encoding="utf-8") as f:
+        with open_session_text(jsonl_path) as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -304,7 +311,7 @@ def _quick_datetime_from_jsonl(
                         return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                     except (ValueError, TypeError):
                         continue
-    except (OSError, UnicodeDecodeError) as e:
+    except (OSError, UnicodeDecodeError, RuntimeError) as e:
         logger.debug("Failed to read %s: %s", jsonl_path, e)
     return None
 
@@ -565,11 +572,11 @@ def resolve_cc_session_model(
 def parse_gptme_config(session_dir: Path) -> dict:
     """Parse a gptme session's ``config.toml`` for metadata.
 
-    Returns a dict with keys: ``model``, ``workspace``, ``interactive``.
+    Returns a dict with keys: ``model``, ``workspace``, ``interactive``, ``run_kind``.
     All keys are always present (empty string / True as defaults).
     """
     config_path = session_dir / "config.toml"
-    result = {"model": "", "workspace": "", "interactive": True}
+    result = {"model": "", "workspace": "", "interactive": True, "run_kind": ""}
     if not config_path.exists():
         return result
     try:
@@ -586,6 +593,7 @@ def parse_gptme_config(session_dir: Path) -> dict:
         result["model"] = chat.get("model", "") or config.get("model", "")
         result["workspace"] = chat.get("workspace", "") or config.get("workspace", "")
         result["interactive"] = chat.get("interactive", config.get("interactive", True))
+        result["run_kind"] = chat.get("run_kind", "")
     except Exception as e:
         logger.debug("Failed to parse %s: %s", config_path, e)
     return result
@@ -595,6 +603,8 @@ def discover_gptme_sessions(
     start: date,
     end: date,
     logs_dir: Path | None = None,
+    *,
+    include_evals: bool = False,
 ) -> list[Path]:
     """Find gptme session directories within a date range.
 
@@ -603,8 +613,8 @@ def discover_gptme_sessions(
     with ``YYYY-MM-DD-``; conversations started with a custom ``--name`` lack
     that prefix and are dated by ``conversation.jsonl``'s modification time.
 
-    Eval sessions (``gptme-evals-*``) are excluded — these are automated
-    benchmark runs that should not count as real agent work sessions.
+    Eval sessions (``gptme-evals-*``) are excluded unless *include_evals*: these
+    are automated benchmark runs that should not count as real agent work sessions.
 
     Returns sorted list of session directory paths.
     """
@@ -621,7 +631,7 @@ def discover_gptme_sessions(
                 continue
             # Skip eval benchmark sessions — they are not real work sessions
             # and inflate NOOP counts when synced into session records.
-            if _strip_date_prefix(entry.name).startswith("gptme-evals-"):
+            if not include_evals and is_eval_run(entry.name):
                 continue
             day = _gptme_conversation_day(entry)
             if day is not None and start <= day <= end:
@@ -785,6 +795,7 @@ def discover_codex_sessions(
     start: date,
     end: date,
     codex_dir: Path | None = None,
+    extra_dirs: Sequence[Path] = (),
 ) -> list[Path]:
     """Find Codex CLI session JSONL files within a date range.
 
@@ -793,8 +804,35 @@ def discover_codex_sessions(
 
     Returns sorted list of session JSONL file paths.
     """
-    if codex_dir is None:
-        codex_dir = _get_codex_sessions_dir()
+    roots = (
+        [codex_dir, *extra_dirs]
+        if codex_dir is not None
+        else [
+            _get_codex_sessions_dir(),
+            *configured_roots("codex"),
+            *extra_dirs,
+        ]
+    )
+    found = [item for root in _unique(roots) for item in _dated_codex_sessions(start, end, root)]
+    # Dedup across all roots first: a compressed copy in an archive root with a
+    # plain sibling in the live root is still discovered through the plain file,
+    # so it must not count as a lost session.
+    found = _one_copy_per_session(found)
+    if not decompressor_available():
+        # Codex compresses older rollouts; without a decompressor they cannot
+        # be read, so say how many are missing instead of dropping them quietly.
+        skipped = sum(1 for _, path in found if is_compressed(path))
+        if skipped:
+            logger.warning(
+                "Skipped %d compressed Codex rollout(s): no zstd decompressor "
+                "(install the 'zstandard' package or the 'zstd' CLI)",
+                skipped,
+            )
+            found = [(d, p) for d, p in found if not is_compressed(p)]
+    return [path for _, path in sorted(found)]
+
+
+def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple[date, Path]]:
     if not codex_dir.exists():
         logger.debug("Codex sessions directory does not exist: %s", codex_dir)
         return []
@@ -814,11 +852,33 @@ def discover_codex_sessions(
                         continue
                     if not (start <= dir_date <= end):
                         continue
-                    for jsonl_file in sorted(day_dir.glob("*.jsonl")):
-                        dated_sessions.append((dir_date, jsonl_file))
+                    for pattern in CODEX_ROLLOUT_PATTERNS:
+                        for jsonl_file in sorted(day_dir.glob(pattern)):
+                            dated_sessions.append((dir_date, jsonl_file))
     except PermissionError:
         logger.warning("Permission denied reading: %s", codex_dir)
-    return [path for _, path in sorted(dated_sessions)]
+    return dated_sessions
+
+
+def _one_copy_per_session(dated_sessions: list[tuple[date, Path]]) -> list[tuple[date, Path]]:
+    """Drop a compressed Codex rollout when a plain copy of the same session exists.
+
+    Codex can leave ``X.jsonl`` and ``X.jsonl.zst`` side by side while it
+    rewrites a rollout. Both would share one session id, so discovery would
+    report the same session twice. Prefer the plain file while both exist:
+    the compressed copy may still be in progress even if its mtime is newer.
+    Plain copies in different roots are all kept.
+    """
+    plain = {
+        (dir_date, session_stem(path))
+        for dir_date, path in dated_sessions
+        if not is_compressed(path)
+    }
+    return [
+        (dir_date, path)
+        for dir_date, path in dated_sessions
+        if not (is_compressed(path) and (dir_date, session_stem(path)) in plain)
+    ]
 
 
 def _safe_iterdir(path: Path) -> list[Path]:
@@ -959,8 +1019,12 @@ def discover_pi_sessions(
     historical session. This function is strictly read-only and never moves,
     rewrites, truncates, or deletes a source trajectory.
     """
-    if pi_dir is None:
-        pi_dir = _get_pi_sessions_dir()
+    roots = [pi_dir] if pi_dir is not None else [_get_pi_sessions_dir(), *configured_roots("pi")]
+    found = [item for root in _unique(roots) for item in _dated_pi_sessions(start, end, root)]
+    return [path for _, path in sorted(found)]
+
+
+def _dated_pi_sessions(start: date, end: date, pi_dir: Path) -> list[tuple[datetime, Path]]:
     # ``_get_pi_sessions_dir`` already applies exactly Pi's supported `~`
     # spellings. A second Path.expanduser() would reinterpret literal
     # ``~username`` paths that Pi resolves relative to its startup cwd.
@@ -1015,7 +1079,7 @@ def discover_pi_sessions(
                 if resolved not in seen_paths:
                     seen_paths.add(resolved)
                     sessions_with_dates.append((session_datetime, resolved))
-    return [path for _, path in sorted(sessions_with_dates)]
+    return sessions_with_dates
 
 
 def session_date_from_path(harness: str, path: Path) -> date | None:
@@ -1130,7 +1194,9 @@ def extract_session_name(harness: str, path: Path) -> str | None:
         # JSONL filename is a UUID like "abc12345-...-def67890.jsonl"
         return path.stem[:8]
     elif harness == "codex":
-        return _codex_session_name(path.stem)
+        # A compressed rollout keeps the same name as its plain form, so the
+        # session stays one session when Codex rewrites it as .jsonl.zst.
+        return _codex_session_name(session_stem(path))
     elif harness == "copilot":
         return path.parent.name[:8]
     elif harness == "agy":
@@ -1202,15 +1268,19 @@ _CODEX_FIRST_LINE_LIMIT = 1 << 20
 def _first_event_cwd(jsonl_path: Path) -> str | None:
     """Extract ``payload.cwd`` from the first event in a Codex JSONL file."""
     try:
-        with jsonl_path.open(encoding="utf-8") as f:
-            first_line = f.readline(_CODEX_FIRST_LINE_LIMIT).strip()
+        # Bounded for plain rollouts; a compressed one has to be decompressed
+        # first, but only its first line is decoded.
+        raw = read_session_head(jsonl_path, _CODEX_FIRST_LINE_LIMIT)
+        first_line = (
+            raw.split(b"\n", 1)[0][:_CODEX_FIRST_LINE_LIMIT].decode("utf-8", "replace").strip()
+        )
         if not first_line:
             return None
         event = json.loads(first_line)
         payload: dict[str, object] = event.get("payload", {})
         cwd: object = payload.get("cwd")
         return str(cwd) if isinstance(cwd, str) else None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError, RuntimeError):
         return None
 
 
@@ -1227,8 +1297,12 @@ def discover_agy_sessions(
 
     Returns sorted list of compact transcript paths.
     """
-    if agy_dir is None:
-        agy_dir = _get_agy_brain_dir()
+    roots = [agy_dir] if agy_dir is not None else [_get_agy_brain_dir(), *configured_roots("agy")]
+    found = [item for root in _unique(roots) for item in _dated_agy_sessions(start, end, root)]
+    return [path for _, path in sorted(found)]
+
+
+def _dated_agy_sessions(start: date, end: date, agy_dir: Path) -> list[tuple[date, Path]]:
     if not agy_dir.exists():
         logger.debug("agy brain directory does not exist: %s", agy_dir)
         return []
@@ -1246,7 +1320,46 @@ def discover_agy_sessions(
                 sessions_with_dates.append((started.date(), transcript))
         except OSError as exc:
             logger.warning("Skipping unreadable session %s: %s", session_dir, exc)
-    return [path for _, path in sorted(sessions_with_dates)]
+    return sessions_with_dates
+
+
+def discover_cursor_sessions(
+    start: date,
+    end: date,
+    cursor_dir: Path | None = None,
+) -> list[Path]:
+    """Find Cursor conversation JSON files within a date range.
+
+    Looks under *cursor_dir* (default ``~/.cursor``) for:
+
+    - ``conversations/<uuid>/conversation.json`` and ``conversations/<uuid>.json``
+    - ``cursor-chat-history.json`` and
+      ``User/workspaceStorage/<hash>/cursor-chat-history.json``
+
+    Messages may carry no timestamps, so the file's modification date (its last
+    write) is used for the range filter. Returns a sorted list of paths.
+    """
+    if cursor_dir is None:
+        cursor_dir = Path.home() / ".cursor"
+    candidates = [cursor_dir / "cursor-chat-history.json"]
+    conversations = cursor_dir / "conversations"
+    if conversations.is_dir():
+        for entry in _safe_iterdir(conversations):
+            candidates.append(entry if entry.suffix == ".json" else entry / "conversation.json")
+    storage = cursor_dir / "User" / "workspaceStorage"
+    if storage.is_dir():
+        candidates.extend(entry / "cursor-chat-history.json" for entry in _safe_subdirs(storage))
+    found = []
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            modified = datetime.fromtimestamp(path.stat().st_mtime).date()
+        except OSError:
+            continue
+        if start <= modified <= end:
+            found.append(path)
+    return sorted(found)
 
 
 def discover_grok_sessions(
@@ -1307,7 +1420,7 @@ def _get_gptme_extra_logs_dirs() -> list[Path]:
             dirs.extend(Path(match) for match in sorted(glob.glob(pattern)))
         else:
             dirs.append(Path(pattern))
-    return dirs
+    return dirs + configured_roots("gptme")
 
 
 def _strip_date_prefix(name: str) -> str:
@@ -1339,10 +1452,17 @@ def _gptme_conversation_day(entry: Path) -> date | None:
     return datetime.fromtimestamp(mtime).date()
 
 
+def is_eval_run(name: str) -> bool:
+    """Whether a gptme conversation directory called *name* holds an eval run."""
+    return _strip_date_prefix(name).startswith("gptme-evals-")
+
+
 def discover_gptme_extra_sessions(
     start: date,
     end: date,
     logs_dirs: Sequence[Path] | None = None,
+    *,
+    include_evals: bool = False,
 ) -> list[Path]:
     """Find gptme conversations in extra logs dirs within a date range.
 
@@ -1373,7 +1493,7 @@ def discover_gptme_extra_sessions(
                     # strip the optional YYYY-MM-DD- prefix (only when the name
                     # actually carries one), then match the remainder by
                     # prefix, not substring.
-                    if _strip_date_prefix(entry.name).startswith("gptme-evals-"):
+                    if not include_evals and is_eval_run(entry.name):
                         continue
                     day = _gptme_conversation_day(entry)
                     if day is not None and start <= day <= end:
@@ -1397,8 +1517,16 @@ def discover_copilot_sessions(
 
     Returns sorted list of session JSONL file paths.
     """
-    if copilot_dir is None:
-        copilot_dir = _get_copilot_state_dir()
+    roots = (
+        [copilot_dir]
+        if copilot_dir is not None
+        else [_get_copilot_state_dir(), *configured_roots("copilot-cli")]
+    )
+    found = [item for root in _unique(roots) for item in _dated_copilot_sessions(start, end, root)]
+    return [path for _, path in sorted(found)]
+
+
+def _dated_copilot_sessions(start: date, end: date, copilot_dir: Path) -> list[tuple[date, Path]]:
     if not copilot_dir.exists():
         logger.debug("Copilot session-state directory does not exist: %s", copilot_dir)
         return []
@@ -1418,11 +1546,8 @@ def discover_copilot_sessions(
                 sessions_with_dates.append((session_date, events_file))
         except OSError as exc:
             logger.warning("Skipping unreadable session %s: %s", session_dir, exc)
-    return [path for _, path in sorted(sessions_with_dates)]
+    return sessions_with_dates
 
-
-# Harness names accepted by ``--root`` / :func:`discover_harness_sessions`.
-ROOT_HARNESSES = ("gptme", "claude-code", "codex", "copilot-cli", "pi", "agy")
 
 # Env overrides for default log roots, listed in ``discover``/``sync`` help.
 ROOT_ENV_HELP = (
@@ -1430,7 +1555,7 @@ ROOT_ENV_HELP = (
     "claude-code: CLAUDE_HOME or CLAUDE_CONFIG_DIR (+/projects), plus "
     "GPTME_CC_EXTRA_PROJECTS_DIRS; codex: CODEX_SESSIONS_DIR or CODEX_HOME/sessions; "
     "copilot-cli: COPILOT_STATE_DIR; pi: PI_CODING_AGENT_SESSION_DIR or PI_CODING_AGENT_DIR; "
-    "agy: AGY_BRAIN_DIR"
+    "agy: AGY_BRAIN_DIR. [[roots]] in the config file add to them"
 )
 
 
@@ -1493,6 +1618,7 @@ def discover_harness_sessions(
     cc_newest: int | None = None,
     cc_undated: bool = False,
     start_dates: dict[Path, date] | None = None,
+    include_evals: bool = False,
 ) -> list[Path]:
     """Discover one harness's sessions, from *roots* if given, else the defaults.
 
@@ -1505,14 +1631,23 @@ def discover_harness_sessions(
 
     *cc_newest* and *start_dates* are passed to :func:`discover_cc_sessions`;
     with *cc_undated*, :func:`list_cc_transcripts` is used instead. They have no
-    effect on other harnesses.
+    effect on other harnesses, and *include_evals* only affects gptme.
     """
     found: list[Path] = []
     if harness == "gptme":
         if roots is None:
-            found = discover_gptme_sessions(start, end) + discover_gptme_extra_sessions(start, end)
+            found = [
+                *discover_gptme_sessions(start, end, include_evals=include_evals),
+                *discover_gptme_extra_sessions(start, end, include_evals=include_evals),
+            ]
         else:
-            found = [p for r in roots for p in discover_gptme_sessions(start, end, logs_dir=r)]
+            found = [
+                p
+                for r in roots
+                for p in discover_gptme_sessions(
+                    start, end, logs_dir=r, include_evals=include_evals
+                )
+            ]
     elif harness == "claude-code":
         cc_dirs: dict[str, Any] = {}
         if roots:
@@ -1533,7 +1668,12 @@ def discover_harness_sessions(
             found = discover(start, end)
         else:
             dirs = [_nested_root(r, child) if child else r for r in roots]
-            found = [p for d in dirs for p in discover(start, end, **{dir_kwarg: d})]
+            if harness == "codex":
+                # One call for all roots, so a compressed copy in one root is
+                # matched with its plain sibling in another.
+                found = discover(start, end, codex_dir=dirs[0], extra_dirs=dirs[1:]) if dirs else []
+            else:
+                found = [p for d in dirs for p in discover(start, end, **{dir_kwarg: d})]
     else:
         raise ValueError(f"unknown harness {harness!r}")
     seen: set[str] = set()

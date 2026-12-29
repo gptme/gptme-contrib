@@ -8,9 +8,13 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterator
+
+from gptme_sessions.discovery import discover_codex_sessions, discover_cursor_sessions
+from gptme_sessions.transcript import read_transcript
+from gptme_sessions.transcript_source import read_transcript_source
 
 # Book parsing utilities re-exported from gptme-wisdom to avoid duplication.
 from gptme_wisdom.parsers import BookDocument, estimate_tokens, parse_book_text
@@ -96,15 +100,7 @@ def parse_gptme_log(log_dir: Path) -> SessionDocument | None:
     first_ts = None
     last_ts = None
 
-    for line in conv_file.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
+    for msg in read_transcript_source(conv_file).active_rows:
         role = msg.get("role", "")
         content = _extract_message_text(msg.get("content", ""))
         ts_str = msg.get("timestamp", "")
@@ -165,11 +161,7 @@ def parse_gptme_log(log_dir: Path) -> SessionDocument | None:
 
 
 def parse_claude_code_session(path: Path) -> SessionDocument | None:
-    """Parse a Claude Code JSONL transcript into a SessionDocument."""
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if not text.strip():
-        return None
-
+    """Parse the shared reader's parent view into a SessionDocument."""
     messages = []
     first_ts = None
     last_ts = None
@@ -178,15 +170,7 @@ def parse_claude_code_session(path: Path) -> SessionDocument | None:
     total_input_tokens = 0
     total_output_tokens = 0
 
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
+    for entry in read_transcript_source(path).active_rows:
         entry_type = entry.get("type", "")
         ts_str = entry.get("timestamp", "")
 
@@ -312,99 +296,42 @@ def iter_claude_code_sessions(projects_dir: Path) -> Iterator[Path]:
 
 
 def iter_cursor_sessions(home_dir: Path | None = None) -> Iterator[Path]:
-    """Yield all Cursor conversation JSON files.
-
-    Checks two Cursor storage layouts:
-    - Standard: ~/.cursor/conversations/<uuid>/conversation.json
-    - Alternate (0.40+): ~/.cursor/User/workspaceStorage/<hash>/cursor-chat-history.json
-    """
+    """Yield all Cursor conversation JSON files under ``~/.cursor``."""
     base = home_dir or Path.home()
-    cursor_dir = base / ".cursor" / "conversations"
-    if cursor_dir.is_dir():
-        for item in sorted(cursor_dir.iterdir()):
-            if item.is_dir():
-                conv_file = item / "conversation.json"
-                if conv_file.exists():
-                    yield conv_file
-            elif item.suffix == ".json":
-                yield item
-    ws_storage = base / ".cursor" / "User" / "workspaceStorage"
-    if ws_storage.is_dir():
-        for hash_dir in sorted(ws_storage.iterdir()):
-            chat_file = hash_dir / "cursor-chat-history.json"
-            if chat_file.exists():
-                yield chat_file
+    yield from discover_cursor_sessions(date.min, date.max, cursor_dir=base / ".cursor")
 
 
 def iter_codex_sessions(home_dir: Path | None = None) -> Iterator[Path]:
-    """Yield all OpenAI Codex CLI JSONL session files from ~/.codex/sessions/."""
+    """Yield dated Codex rollouts and legacy flat session files."""
     base = home_dir or Path.home()
     codex_dir = base / ".codex" / "sessions"
-    if codex_dir.is_dir():
-        yield from sorted(codex_dir.glob("*.jsonl"))
+    paths = discover_codex_sessions(date.min, date.max, codex_dir=codex_dir)
+    # Compatibility for the flat layout that wisdom originally supported.
+    paths.extend(codex_dir.glob("*.jsonl"))
+    yield from sorted(set(paths))
 
 
 def parse_cursor_session(path: Path) -> SessionDocument | None:
-    """Parse a Cursor conversation JSON into a SessionDocument.
-
-    Handles both the standard messages[] format and the alternate
-    allConversations[].bubbles format used in Cursor 0.40+.
-    """
-    try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (json.JSONDecodeError, OSError):
+    """Convert the canonical Cursor transcript into a searchable document."""
+    transcript = read_transcript(path)
+    if transcript.harness != "cursor":
         return None
-
-    messages_raw = data.get("messages", [])
-    if not messages_raw:
-        all_convs = data.get("allConversations", [])
-        if not all_convs:
-            return None
-        for conv in all_convs:
-            for bubble in conv.get("bubbles", []):
-                role = "user" if bubble.get("type") == "user" else "assistant"
-                text = bubble.get("text") or bubble.get("rawResponse", {}).get("text", "")
-                messages_raw.append({"role": role, "content": text, "timestamp": None})
-
-    first_ts = None
-    last_ts = None
-    messages = []
-
-    for msg in messages_raw:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-        ts_raw = msg.get("timestamp")
-
-        if ts_raw is not None:
-            try:
-                ts = _parse_ts(ts_raw)
-                if first_ts is None:
-                    first_ts = ts
-                last_ts = ts
-            except (ValueError, OSError):
-                pass
-
-        if content and content.strip():
-            messages.append(f"[{role}] {content.strip()}")
-
+    messages = [f"[{message.role}] {message.content}" for message in transcript.messages]
     if not messages:
         return None
 
-    title = data.get("title") or _extract_first_user_intent(messages) or path.stem
-    date = first_ts or _ts_from_path(path) or datetime.now()
+    first_ts = _parse_ts(transcript.started_at) if transcript.started_at else None
+    last_ts = _parse_ts(transcript.last_activity) if transcript.last_activity else None
     full_text = "\n\n".join(messages)
-    metadata: dict = {
-        "message_count": len(messages),
-        "session_id": data.get("id", path.stem),
-    }
+    metadata: dict = {"message_count": len(messages), "session_id": transcript.session_id}
     if first_ts and last_ts:
         metadata["duration_minutes"] = round((last_ts - first_ts).total_seconds() / 60, 1)
 
     return SessionDocument(
         source="cursor",
         path=str(path),
-        date=date,
-        title=title,
+        date=first_ts or _ts_from_path(path) or datetime.now(),
+        title=transcript.title or _extract_first_user_intent(messages) or path.stem,
         content=full_text,
         summary=_make_summary(full_text, max_len=200),
         metadata=metadata,
@@ -412,57 +339,41 @@ def parse_cursor_session(path: Path) -> SessionDocument | None:
 
 
 def parse_codex_session(path: Path) -> SessionDocument | None:
-    """Parse an OpenAI Codex CLI JSONL session into a SessionDocument."""
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if not text.strip():
+    """Convert the canonical Codex transcript into a searchable document."""
+    transcript = read_transcript(path)
+    if transcript.harness != "codex":
         return None
-
     messages = []
-    first_ts = None
-    last_ts = None
-
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+    for message in transcript.messages:
+        if message.role == "system" or message.is_reasoning:
             continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
-        entry_type = entry.get("type", "")
-        ts_str = entry.get("timestamp", "")
-
-        if ts_str:
-            try:
-                ts = _parse_ts(ts_str)
-                if first_ts is None:
-                    first_ts = ts
-                last_ts = ts
-            except ValueError:
-                pass
-
-        if entry_type == "message":
-            role = entry.get("role", "user")
-            content = entry.get("content", "")
-            if content and content.strip():
-                messages.append(f"[{role}] {content.strip()}")
-        elif entry_type == "tool_call":
-            tool_name = entry.get("name", "unknown")
-            inp = entry.get("input", {})
-            cmd = inp.get("command", inp.get("code", ""))
-            if cmd:
-                messages.append(f"[tool:{tool_name}] {str(cmd)[:200]}")
-            else:
-                messages.append(f"[tool:{tool_name}]")
-        elif entry_type == "tool_result":
-            output = entry.get("output", "")
+        if message.tool_name:
+            inputs = message.tool_input or {}
+            command = (
+                inputs.get("command")
+                or inputs.get("code")
+                or inputs.get("cmd")
+                or inputs.get("raw")
+                or ""
+            )
+            tool = f"[tool:{message.tool_name}]"
+            messages.append(f"{tool} {str(command)[:200]}" if command else tool)
+        elif message.role == "tool_result":
+            output = message.tool_result or message.content
             if output:
-                messages.append(f"[result] {str(output)[:300]}")
-
+                messages.append(f"[result] {output[:300]}")
+        elif message.role in ("user", "assistant") and message.content.strip():
+            messages.append(f"[{message.role}] {message.content.strip()}")
     if not messages:
         return None
 
+    first_ts = _parse_ts(transcript.started_at) if transcript.started_at else None
+    last_ts = _parse_ts(transcript.last_activity) if transcript.last_activity else None
+    preamble_ts = _legacy_preamble_ts(path)
+    if preamble_ts and (first_ts is None or preamble_ts < first_ts):
+        first_ts = preamble_ts
+    if first_ts and last_ts is None:
+        last_ts = first_ts
     date = first_ts or _ts_from_path(path) or datetime.now()
     full_text = "\n\n".join(messages)
     metadata: dict = {"message_count": len(messages)}
@@ -483,12 +394,25 @@ def parse_codex_session(path: Path) -> SessionDocument | None:
 # --- Helper functions ---
 
 
+def _legacy_preamble_ts(path: Path) -> datetime | None:
+    """Start time from a legacy Codex metadata preamble (an untyped first row)."""
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            row = json.loads(f.readline())
+        if isinstance(row, dict) and "type" not in row:
+            return _parse_ts(row.get("timestamp"))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def _parse_ts(ts_str: object) -> datetime:
     """Parse a timestamp string, normalizing to naive datetime (strips timezone)."""
     if isinstance(ts_str, (int, float)):
         if ts_str > 1e12:
             ts_str = ts_str / 1000
-        return datetime.fromtimestamp(ts_str)
+        # Naive UTC, like the string branch below, so the host timezone never matters.
+        return datetime.fromtimestamp(ts_str, tz=timezone.utc).replace(tzinfo=None)
     if not isinstance(ts_str, str):
         raise ValueError(f"Unsupported timestamp type: {type(ts_str).__name__}")
     # Handle Z suffix

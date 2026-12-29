@@ -9,7 +9,7 @@ NAME = core.REVIEW_BRAIN_REPOS_ENV
 
 
 def _config(path: Path, value: str) -> Path:
-    path.write_text(f'[env]\n{NAME} = "{value}"\n')
+    path.write_text(f'[env]\n{NAME} = "{value}"\n', encoding="utf-8")
     return path
 
 

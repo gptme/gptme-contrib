@@ -219,6 +219,63 @@ class TestMasterMainProtection:
         assert result.returncode == 1
         assert "blocked" in result.stdout.lower() or "error" in result.stdout.lower()
 
+    def test_empty_allowlist_still_blocks_master(self, hook_env):
+        """A fresh install has an empty list; the hook must reach its own verdict."""
+        (hook_env / ".git" / "allowed-repos.conf").write_text("ALLOWED_PATTERNS=()\n")
+        result = run_pre_push_hook(
+            hook_env,
+            remote_url="https://github.com/random/repo",
+            ref_info="refs/heads/feature abc123 refs/heads/master def456",
+        )
+        assert result.returncode == 1
+        assert "unbound variable" not in result.stderr
+        assert "blocked" in result.stdout.lower() or "error" in result.stdout.lower()
+
+    @pytest.mark.parametrize("hook", ["pre-commit", "pre-push"])
+    def test_missing_allowlist_is_quiet_and_still_blocks_master(self, hook_env, hook):
+        """allowed-repos.conf is optional: without it the hook must block master
+        on its own verdict and print no shell error."""
+        (hook_env / ".git" / "allowed-repos.conf").unlink(missing_ok=True)
+        if hook == "pre-push":
+            result = run_pre_push_hook(
+                hook_env,
+                remote_url="https://github.com/random/repo",
+                ref_info="refs/heads/feature abc123 refs/heads/master def456",
+            )
+        else:
+            env = _clean_git_env()
+            env["ALLOW_GIT_IDENTITY"] = "1"
+            for args in (
+                ["git", "checkout", "-q", "-B", "master"],
+                ["git", "remote", "add", "origin", "https://github.com/random/repo"],
+            ):
+                subprocess.run(
+                    args, cwd=hook_env, check=True, capture_output=True, env=env
+                )
+            result = subprocess.run(
+                [str(hook_env / ".git" / "hooks" / "pre-commit")],
+                cwd=hook_env,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "No such file or directory" not in result.stderr
+        assert "master" in result.stdout.lower()
+
+    @pytest.mark.parametrize("hook", ["pre-commit", "pre-push"])
+    def test_allowlist_loop_accepts_an_empty_list_on_bash_3(self, hook):
+        """macOS ships bash 3.2, where a bare "${A[@]}" on an empty array is an
+        unbound variable under `set -u`. Newer bash accepts it, so running the
+        hook here cannot catch a return to the bare form."""
+        loops = [
+            line
+            for line in (HOOKS_DIR / hook).read_text().splitlines()
+            if line.lstrip().startswith("for ") and "ALLOWED_PATTERNS[@]" in line
+        ]
+        assert loops
+        assert all("${ALLOWED_PATTERNS[@]+" in line for line in loops)
+
     def test_conf_with_exit_cannot_disable_master_protection(self, hook_env):
         """A conf containing `exit 0` must not turn the pre-push guard off."""
         (hook_env / ".git" / "allowed-repos.conf").write_text(

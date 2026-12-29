@@ -95,7 +95,7 @@ def unused_helper():
     pass
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".py", delete=False, prefix="test_simple_"
+        mode="w", suffix=".py", delete=False, prefix="test_simple_", encoding="utf-8"
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -112,7 +112,7 @@ def empty_module() -> Generator[Path, None, None]:
 
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".py", delete=False, prefix="test_empty_"
+        mode="w", suffix=".py", delete=False, prefix="test_empty_", encoding="utf-8"
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -134,7 +134,7 @@ class DataProcessor:
         return len(data) > 0
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".py", delete=False, prefix="test_class_"
+        mode="w", suffix=".py", delete=False, prefix="test_class_", encoding="utf-8"
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -159,7 +159,7 @@ class User {
 }
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".js", delete=False, prefix="test_js_"
+        mode="w", suffix=".js", delete=False, prefix="test_js_", encoding="utf-8"
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -190,7 +190,7 @@ class User {
 }
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".ts", delete=False, prefix="test_ts_"
+        mode="w", suffix=".ts", delete=False, prefix="test_ts_", encoding="utf-8"
     ) as f:
         f.write(code)
         path = Path(f.name)
