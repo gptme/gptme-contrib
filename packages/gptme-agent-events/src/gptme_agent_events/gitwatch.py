@@ -59,11 +59,11 @@ def _reflog_ts(epoch: str, tz_h: str, tz_m: str) -> str:
     return normalize_ts(dt.isoformat())
 
 
-def _is_gone(path: Path) -> bool:
+def _is_gone(path: str | Path) -> bool:
     """True if ``path`` was removed, not if it only cannot be read right now.
 
-    ``Path.exists()`` cannot tell the two apart from Python 3.14 on: it answers
-    ``False`` for every ``OSError``.
+    ``Path.exists()`` and ``is_dir()`` cannot tell the two apart from Python 3.14
+    on: they answer ``False`` for every ``OSError``. Before that they raise.
     """
     try:
         os.stat(path)
@@ -252,7 +252,7 @@ class GitWatcher:
                 return recent
         else:
             changed = []
-            if refs_root not in dirs and refs_root.is_dir():
+            if refs_root not in dirs and os.path.isdir(refs_root):
                 dirs[refs_root] = 0  # appeared with the first fetch or push
             for d, old in list(dirs.items()):
                 try:
@@ -447,7 +447,7 @@ class GitWatcher:
                     if log in self._reported:
                         self._pruned[log] = self._reported.pop(log)
             for common in tuple(self._repos):
-                if not common.is_dir():
+                if _is_gone(common):
                     del self._repos[common]
                     self._log_lists.pop(common, None)
                     self._worktrees_sig.pop(common, None)
@@ -455,7 +455,7 @@ class GitWatcher:
                     self._swept.pop(common, None)
                     self._retry = {p for p in self._retry if not p.is_relative_to(common)}
             for directory, common in tuple(self._common.items()):
-                if not os.path.isdir(directory) or not common.is_dir():
+                if _is_gone(directory) or _is_gone(common):
                     del self._common[directory]
 
         events: list[AgentEvent] = []

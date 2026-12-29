@@ -322,3 +322,22 @@ def test_full_sweep_reports_untracked_packed_reflog_with_old_mtime(repo, tmp_pat
     # pin the exact result rather than hiding the replay in a membership check.
     assert pushes == ([("push", "s1"), ("push", "s2")] if lost_cursor else [("push", "s1")])
     assert w.poll(rediscover=True) == []
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs file permissions")
+def test_unreadable_repository_is_still_watched_once_it_can_be_read(repo):
+    commit(repo, "c1", "s1")
+    w = GitWatcher(slack=120)
+    common = w.watch(str(repo))
+    assert common is not None
+    w.poll()
+    commit(repo, "c2", "s2")
+    mode = repo.stat().st_mode
+    repo.chmod(0)
+    try:
+        assert w.poll(rediscover=True) == []
+        assert w.poll() == []
+    finally:
+        repo.chmod(mode)
+    assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("commit", "s2")]
+    assert w.poll(rediscover=True) == []
