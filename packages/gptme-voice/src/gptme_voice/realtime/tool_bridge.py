@@ -35,7 +35,8 @@ from .call_record import (
     utc_now_iso,
 )
 from .planned_calls import DeferOnce
-from .session_operator import NAMES, SessionOperator
+from .receipt_redaction import REDACTED_TOOL_NAMES, archived_result
+from .session_operator import SessionOperator
 from .subagent_model import fast_model
 from .subagent_progress import (
     MAX_PROGRESS_LINES,
@@ -46,6 +47,7 @@ from .subagent_progress import (
     seed_completions_from_timings,
 )
 from .tool_call_records import close_call_record, track_call_record
+from .web_search import run_web_search, web_search_enabled
 
 if TYPE_CHECKING:
     from ..body import BodyAdapter
@@ -65,6 +67,7 @@ _MAX_TASK_PREVIEW = 120
 _DIRECT_TOOL_CUES = {
     "workspace_search": "read",
     "workspace_read": "read",
+    "web_search": "read",
     "look": "camera",
     "handoff_to_agent": "action",
     "fulfill_planned_call": "action",
@@ -78,38 +81,6 @@ _DIRECT_TOOL_CUES = {
     "body_interact": "action",
 }
 DIRECT_TOOL_NAMES = frozenset(_DIRECT_TOOL_CUES)
-
-# Receipts for these tools omit queries, paths and file content.
-_REDACTED_TOOL_NAMES = frozenset({"workspace_search", "workspace_read"}) | NAMES
-# subagent_status carries subagent answers and child stdout, which is workspace
-# content the subagent read. The archive keeps its status metadata only, as the
-# per-call timing record already does ("output text is not in the timing record").
-_SUBAGENT_OUTPUT_FIELDS = ("output", "last_output", "progress")
-
-
-def _archived_result(name: str, result: object) -> object:
-    """The tool result as the call archive may persist it."""
-    if name in _REDACTED_TOOL_NAMES:
-        return {"redacted": True}
-    if name != "subagent_status" or not isinstance(result, dict):
-        return result
-
-    def _strip(rows: object) -> object:
-        if not isinstance(rows, list):
-            return rows
-        return [
-            {k: v for k, v in row.items() if k not in _SUBAGENT_OUTPUT_FIELDS}
-            if isinstance(row, dict)
-            else row
-            for row in rows
-        ]
-
-    archived = dict(result)
-    for key in ("pending", "recent_completions"):
-        if key in archived:
-            archived[key] = _strip(archived[key])
-    return archived
-
 
 # Max output to return (avoid overwhelming the realtime API)
 _MAX_OUTPUT_LEN = 2000
@@ -423,6 +394,7 @@ class GptmeToolBridge:
         body_adapter: "BodyAdapter | None" = None,
         vision_bridge: "VisionSessionBridge | None" = None,
         rag: "VoiceRag | None" = None,
+        web_search_allowed: bool = False,
         on_cancel: Callable[[], Awaitable[None]] | None = None,
         on_activity: Callable[[], Awaitable[None]] | None = None,
         lookup_runner: Callable[..., Awaitable[ToolResult]] | None = None,
@@ -477,6 +449,7 @@ class GptmeToolBridge:
         self.body_adapter = body_adapter
         self.vision_bridge = vision_bridge
         self.rag = rag
+        self.web_search_allowed = web_search_allowed
         # Sources workspace_search returned in this call: the only files
         # workspace_read may open (search first, then read).
         self._searched_sources: dict[str, bool] = {}
@@ -1419,7 +1392,7 @@ class GptmeToolBridge:
             "name": name,
             # Search receipts deliberately exclude queries, paths and excerpts.
             "arguments": bounded_json(
-                {"redacted": True} if name in _REDACTED_TOOL_NAMES else arguments,
+                {"redacted": True} if name in REDACTED_TOOL_NAMES else arguments,
                 MAX_TOOL_ARGUMENTS_CHARS,
             ),
         }
@@ -1444,7 +1417,7 @@ class GptmeToolBridge:
             )
             item["status"] = "error" if is_error else "ok"
             item["result"] = bounded_json(
-                _archived_result(name, result), MAX_TOOL_RESULT_CHARS
+                archived_result(name, result), MAX_TOOL_RESULT_CHARS
             )
             if name == "subagent" and isinstance(result, dict):
                 task_id = result.get("task_id")
@@ -1768,6 +1741,14 @@ class GptmeToolBridge:
                             self._searched_sources.get(source, False) or recent_journal
                         )
             return result
+
+        if name == "web_search":
+            if not self.web_search_allowed or not web_search_enabled():
+                return {"error": "web_search is not enabled for this caller."}
+            query = arguments.get("query")
+            if not isinstance(query, str) or not query.strip():
+                return {"error": "No query provided"}
+            return await run_web_search(query)
 
         if name == "workspace_read":
             if self.rag is None or not self.rag.enabled:
