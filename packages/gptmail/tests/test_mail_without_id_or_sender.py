@@ -74,6 +74,24 @@ def test_same_text_delivered_twice_without_id_or_date_is_two_mails(agent: AgentE
     assert len(_sync(agent)) == 2
 
 
+def test_same_text_delivered_twice_without_id_date_or_received_is_two_mails(
+    agent: AgentEmail,
+) -> None:
+    body = f"From: alice@example.com\n{HEAD}Subject: disk full\n\n/var is 100%\n"
+    _drop(agent, "1704103200.1.host", body)
+    _drop(agent, "1704103260.2.host", body)
+
+    first = _sync(agent)
+    assert len(first) == 2
+
+    # Moving a file to cur/ with flags and losing sync state stays idempotent.
+    (agent.external_maildir_inbox / "new" / "1704103200.1.host").rename(
+        agent.external_maildir_inbox / "cur" / "1704103200.1.host:2,S"
+    )
+    (agent.email_dir / ".sync_state_inbox.json").unlink()
+    assert _sync(agent) == first
+
+
 @pytest.mark.parametrize("wildcard", [False, True])
 @pytest.mark.parametrize(
     "sender",

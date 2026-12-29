@@ -2710,7 +2710,7 @@ class AgentEmail:
                     message_id = _single_line_header(raw_message_id) if raw_message_id else ""
                     if not message_id:
                         # Common from devices, scripts and web forms.
-                        message_id = generated_message_id(email_msg, msg_bytes)
+                        message_id = generated_message_id(email_msg, msg_bytes, maildir_filename)
                         del email_msg["Message-ID"]
                         email_msg["Message-ID"] = message_id
 
