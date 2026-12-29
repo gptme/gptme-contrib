@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import json
 import re
+import sys
 import urllib.parse
 from pathlib import Path
 from typing import Any, cast
@@ -219,8 +221,8 @@ def _render_body_and_bullets(slide: dict[str, Any]) -> str:
     bullet_html = ""
     if bullets:
         items = "\n".join(
-            f'            <li class="reveal-line">{_escape(item)}</li>'
-            for item in bullets
+            f'            <li class="reveal-line" style="--line-index: {index}">{_escape(item)}</li>'
+            for index, item in enumerate(bullets)
         )
         bullet_html = f"""          <ul class="bullets" data-role="bullets">
 {items}
@@ -233,8 +235,10 @@ def _render_body_and_bullets(slide: dict[str, Any]) -> str:
 def _render_code(slide: dict[str, Any]) -> str:
     language = _escape(slide.get("language", "text"))
     lines = str(slide.get("code", "")).splitlines() or [""]
-    rendered = "\n".join(
-        f'<span class="code-line reveal-line" style="--line-index: {index}">{_escape(line)}</span>'
+    # The newline goes inside the span: between two block-level spans, <pre> would
+    # show it as an extra empty line.
+    rendered = "".join(
+        f'<span class="code-line reveal-line" style="--line-index: {index}">{_escape(line)}\n</span>'
         for index, line in enumerate(lines)
     )
     return f"""<figure class="code-panel" data-role="code">
@@ -284,13 +288,17 @@ def _css(theme: dict[str, str]) -> str:
     .deck {{ min-height: 100vh; position: relative; }}
     .slide {{
       display: none;
-      min-height: 100vh;
+      height: 100vh;
+      overflow-y: auto;
       padding: clamp(1.5rem, 4vw, 4rem);
-      place-items: center;
+      padding-bottom: 5.25rem;
     }}
-    .slide.active {{ display: grid; }}
+    .slide.active {{ display: flex; }}
     .slide-inner {{
+      flex: 0 0 auto;
       width: min(1080px, 100%);
+      height: max-content;
+      margin: auto;
       min-height: min(680px, calc(100vh - 9rem));
       display: grid;
       align-content: center;
@@ -385,6 +393,9 @@ def _css(theme: dict[str, str]) -> str:
       display: flex;
       align-items: center;
       gap: 0.75rem;
+      padding: 0.35rem;
+      border-radius: 999px;
+      background: var(--background);
       transform: translateX(-50%);
       color: var(--surface);
     }}
@@ -449,7 +460,7 @@ def _css(theme: dict[str, str]) -> str:
       transition: transform var(--duration, 450ms) ease var(--delay, 0ms);
     }}
     @media (max-width: 760px) {{
-      .slide {{ padding: 1rem; }}
+      .slide {{ padding: 1rem 1rem 5.25rem; }}
       .slide-inner {{ min-height: calc(100vh - 7rem); }}
       .split {{ grid-template-columns: 1fr; }}
       .meta {{ display: none; }}
@@ -491,6 +502,7 @@ def _javascript() -> str:
       slides.forEach((slide, slideIndex) => {
         slide.classList.toggle('active', slideIndex === current);
       });
+      slides[current].scrollTop = 0;
       counter.value = `${current + 1} / ${slides.length}`;
       prepareAnimations(slides[current]);
     }
@@ -505,6 +517,12 @@ def _javascript() -> str:
       if (event.key === 'ArrowRight' || event.key === ' ' || event.key === 'Enter') {
         event.preventDefault();
         showSlide(current + 1);
+      }
+      const page = window.innerHeight * 0.8;
+      const scroll = { ArrowDown: 60, ArrowUp: -60, PageDown: page, PageUp: -page }[event.key];
+      if (scroll) {
+        event.preventDefault();
+        slides[current].scrollBy(0, scroll);
       }
     });
     showSlide(0);"""
@@ -526,6 +544,42 @@ def _validate_image(image: Any, context: str) -> None:
         )
     if not isinstance(image.get("alt"), str):
         raise ValueError(f"{context} must include alt")
+
+
+_IMAGE_TYPES = {
+    ".avif": "image/avif",
+    ".gif": "image/gif",
+    ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+}
+
+
+def embed_local_images(deck: dict[str, Any], base_dir: Path) -> list[str]:
+    """Replace local image paths in *deck* with data URIs, so the deck is one file.
+
+    Paths are relative to *base_dir*, the folder of the deck JSON. Web images are
+    left alone. Returns the local paths that could not be embedded.
+    """
+    missing = []
+    for slide in deck["slides"]:
+        images = {"image": [slide.get("image")], "gallery": slide.get("images")}
+        for image in images.get(slide["type"]) or []:
+            url = urllib.parse.urlparse(image["src"])
+            if url.scheme or url.netloc:
+                continue
+            media_type = _IMAGE_TYPES.get(Path(url.path).suffix.lower())
+            # "my%20chart.png" may be the file's real name or an encoded space.
+            names = (image["src"], url.path, urllib.parse.unquote(url.path))
+            path = next((p for n in names if (p := base_dir / n).is_file()), None)
+            if media_type is None or path is None:
+                missing.append(image["src"])
+                continue
+            data = base64.b64encode(path.read_bytes()).decode("ascii")
+            image["src"] = f"data:{media_type};base64,{data}"
+    return missing
 
 
 def _escape(value: Any) -> str:
@@ -550,22 +604,27 @@ def main(argv: list[str] | None = None) -> int:
         "--max-kb",
         type=int,
         default=500,
-        help="fail if generated HTML exceeds this size (default: 500)",
+        help="fail if generated HTML, without embedded images, exceeds this size (default: 500)",
     )
     args = parser.parse_args(argv)
 
-    deck = load_presentation(args.input)
-    output = render_html(deck)
-    encoded = output.encode("utf-8")
-    limit = args.max_kb * 1024
-    if len(encoded) > limit:
-        raise SystemExit(
-            f"generated HTML is {len(encoded)} bytes, above {args.max_kb}KB limit"
-        )
+    try:
+        deck = load_presentation(args.input)
+    except (OSError, ValueError) as error:  # ValueError includes invalid JSON
+        raise SystemExit(f"cannot read {args.input}: {error}") from None
 
+    size = len(render_html(deck).encode("utf-8"))
+    if size > args.max_kb * 1024:
+        raise SystemExit(f"generated HTML is {size} bytes, above {args.max_kb}KB limit")
+
+    for src in embed_local_images(deck, args.input.parent):
+        print(
+            f"warning: image not embedded, no such image file: {src}", file=sys.stderr
+        )
+    output = render_html(deck).encode("utf-8")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(output, encoding="utf-8")
-    print(f"wrote {args.output} ({len(encoded)} bytes)")
+    args.output.write_bytes(output)
+    print(f"wrote {args.output} ({len(output)} bytes)")
     return 0
 
 
