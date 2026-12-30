@@ -184,6 +184,33 @@ def test_a_brief_already_covered_on_this_call_is_not_owed_again(run):
     run(scenario)
 
 
+def test_a_reply_about_something_else_is_not_the_delivery(run):
+    """Most of the brief came up earlier; what was missing is still owed."""
+
+    async def scenario(h):
+        async with h.call() as client:
+            await client.speak("Release shipped yesterday, we should decide pricing.")
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak("Sure, what's up?")
+        assert await scheduled == "no_live_call"
+
+    run(scenario)
+
+
+def test_a_long_brief_is_not_refused(run):
+    async def scenario(h):
+        async with h.call() as client:
+            text = f"{BRIEF} " + "Så här gick det – “bra”. " * 640
+            assert len(text) > 16000
+            scheduled = h.schedule(text=text)
+            await _until(lambda: client.injected)
+            await client.speak(text)
+            assert await scheduled == "delivered"
+
+    run(scenario)
+
+
 def test_call_ending_before_delivery_falls_back_to_dialing(run, tmp_path):
     async def scenario(h):
         async with h.call() as client:

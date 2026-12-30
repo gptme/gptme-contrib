@@ -100,7 +100,9 @@ class _Injected:
         prepared = {word for word in _words(self.request.text) if len(word) > 3}
         if not prepared:  # Too short to compare: the reply is the evidence.
             return True
-        # Most of it was said on this call, possibly before the request came.
+        # Most of it was said on this call, possibly before the request came, and
+        # the assistant has since brought it up ("your standup is due"). Any other
+        # reply may just finish the current topic.
         # A fulfillment attempt means the agent judged it covered: see
         # ``planned_calls.unasked_skip_question``.
         needed = (
@@ -108,7 +110,10 @@ class _Injected:
             if self.request.request_id in attempted
             else _DELIVERED_SHARE
         )
-        if len(prepared & _spoken(transcript)) / len(prepared) >= needed:
+        about = {word for word in _words(self.request.purpose) if len(word) > 3}
+        if (about | {"due"}) & _spoken(after) and (
+            len(prepared & _spoken(transcript)) / len(prepared) >= needed
+        ):
             return True
         # Or a paraphrase of what was still missing. Only words new to the call
         # count, so ordinary conversation does not add up to a delivery.

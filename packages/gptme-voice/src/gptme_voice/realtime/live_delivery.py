@@ -17,7 +17,8 @@ from typing import Callable
 DELIVER_PATH = "/calls/deliver"
 SIGNATURE_HEADER = "X-Voice-Signature"
 SIGNATURE_TTL_SECONDS = 60
-MAX_BODY_BYTES = 20000
+# Generous: a refused request means ringing someone who is on a call.
+MAX_BODY_BYTES = 100_000
 POLL_SECONDS = 5.0
 _VERSION = "v1"
 # A server restart ends its calls, but a short outage must not cause a second call.
@@ -100,7 +101,8 @@ def deliver_into_live_call(
             "purpose": purpose,
             "text": text,
             "notes": notes,
-        }
+        },
+        ensure_ascii=False,
     ).encode()
     deadline = clock() + wait_seconds
     seen_live = False
