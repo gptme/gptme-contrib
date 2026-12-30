@@ -74,15 +74,32 @@ HANGUP_NOT_REQUESTED = {
 }
 
 
-def _says_the_call_is_over(text: str) -> bool:
+def _normalise(text: str) -> str:
     words = _FILLER_RE.sub(" ", text.replace("’", "'"))
-    words = _NOISE_RE.sub(" ", _BOUNDARY_RE.sub(" , ", words))
-    return bool(_CALLER_ENDS_CALL_RE.search(_NOT_AN_END_RE.sub(" ", words)))
+    return _NOISE_RE.sub(" ", _BOUNDARY_RE.sub(" , ", words))
+
+
+def _says_the_call_is_over(text: str) -> bool:
+    return bool(_CALLER_ENDS_CALL_RE.search(_NOT_AN_END_RE.sub(" ", _normalise(text))))
+
+
+def _withdraws_a_goodbye(text: str) -> bool:
+    """The turn tells the model not to end the call, with no goodbye of its own."""
+    return bool(_NOT_AN_END_RE.search(_normalise(text))) and not _says_the_call_is_over(
+        text
+    )
 
 
 def caller_ended_call(caller_turns: Sequence[str]) -> bool:
-    """Whether one of the caller's latest turns says goodbye or asks to end."""
-    return any(map(_says_the_call_is_over, caller_turns[-_RECENT_CALLER_TURNS:]))
+    """Whether one of the caller's latest turns says goodbye or asks to end.
+
+    An earlier goodbye does not count once the latest turn takes it back
+    ("Bye." then "Wait, don't hang up.").
+    """
+    recent = caller_turns[-_RECENT_CALLER_TURNS:]
+    if recent and _withdraws_a_goodbye(recent[-1]):
+        return False
+    return any(map(_says_the_call_is_over, recent))
 
 
 class UnrequestedHangupGuard:

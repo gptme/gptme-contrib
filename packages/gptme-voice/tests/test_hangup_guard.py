@@ -558,3 +558,10 @@ def test_caller_does_not_end_the_call(text):
 
 def test_an_old_goodbye_does_not_count():
     assert not caller_ended_call(["Bye", "Wait, one more thing", "What is next?"])
+
+
+def test_a_withdrawn_goodbye_does_not_count():
+    assert not caller_ended_call(
+        ["Bye", "Wait, don't hang up; I have another question."]
+    )
+    assert caller_ended_call(["Don't hang up yet", "Okay, bye."])
