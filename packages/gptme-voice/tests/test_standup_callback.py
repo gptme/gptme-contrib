@@ -293,16 +293,6 @@ def test_allowlisted_non_operator_cannot_load_private_plan(callback_case):
     assert not requests
 
 
-def test_callback_plan_takes_priority_over_generic_prewarm(callback_case, monkeypatch):
-    run, server, _, _, _, _, _ = callback_case
-
-    async def forbidden_claim(_number):
-        pytest.fail("callback must not use the generic prewarm")
-
-    monkeypatch.setattr(server, "_claim_prewarm", forbidden_claim)
-    assert MARKER in run().instructions
-
-
 @pytest.mark.parametrize("failure", ["http_error", "bad_json", "timeout", "list"])
 def test_api_failure_falls_back_to_normal_inbound(callback_case, monkeypatch, failure):
     run, _, _, _, _, _, _ = callback_case
@@ -357,7 +347,7 @@ def test_signed_webhook_preserves_callback_evidence_before_stream(
         (state / "standup-brief.json").unlink()
     prewarms = []
     monkeypatch.setattr(
-        server, "_register_prewarm_task", lambda num, **kw: prewarms.append(num)
+        server, "_register_prewarm_task", lambda num, **kw: prewarms.append((num, kw))
     )
     params = {"From": PHONE, "CallSid": "CAinbound"}
     signature = RequestValidator("test-token").compute_signature(
@@ -372,7 +362,8 @@ def test_signed_webhook_preserves_callback_evidence_before_stream(
 
     response = asyncio.run(server.handle_incoming_call(Request()))
     assert response.status_code == 200
-    assert prewarms == ([] if candidate else [PHONE])
+    assert [num for num, _ in prewarms] == [PHONE]
+    assert prewarms[0][1]["load_context"] is True
     xml = ElementTree.fromstring(response.body)
     token = next(
         node.attrib["value"]
@@ -641,7 +632,7 @@ def test_early_plan_tool_is_bound_to_current_authenticated_call(
     assert receipt["call_sid"] == "CAinbound"
 
 
-def test_signed_webhook_with_pending_plan_does_not_start_generic_prewarm(
+def test_signed_webhook_with_pending_plan_prepares_that_plan(
     callback_case, monkeypatch
 ):
     from gptme_voice.realtime.planned_calls import register_planned_call
@@ -668,7 +659,7 @@ def test_signed_webhook_with_pending_plan_does_not_start_generic_prewarm(
     )
     prewarms = []
     monkeypatch.setattr(
-        server, "_register_prewarm_task", lambda num, **kw: prewarms.append(num)
+        server, "_register_prewarm_task", lambda num, **kw: prewarms.append((num, kw))
     )
     params = {"From": PHONE, "CallSid": "CAinbound"}
     signature = RequestValidator("test-token").compute_signature(
@@ -682,7 +673,8 @@ def test_signed_webhook_with_pending_plan_does_not_start_generic_prewarm(
             return params
 
     assert asyncio.run(server.handle_incoming_call(Request())).status_code == 200
-    assert prewarms == []
+    assert [num for num, _ in prewarms] == [PHONE]
+    assert prewarms[0][1]["load_context"] is True
     cfg = run()
     assert "Resume this conversation." in cfg.instructions
     assert MARKER in cfg.instructions

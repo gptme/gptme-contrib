@@ -71,7 +71,6 @@ from .missed_call_context import (
     CALLBACK_GREETING,
     CALLBACK_GUIDANCE,
     load_callback_brief,
-    load_callback_candidate,
     load_callback_history_index,
 )
 from .openai_client import (
@@ -83,6 +82,7 @@ from .openai_client import (
     _get_openai_api_key,
     _load_project_instructions,
 )
+from .pickup import ANSWER_WAIT_SECONDS, CallContext, PreparedGreeting
 from .planned_calls import (
     DeferOnce,
     fulfill_planned_call,
@@ -1133,6 +1133,7 @@ class VoiceServer:
         self._prewarm_tasks: dict[str, asyncio.Task] = {}
         # Max seconds a pre-warm session is kept before being discarded
         self._prewarm_ttl_seconds = 30
+        self._answer_wait_seconds = ANSWER_WAIT_SECONDS
         # Call-scoped body-tool grants minted by the signed /incoming webhook.
         # The /twilio WebSocket is unauthenticated; customParameters.from_number
         # is attacker-controlled, so body tools must not key off it. Token ->
@@ -2082,16 +2083,103 @@ class VoiceServer:
             logger.info("Evicting stale pre-warm for %s", num)
             self._reap_prewarm_entry(num)
 
-    async def _prewarm_for_inbound(
-        self, from_number: str, include_web_search: bool = False
-    ) -> None:
-        """Pre-connect to the realtime API while Twilio is setting up the media stream.
+    async def _load_call_context(
+        self, granted_from: str, direction: str = "inbound"
+    ) -> CallContext:
+        """Pending plans and missed-call brief for an authenticated operator."""
+        context = CallContext()
+        identity = _lookup_caller_identity(granted_from, self.workspace)
+        if not (identity and identity.is_operator):
+            return context
+        if direction == "inbound":
+            context.pending_plans = load_pending_planned_calls(
+                self.workspace, granted_from
+            )
+        recent = self._load_recent_call(granted_from)
+        context.callback_brief = await load_callback_brief(
+            self.workspace,
+            granted_from,
+            account_sid=_get_config_env("TWILIO_ACCOUNT_SID"),
+            auth_token=_get_config_env("TWILIO_AUTH_TOKEN"),
+            last_call_ended_at=recent.ended_at if recent else None,
+        )
+        return context
 
-        Called as a background task from handle_incoming_call so the provider
-        WebSocket and session handshake complete before the Twilio stream's
-        ``start`` event arrives.  The client is stored with
-        ``hold_initial_response=True`` so no greeting is sent before the
-        call-side WebSocket is ready; activate_session() releases it.
+    async def _build_twilio_session_config(
+        self,
+        context: CallContext,
+        *,
+        from_number: str,
+        include_body_tools: bool,
+        include_rag_tools: bool,
+        include_web_search: bool,
+        **bootstrap_args,
+    ) -> SessionConfig:
+        """Session config for a phone call, the same before and after pickup."""
+        if context.callback_brief:
+            # Callback guidance offers the brief instead of using the outbound
+            # opener. These sessions get the call history index too: without
+            # this, only non-callback operator calls see it.
+            history = load_callback_history_index(self.workspace)
+            parts = [CALLBACK_GUIDANCE, context.callback_brief]
+            if history:
+                parts.append(history)
+            parts.append(
+                _build_caller_instructions(
+                    self._instructions, from_number, self.workspace
+                )
+            )
+            bootstrap = SessionBootstrap(
+                instructions="\n\n".join(parts),
+                should_greet_first=True,
+                initial_response_instructions=_build_callback_greeting_instructions(
+                    self.workspace, self._agent_name
+                ),
+                context_sources=["callback_brief"]
+                + (["call_history"] if history else []),
+            )
+        else:
+            bootstrap = await self._build_session_bootstrap(
+                from_number=from_number, **bootstrap_args
+            )
+        instructions = bootstrap.instructions
+        plans = context.pending_plans
+        if plans:
+            guidance = planned_call_guidance(
+                plans,
+                defer_live_feedback=not bool(context.callback_brief),
+                post_call_configured=self._post_call_configured(),
+            )
+            instructions = f"{guidance}\n\n{instructions}"
+        config = self._build_session_config(
+            instructions=instructions,
+            initial_response_instructions=(
+                bootstrap.initial_response_instructions
+                if bootstrap.should_greet_first
+                else ""
+            ),
+            include_body_tools=include_body_tools,
+            include_rag_tools=include_rag_tools,
+            include_web_search=include_web_search,
+            context_sources=bootstrap.context_sources
+            + (["planned_calls"] if plans else []),
+        )
+        if plans:
+            config.extra_tools.append(fulfillment_tool_schema())
+        return config
+
+    async def _prewarm_for_inbound(
+        self,
+        from_number: str,
+        include_web_search: bool = False,
+        load_context: bool = False,
+    ) -> None:
+        """Connect to the realtime API and prepare the greeting while it rings.
+
+        Called as a background task from handle_incoming_call. What the session
+        says is held by a PreparedGreeting until a stream claims it.
+        *load_context* adds the operator's plans and missed-call brief; only a
+        webhook that can also mint the stream's grant may ask for it.
 
         Only peeks at the caller's resume record. The stream that accepts this
         session consumes it, so a pre-warm that is refused, cancelled or never
@@ -2101,26 +2189,30 @@ class VoiceServer:
         client: OpenAIRealtimeClient | None = None
         prepared_at = time.time()
         try:
-            bootstrap = await self._build_session_bootstrap(
-                caller_id=from_number,
-                from_number=from_number,
-                consume_recent=False,
+            context = (
+                await self._load_call_context(from_number)
+                if load_context
+                else CallContext()
             )
-            session_cfg = self._build_session_config(
-                instructions=bootstrap.instructions,
-                initial_response_instructions=(
-                    bootstrap.initial_response_instructions
-                    if bootstrap.should_greet_first
-                    else ""
-                ),
+            session_cfg = await self._build_twilio_session_config(
+                context,
+                from_number=from_number,
+                caller_id=from_number,
+                consume_recent=False,
                 include_body_tools=self._twilio_body_caller_allowed(from_number),
                 include_rag_tools=self._twilio_body_caller_allowed(from_number),
                 include_web_search=include_web_search,
-                context_sources=bootstrap.context_sources,
             )
-            client = self._make_client(session_cfg, hold_initial_response=True)
+            client = self._make_client(session_cfg)
+            prepared = PreparedGreeting(
+                client,
+                greets=bool(session_cfg.initial_response_instructions),
+                context=context,
+            )
+            client.prepared_greeting = prepared  # type: ignore[attr-defined]
             client.resume_as_of = prepared_at  # type: ignore[attr-defined]
             await client.connect()
+            prepared.start()
             self._prewarm_sessions[from_number] = (client, time.monotonic())
             # Guarantee eviction even if no further call ever arrives
             # (_evict_stale_prewarms otherwise only runs on the next inbound).
@@ -2143,11 +2235,15 @@ class VoiceServer:
                 asyncio.create_task(self._disconnect_realtime_client(client))
 
     def _register_prewarm_task(
-        self, from_number: str, *, include_web_search: bool = False
+        self,
+        from_number: str,
+        *,
+        include_web_search: bool = False,
+        load_context: bool = False,
     ) -> None:
         """Start a pre-warm task for from_number and track it for claiming."""
         task = asyncio.create_task(
-            self._prewarm_for_inbound(from_number, include_web_search)
+            self._prewarm_for_inbound(from_number, include_web_search, load_context)
         )
         self._prewarm_tasks[from_number] = task
 
@@ -2156,6 +2252,29 @@ class VoiceServer:
                 self._prewarm_tasks.pop(num, None)
 
         task.add_done_callback(_cleanup)
+
+    async def _wait_until_greeting_ready(self, from_number: str) -> None:
+        """Let the phone ring until the greeting is ready, for a bounded time."""
+
+        async def _ready() -> None:
+            task = self._prewarm_tasks.get(from_number)
+            if task is not None:
+                await asyncio.wait({task})
+            entry = self._prewarm_sessions.get(from_number)
+            prepared = getattr(entry[0], "prepared_greeting", None) if entry else None
+            if prepared is not None:
+                await prepared.ready.wait()
+
+        started = time.monotonic()
+        try:
+            await asyncio.wait_for(_ready(), self._answer_wait_seconds)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Greeting not ready after %.1fs; answering anyway",
+                self._answer_wait_seconds,
+            )
+            return
+        logger.info("Answering after %.2fs of preparation", time.monotonic() - started)
 
     async def _claim_prewarm(
         self,
@@ -2884,25 +3003,8 @@ class VoiceServer:
             host = request.headers.get("host", f"{self.host}:{self.port}")
             ws_url = build_stream_url(host)
 
-        # Fire-and-forget: pre-warm the provider connection so it is ready before
-        # Twilio's media-stream WebSocket sends its "start" event.  This eliminates
-        # most of the ~1-3s dead air between call answer and first greeting audio.
-        # A callback or pending plan needs its own cold bootstrap, so a generic
-        # prewarm could not be claimed by it.
-        callback_candidate = False
-        planned_candidate = False
-        if signature_validated and self._twilio_body_caller_allowed(from_number):
-            identity = _lookup_caller_identity(from_number, self.workspace)
-            callback_candidate = bool(
-                identity
-                and identity.is_operator
-                and load_callback_candidate(self.workspace) is not None
-            )
-            planned_candidate = bool(
-                identity
-                and identity.is_operator
-                and load_pending_planned_calls(self.workspace, from_number)
-            )
+        # Prepare the session and its greeting while the phone still rings. The
+        # call is answered when the TwiML below is returned.
         # Do not prepare a prewarm that advertises privileged tools if the
         # stream cannot receive a grant: it would be refused at the start event.
         # A prewarm with nothing privileged to advertise is safe to claim.
@@ -2915,15 +3017,16 @@ class VoiceServer:
             )
             or grant_backed
         )
-        if (
-            from_number
-            and can_claim_prewarm
-            and not callback_candidate
-            and not planned_candidate
-        ):
+        if from_number and can_claim_prewarm:
             self._register_prewarm_task(
-                from_number, include_web_search=prewarm_web_search
+                from_number,
+                include_web_search=prewarm_web_search,
+                # The stream only gets this context back with the grant below.
+                load_context=(
+                    grant_backed and self._twilio_body_caller_allowed(from_number)
+                ),
             )
+            await self._wait_until_greeting_ready(from_number)
 
         # Forward caller number to WebSocket handler via TwiML custom parameters.
         custom_params: dict[str, str] = {}
@@ -3047,6 +3150,7 @@ class VoiceServer:
                         metadata["handoff_id"] = handoff_id
 
                     playback = TwilioPlayback(websocket, stream_sid)
+                    answered = time.monotonic()
 
                     # Callbacks — closures capture stream_sid and transcript from this scope.
                     # Use a factory to bind stream_sid by value so the async coroutine
@@ -3063,6 +3167,12 @@ class VoiceServer:
                                 playback.audio_sent()
                                 await self._send_to_twilio(
                                     websocket, _stream_sid, payload
+                                )
+                            if "answer_to_first_audio_ms" not in metadata:
+                                elapsed_ms = round((time.monotonic() - answered) * 1000)
+                                metadata["answer_to_first_audio_ms"] = str(elapsed_ms)
+                                logger.info(
+                                    "First audio %d ms after answer", elapsed_ms
                                 )
 
                         return _on_audio
@@ -3167,36 +3277,9 @@ class VoiceServer:
                         caller_id=granted_from,
                     )
 
-                    # Only the signed, CallSid-bound grant may unlock the local
-                    # standup plan. Number-only prewarms never contain this data.
-                    callback_brief = None
-                    if granted_from and not handoff_id and not standup_brief:
-                        identity = _lookup_caller_identity(granted_from, self.workspace)
-                        if identity and identity.is_operator:
-                            if call_direction == "inbound":
-                                pending_plans = load_pending_planned_calls(
-                                    self.workspace, granted_from
-                                )
-                                if pending_plans:
-                                    metadata["offered_plan_ids"] = json.dumps(
-                                        [p["plan_id"] for p in pending_plans]
-                                    )
-                            recent = self._load_recent_call(granted_from)
-                            callback_brief = await load_callback_brief(
-                                self.workspace,
-                                granted_from,
-                                account_sid=_get_config_env("TWILIO_ACCOUNT_SID"),
-                                auth_token=_get_config_env("TWILIO_AUTH_TOKEN"),
-                                last_call_ended_at=recent.ended_at if recent else None,
-                            )
-
                     # Try to claim a pre-warmed session (no handoff/standup for inbound fresh calls)
                     prewarm_eligible = (
-                        from_number
-                        and not handoff_id
-                        and not standup_brief
-                        and not callback_brief
-                        and not pending_plans
+                        from_number and not handoff_id and not standup_brief
                     )
                     # A spoofed start event must not steal a tool-capable
                     # prewarm: the prewarmed session's tool schema was built from
@@ -3243,98 +3326,82 @@ class VoiceServer:
                         )
                         prewarm_client = None
 
+                    # The operator's plans and missed-call brief belong to the
+                    # signed, CallSid-bound grant, not to a phone number.
+                    prepared = getattr(prewarm_client, "prepared_greeting", None)
+                    if (
+                        prewarm_client is not None
+                        and prepared is not None
+                        and prepared.context.private
+                        and granted_from != from_number
+                    ):
+                        logger.warning(
+                            "Pre-warm for %s holds private call context but this "
+                            "stream has no grant for it; starting cold",
+                            from_number,
+                        )
+                        asyncio.create_task(
+                            self._disconnect_realtime_client(prewarm_client)
+                        )
+                        prewarm_client = prepared = None
+
+                    if prepared is not None:
+                        context = prepared.context
+                    elif granted_from and not handoff_id and not standup_brief:
+                        context = await self._load_call_context(
+                            granted_from, call_direction
+                        )
+                    else:
+                        context = CallContext()
+                    pending_plans = context.pending_plans
+                    if pending_plans:
+                        metadata["offered_plan_ids"] = json.dumps(
+                            [p["plan_id"] for p in pending_plans]
+                        )
+                    callbacks = {
+                        "on_audio": on_audio,
+                        "on_ai_transcript": on_ai_transcript,
+                        "on_response_start": playback.response_started,
+                        "on_response_end": playback.response_finished,
+                    }
+
                     if prewarm_client is not None:
                         # Assign first: if consuming fails, teardown must still
                         # close this session, which nothing else tracks now.
                         realtime_client = prewarm_client
                         # The pre-warm only peeked at the resume record its
                         # prompt was built from. It is in use now: consume it.
-                        await self._consume_recent_call(
-                            from_number,
-                            as_of=getattr(prewarm_client, "resume_as_of", None),
-                        )
-                        realtime_client.on_audio = on_audio
-                        realtime_client.on_ai_transcript = on_ai_transcript
+                        # A callback prompt is not built from that record.
+                        if not context.callback_brief:
+                            await self._consume_recent_call(
+                                from_number,
+                                as_of=getattr(prewarm_client, "resume_as_of", None),
+                            )
                         realtime_client.on_user_transcript = on_user_transcript
                         realtime_client.on_speech_started = on_speech_started
-                        realtime_client.on_response_start = playback.response_started
-                        realtime_client.on_response_end = playback.response_finished
+                        if prepared is None:
+                            for name, callback in callbacks.items():
+                                setattr(realtime_client, name, callback)
                     else:
-                        # Cold path: build session from scratch. Callback guidance
-                        # offers the brief instead of using the outbound opener.
-                        if callback_brief:
-                            # Callback sessions get the call history index too —
-                            # without this, only non-callback operator calls see it.
-                            callback_history = load_callback_history_index(
-                                self.workspace
-                            )
-                            callback_parts = [
-                                CALLBACK_GUIDANCE,
-                                "\n\n",
-                                callback_brief,
-                                "\n\n",
-                            ]
-                            if callback_history:
-                                callback_parts.append(callback_history + "\n\n")
-                            callback_parts.append(
-                                _build_caller_instructions(
-                                    self._instructions, from_number, self.workspace
-                                )
-                            )
-                            bootstrap = SessionBootstrap(
-                                instructions="".join(callback_parts),
-                                should_greet_first=True,
-                                initial_response_instructions=_build_callback_greeting_instructions(
-                                    self.workspace, self._agent_name
-                                ),
-                                context_sources=["callback_brief"]
-                                + (["call_history"] if callback_history else []),
-                            )
-                        else:
-                            bootstrap = await self._build_session_bootstrap(
-                                caller_id=caller_id,
-                                from_number=from_number,
-                                handoff_id=handoff_id,
-                                standup_brief=standup_brief,
-                                anonymous_is_operator=False,
-                            )
-                        instructions = bootstrap.instructions
-                        if pending_plans:
-                            instructions = (
-                                planned_call_guidance(
-                                    pending_plans,
-                                    defer_live_feedback=not bool(callback_brief),
-                                    post_call_configured=self._post_call_configured(),
-                                )
-                                + "\n\n"
-                                + instructions
-                            )
-                        initial_response_instructions = (
-                            bootstrap.initial_response_instructions
-                            if bootstrap.should_greet_first
-                            else ""
-                        )
-                        session_cfg = self._build_session_config(
-                            instructions=instructions,
-                            initial_response_instructions=initial_response_instructions,
+                        # Cold path: build session from scratch.
+                        session_cfg = await self._build_twilio_session_config(
+                            context,
+                            from_number=from_number,
+                            caller_id=caller_id,
+                            handoff_id=handoff_id,
+                            standup_brief=standup_brief,
+                            anonymous_is_operator=False,
                             include_body_tools=body_adapter is not None,
                             include_rag_tools=rag_for_ws is not None,
                             include_web_search=self._web_search_for_caller(
                                 granted_from
                             ),
-                            context_sources=bootstrap.context_sources
-                            + (["planned_calls"] if pending_plans else []),
                         )
-                        if pending_plans:
-                            session_cfg.extra_tools.append(fulfillment_tool_schema())
                         realtime_client = self._make_client(
                             session_cfg,
-                            on_audio=on_audio,
-                            on_ai_transcript=on_ai_transcript,
                             on_user_transcript=on_user_transcript,
                             on_speech_started=on_speech_started,
-                            on_response_start=playback.response_started,
-                            on_response_end=playback.response_finished,
+                            **callbacks,
                         )
 
                     # Wire tool bridge BEFORE connect/activate so on_function_call
@@ -3382,6 +3449,8 @@ class VoiceServer:
                     )
 
                     if prewarm_client is not None:
+                        if prepared is not None:
+                            await prepared.release(callbacks)
                         await realtime_client.activate_session()
                     else:
                         await realtime_client.connect()

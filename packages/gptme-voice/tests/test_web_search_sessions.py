@@ -160,7 +160,9 @@ def test_prewarm_registered_when_it_advertises_nothing_privileged(
         assert response.status_code == 200
         # No body or RAG, and unsigned inbound omits web_search (no grant to
         # dispatch it), so this prewarm advertises no caller-scoped tool.
-        assert registered == [("+15551212", {"include_web_search": False})]
+        assert registered == [
+            ("+15551212", {"include_web_search": False, "load_context": False})
+        ]
 
     asyncio.run(exercise())
 

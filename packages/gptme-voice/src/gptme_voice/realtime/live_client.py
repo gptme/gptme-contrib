@@ -186,6 +186,8 @@ class GPTLiveClient(OpenAIRealtimeClient):
     WS_URL = "wss://api.openai.com/v1/live/sessions"
     # session.started is translated to session.updated.
     _SESSION_READY_EVENTS = frozenset({"session.updated"})
+    # It produces no output, not even a requested greeting, while no audio comes in.
+    NEEDS_INPUT_TO_SPEAK = True
 
     def __init__(
         self,
