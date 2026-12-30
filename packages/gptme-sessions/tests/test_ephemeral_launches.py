@@ -423,7 +423,8 @@ def test_heredoc_fed_to_a_shell_is_a_launch_but_an_example_is_not() -> None:
     assert got["targets"] == {"codex": 1, "claude": 1}
 
 
-def test_watch_operators_and_claude_prompt_named_like_a_subcommand() -> None:
+def test_watch_with_a_bare_operator_is_rejected_by_gptme_and_does_not_count() -> None:
+    """gptme's watch runner rejects an unquoted `&&`, so nothing launches."""
     watch = NormalizedMessage(
         role="assistant",
         content="",
@@ -431,10 +432,15 @@ def test_watch_operators_and_claude_prompt_named_like_a_subcommand() -> None:
         tool_call_id="w1",
         tool_input={"content": "run cd /tmp && codex exec --ephemeral x"},
     )
+    assert ephemeral_launches([watch], "gptme")["observable_launches"] == 0
+
+
+def test_claude_prompt_named_like_a_subcommand_and_double_quoted_substitution() -> None:
     msgs = [
-        watch,
         *_shell_call("claude -p help --no-session-persistence", call_id="a"),
         *_shell_call("claude doctor", call_id="b"),
+        *_shell_call('out="$(codex exec --ephemeral task)"', call_id="c"),
+        *_shell_call("echo '$(codex exec --ephemeral task)'", call_id="d"),
     ]
     got = ephemeral_launches(msgs, "gptme")
     assert got["count"] == 2

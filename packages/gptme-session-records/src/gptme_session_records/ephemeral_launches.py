@@ -71,8 +71,6 @@ _NON_LAUNCH_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "gptme": frozenset({"help", "search", "snapshot", "sessions", "tools", "models"}),
 }
 
-_SHELL_OPERATORS = frozenset({"&&", "||", "|", ";", "&"})
-
 _HELP_OR_VERSION = frozenset({"-h", "--help", "-V", "--version", "-v"})
 # gptme's -v is --verbose, a real launch; only the others use it for --version.
 _HELP_OR_VERSION_BY_TARGET = {"gptme": _HELP_OR_VERSION - {"-v"}}
@@ -169,10 +167,9 @@ def _watch_command(m: NormalizedMessage) -> str:
             continue
         rest.append(t)
         k += 1
-    if len(rest) == 1:
-        return rest[0]
-    # Shell operators must stay operators, or `cd /tmp && codex ...` is one argv.
-    return " ".join(t if t in _SHELL_OPERATORS else shlex.quote(t) for t in rest)
+    # Quoted operators stay quoted: gptme's watch runner rejects a bare `&&`, so
+    # `run cd /tmp && codex ...` never launches anything and must not count.
+    return rest[0] if len(rest) == 1 else shlex.join(rest)
 
 
 _SHELL_WORD = re.compile(r"(?:^|[\s;&|'\"(/])(?:bash|sh|zsh|dash)(?=[\s'\")]|$)")
@@ -308,11 +305,40 @@ def _basename(token: str) -> str:
     return os.path.basename(token)
 
 
+def _double_quoted_substitutions(cmd: str) -> list[str]:
+    """Bodies of ``$(...)`` inside double quotes, which the shell executes."""
+    out: list[str] = []
+    in_single = in_double = escaped = False
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+        elif ch == "\\" and not in_single:
+            escaped = True
+        elif ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif in_double and cmd.startswith("$(", i):
+            depth, j = 1, i + 2
+            while j < len(cmd) and depth:
+                depth += {"(": 1, ")": -1}.get(cmd[j], 0)
+                j += 1
+            if depth == 0:
+                out.append(cmd[i + 2 : j - 1])
+        i += 1
+    return out
+
+
 def _extract_from_command(cmd: str, via: tuple[str, ...], depth: int = 0) -> list[_ParsedLaunch]:
     if depth > _MAX_UNWRAP_DEPTH or not cmd.strip():
         return []
     found: list[_ParsedLaunch] = []
-    for segment in _split_segments(_without_heredocs(cmd)):
+    cmd = _without_heredocs(cmd)
+    for inner in _double_quoted_substitutions(cmd):
+        found.extend(_extract_from_command(inner, via, depth + 1))
+    for segment in _split_segments(cmd):
         tokens = _tokenize(segment)
         if not tokens:
             continue
