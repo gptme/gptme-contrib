@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from redact.cli import _write_atomic
 
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="needs POSIX file modes")
+
 
 def test_new_file_does_not_touch_the_process_umask(tmp_path, monkeypatch):
     calls: list[int] = []
@@ -40,7 +42,9 @@ def test_new_file_mode_follows_the_umask(tmp_path, umask, mode):
     assert out.read_text() == "body\n"
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores directory modes"
+)
 def test_new_file_in_a_read_only_directory_is_refused(tmp_path):
     target = tmp_path / "ro"
     target.mkdir()
