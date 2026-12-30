@@ -228,6 +228,11 @@ fetch_issue_comments_json() {
         # Dot-prefixed: the result collector globs $PARALLEL_TMPDIR/*. "__" keeps
         # a-b/c and a/b-c apart: an owner login cannot contain an underscore.
         memo="$PARALLEL_TMPDIR/.comments-${repo//\//__}-${number}"
+        # A fresh decision must not inherit a memo populated from disk, but
+        # repeated fresh reads can still share this run's live snapshot.
+        if [ "${ACTIVITY_GATE_BYPASS_COMMENTS_CACHE:-0}" = "1" ]; then
+            memo="${memo}-live"
+        fi
         if [ -s "$memo" ]; then
             cat "$memo"
             return 0
@@ -1564,6 +1569,9 @@ ai_review_verdict() {
 check_greptile_scores() {
     local repo=$1
     local prs=$2
+    # Do not stamp a disk-cached snapshot as a newly fetched hourly verdict.
+    # The dark branch also requires a live AI verdict on every cycle.
+    local ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1
     [ "$prs" = "[]" ] || [ -z "$prs" ] && return 0
 
     local repo_safe="${repo//\//-}"

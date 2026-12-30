@@ -189,7 +189,7 @@ def test_comments_cache_expires_after_ttl(tmp_path, monkeypatch):
 
 def test_comments_cache_bypass_for_notifications(tmp_path):
     source = GATE.read_text()
-    bypass = "ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1\n"
+    bypass = "export ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1\n"
     after_repo_checks = source.index("# Collect results from all repos")
     assert after_repo_checks < source.index(bypass)
     assert source.index(bypass) < source.index("notif_items=$(check_notifications)")
@@ -237,3 +237,21 @@ def test_persistent_comments_and_reviews_cache_files_are_private(tmp_path):
     for prefix in ("comments", "reviews"):
         cache_file = tmp_path / "gh-cache" / f"{prefix}-o__r-7.json"
         assert cache_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_fresh_comments_do_not_reuse_disk_backed_memo(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        # Seed the persistent cache, then let an ordinary check memoize it in
+        # the next run before a review decision requests a fresh snapshot.
+        "fetch_issue_comments_json o/r 7;"
+        f'PARALLEL_TMPDIR="{tmp_path}/run"; mkdir -p "$PARALLEL_TMPDIR";'
+        "fetch_issue_comments_json o/r 7;"
+        "ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1;"
+        "fetch_issue_comments_json o/r 7;"
+        "fetch_issue_comments_json o/r 7",
+    )
+    assert reads == 2
+    assert lines[0] == lines[1]
+    assert lines[2] == lines[3]
+    assert lines[1] != lines[2]

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Persistent GH_CACHE_DIR helpers for per-PR/issue comments and reviews in
 # activity-gate.sh. Sourced by activity-gate.sh; safe when sourced in isolation.
+# Callers promoting a response into longer-lived state must set
+# ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1, not re-stamp a disk snapshot as live.
+# Bypass-mode per-run memos must likewise stay separate from disk-backed ones.
 
 _activity_gate_cache_path() {
     local prefix=$1 repo=$2 number=$3
