@@ -95,6 +95,8 @@ _VALUE_OPTIONS: dict[str, frozenset[str]] = {
     ),
 }
 
+_OPTIONAL_VALUE = frozenset({"-r", "--resume"})
+
 _HELP_OR_VERSION = frozenset({"-h", "--help", "-V", "--version", "-v"})
 # gptme's -v is --verbose, a real launch; only the others use it for --version.
 _HELP_OR_VERSION_BY_TARGET = {"gptme": _HELP_OR_VERSION - {"-v"}}
@@ -256,8 +258,10 @@ def _reads_shell_stdin(tokens: list[str], depth: int = 0) -> bool:
 _NEGATED_COMPOUND = re.compile(r"(?<![^\s;&|(])!\s+(?=(?:\{|\(|if|for|while|until|case)(?:\s|\())")
 
 
-def _cut_heredocs(cmd: str) -> tuple[str, dict[str, _Heredoc]]:
+def _cut_heredocs(cmd: str) -> tuple[str, dict[str, _Heredoc], set[int]]:
     """Replace each heredoc by a plain ``< name`` and return the bodies by name.
+
+    Also cuts the ``!`` before a group and returns the byte offsets of those groups.
 
     The grammar misreads some heredocs (``cat <<EOF; codex ...``), while the
     shell's own rule is short: bodies follow the line with the operators, in
@@ -266,6 +270,7 @@ def _cut_heredocs(cmd: str) -> tuple[str, dict[str, _Heredoc]]:
     out: list[str] = []
     bodies: dict[str, _Heredoc] = {}
     pending: list[tuple[str, str, bool, bool]] = []
+    negated: set[int] = set()
     quote = ""
     outer: list[str] = []  # the quote around each open parenthesis
     i = 0
@@ -296,6 +301,7 @@ def _cut_heredocs(cmd: str) -> tuple[str, dict[str, _Heredoc]]:
             quote = outer.pop() if outer else ""
         elif m := _NEGATED_COMPOUND.match(cmd, i):
             # The grammar reads ``! { a; }`` as a command named ``{``.
+            negated.add(len("".join(out).encode(errors="replace")))
             i = m.end()
             continue
         elif ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()"):
@@ -334,7 +340,7 @@ def _cut_heredocs(cmd: str) -> tuple[str, dict[str, _Heredoc]]:
                     body.append(line)
                 bodies[name] = _Heredoc("\n".join(body), literal)
             pending.clear()
-    return "".join(out), bodies
+    return "".join(out), bodies, negated
 
 
 def _reports_failure(body: str) -> bool:
@@ -436,7 +442,7 @@ class _Walk:
         self.via = via
         self.depth = depth
         self.found: list[_ParsedLaunch] = []
-        source, self.heredocs = _cut_heredocs(cmd)
+        source, self.heredocs, self.negated = _cut_heredocs(cmd)
         root = _PARSER.parse(source.encode(errors="replace")).root_node
         self.visit(root, False, _OUTER_DECIDES.get())
 
@@ -455,7 +461,9 @@ class _Walk:
                 last = decides and child == commands[-1] and _text(node)[-1:] != "&"
                 self.visit(child, conditional, last)
         elif kind in ("subshell", "compound_statement"):
-            # A group's status is its last command's.
+            # A group's status is its last command's; after ``!`` its success
+            # means that this command failed.
+            decides = decides and node.start_byte not in self.negated
             commands = [c for c in node.named_children if c.type != "comment"]
             for child in commands:
                 self.visit(child, conditional, decides and child == commands[-1])
@@ -510,18 +518,54 @@ class _Walk:
             for c in (command.named_children if command is not None else ())
             if not c.type.endswith("_redirect")
         ]
-        text = heredoc.body
-        if not _reads_shell_stdin(tokens):
-            if heredoc.literal:
-                return
-            # The shell expands substitutions in the body as in double quotes.
-            text = ': "' + re.sub(r'(?<!\\)"', r"\"", text) + '"'
+        body = heredoc.body
+        if not heredoc.literal:
+            # This shell runs the substitutions first; the command gets the output.
+            body, commands = _expand_heredoc(body)
+            for command_text in commands:
+                self.nested(command_text, conditional, False)
+        if _reads_shell_stdin(tokens):
+            self.nested(body, conditional, decides)
+
+    def nested(self, text: str, conditional: bool, decides: bool) -> None:
         reset = _OUTER_DECIDES.set(_OUTER_DECIDES.get() and decides)
         try:
             found = _extract_from_command(text, self.via, self.depth + 1)
         finally:
             _OUTER_DECIDES.reset(reset)
         self.add(found, conditional)
+
+
+def _expand_heredoc(body: str) -> tuple[str, list[str]]:
+    """What an unquoted heredoc hands on, and the commands run to produce it.
+
+    A substitution becomes ``_`` in the text. The shell expands the body as in
+    double quotes, where a ``"`` is plain text, so another plain character of
+    the same length takes its place while parsing.
+    """
+    raw = body.encode(errors="replace")
+    prefix = b': "'
+    root = _PARSER.parse(prefix + raw.replace(b'"', b"'") + b'"').root_node
+    kept: list[bytes] = []
+    commands: list[str] = []
+    at = 0
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type != "command_substitution":
+            stack.extend(reversed(node.children))
+            continue
+        start, end = node.start_byte - len(prefix), node.end_byte - len(prefix)
+        opening = 1 if raw[start : start + 1] == b"`" else 2
+        commands.append(raw[start + opening : end - 1].decode(errors="replace"))
+        kept += [_unescape_heredoc(raw[at:start]), b"_"]
+        at = end
+    kept.append(_unescape_heredoc(raw[at:]))
+    return b"".join(kept).decode(errors="replace"), commands
+
+
+def _unescape_heredoc(text: bytes) -> bytes:
+    return re.sub(rb"\\([$`\\]|\n)", lambda m: m[1].strip(b"\n"), text)
 
 
 def _last_command(node: Any, conditional: bool, decides: bool) -> tuple[Any, bool]:
@@ -766,31 +810,38 @@ def _extract_from_tokens(
     return []
 
 
-def _classify_target(target: str, args: list[str], via: tuple[str, ...]) -> list[_ParsedLaunch]:
-    # Help or version invocations are never agent launches.
-    help_tokens = _HELP_OR_VERSION_BY_TARGET.get(target, _HELP_OR_VERSION)
+def _without_option_values(target: str, args: list[str]) -> list[str]:
+    """The arguments before ``--``, without the values of known options."""
+    kept: list[str] = []
+    option = ""
     for tok in args:
         if tok == "--":
             break
-        if tok in help_tokens:
-            return []
+        # `claude --resume` also works without a value.
+        is_value = option and not (option in _OPTIONAL_VALUE and tok.startswith("-"))
+        option = ""
+        if is_value:
+            continue
+        kept.append(tok)
+        if tok in _VALUE_OPTIONS.get(target, ()):
+            option = tok
+    return kept
 
-    # Find first positional subcommand (if any) before '--'.
+
+def _classify_target(target: str, args: list[str], via: tuple[str, ...]) -> list[_ParsedLaunch]:
+    args = _without_option_values(target, args)
+    # Help or version invocations are never agent launches.
+    help_tokens = _HELP_OR_VERSION_BY_TARGET.get(target, _HELP_OR_VERSION)
+    if not help_tokens.isdisjoint(args):
+        return []
+
+    # Find first positional subcommand (if any).
     subcommand: str | None = None
     # `claude -p help`: after -p/--print the positional is the prompt.
     prompt_mode = False
-    value_options = _VALUE_OPTIONS.get(target, frozenset())
-    skip_operand = False
     for tok in args:
-        if tok == "--":
-            break
-        if skip_operand:
-            skip_operand = False
-            continue
         if target == "claude" and tok in ("-p", "--print"):
             prompt_mode = True
-        if tok in value_options:
-            skip_operand = True
         if not tok.startswith("-"):
             subcommand = None if prompt_mode else tok
             break
@@ -798,14 +849,8 @@ def _classify_target(target: str, args: list[str], via: tuple[str, ...]) -> list
     if subcommand in _NON_LAUNCH_SUBCOMMANDS.get(target, ()):
         return []
 
-    # Match verified persistence-disabling flags as exact option tokens before '--'.
-    flag_set = _PERSISTENCE_DISABLED_FLAGS[target]
-    matched_flags: list[str] = []
-    for tok in args:
-        if tok == "--":
-            break
-        if tok in flag_set and tok not in matched_flags:
-            matched_flags.append(tok)
+    # Match verified persistence-disabling flags as exact option tokens.
+    matched_flags = _PERSISTENCE_DISABLED_FLAGS[target].intersection(args)
 
     # Keep only known launch subcommands (e.g. "exec") in redacted evidence,
     # never arbitrary positional prompts.

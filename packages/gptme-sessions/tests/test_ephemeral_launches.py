@@ -715,3 +715,62 @@ def test_group_followed_by_another_command_does_not_confirm_its_chain() -> None:
 def test_unknown_without_the_bash_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("gptme_session_records.ephemeral_launches._PARSER", None)
     assert ephemeral_launches(_shell_call("codex exec a", call_id="c"), "codex") is None
+
+
+@pytest.mark.parametrize(
+    ("cmd", "count"),
+    [
+        ("claude --system-prompt '--no-session-persistence' -p hi", 0),
+        ("claude --system-prompt '--help' --no-session-persistence -p hi", 1),
+        ("codex -m --ephemeral exec task", 0),
+        # -r works with and without a session ID.
+        ("claude -r --no-session-persistence -p hi", 1),
+        ("claude -r abc --no-session-persistence -p hi", 1),
+    ],
+)
+def test_flag_text_as_the_value_of_an_option_is_not_a_flag(cmd: str, count: int) -> None:
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["observable_launches"], got["count"], got["confirmed"]) == (1, count, count)
+
+
+@pytest.mark.parametrize(
+    ("cmd", "confirmed"),
+    [
+        ("! { false && codex exec --ephemeral task; }", 0),
+        ("! (false && codex exec --ephemeral task)", 0),
+        ("echo é; ! { false && codex exec --ephemeral task; }", 0),
+        ("! { ! { false && codex exec --ephemeral task; }; }", 0),
+        # What follows the group still decides, and an unconditional launch ran.
+        ("! { false; } && codex exec --ephemeral task", 1),
+        ("! { codex exec --ephemeral task; }", 1),
+    ],
+)
+def test_success_of_a_negated_group_does_not_confirm_its_chain(cmd: str, confirmed: int) -> None:
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["count"], got["confirmed"]) == (1, confirmed)
+
+
+@pytest.mark.parametrize(
+    ("cmd", "count", "confirmed"),
+    [
+        # The outer shell expands the body before the inner one reads it.
+        ('bash <<EOF\nfalse && echo "$(codex exec --ephemeral task)"; true\nEOF', 1, 1),
+        ("bash <<EOF\n: '$(codex exec --ephemeral \"a (b\")'\nEOF", 1, 1),
+        ("bash <<EOF\nfalse && echo `codex exec --ephemeral task`; true\nEOF", 1, 1),
+        ("bash <<EOF\necho é ${x:-$(codex exec --ephemeral a)}\nEOF", 1, 1),
+        ("bash <<EOF\n$(codex exec --ephemeral a)\ncodex exec --ephemeral b\nEOF", 2, 2),
+        # Not expanded outside: the inner shell skips it.
+        ('bash <<"EOF"\nfalse && echo "$(codex exec --ephemeral task)"; true\nEOF', 1, 0),
+        ('bash <<EOF\nfalse && echo "\\$(codex exec --ephemeral task)"; true\nEOF', 1, 0),
+        # The command that owns the heredoc may be skipped itself.
+        ("false && bash <<EOF || true\necho $(codex exec --ephemeral a)\nEOF", 1, 0),
+    ],
+)
+def test_outer_shell_runs_substitutions_of_a_heredoc_fed_to_a_shell(
+    cmd: str, count: int, confirmed: int
+) -> None:
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["count"], got["confirmed"]) == (count, confirmed)
