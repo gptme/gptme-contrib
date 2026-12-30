@@ -790,6 +790,23 @@ def test_a_brief_of_short_words_is_not_delivered_by_any_reply():
     assert injected.was_spoken(due, set())
 
 
+def test_a_word_of_the_purpose_or_another_due_is_not_bringing_it_up():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    at = "2026-12-30T09:00:00.000"
+    injected = _Injected(LiveRequest("r", PHONE, "daily standup", BRIEF), 1, at=at)
+    earlier = TranscriptTurn(
+        role="assistant", text="Release shipped yesterday, we should decide pricing."
+    )
+    for reply in ("That's due to the cache.", "The daily numbers look fine."):
+        later = TranscriptTurn(role="assistant", text=reply, at="2026-12-30T09:00:02")
+        assert not injected.was_spoken([earlier, later], set()), reply
+    later = TranscriptTurn(
+        role="assistant", text="Your daily standup, then.", at="2026-12-30T09:00:02"
+    )
+    assert injected.was_spoken([earlier, later], set())
+
+
 def test_a_reply_already_under_way_is_not_a_reaction():
     from gptme_voice.realtime.live_calls import LiveRequest, _Injected
 

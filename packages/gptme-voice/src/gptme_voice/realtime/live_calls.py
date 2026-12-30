@@ -75,6 +75,23 @@ def _spoken(transcript: Sequence[object]) -> set[str]:
     return set(_words(" ".join(_turns(transcript, "assistant"))))
 
 
+def _brings_up(transcript: Sequence[object], purpose: str) -> bool:
+    """Whether one reply says the request is due or names its whole purpose.
+
+    One word of the purpose ("daily numbers look fine") or a "due" that means
+    something else ("due to the cache") is no evidence that the request was
+    brought up.
+    """
+    about = {word for word in _words(purpose) if len(word) > 3}
+    for text in _turns(transcript, "assistant"):
+        words = _words(text)
+        if "due" in {w for i, w in enumerate(words) if words[i + 1 : i + 2] != ["to"]}:
+            return True
+        if about and about <= set(words):
+            return True
+    return False
+
+
 def _unheard_turns(
     transcript: Sequence[object], cuts: Sequence[Cut], ended: str | None
 ) -> set[int]:
@@ -147,8 +164,7 @@ class _Injected:
         # reply is not the evidence.
         prepared = {word for word in words if len(word) > 3} or words
         if not prepared:
-            about = {word for word in _words(self.request.purpose) if len(word) > 3}
-            return bool((about | {"due"}) & _spoken(after))
+            return _brings_up(after, self.request.purpose)
         # Most of it was said on this call, possibly before the request came, and
         # the assistant has since brought it up ("your standup is due"). Any other
         # reply may just finish the current topic.
@@ -159,8 +175,7 @@ class _Injected:
             if self.request.request_id in attempted
             else _DELIVERED_SHARE
         )
-        about = {word for word in _words(self.request.purpose) if len(word) > 3}
-        if (about | {"due"}) & _spoken(after) and (
+        if _brings_up(after, self.request.purpose) and (
             len(prepared & _spoken(heard)) / len(prepared) >= needed
         ):
             return True

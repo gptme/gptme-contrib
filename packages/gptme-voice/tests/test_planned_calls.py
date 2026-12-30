@@ -709,6 +709,8 @@ def test_a_rejected_answer_to_the_skip_question_owes_it_once_more(tmp_path):
         ("No, call me later.", False),
         ("Yeah. No need for the call. What about the budget?", True),
         ("Yeah. But how many minutes did you save?", True),
+        ("Yeah. Keep going: what about the budget?", True),
+        ("Yeah, I still want to hear about the CI. How long did it take?", True),
         ("Yeah, no, that covers it. What about the budget?", True),
         ("Yep, no, that is done. How long did it take?", True),
     ],

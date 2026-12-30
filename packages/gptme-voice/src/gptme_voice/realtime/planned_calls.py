@@ -241,7 +241,9 @@ def _keeps_later_call(answer: str) -> bool:
     return bool(
         re.match(r"\W*no\b", answer)
         or re.search(
-            r"\b(?:nope|nah|keep|still (?:call|want)|call me)\b|"
+            r"\b(?:nope|nah|call me)\b|"
+            r"\bkeep (?:the |that |this |my |your |it )?(?:(?:later|scheduled|planned) )?call\b|"
+            r"\bstill (?:call|want (?:the |that |this |a |you to )?(?:(?:later|scheduled|planned) )?call)\b|"
             r"(?:don.t|do not|not) (?:skip|cancel)\b",
             answer,
         )
