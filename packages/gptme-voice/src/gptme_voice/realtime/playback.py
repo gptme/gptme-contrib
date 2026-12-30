@@ -22,6 +22,11 @@ _TWILIO_BYTES_PER_SECOND = 8000
 # Below this 16-bit RMS a chunk is silence (as in ``live_client``).
 _QUIET_RMS = 60
 
+# Audio sent is assumed to play in real time from the moment it is queued. Twilio
+# buffers it first, so the caller is a little behind that estimate: this much of
+# the elapsed time is not counted as heard, so the estimate errs towards unheard.
+PLAYOUT_LAG_SECONDS = 1.0
+
 
 def is_quiet(mulaw: bytes) -> bool:
     return audioop.rms(audioop.ulaw2lin(mulaw, 2), 2) < _QUIET_RMS
@@ -34,11 +39,15 @@ class Cut(NamedTuple):
     of every reply in it that was still queued, not only of the latest one.
     ``heard`` is how many of the run's first replies had already finished playing
     by then: the clear dropped nothing of those.
+    ``partial`` is how much of the next reply, the one that was playing, the caller
+    had heard (0 to 1, estimated from when its audio was queued and capped by the
+    playout lag): the clear dropped the rest of it. 0 when nothing is known.
     """
 
     since: str
     at: str
     heard: int = 0
+    partial: float = 0.0
 
 
 class TwilioPlayback:
@@ -86,10 +95,12 @@ class TwilioPlayback:
         self._generated_at = utc_now_iso()
         self._played_out_at = self._generated_at
         self._playing_since: str | None = None
-        # When each finished reply of the current run, which sent audio, plays
-        # out (monotonic). Replies play in the order they were generated.
-        self._run_playouts: list[float] = []
+        # When each finished reply of the current run, which sent audio, starts and
+        # finishes playing (monotonic), if played in real time. Replies play in the
+        # order they were generated.
+        self._run_playouts: list[tuple[float, float]] = []
         self._reply_sent_audio = False
+        self._reply_playing_from = 0.0
 
     def response_started(self) -> None:
         # The provider runs one response at a time, so every late event of an
@@ -107,7 +118,7 @@ class TwilioPlayback:
         # Not a reply that was cut: audio of it that arrives late plays in the next
         # run, but its turn belongs to the run that was cut.
         if self._reply_sent_audio and not self.interrupted:
-            self._run_playouts.append(self._audible_until)
+            self._run_playouts.append((self._reply_playing_from, self._audible_until))
         self._reply_sent_audio = False
 
     def _mark_playing_since(self) -> None:
@@ -126,10 +137,12 @@ class TwilioPlayback:
         self._mark_playing_since()
         self._revision += 1
         now = time.monotonic()
-        self._playing_until = (
-            max(now, self._playing_until) + size / _TWILIO_BYTES_PER_SECOND
-        )
+        queued_from = max(now, self._playing_until)
+        self._playing_until = queued_from + size / _TWILIO_BYTES_PER_SECOND
         if size and reply and not quiet:
+            if not self._reply_sent_audio:
+                # Its first sound: the quiet before it is not speech.
+                self._reply_playing_from = queued_from
             self._reply_sent_audio = True
             self._audible_until = self._playing_until
         self._played_out_at = (
@@ -149,8 +162,16 @@ class TwilioPlayback:
     def cancel_hangup(self) -> None:
         if self.is_playing():
             now = utc_now_iso()
-            heard = sum(end <= time.monotonic() for end in self._run_playouts)
-            self.cuts.append(Cut(self._playing_since or now, now, heard))
+            at = time.monotonic()
+            heard = sum(end <= at for _, end in self._run_playouts)
+            self.cuts.append(
+                Cut(
+                    self._playing_since or now,
+                    now,
+                    heard,
+                    self._played_fraction(heard, at),
+                )
+            )
             # What is generated from here on is a new run: the next cut must not
             # cover this one again, with the replies that played counted as lost.
             self._playing_since = now
@@ -163,6 +184,20 @@ class TwilioPlayback:
             self.hangup_task.cancel()
         # A clear echo must not satisfy a later farewell's mark.
         self._pending_mark = None
+
+    def _played_fraction(self, heard: int, at: float) -> float:
+        """How much of the reply that was playing at ``at`` the caller had heard.
+
+        Only a reply that finished generating has a known length, and its first
+        sound is when it was queued: a reply still generating, or one not yet
+        started, counts as unheard. The playout lag is taken off what has elapsed.
+        """
+        if heard >= len(self._run_playouts):
+            return 0.0
+        start, end = self._run_playouts[heard]
+        if end <= start:
+            return 0.0
+        return min(1.0, max(0.0, (at - start - PLAYOUT_LAG_SECONDS) / (end - start)))
 
     async def wait_until_played(self) -> None:
         """Wait for all generated audio, then the exact transport acknowledgement."""
