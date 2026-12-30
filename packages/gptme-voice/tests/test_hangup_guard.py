@@ -520,6 +520,9 @@ async def test_unreadable_transcript_does_not_block_the_hangup():
         "I won't keep you, gotta go.",
         "I can't stay, have to go.",
         "Not now, bye.",
+        "I don't want to but I have to go.",
+        "I can't talk anymore but I have to go",
+        "I'm not done but I gotta go.",
     ],
 )
 def test_caller_ends_the_call(text):
@@ -565,3 +568,34 @@ def test_a_withdrawn_goodbye_does_not_count():
         ["Bye", "Wait, don't hang up; I have another question."]
     )
     assert caller_ended_call(["Don't hang up yet", "Okay, bye."])
+
+
+@pytest.mark.parametrize(
+    "takeback",
+    [
+        "Wait, I have one more question.",
+        "Hold on a second.",
+        "Hang on, before you go.",
+        "Just a moment, I have another question.",
+        "Not yet.",
+    ],
+)
+def test_a_take_back_without_a_negation_withdraws_the_goodbye(takeback):
+    assert not caller_ended_call(["Bye.", takeback])
+
+
+def test_a_take_back_that_says_goodbye_again_still_ends_the_call():
+    assert caller_ended_call(["Bye.", "Wait, I forgot: bye!"])
+    assert caller_ended_call(["Bye.", "Yeah, thanks."])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_re_read_during_the_wait_lets_the_hangup_through():
+    guard = hangup_guard.UnrequestedHangupGuard(lambda: [], lambda turn: None)
+    reads = iter([["How many minutes did the build use?"], []])
+    guard._caller_turns = lambda: next(reads, [])  # type: ignore[method-assign]
+
+    assert await guard.should_defer() is False
+    # Not counted as a hold: the next hangup is judged on its own words.
+    assert guard._holds == 0
+    assert guard._deferred_at_turn == ()
