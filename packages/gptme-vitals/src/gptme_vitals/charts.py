@@ -492,8 +492,11 @@ def line_chart(
         for v in vs
         if v is not None and math.isfinite(float(v))
     ]
-    if baseline is not None:
-        values.append(baseline)
+    baseline_val = (
+        float(baseline) if baseline is not None and _finite(baseline) else None
+    )
+    if baseline_val is not None:
+        values.append(baseline_val)
     goals: dict[str, list[tuple[float, str] | None]] = {}
     for name, _ in series:
         points = list((targets or {}).get(name, ()))[: len(labels)]
@@ -517,8 +520,8 @@ def line_chart(
         if ticks is None
         else _y_axis_range(vmin, vmax, ticks, T, B, L, W - R, unit)
     ]
-    if baseline is not None:
-        by = y(baseline)
+    if baseline_val is not None:
+        by = y(baseline_val)
         parts.append(
             f'<line x1="{L}" x2="{W - R}" y1="{by:.1f}" y2="{by:.1f}" stroke="var(--viz-ink2)" '
             'stroke-width="1" stroke-dasharray="4 3"/>'
@@ -946,7 +949,7 @@ def heatmap(
     page darker is higher. The drawing never scales past its natural size, so
     axis labels keep the size of every other chart's.
     """
-    vals = [v for row in matrix for v in row if v is not None]
+    vals = [float(v) for row in matrix for v in row if v is not None and _finite(v)]
     vmax = max(vals) if vals else 1
     L, T = 86, 18
     W = L + cell * len(col_labels) + 4
@@ -964,12 +967,14 @@ def heatmap(
         )
         for j, _c in enumerate(col_labels):
             v = matrix[i][j] if i < len(matrix) and j < len(matrix[i]) else None
-            if v is None:
+            if v is None or not _finite(v):
                 fill = "var(--viz-track)"
             else:
-                # A measured zero is the lowest ramp step, distinct from "no
-                # data" (the track fill) — the table and tooltip agree.
-                level = min(6, 1 + int(5 * v / vmax)) if vmax else 1
+                # A measured zero (or negative value clamped to the bottom of
+                # the sequential ramp) is the lowest ramp step, distinct from
+                # "no data" (the track fill) — the table and tooltip agree.
+                fv = float(v)
+                level = max(1, min(6, 1 + int(5 * fv / vmax))) if vmax > 0 else 1
                 fill = f"var(--viz-seq{level})"
             out.append(
                 f'<rect x="{L + j * cell + 1}" y="{T + i * cell + 1}" width="{cell - 2}" height="{cell - 2}" '
@@ -1077,9 +1082,17 @@ def dumbbell(
     after_label: str = "after",
 ) -> str:
     """Before -> after per item: a light dot, a dark dot, a connecting rule."""
+    clean_items = [
+        (
+            name,
+            float(a) if a is not None and _finite(a) else None,
+            float(b) if b is not None and _finite(b) else None,
+        )
+        for name, a, b in items
+    ]
     W, L, R, rowh = 880, 150, 60, 24
-    H = rowh * len(items) + 24
-    vals = [float(v) for _, a, b in items for v in (a, b) if v is not None]
+    H = rowh * len(clean_items) + 24
+    vals = [v for _, a, b in clean_items for v in (a, b) if v is not None]
     # Include zero so a negative before/after value stays inside the viewBox
     # instead of being drawn left of the axis.
     if vals and min(vals) < 0:
@@ -1100,7 +1113,7 @@ def dumbbell(
         out.append(
             f'<text x="{x(t):.1f}" y="{H - 6}" text-anchor="middle">{escape(fmt_num(t, unit))}</text>'
         )
-    for i, (name, a, b) in enumerate(items):
+    for i, (name, a, b) in enumerate(clean_items):
         y = 12 + i * rowh
         out.append(
             f'<text x="{L - 8}" y="{y + 4}" text-anchor="end">{escape(name[:24])}</text>'
@@ -1127,7 +1140,7 @@ def dumbbell(
     )
     table = _table(
         ["", before_label, after_label],
-        [[n, fmt_num(a, unit), fmt_num(b, unit)] for n, a, b in items],
+        [[n, fmt_num(a, unit), fmt_num(b, unit)] for n, a, b in clean_items],
     )
     return _figure(title, svg + legend, note=note, table=table)
 
@@ -1144,11 +1157,14 @@ def waterfall(
     A step whose value is None is drawn as an unknown (hatched outline) and
     stops the running total from claiming to be complete. Unknown signed steps
     leave a known subtotal, not a lower bound on the final total."""
+    clean_steps = [
+        (name, float(v) if v is not None and _finite(v) else None) for name, v in steps
+    ]
     W, H, L, R, T, B = 880, 200, 48, 8, 16, 176
     running = 0.0
     known = True
     tops = []
-    for _, v in steps:
+    for _, v in clean_steps:
         if v is None:
             known = False
             tops.append(running)
@@ -1161,7 +1177,7 @@ def waterfall(
     else:
         vmin, vmax, ticks = 0.0, _nice_max(max(span_vals)), None
     axis_span = (vmax - vmin) or 1.0
-    slot = (W - L - R) / (len(steps) + 1)
+    slot = (W - L - R) / (len(clean_steps) + 1)
     bw = min(48.0, slot * 0.6)
     view_top = 0
     out = [
@@ -1176,7 +1192,7 @@ def waterfall(
         return B - (B - T) * ((v - vmin) / axis_span)
 
     xs = []
-    for i, (name, v) in enumerate(steps):
+    for i, (name, v) in enumerate(clean_steps):
         cx = L + slot * (i + 0.5)
         xs.append(cx)
         if v is None:
@@ -1198,13 +1214,13 @@ def waterfall(
             f'data-tip="{_tip(name, sign + fmt_num(v, unit), f"{running_label} {fmt_num(base + v, unit)}")}" tabindex="0"/>'
             f'<text class="viz-val" x="{cx:.1f}" y="{label_y:.1f}" text-anchor="middle">{escape(sign + fmt_num(v, unit))}</text>'
         )
-        if i + 1 < len(steps):
+        if i + 1 < len(clean_steps):
             nx = L + slot * (i + 1.5)
             out.append(
                 f'<line x1="{cx + bw / 2:.1f}" x2="{nx - bw / 2:.1f}" y1="{y(base + v):.1f}" y2="{y(base + v):.1f}" class="viz-axis"/>'
             )
         base += v
-    cx = L + slot * (len(steps) + 0.5)
+    cx = L + slot * (len(clean_steps) + 0.5)
     xs.append(cx)
     label = total_label + ("" if known else " (known part)")
     tot_top, tot_bot = y(max(running, 0.0)), y(min(running, 0.0))
@@ -1229,13 +1245,13 @@ def waterfall(
         f'<text class="viz-val" x="{cx:.1f}" y="{tot_label_y:.1f}" text-anchor="middle">{total_value}</text>'
     )
     out.append(
-        _x_labels([n for n, _ in steps] + [total_label], xs, H - 6, max_labels=20)
+        _x_labels([n for n, _ in clean_steps] + [total_label], xs, H - 6, max_labels=20)
     )
     svg = f'<svg viewBox="0 {view_top} {W} {H - view_top}" role="img" aria-label="{escape(title, quote=True)}">{"".join(out)}</svg>'
     rows = []
     acc = 0.0
     complete = True
-    for name, v in steps:
+    for name, v in clean_steps:
         if v is not None:
             acc += v
         else:
