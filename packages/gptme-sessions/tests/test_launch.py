@@ -857,3 +857,54 @@ def test_run_launch_default_ledger_comes_from_the_passed_env(tmp_path: Path) -> 
     )
     assert code == 0
     assert [e["event"] for e in read_launch_events(ledger)] == ["start", "end"]
+
+
+def _ctrl_c_in_terminal(tmp_path: Path, child_code: str) -> tuple[int, dict[str, object]]:
+    """Run a wrapped child on its own terminal, press Ctrl-C once it is ready."""
+    pty = pytest.importorskip("pty")
+    ledger = tmp_path / "launches.jsonl"
+    ready = tmp_path / "ready"
+    pid, terminal = pty.fork()
+    if pid == 0:  # new session with the terminal as its controlling one
+        os.environ.update({LAUNCH_LEDGER_ENV: str(ledger), "READY": str(ready)})
+        argv = [sys.executable, "-m", "gptme_sessions", "launch", "--"]
+        os.execv(sys.executable, [*argv, sys.executable, "-c", child_code])
+    try:
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+        os.write(terminal, b"\x03")
+        _, status = os.waitpid(pid, 0)
+    finally:
+        os.close(terminal)
+    return os.waitstatus_to_exitcode(status), read_launch_events(ledger)[-1]
+
+
+def test_ctrl_c_belongs_to_the_child_that_handles_it(tmp_path: Path) -> None:
+    # Like an interactive agent: Ctrl-C cancels the turn and the session goes on.
+    child = (
+        "import os, pathlib, time\n"
+        "try:\n"
+        "    pathlib.Path(os.environ['READY']).touch()\n"
+        "    time.sleep(20)\n"
+        "except KeyboardInterrupt:\n"
+        "    time.sleep(0.5)\n"
+        "    raise SystemExit(7)\n"
+    )
+    code, end = _ctrl_c_in_terminal(tmp_path, child)
+    assert code == 7
+    assert (end["status"], end["exit_code"]) == ("nonzero", 7)
+
+
+def test_ctrl_c_still_ends_a_child_that_does_not_handle_it(tmp_path: Path) -> None:
+    child = (
+        "import os, pathlib, signal, time\n"
+        "assert signal.getsignal(signal.SIGINT) is not signal.SIG_IGN\n"
+        "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+        "pathlib.Path(os.environ['READY']).touch()\n"
+        "time.sleep(20)\n"
+    )
+    code, end = _ctrl_c_in_terminal(tmp_path, child)
+    assert code == 130
+    assert (end["status"], end["error"]) == ("signaled", "SIGINT")

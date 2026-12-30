@@ -367,8 +367,9 @@ def _exec_child(
     ``"signaled"`` (``error`` names the signal); a negative ``returncode``
     is never passed through.
 
-    On Ctrl-C or SIGTERM to the wrapper the child gets SIGTERM and a grace
-    period before SIGKILL, so a nested wrapper can clean up its own child.
+    On SIGTERM to the wrapper the child gets SIGTERM and a grace period before
+    SIGKILL, so a nested wrapper can clean up its own child. Ctrl-C is the
+    child's to handle, see :func:`_exec_child_recording`.
     Each nesting level halves the grace period (see :func:`_grace_for`), so an
     inner wrapper always finishes its own SIGKILL before its parent's deadline.
     """
@@ -421,13 +422,18 @@ def _grace_for(env: Mapping[str, str]) -> float:
 def _exec_child_recording(
     cmd: Sequence[str], env: Mapping[str, str], grace_s: float = _DEFAULT_TERMINATE_GRACE_S
 ) -> tuple[int, str, str | None]:
-    """Like :func:`_exec_child`, but SIGTERM/Ctrl-C yield an ``"interrupted"`` result.
+    """Like :func:`_exec_child`, but SIGTERM yields an ``"interrupted"`` result.
 
     Turning SIGTERM into an exception (main thread only) lets ``_exec_child``
     terminate the child instead of orphaning it, and lets the caller still
     write an ``end`` row.
+
+    Ctrl-C reaches the child directly, as part of the same foreground process
+    group, and an interactive agent uses it to cancel one turn. So the wrapper
+    does nothing on SIGINT and reports how the child really ended.
     """
     previous = None
+    previous_int = None
     if threading.current_thread() is threading.main_thread():
         fired = False
 
@@ -440,15 +446,18 @@ def _exec_child_recording(
             raise _Terminated
 
         previous = signal.signal(signal.SIGTERM, _on_term)
+        if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
+            # A handler, not SIG_IGN: the child would inherit SIG_IGN.
+            previous_int = signal.signal(signal.SIGINT, lambda signum, frame: None)
     try:
         return _exec_child(cmd, env, grace_s)
-    except KeyboardInterrupt:
-        return 130, "interrupted", "KeyboardInterrupt"
     except _Terminated:
         return 143, "interrupted", "SIGTERM"
     finally:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
+        if previous_int is not None:
+            signal.signal(signal.SIGINT, previous_int)
 
 
 def _first_set(*values: Any) -> Any:
