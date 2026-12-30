@@ -212,8 +212,9 @@ def _check_slot_name(sub: str) -> None:
     """Raise ``ValueError`` unless ``sub`` is one plain file name part.
 
     It is filled into the path templates, which may consist of ``{sub}`` alone.
+    ``:`` counts because ``C:x`` names another drive's directory on Windows.
     """
-    if sub in ("", ".", "..") or any(char in sub for char in "/\\\0"):
+    if sub in ("", ".", "..") or any(char in sub for char in "/\\:\0"):
         raise ValueError(f"invalid subscription name: {sub!r}")
 
 
