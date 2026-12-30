@@ -10,10 +10,13 @@ import hashlib
 import hmac
 import http.client
 import json
+import logging
 import time
 import urllib.error
 import urllib.request
 from typing import Callable
+
+logger = logging.getLogger(__name__)
 
 DELIVER_PATH = "/calls/deliver"
 SIGNATURE_HEADER = "X-Voice-Signature"
@@ -118,7 +121,10 @@ def deliver_into_live_call(
             ValueError,
             KeyError,
             TypeError,
-        ):
+        ) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code != 404:
+                # Still dialed below, but a bad request or clock must be visible.
+                logger.warning("Voice server refused request %s: %s", request_id, exc)
             # Includes HTTPError: a server without this route answers 404.
             errors += 1
             if not seen_live or errors >= _MAX_CONSECUTIVE_ERRORS:

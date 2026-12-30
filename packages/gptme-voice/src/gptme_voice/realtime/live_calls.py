@@ -115,13 +115,10 @@ class _Injected:
             len(prepared & _spoken(transcript)) / len(prepared) >= needed
         ):
             return True
-        # Or a paraphrase of what was still missing. Only words new to the call
-        # count, so ordinary conversation does not add up to a delivery.
-        missing = prepared - _spoken(transcript[: self.turns_before])
-        return bool(missing) and (
-            len(missing & _spoken(after)) / len(missing)
-            >= _DELIVERED_SHARE_AFTER_ATTEMPT
-        )
+        # Or a paraphrase that never names it. Only words new to the call count,
+        # so ordinary conversation does not add up to a delivery.
+        new = prepared & _spoken(after) - _spoken(transcript[: self.turns_before])
+        return len(new) / len(prepared) >= _DELIVERED_SHARE_AFTER_ATTEMPT
 
 
 @dataclass

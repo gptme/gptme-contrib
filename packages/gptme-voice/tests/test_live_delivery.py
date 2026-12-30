@@ -11,6 +11,7 @@ import http.client
 import json
 import socket
 import time
+import urllib.error
 
 import pytest
 import uvicorn
@@ -193,7 +194,7 @@ def test_a_reply_about_something_else_is_not_the_delivery(run):
             await client.speak("Release shipped yesterday, we should decide pricing.")
             scheduled = h.schedule()
             await _until(lambda: client.injected)
-            await client.speak("Sure, what's up?")
+            await client.speak("Sure, before that, what's up?")
         assert await scheduled == "no_live_call"
 
     run(scenario)
@@ -535,6 +536,16 @@ def test_scheduler_outcomes():
     ended = ["no_live_call"] * 2
     assert _outcome(["injected"] * 4 + ended, wait_seconds=20) == "no_live_call"
     assert _outcome(["injected"] * 4 + [down] * 12, wait_seconds=20) == "no_live_call"
+
+
+def test_a_refused_request_is_dialed_and_logged(caplog):
+    def refusal(code):
+        return urllib.error.HTTPError("http://unused", code, "refused", None, None)
+
+    assert _outcome([refusal(404)]) == "no_live_call"  # A server without the route.
+    assert not caplog.records
+    assert _outcome([refusal(403)]) == "no_live_call"
+    assert "403" in caplog.text
 
 
 def test_unrelated_talk_after_injection_is_not_delivery():
