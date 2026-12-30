@@ -942,6 +942,8 @@ class OpenAIRealtimeClient:
                 }
             },
         )
+        # Caller words, like speech: they end any waiting hangup check.
+        self.caller_speech_generation += 1
         await self._send_event("response.create", {})
 
     @property

@@ -228,7 +228,10 @@ async def test_new_speech_without_its_transcript_invalidates_the_old_retry():
 
 
 @pytest.mark.asyncio
-async def test_typed_message_during_the_poll_invalidates_the_old_attempt(monkeypatch):
+@pytest.mark.parametrize("entry", ["typed", "local_text"])
+async def test_typed_message_during_the_poll_invalidates_the_old_attempt(
+    monkeypatch, entry
+):
     from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
 
     from .voice_fakes import _FakeWebSocket
@@ -267,11 +270,16 @@ async def test_typed_message_during_the_poll_invalidates_the_old_attempt(monkeyp
     )
     pending = asyncio.create_task(bridge.handle_function_call("hangup", {}))
     await asyncio.wait_for(polled.wait(), timeout=1)
-    # What browser_call.handle_typed_message does once the provider has it.
-    await client.send_typed_message(
-        "Wait, answer another question",
-        on_delivered=lambda: turns.append(_user("Wait, answer another question")),
-    )
+    if entry == "typed":
+        # What browser_call.handle_typed_message does once the provider has it.
+        await client.send_typed_message(
+            "Wait, answer another question",
+            on_delivered=lambda: turns.append(_user("Wait, answer another question")),
+        )
+    else:
+        # The /local endpoint: server.py appends the turn, then sends the text.
+        turns.append(_user("Wait, answer another question"))
+        await client.send_text_message("Wait, answer another question")
     assert (await asyncio.wait_for(pending, timeout=1))[
         "status"
     ] == "goodbye_not_recognised"
@@ -489,6 +497,8 @@ def test_caller_ends_the_call(text):
         "Please don't hang up or disconnect.",
         "Don't hang up, disconnect or say goodbye.",
         "Never end the call and don't say bye.",
+        "Don't say bye or goodbye.",
+        "Don't hang up and goodbye is not what I mean.",
         "Do not stop the call and do not hang up yet.",
     ],
 )

@@ -34,7 +34,7 @@ _NOT_AN_END_RE = re.compile(
     + _ENDING_PHRASE
     + r"(?:\s+(?:(?:or|and|nor)\s+)?"
     + _ENDING_PHRASE
-    + r")*\b",
+    + r"|\s+(?:or|and|nor)\s+(?:good)?bye)*\b",
     re.IGNORECASE,
 )
 _CALLER_ENDS_CALL_RE = re.compile(
