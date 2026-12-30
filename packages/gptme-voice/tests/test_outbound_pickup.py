@@ -182,6 +182,28 @@ def test_unanswered_call_closes_its_session(server, monkeypatch) -> None:
     asyncio.run(exercise())
 
 
+def test_call_that_ended_before_the_request_is_not_prepared(
+    server, monkeypatch
+) -> None:
+    placed = _Placed(monkeypatch)
+
+    async def exercise() -> None:
+        assert await _status(server) == 200
+        assert await _post(server, "/outbound/prepare", json=placed.prepare) == 200
+        await asyncio.sleep(0.05)
+        assert server.made == []
+
+    asyncio.run(exercise())
+
+
+def test_status_with_a_malformed_host_is_refused(server) -> None:
+    async def exercise() -> None:
+        path = "/outbound/status"
+        assert await _post(server, path, headers={"Host": "["}) == 403
+
+    asyncio.run(exercise())
+
+
 def test_status_is_accepted_for_a_public_url_with_a_path(server, monkeypatch) -> None:
     base = "https://proxy.example/voice"
     assert (

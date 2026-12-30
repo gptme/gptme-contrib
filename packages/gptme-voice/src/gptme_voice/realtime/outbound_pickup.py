@@ -85,16 +85,20 @@ async def _call_ended(server: "VoiceServer", request: Request) -> PlainTextRespo
     ]
     validator = RequestValidator(auth_token)
     signature = request.headers.get("X-Twilio-Signature", "")
-    if not any(
-        validator.validate(
-            server_url(build_stream_url(base), STATUS_PATH), form, signature
-        )
-        for base in bases
-        if base
-    ):
+
+    def signed_for(base: str) -> bool:
+        try:
+            url = server_url(build_stream_url(base), STATUS_PATH)
+        except ValueError:  # a malformed Host header or setting
+            return False
+        return bool(validator.validate(url, form, signature))
+
+    if not any(signed_for(base) for base in bases if base):
         logger.warning("Rejected call status with invalid Twilio signature")
         return PlainTextResponse("Forbidden", status_code=403)
     call_sid = str(form.get("CallSid", ""))
+    # A call can fail before the request to prepare it arrives: refuse that then.
+    server._remember_outbound_call(call_sid)
     if call_sid in server._prewarm_call_sids:
         logger.info(
             "Call %s ended (%s); closing its prepared session",

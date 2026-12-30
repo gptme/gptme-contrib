@@ -1147,7 +1147,7 @@ class VoiceServer:
         # A call we place is prepared under its CallSid instead of a number, so
         # it and a call from the same person don't replace each other.
         self._prewarm_call_sids: dict[str, str] = {}
-        # CallSids of calls we placed that are prepared or already answered.
+        # CallSids of calls we placed that are prepared, answered or over.
         # A late or replayed request to prepare one opens no second session.
         self._outbound_call_sids: set[str] = set()
         # Max seconds a pre-warm session is kept before being discarded
