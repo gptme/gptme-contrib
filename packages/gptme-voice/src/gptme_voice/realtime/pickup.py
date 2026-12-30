@@ -1,4 +1,4 @@
-"""Prepare a call's greeting while the phone still rings.
+"""Prepare a call's greeting while the phone still rings, here or at the callee.
 
 A pre-warmed session saves the connection time, but generating the greeting
 takes another 1.5 s or so. This starts it before the call is answered and holds
@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 # Twilio gives up on the webhook after 15 s. When this runs out the call is
 # answered anyway and starts the way it did before.
 ANSWER_WAIT_SECONDS = 6.0
+
+# How long the session for a call we place is kept. Twilio lets the callee's
+# phone ring for 60 s, and reports a call nobody answers, which closes it sooner.
+OUTBOUND_TTL_SECONDS = 75.0
 
 # Stop feeding silence to a session nobody picks up (the caller hung up while
 # it rang). GPT-Live stands still without input, so this also stops it talking.
@@ -78,6 +82,8 @@ class PreparedGreeting:
         self._held: deque[tuple[str, tuple, str]] = deque()
         self._task: asyncio.Task[None] | None = None
         self._released = asyncio.Event()
+        self._audio_held = False
+        self._said = False
         for name in _HELD_CALLBACKS:
             setattr(client, name, self._recorder(name))
         client.before_function_call = self._wait_for_call
@@ -92,6 +98,10 @@ class PreparedGreeting:
         def record(*args: Any) -> None:
             # The call record dates a turn by when it was said, not replayed.
             self._held.append((name, args, current_transcript_start()))
+            if name == "on_audio":
+                self._audio_held = True
+            elif name == "on_response_end" and self._audio_held:
+                self._said = True
             # A reply that ends without audio has nothing more to wait for.
             if name in ("on_audio", "on_response_end"):
                 self.ready.set()
@@ -103,6 +113,14 @@ class PreparedGreeting:
         # Answer now: the greeting may depend on this tool's result.
         self.ready.set()
         await self._released.wait()
+
+    @property
+    def usable(self) -> bool:
+        """Whether the session can still take a call."""
+        # The provider may have closed an idle session while the phone rang.
+        receiving = getattr(self.client, "_receive_task", None)
+        closed = isinstance(receiving, asyncio.Task) and receiving.done()
+        return not (self.failed or closed)
 
     def start(self) -> None:
         """Watch the connected session, and feed it if it needs input to speak."""
@@ -123,7 +141,9 @@ class PreparedGreeting:
     async def _feed_silence(self) -> None:
         frame = _silent_frame(self.client.session_config)
         deadline = time.monotonic() + _FEED_LIMIT_SECONDS
-        while time.monotonic() < deadline:
+        # Once the greeting is said, more silence only makes the session ask
+        # whether anyone is there, and the callee would hear that too.
+        while not self._said and time.monotonic() < deadline:
             await self.client.send_audio(frame)
             await asyncio.sleep(_FRAME_SECONDS)
 

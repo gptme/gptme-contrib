@@ -369,6 +369,15 @@ An incoming call keeps ringing while the server connects to the provider and
 generates the greeting, and is answered when the greeting is ready to play
 (at most 6 seconds later; after that it is answered anyway, and the greeting
 follows when it is ready).
+
+For a call placed with `create_outbound_call` or `gptme-voice-call`, the greeting
+is prepared while the callee's phone rings. Right after placing the call, the
+client sends the call's signed parameters over https to `/outbound/prepare`; Twilio reports
+the end of the call to `/outbound/status`, which closes the session of a call
+nobody answered (after 75 seconds it is closed in any case). Both routes must be
+reachable at the public base URL. If the preparation fails or is too slow, the
+session is started after pickup.
+
 Each phone call's record has `metadata.answer_to_first_audio_ms`: the time from
 the start of the media stream to the first audio sent to the caller.
 
@@ -436,7 +445,8 @@ a transient drop. Without this protocol, disconnect ends the call.
 | `realtime/missed_call_context.py` | Callback-history notes and callback context loading |
 | `realtime/twilio_integration.py`, `call.py` | Twilio TwiML, signing, outbound calls |
 | `realtime/client.py` | Local mic/speaker test client |
-| `realtime/pickup.py` | Prepares the greeting while an incoming call rings |
+| `realtime/pickup.py` | Prepares the greeting while a call rings |
+| `realtime/outbound_pickup.py` | Routes that prepare a call we place, and drop it if nobody answers |
 | `realtime/audio.py`, `latency.py` | PCM ↔ μ-law conversion, latency tracing |
 | `rag.py`, `vision.py`, `handoff.py`, `body/` | Workspace search, camera bridge, handoff protocol, body adapters |
 
