@@ -3535,7 +3535,9 @@ def _overdue_gate(task):
     return min(candidates, key=lambda c: c[0]) if candidates else None
 
 
-def _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, exclude_pool):
+def _print_overdue_waiting(
+    all_tasks, output_json, output_jsonl, pool_filter, exclude_pool, json_extra
+):
     """Print blocked tasks whose wait: date or typed gate.deadline has passed."""
     gates = {}
     for task in all_tasks:
@@ -3571,7 +3573,11 @@ def _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, ex
     if output_json:
         print(
             json.dumps(
-                {"overdue_tasks": [_row(t) for t in overdue_tasks], "count": len(overdue_tasks)},
+                {
+                    "overdue_tasks": [_row(t) for t in overdue_tasks],
+                    "count": len(overdue_tasks),
+                    **json_extra,
+                },
                 indent=2,
             )
         )
@@ -3708,10 +3714,12 @@ def ready(
         # Checkboxes are counted below, for the ready tasks only.
         all_tasks = load_tasks(tasks_dir, include_subtasks=overdue)
     if overdue:
-        if skip_claimed:
-            held = get_claimed_task_ids(repo_root) or set()
-            all_tasks = [task for task in all_tasks if not is_claimed(task, held)]
-        _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, exclude_pool)
+        held = get_claimed_task_ids(repo_root) if skip_claimed else set()
+        all_tasks = [task for task in all_tasks if not is_claimed(task, held or set())]
+        unknown = {"claims_unknown": True} if held is None else {}
+        _print_overdue_waiting(
+            all_tasks, output_json, output_jsonl, pool_filter, exclude_pool, unknown
+        )
         return
 
     if not all_tasks:
@@ -4095,6 +4103,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order, skip_
                         "next_task": None,
                         "alternatives": [],
                         "error": "No ready tasks found",
+                        **({"claims_unknown": True} if claims_unknown else {}),
                     },
                     indent=2,
                 )

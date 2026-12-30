@@ -315,3 +315,22 @@ def test_next_skip_claimed_when_everything_is_claimed(tasks_dir: Path) -> None:
     data = json.loads(_run(tasks_dir, "next", "--skip-claimed", "--json").stdout)
     assert data["next_task"] is None
     assert "claimed" in data["error"]
+
+
+@pytest.mark.parametrize("args", [["next"], ["ready", "--overdue"]])
+def test_json_says_claims_are_unknown_when_nothing_is_ready(tmp_path: Path, args) -> None:
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    write_task(
+        tasks,
+        "blocked",
+        state="todo",
+        created="2026-01-01T00:00:00",
+        waiting_for="x",
+        wait="2026-01-02",
+    )
+    assert "claims_unknown" not in json.loads(_run(tasks, *args, "--skip-claimed", "--json").stdout)
+    _corrupt(tmp_path / DB)
+    assert (
+        json.loads(_run(tasks, *args, "--skip-claimed", "--json").stdout)["claims_unknown"] is True
+    )
