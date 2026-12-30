@@ -39,6 +39,13 @@ from typing import (
 )
 
 import click
+from gptodo import expiry
+from gptodo.archive import _to_utc
+from gptodo.expiry import (
+    EXPIRE_DEFAULT_DAYS,
+    EXPIRE_DEFAULT_STATES,
+    EXPIRE_ELIGIBLE_STATES,
+)
 from gptodo.frontmatter_compat import frontmatter
 from rich.console import Console
 from rich.markup import escape as markup_escape
@@ -4428,67 +4435,13 @@ def stale(
 # =============================================================================
 # Auto-expire (Gordon 2026-07-01)
 #
-# Prevents the queue from growing unboundedly by auto-reaping tasks that have
-# sat quiet in eligible states (default: backlog, todo, someday) for longer
-# than the expire window (default: 90 days since `created`).
+# Reaps tasks that sat untouched in the queue for the whole window. The rules
+# (which states, what counts as quiet, what is kept) live in `gptodo.expiry`.
 #
-# Auto-expire fires from `created`, NOT `modified`, because a task that only
-# gets touched by lint/reformat still hasn't been *worked* — using mtime would
-# let queue drift hide behind incidental edits. If a task genuinely deserves
-# to survive the window, the operator should progress it (todo → active) or
-# park it (someday), not just poke at the file.
-#
-# Design choices:
-#   - `expired` is a *soft-terminal* state: it can be revived via
-#     `gptodo edit --set state <backlog|todo>` without --force. The point is
-#     unclutter, not permanent kill.
-#   - `expired_from` records the pre-expire state so revival can restore it.
-#   - Tasks with `recur:` set are NEVER auto-expired — they're legitimately
-#     dormant between fires. Same for tasks with a future `wait:` date.
-#   - Tasks in `active`, `waiting`, or `ready_for_review` are NEVER
-#     auto-expired regardless of age: they represent live work / blocked-on-
-#     external / awaiting-review. Age there is a symptom, not queue rot.
+# `expired` is a *soft-terminal* state: it can be revived via
+# `gptodo edit --set state <backlog|todo>` without --force. `expired_from` and
+# `expired_at` are receipts of the reaping, never read as a clock for the next one.
 # =============================================================================
-
-# Which states are eligible for auto-expire. Anything not on this list is
-# never reaped by `gptodo expire`, no matter how old.
-EXPIRE_ELIGIBLE_STATES: List[str] = ["backlog", "todo", "someday"]
-
-# Default window (days since `created`) after which an eligible task expires.
-# Configurable via `--days` on the CLI.
-EXPIRE_DEFAULT_DAYS: int = 90
-
-
-def _normalize_expire_datetime(value: datetime) -> datetime:
-    """Normalize datetimes used by `expire` to a comparable naive UTC form."""
-    if value.tzinfo is None:
-        return value
-    return value.astimezone(timezone.utc).replace(tzinfo=None)
-
-
-def _task_is_expirable(task: TaskInfo, cutoff: datetime, eligible_states: List[str]) -> bool:
-    """Decide whether a task is a candidate for auto-expire.
-
-    Returns True when ALL of:
-      - task.state is in `eligible_states`
-      - task.created is on/before `cutoff`
-      - task has no `recur:` field (recurring tasks are legitimately dormant)
-      - task has no future `wait:` date (waited-on tasks aren't stale)
-      - task.priority is not "high" (high-priority tasks are intentionally kept)
-    """
-    if task.state not in eligible_states:
-        return False
-    if task.recur:
-        return False
-    if _normalize_expire_datetime(task.created) > cutoff:
-        return False
-    # Future wait: means the task is intentionally hidden until then; not stale.
-    if task_is_waiting_for_date(task):
-        return False
-    # High-priority tasks are explicitly important; don't silently reap them.
-    if task.priority == "high":
-        return False
-    return True
 
 
 @cli.command("expire")
@@ -4499,7 +4452,7 @@ def _task_is_expirable(task: TaskInfo, cutoff: datetime, eligible_states: List[s
     envvar="GPTODO_EXPIRE_DAYS",
     show_default=True,
     help=(
-        "Auto-expire tasks whose `created` date is older than this many days. "
+        "Auto-expire tasks that were not touched for this many days. "
         "Can also be set via GPTODO_EXPIRE_DAYS env var."
     ),
 )
@@ -4510,7 +4463,7 @@ def _task_is_expirable(task: TaskInfo, cutoff: datetime, eligible_states: List[s
     type=click.Choice(EXPIRE_ELIGIBLE_STATES),
     help=(
         "Restrict auto-expire to specific state(s). Repeatable. "
-        f"Default: {', '.join(EXPIRE_ELIGIBLE_STATES)}."
+        f"Default: {', '.join(EXPIRE_DEFAULT_STATES)}."
     ),
 )
 @click.option(
@@ -4527,21 +4480,24 @@ def _task_is_expirable(task: TaskInfo, cutoff: datetime, eligible_states: List[s
 def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool):
     """Auto-expire long-quiet tasks to unclutter the queue.
 
-    Walks task files, finds tasks in eligible states (default:
-    backlog/todo/someday) whose `created` date is older than `--days`, and
-    transitions them to `expired`. `expired_from` and `expired_at` are stamped
-    in frontmatter so revival is a one-liner:
+    Finds tasks in backlog/todo that nobody touched for `--days` days and
+    transitions them to `expired`. The clock is the latest of `created`, the
+    last change (`modified` field, file mtime, last git commit) and a passed
+    `wait:` date, in UTC. `expired_from` and `expired_at` are stamped in
+    frontmatter, and revival is a one-liner:
 
         gptodo edit <task> --set state backlog
 
     Skipped by design:
       - Tasks in active/waiting/ready_for_review (live work).
+      - Tasks in someday, unless you pass `--state someday`.
       - Tasks with `recur:` set (legitimately dormant between fires).
       - Tasks with a future `wait:` date (intentionally hidden).
-      - Tasks with `priority: high` (explicitly important, never silently reaped).
+      - Tasks with `priority: high` or `urgent`, or a `value:` other than internal.
+      - Tasks that an unfinished task depends on.
 
     Examples:
-        gptodo expire                       # 90d default, all eligible states
+        gptodo expire                       # 90d default, backlog and todo
         gptodo expire --days 60             # tighter window
         gptodo expire --state backlog       # only reap backlog
         gptodo expire --dry-run             # preview, don't modify
@@ -4555,7 +4511,7 @@ def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool)
             console.print(f"[red]Error: {msg}[/]")
         raise SystemExit(1)
 
-    eligible = list(states) if states else list(EXPIRE_ELIGIBLE_STATES)
+    eligible = list(states) if states else list(EXPIRE_DEFAULT_STATES)
 
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
@@ -4579,24 +4535,27 @@ def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool)
             console.print("[yellow]No tasks found![/]")
         return
 
-    now = _normalize_expire_datetime(datetime.now(timezone.utc))
-    cutoff = now - timedelta(days=days)
-
-    candidates = [t for t in all_tasks if _task_is_expirable(t, cutoff, eligible)]
-    candidates.sort(key=lambda t: _normalize_expire_datetime(t.created))
+    now = expiry.utc_now()
+    policy = expiry.ExpiryPolicy(tasks_dir, all_tasks, now - timedelta(days=days), eligible)
+    quiet = {task.path: policy.quiet_since(task) for task in policy.candidates}
+    candidates = sorted(policy.candidates, key=lambda t: quiet[t.path])
 
     expired_at_str = now.strftime("%Y-%m-%d")
 
     expired_records: List[Dict[str, Any]] = []
     for task in candidates:
-        created = _normalize_expire_datetime(task.created)
-        age_days = (now - created).days
+        # Fall back to the parsed value when `created` is missing or malformed.
+        created = _to_utc(task.metadata.get("created") or "") or task.created.astimezone(
+            timezone.utc
+        )
         record = {
             "id": task.id,
             "path": str(task.path.relative_to(repo_root)),
             "from_state": task.state,
             "created": created.strftime("%Y-%m-%d"),
-            "age_days": age_days,
+            "age_days": (now - created).days,
+            "quiet_since": quiet[task.path].strftime("%Y-%m-%d"),
+            "quiet_days": (now - quiet[task.path]).days,
         }
         if not dry_run:
             # Stamp frontmatter and rewrite the file. We intentionally do this
@@ -4610,7 +4569,7 @@ def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool)
                 if not fresh_tasks:
                     raise TransitionError("Task is no longer readable")
                 fresh = fresh_tasks[0]
-                if not _task_is_expirable(fresh, cutoff, eligible):
+                if not policy.allows(fresh):
                     raise TransitionError("Task is no longer expirable")
                 return [
                     ("set", "expired_from", fresh.state),
@@ -4655,14 +4614,14 @@ def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool)
     table = Table(show_header=True, header_style="bold")
     table.add_column("Task", style="cyan")
     table.add_column("From", style="yellow")
-    table.add_column("Age (days)", justify="right", style="red")
-    table.add_column("Created", style="dim")
+    table.add_column("Quiet (days)", justify="right", style="red")
+    table.add_column("Quiet since", style="dim")
     for rec in expired_records:
         table.add_row(
             rec["id"],
             rec["from_state"],
-            str(rec["age_days"]),
-            rec["created"],
+            str(rec["quiet_days"]),
+            rec["quiet_since"],
         )
     console.print(table)
 
