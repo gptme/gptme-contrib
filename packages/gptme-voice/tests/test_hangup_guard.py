@@ -88,7 +88,16 @@ async def test_goodbye_transcribed_after_the_tool_call_still_counts():
 
 
 @pytest.mark.asyncio
-async def test_hangup_after_the_skipped_question_is_answered_goes_through():
+@pytest.mark.parametrize(
+    ("answers", "status"),
+    [
+        (["Hm?", "No, keep it."], "hanging_up"),
+        (["No.", "But tell me more.", "How long?"], "goodbye_not_recognised"),
+    ],
+)
+async def test_only_the_hangup_right_after_the_skipped_question_is_exempt(
+    answers, status
+):
     turns = [_user("Okay, bye.")]
     hung_up: list[str | None] = []
 
@@ -102,11 +111,11 @@ async def test_hangup_after_the_skipped_question_is_answered_goes_through():
     )
     first = await bridge.handle_function_call("hangup", {})
     assert first["status"] == "question_pending"
-    turns += [_user("Hm?"), _user("No, keep it.")]
+    turns += [_user(answer) for answer in answers]
 
     result = await bridge.handle_function_call("hangup", {"reason": "answered"})
-    assert result["status"] == "hanging_up"
-    assert hung_up == ["answered"]
+    assert result["status"] == status
+    assert hung_up == (["answered"] if status == "hanging_up" else [])
 
 
 @pytest.mark.asyncio
@@ -148,6 +157,8 @@ def test_caller_ends_the_call(text):
     [
         "One more quick attempt.",
         "Please don't hang up.",
+        "You shouldn't hang up yet.",
+        "Don't stop the call yet.",
         "Do not just end the call.",
         "Are you done with the report?",
         "What happens when the build ends?",

@@ -23,8 +23,9 @@ _POLL_SECONDS = 0.05
 # Transcripts keep fillers and stray punctuation: "done with this uh, call".
 _NOISE_RE = re.compile(r"(?:[^\w']|\b(?:uh|uhm|um|er|erm|eh|ehm)\b)+", re.IGNORECASE)
 _NOT_AN_END_RE = re.compile(
-    r"\b(?:don't|do not|didn't|did not|never)\s+(?:\w+\s+){0,2}?"
-    r"(?:hang\s*up|end\s+(?:the|this)\s+call|disconnect)\b",
+    r"\b(?:\w+n't|not|never)\s+(?:\w+\s+){0,2}?"
+    r"(?:hang(?:ing)?\s*up|disconnect"
+    r"|(?:end|ending|conclude|finish|stop)\s+(?:the|this|our)\s+call)\b",
     re.IGNORECASE,
 )
 _CALLER_ENDS_CALL_RE = re.compile(
@@ -75,7 +76,7 @@ class UnrequestedHangupGuard:
         self._transcript_provider = transcript_provider
         self._extract_turn = extract_turn
         self._deferred_at_turn = 0
-        self._allow_next = False
+        self._allowed_until_turn = 0
 
     def _caller_turns(self) -> list[str]:
         if self._transcript_provider is None:
@@ -88,12 +89,17 @@ class UnrequestedHangupGuard:
             return []
 
     def allow_next(self) -> None:
-        """Let the next hangup through: the model was just told when to repeat it."""
-        self._allow_next = True
+        """Let the hangup after the caller's answer through.
+
+        The model was just told to ask something and then hang up. Later in the
+        conversation the hangup is checked again.
+        """
+        self._allowed_until_turn = len(self._caller_turns()) + _RECENT_CALLER_TURNS
 
     async def should_defer(self) -> bool:
-        allowed, self._allow_next = self._allow_next, False
         caller_turns = self._caller_turns()
+        allowed = len(caller_turns) <= self._allowed_until_turn
+        self._allowed_until_turn = 0
         # No caller words: voicemail, silence or no transcript. Nothing to judge.
         if allowed or not caller_turns or self._deferred_at_turn == len(caller_turns):
             return False
