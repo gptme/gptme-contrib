@@ -92,7 +92,9 @@ class TwilioPlayback:
     def response_finished(self) -> None:
         self._response_done.set()
         self._generated_at = utc_now_iso()
-        if self._reply_sent_audio:
+        # Not a reply that was cut: audio of it that arrives late plays in the next
+        # run, but its turn belongs to the run that was cut.
+        if self._reply_sent_audio and not self.interrupted:
             self._run_playouts.append(self._playing_until)
         self._reply_sent_audio = False
 

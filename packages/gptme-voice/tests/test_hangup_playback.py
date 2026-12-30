@@ -521,3 +521,22 @@ def test_a_tool_sound_cue_delays_the_audio_queued_after_it():
         assert playback.cuts[0].heard == 0
 
     asyncio.run(run())
+
+
+def test_late_audio_of_a_cut_reply_is_no_reply_in_the_next_run():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.response_started()  # A
+        playback.audio_sent(8000 * 60)
+        playback.cancel_hangup()
+        playback.audio_sent(400)  # Under way when A was cut: 50 ms.
+        playback.response_finished()
+        playback.response_started()  # B: the brief.
+        playback.audio_sent(8000 * 60)
+        await asyncio.sleep(0.1)  # A's late chunk has played out, B has not.
+        playback.cancel_hangup()
+        assert playback.cuts[1].heard == 0
+
+    asyncio.run(run())
