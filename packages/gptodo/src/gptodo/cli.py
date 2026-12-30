@@ -2611,7 +2611,7 @@ def triage_cmd(output_json: bool) -> None:
     is_flag=True,
     help=(
         "Bypass state-transition legality check. Required for illegal transitions "
-        "(e.g. active → todo). Use only when you know what you're doing — the "
+        "(e.g. draft → active). Use only when you know what you're doing — the "
         "transition table exists to catch loop drift like watch-* tasks stuck in "
         "'active' when they should be 'waiting'."
     ),
@@ -2832,8 +2832,8 @@ def edit(
             #      GPTODO_STRICT_TRANSITIONS=1 to promote these to BLOCK.
             #   3. Legal transition: silent (normal case).
             #
-            # This catches the class of drift where watch-* tasks get flipped
-            # active→todo (should be `waiting`), while not breaking common
+            # Leaving active for todo/backlog is legal, but warns below when a
+            # blocker is still set (should be `waiting`). This does not break common
             # shortcuts like todo→done that appear in existing tests + real
             # workflows.
             if field == "state":
@@ -3181,7 +3181,7 @@ def edit(
                     "tasks/<id>.md path or issue ref that owns it, or 'declined: <reason>'[/]"
                 )
 
-    from gptodo.lifecycle import run_completion_effects
+    from gptodo.lifecycle import requeue_blockers, run_completion_effects
 
     completion_paths: list[Path] = []
     task_results: list[dict] = []
@@ -3197,6 +3197,14 @@ def edit(
                     f"{task.name}: {exc}" if subtask_edits else str(exc),
                     task_id=task.name,
                     click_error=bool(subtask_edits),
+                )
+            left = requeue_blockers(result.old_state, result.effective_state, result.post.metadata)
+            if left:
+                console.print(
+                    f"[yellow]Warning: {_plain(task.name)} is back in "
+                    f"'{result.effective_state}' but still has {' and '.join(left)}. "
+                    "Clear it (--set waiting_for none; remove a gate from the file), "
+                    "or use state 'waiting'.[/]"
                 )
             # Same states as mutate_task: a cancelled task releases its dependents too.
             if result.requested_state in ("done", "cancelled") and result.effective_state in (
@@ -5155,7 +5163,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
             task.state == "cancelled"
             or recurring_closed_issue
             or (issue_state == "CLOSED" and task.state == "done")
-            or (issue_state == "OPEN" and task.state in ["backlog", "active", "waiting"])
+            or (issue_state == "OPEN" and task.state in ["backlog", "todo", "active", "waiting"])
         )
 
         # Check for new activity since waiting_since (Issue #241 feature)
@@ -7662,6 +7670,7 @@ def transitions_cmd(output_json: bool):
                 console.print(f"  {state} [dim](terminal state)[/]")
         console.print("\n[dim]State flow: backlog → todo → active → ready_for_review → done[/]")
         console.print("[dim]Alternate: active → waiting → active → done[/]")
+        console.print("[dim]Requeue:   active → todo/backlog (unfinished work)[/]")
         console.print("[dim]Deferred:  any → someday → backlog/todo (revive when ready)[/]")
         console.print("[dim]Draft:     backlog/todo/active → draft → backlog/todo (release)[/]")
 

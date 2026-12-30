@@ -137,9 +137,9 @@ def test_json_empty_tasks_with_subtask_refusal(tasks_dir: Path) -> None:
 
 
 def test_json_strict_transition_refusal(tasks_dir: Path, monkeypatch) -> None:
-    _write(tasks_dir, state="active")
+    _write(tasks_dir, state="draft")
     monkeypatch.setenv("GPTODO_STRICT_TRANSITIONS", "1")
-    payload, code = _edit_json(tasks_dir, "t", "--set", "state", "todo")
+    payload, code = _edit_json(tasks_dir, "t", "--set", "state", "active")
     assert code == payload["exit"] == 1
     assert "illegal transition" in payload["error"]
 
@@ -237,14 +237,14 @@ def test_click_usage_errors_are_not_json(tasks_dir: Path) -> None:
     assert "No such option" in result.stderr
 
 
-@pytest.mark.parametrize("state,strict", [("done", False), ("active", True)])
+@pytest.mark.parametrize("state,strict", [("done", False), ("draft", True)])
 def test_json_batch_identifies_transition_refusal(
     tasks_dir: Path, monkeypatch, state, strict
 ) -> None:
     _write(tasks_dir, "blocked", state=state)
     if strict:
         monkeypatch.setenv("GPTODO_STRICT_TRANSITIONS", "1")
-    payload, code = _edit_json(tasks_dir, "t", "blocked", "--set", "state", "todo")
+    payload, code = _edit_json(tasks_dir, "t", "blocked", "--set", "state", "active")
     assert code == payload["exit"] == 1
     assert payload["id"] == "blocked"
 

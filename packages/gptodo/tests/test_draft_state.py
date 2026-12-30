@@ -52,8 +52,8 @@ def test_paused_is_not_a_guard() -> None:
     assert normalize_state("paused", warn=False) == "backlog"
 
 
-def test_draft_transitions_out_to_backlog_todo_cancelled() -> None:
-    assert set(VALID_TRANSITIONS["draft"]) == {"backlog", "todo", "cancelled"}
+def test_draft_can_be_released_deferred_or_dropped() -> None:
+    assert set(VALID_TRANSITIONS["draft"]) == {"backlog", "todo", "someday", "cancelled"}
 
 
 def test_ready_excludes_draft_tasks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
