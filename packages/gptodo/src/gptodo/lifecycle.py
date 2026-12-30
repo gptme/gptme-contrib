@@ -122,7 +122,7 @@ def validate_transition(
         return str(new)
     if force or intent == "operator_reopen":
         return str(new)
-    if intent == "sync_reopen" and old == "done" and new == "active":
+    if intent == "sync_reopen" and old == "done" and new == "todo":
         return str(new)
     # Requeue returns an active task to a queue state: todo, or backlog when the
     # claim that promoted it is released (receipt-bound restore).
