@@ -1307,3 +1307,17 @@ def test_a_push_that_is_still_running_is_not_a_cheap_one(db, waits) -> None:
         )
     # The run of three days ago has lost its result; its push is not held back forever.
     assert numbers(db)["per_push"]["pr"]["count"] == 1
+
+
+def test_a_waiting_run_holds_back_only_its_own_push(db) -> None:
+    waits = {"status": "in_progress", "conclusion": "", "minutes": None}
+    when = ago(hours=1)
+    # One commit: finished on the default branch and on pull request 1, while a
+    # deployment waits for approval and pull request 2 is still running it.
+    add_run(db, 1, when, stage="master", head_sha="a", minutes=4)
+    add_run(db, 2, when, stage="deploy", head_sha="a", **waits)
+    add_run(db, 3, when, stage="pr", pr=1, head_sha="a", minutes=6)
+    add_run(db, 4, when, stage="pr", pr=2, head_sha="a", **waits)
+    found = numbers(db)["per_push"]
+    assert (found["master"]["count"], found["master"]["mean"]) == (1, 4)
+    assert (found["pr"]["count"], found["pr"]["mean"]) == (1, 6)

@@ -203,19 +203,24 @@ def _is_push(run: dict[str, Any]) -> str | None:
     return "pr" if run["stage"] in ("draft", "pr") else None
 
 
-def _still_running(db: sqlite3.Connection, repo: str, now: datetime) -> set[str]:
-    """Commits with a run that has not ended or waits for approval.
+def _still_running(
+    db: sqlite3.Connection, repo: str, now: datetime
+) -> set[tuple[str, Any, str]]:
+    """Pushes (kind, pull request, commit) with a run that has not ended or waits for approval.
 
-    After two days such a run is taken for lost, and its commit counts without it.
+    Only the push of that run is held back: the same commit on another pull request,
+    or on the default branch, is a separate push. After two days such a run is taken
+    for lost, and its push counts without it.
     """
     return {
-        row["head_sha"]
+        (kind, row["pr"], row["head_sha"])
         for row in db.execute(
-            "SELECT DISTINCT head_sha FROM runs "
+            "SELECT DISTINCT stage, pr, head_sha FROM runs "
             "WHERE repo = ? AND created >= ? "
             "AND (status != 'completed' OR conclusion = 'action_required')",
             (repo, iso(now - GIVE_UP)),
         )
+        if (kind := _is_push(dict(row)))
     }
 
 
@@ -224,7 +229,7 @@ def per_push(
     repo: str,
     all_runs: list[dict[str, Any]],
     now: datetime,
-    running: set[str],
+    running: set[tuple[str, Any, str]],
 ) -> dict[str, Any]:
     """Runner minutes per commit pushed to a pull request and to the default branch.
 
@@ -249,7 +254,7 @@ def per_push(
         kind = _is_push(run)
         if (
             kind
-            and run["head_sha"] not in running
+            and (kind, run["pr"], run["head_sha"]) not in running
             and (kind, run["pr"], run["head_sha"]) not in earlier
         ):
             key = (run["pr"], run["head_sha"])
