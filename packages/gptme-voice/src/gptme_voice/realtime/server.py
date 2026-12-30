@@ -3308,6 +3308,15 @@ class VoiceServer:
                         realtime_client.on_speech_started = on_speech_started
                         realtime_client.on_response_start = playback.response_started
                         realtime_client.on_response_end = playback.response_finished
+                        if live_call is not None:
+                            live_call.resumed = "prior_leg" in (
+                                getattr(
+                                    getattr(prewarm_client, "session_config", None),
+                                    "context_sources",
+                                    None,
+                                )
+                                or []
+                            )
                     else:
                         # Cold path: build session from scratch. Callback guidance
                         # offers the brief instead of using the outbound opener.
@@ -3349,8 +3358,6 @@ class VoiceServer:
                             )
                         instructions = bootstrap.instructions
                         if live_call is not None:
-                            # The model already holds the prior leg's speech,
-                            # which the caller may not have heard in full.
                             live_call.resumed = "prior_leg" in bootstrap.context_sources
                         if pending_plans:
                             instructions = (

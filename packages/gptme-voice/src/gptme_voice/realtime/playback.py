@@ -103,7 +103,9 @@ class TwilioPlayback:
 
     def audio_sent(self, size: int = 0) -> None:
         self._mark_playing_since()
-        self._reply_sent_audio = True
+        # Tool sound cues pass no size: they are no reply, and have no transcript turn.
+        if size:
+            self._reply_sent_audio = True
         self._revision += 1
         now = time.monotonic()
         self._playing_until = (
