@@ -99,6 +99,7 @@ _REPO_ASSIGNMENT_RE = re.compile(r"\w=['\"]?[\w.:/-]+/[\w.-]+")
 _CAT_HEREDOC_RE = re.compile(
     r"\$\(\s*cat[ \t]*<<(-?)[ \t]*(['\"\\]?)([A-Za-z0-9_.-]+)['\"]?[ \t]*\n"
 )
+_HEREDOC_MARKER_RE = re.compile(r"__REFS_HEREDOC_\d+__:")
 _CHECKOUT_BRANCH_RE = re.compile(r"Switched to (?:a new )?branch '([^']+)'")
 
 # Flags whose values are free-form text (bodies, titles, commit messages) that
@@ -411,7 +412,7 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
     """Per segment, the variables it is certain to set to a plain ``owner/repo``.
 
     Only the one assignment of a name in *cmd* counts, and not one that may be
-    skipped: after ``||``, after ``&&`` unless that follows a ``cd``, or anywhere
+    skipped: after ``||`` or ``&&`` (even after a ``cd``), or anywhere
     after an ``if``, loop, ``case`` or ``{`` began, whether or not it has ended.
     One in a pipeline or in the background is set in a subshell and lost.
     """
@@ -552,7 +553,9 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
                 break
             prefix = enclosing
         quoted = _mask_quoted_with_status(prefix)[1]
-        marker = f"__REFS_HEREDOC_{len(texts)}__"
+        # A shell word, but never a valid repository component in flags, URLs
+        # or API paths. Only body extraction may restore its literal contents.
+        marker = f"__REFS_HEREDOC_{len(texts)}__:"
         if m.group(1):
             text = "\n".join(line.lstrip("\t") for line in text.split("\n"))
         texts[marker] = text.rstrip("\n") if quoted else ""
@@ -1067,7 +1070,7 @@ def _extract_from_shell(
                 if stdin_body and reads_stdin:
                     bodies.append(stdin_body)
                 bodies = [
-                    re.sub(r"__REFS_HEREDOC_\d+__", lambda m: heredocs.get(m[0], m[0]), body)
+                    _HEREDOC_MARKER_RE.sub(lambda m: heredocs.get(m[0], m[0]), body)
                     for body in bodies
                 ]
 

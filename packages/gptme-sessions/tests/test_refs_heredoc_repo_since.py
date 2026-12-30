@@ -690,6 +690,33 @@ def test_substitution_placeholder_cannot_expand_as_a_known_repo_variable() -> No
     assert refs('SUBST=o/r; gh pr view 12 -R "$(printf x/y)"') == [(None, 12, "viewed", None)]
 
 
+@pytest.mark.parametrize("value", ["o/{sub}", "{sub}/r", "{sub}", "o/r{sub}"])
+@pytest.mark.parametrize("indirect", [False, True])
+def test_heredoc_placeholder_is_not_a_repository(value: str, indirect: bool) -> None:
+    value = value.format(sub="$(cat <<'EOF'\nr\nEOF\n)")
+    command = f'R="{value}"; gh pr view 12 -R "$R"' if indirect else f'gh pr view 12 -R "{value}"'
+    assert refs(command) == [(None, 12, "viewed", None if indirect else 1)]
+
+
+@pytest.mark.parametrize("value", ["o/{sub}", "{sub}/r", "o/r{sub}"])
+def test_heredoc_placeholder_in_an_api_repository_is_unresolved(value: str) -> None:
+    value = value.format(sub="$(cat <<'EOF'\nr\nEOF\n)")
+    # As with unknown repository variables, this is not a literal API endpoint.
+    assert refs(f'gh api "repos/{value}/pulls/12"') == []
+
+
+@pytest.mark.parametrize("command", ["gh pr view", "curl"])
+@pytest.mark.parametrize("target", ["https://github.com/o/{sub}/pull/12", "o/{sub}#12"])
+def test_heredoc_placeholder_is_not_a_positional_reference(command: str, target: str) -> None:
+    target = target.format(sub="$(cat <<'EOF'\nr\nEOF\n)")
+    assert refs(f'{command} "{target}"') == []
+
+
+@pytest.mark.parametrize("name", ["__REFS_notes__", "__REFS_HEREDOC_0__"])
+def test_a_literal_repository_with_refs_in_its_name_is_preserved(name: str) -> None:
+    assert refs(f'gh pr view 12 -R "o/{name}"') == [(f"o/{name.lower()}", 12, "viewed", 1)]
+
+
 @pytest.mark.parametrize(
     "write",
     [
