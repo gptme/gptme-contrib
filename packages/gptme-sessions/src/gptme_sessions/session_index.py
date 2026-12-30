@@ -684,15 +684,6 @@ def _check_configured_roots(gone: Sequence[str] | None = None) -> None:
         )
 
 
-def _delete_session(conn: sqlite3.Connection, path: str, *, keep_turns: bool = False) -> None:
-    row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
-    if row:
-        conn.execute("DELETE FROM session_refs WHERE session_key = ?", row)
-        if not keep_turns:  # the caller stores the session again under the same key
-            conn.execute("DELETE FROM turn_rows WHERE session_key = ?", row)
-        conn.execute("DELETE FROM sessions WHERE key = ?", row)
-
-
 def _carried_join(
     conn: sqlite3.Connection, path: Path, transcript: SessionTranscript, *, verified: bool = False
 ) -> tuple[Any, ...] | None:
@@ -807,7 +798,7 @@ def _index_file(
         if continued is None:
             reused, stored = stored_turns.reusable(conn, str(path), rows)
             rows = rows[stored:]
-            _delete_session(conn, str(path), keep_turns=reused is not None)
+            stored_turns.delete_session(conn, str(path), keep_turns=reused is not None)
             cur = conn.execute(
                 "INSERT INTO sessions (key, session_id, harness, session_name, project, model,"
                 " started_at, last_activity, recency_at, path, turn_count,"
@@ -1008,7 +999,7 @@ def build_index(
             if known_path in kept.prefix_only:
                 archived_rows.drop_live_suffix(conn, known_path)
                 continue
-            _delete_session(conn, known_path)
+            stored_turns.delete_session(conn, known_path)
             conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
             stats.removed += 1
         stats.archived, stats.unverified = len(kept.newly), len(kept.unverified)
@@ -1076,7 +1067,7 @@ def build_index(
                 progress(i + 1, len(found))
         for replaced, current in archived_rows.replaced_since(conn):
             archived_rows.hand_over(conn, replaced, current)
-            _delete_session(conn, replaced)
+            stored_turns.delete_session(conn, replaced)
             conn.execute("DELETE FROM files WHERE path = ?", (replaced,))
             stats.removed += 1
             stats.archived -= replaced in kept.newly

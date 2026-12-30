@@ -42,3 +42,12 @@ def insert(conn: sqlite3.Connection, key: int, rows: Sequence[TurnRow]) -> None:
         " VALUES (?,?,?,?,?,?,?)",
         [(key, *row) for row in rows],
     )
+
+
+def delete_session(conn: sqlite3.Connection, path: str, *, keep_turns: bool = False) -> None:
+    row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
+    if row:
+        conn.execute("DELETE FROM session_refs WHERE session_key = ?", row)
+        if not keep_turns:  # the caller stores the session again under the same key
+            conn.execute("DELETE FROM turn_rows WHERE session_key = ?", row)
+        conn.execute("DELETE FROM sessions WHERE key = ?", row)
