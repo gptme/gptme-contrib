@@ -477,14 +477,14 @@ def test_a_cut_counts_the_replies_of_the_run_that_had_finished_playing():
         playback.response_finished()
         playback.response_started()  # B, while A is still queued.
         playback.audio_sent(8000 * 60)  # A minute of audio.
-        playback.response_finished()
-        await asyncio.sleep(0.15)  # A has played out; B has not.
+        await asyncio.sleep(0.15)  # A has played out; B is still generating.
         playback.cancel_hangup()
         assert playback.cuts[0].heard == 1
-        # A cut during B's generation counts only what had played.
-        playback.response_started()
-        playback.audio_sent(8000 * 60)
+        # The caller speaks again before B finishes generating: that is a new
+        # run, so A is not counted as lost with it.
         playback.cancel_hangup()
+        assert len(playback.cuts) == 2
+        assert playback.cuts[1].since >= playback.cuts[0].at
         assert playback.cuts[1].heard == 0
 
     asyncio.run(run())

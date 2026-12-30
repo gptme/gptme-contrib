@@ -483,7 +483,9 @@ blocks until the outcome is known:
 recorded in `state/voice-calls/delivered/<request_id>.json`, and the call record's
 `live_requests` metadata names every request the call received. Delivery is not
 fulfillment: it claims no caller confirmation. Local and browser calls do not
-receive requests, since they carry no authenticated phone identity.
+receive requests, since they carry no authenticated phone identity. Nor does an
+inbound call from a number the server grants no body tools to (no
+`TWILIO_CALLER_ALLOWLIST` entry): the scheduler then sees no live call and dials.
 
 ### Tool activity sounds
 

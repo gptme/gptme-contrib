@@ -626,26 +626,15 @@ def test_a_reply_that_finished_playing_before_the_cut_stays_delivered():
     )
 
 
-def test_a_resumed_leg_may_say_the_cut_brief_was_already_covered():
-    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+def test_a_resumed_leg_is_told_to_cover_what_the_dropped_leg_may_not_have_said():
+    from gptme_voice.realtime.live_calls import LiveRequest
 
-    injected = _Injected(
-        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
-    )
-    # The stream dropped while the brief played; the new leg's model holds it in
-    # its resumed context and says so instead of repeating it.
-    reply = TranscriptTurn(
-        role="assistant",
-        text="Your daily standup is due; we already covered it.",
-        at="2026-12-30T09:00:01.000",
-    )
-    assert not injected.was_spoken([reply], set())
-    assert injected.was_spoken([reply], set(), resumed=True)
-    # Any other reply is still no evidence.
-    other = TranscriptTurn(
-        role="assistant", text="Sure, what next?", at="2026-12-30T09:00:01.000"
-    )
-    assert not injected.was_spoken([other], set(), resumed=True)
+    request = LiveRequest("r", PHONE, "daily standup", BRIEF)
+    assert "Do not repeat" in request.message()
+    resumed = request.message(resumed=True)
+    assert "Do not repeat" not in resumed
+    assert "cover all of it again" in resumed
+    assert BRIEF in resumed
 
 
 def test_a_reply_generated_after_the_transport_closed_is_not_the_delivery():

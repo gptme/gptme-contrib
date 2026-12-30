@@ -54,14 +54,24 @@ class LiveRequest:
             raise ValueError("caller, purpose and text are required")
         return cls(**values)
 
-    def message(self) -> str:
+    def message(self, resumed: bool = False) -> str:
+        if resumed:
+            # What the earlier leg said may have been cut off before they heard it.
+            covered = (
+                "This call reconnected after a drop, and they may not have heard what "
+                "you said before it: cover all of it again, briefly, in this call."
+            )
+        else:
+            covered = (
+                "Do not repeat what you already told them; if all of it was covered, "
+                "say so in one sentence."
+            )
         text = (
             f"The scheduled call '{self.purpose}' is due now. The caller is already on "
             "this call, so deliver it here instead; their phone will not ring for it. "
             "Do not interrupt the current topic. At the next natural pause, say that "
-            "it is due and cover what this call has not covered yet. Do not repeat "
-            "what you already told them; if all of it was covered, say so in one "
-            f"sentence.\n\nTo cover:\n{self.text}"
+            f"it is due and cover what this call has not covered yet. {covered}"
+            f"\n\nTo cover:\n{self.text}"
         )
         if self.notes:
             text += (
@@ -131,16 +141,13 @@ class _Injected:
         attempted: Collection[str],
         cuts: Sequence[Cut] = (),
         ended: str | None = None,
-        resumed: bool = False,
     ) -> bool:
         """Whether the assistant conveyed the request after receiving it.
 
         ``cuts`` are the times the caller spoke over a reply still generating or
         playing; ``ended`` is when the phone transport closed. The transcript
         holds what was generated, so a cut reply may hold the whole brief of
-        which the caller heard the opening. On a ``resumed`` leg the model holds
-        the prior leg's speech, so it may say the request was covered without
-        repeating it.
+        which the caller heard the opening.
         """
         # A reply already under way when the request arrived is not a reaction to
         # it: turns are stamped with the time their speech started.
@@ -181,7 +188,7 @@ class _Injected:
             else _DELIVERED_SHARE
         )
         if _brings_up(after, self.request.purpose) and (
-            resumed or len(prepared & _spoken(heard)) / len(prepared) >= needed
+            len(prepared & _spoken(heard)) / len(prepared) >= needed
         ):
             return True
         # Or a paraphrase that never names it. Only words new to the call count,
@@ -205,7 +212,8 @@ class LiveCall:
     # When the phone transport closed (set by the server before teardown drains
     # the session); None while the call is up.
     ended_at: str | None = None
-    # True when the session began from the prior leg of a dropped call.
+    # True when the session began from the prior leg of a dropped call: its
+    # speech is in the model's context but may not have been heard.
     resumed: bool = False
     # True while a reply is generating or its audio is playing: what was said
     # is not yet what was heard.
@@ -268,7 +276,7 @@ class LiveCalls:
         This is not a fulfillment receipt: it claims no caller confirmation.
         """
         if not injected.was_spoken(
-            call.transcript, call.attempted, call.cuts, call.ended_at, call.resumed
+            call.transcript, call.attempted, call.cuts, call.ended_at
         ):
             return False
         request = injected.request
@@ -344,7 +352,9 @@ class LiveCalls:
 
         try:
             await inject(
-                injected.request.message(), on_send=on_send, abandon=call.is_ending
+                injected.request.message(call.resumed),
+                on_send=on_send,
+                abandon=call.is_ending,
             )
         except Exception:
             # Forgotten, so the scheduler's next poll tries again.

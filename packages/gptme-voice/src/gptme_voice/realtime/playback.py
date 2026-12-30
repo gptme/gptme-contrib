@@ -128,6 +128,9 @@ class TwilioPlayback:
             now = utc_now_iso()
             heard = sum(end <= time.monotonic() for end in self._run_playouts)
             self.cuts.append(Cut(self._playing_since or now, now, heard))
+            # What is generated from here on is a new run: the next cut must not
+            # cover this one again, with the replies that played counted as lost.
+            self._playing_since = now
         self._run_playouts = []
         # The clear emptied the buffer: nothing is left to play out.
         self._played_out_at = utc_now_iso()
