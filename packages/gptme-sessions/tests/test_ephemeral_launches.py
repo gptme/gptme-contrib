@@ -421,3 +421,21 @@ def test_heredoc_fed_to_a_shell_is_a_launch_but_an_example_is_not() -> None:
     got = ephemeral_launches(msgs, "claude-code")
     assert got["count"] == 2
     assert got["targets"] == {"codex": 1, "claude": 1}
+
+
+def test_watch_operators_and_claude_prompt_named_like_a_subcommand() -> None:
+    watch = NormalizedMessage(
+        role="assistant",
+        content="",
+        tool_name="watch",
+        tool_call_id="w1",
+        tool_input={"content": "run cd /tmp && codex exec --ephemeral x"},
+    )
+    msgs = [
+        watch,
+        *_shell_call("claude -p help --no-session-persistence", call_id="a"),
+        *_shell_call("claude doctor", call_id="b"),
+    ]
+    got = ephemeral_launches(msgs, "gptme")
+    assert got["count"] == 2
+    assert got["targets"] == {"codex": 1, "claude": 1}

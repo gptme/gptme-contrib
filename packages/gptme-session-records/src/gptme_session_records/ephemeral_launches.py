@@ -71,6 +71,8 @@ _NON_LAUNCH_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "gptme": frozenset({"help", "search", "snapshot", "sessions", "tools", "models"}),
 }
 
+_SHELL_OPERATORS = frozenset({"&&", "||", "|", ";", "&"})
+
 _HELP_OR_VERSION = frozenset({"-h", "--help", "-V", "--version", "-v"})
 # gptme's -v is --verbose, a real launch; only the others use it for --version.
 _HELP_OR_VERSION_BY_TARGET = {"gptme": _HELP_OR_VERSION - {"-v"}}
@@ -167,7 +169,10 @@ def _watch_command(m: NormalizedMessage) -> str:
             continue
         rest.append(t)
         k += 1
-    return rest[0] if len(rest) == 1 else shlex.join(rest)
+    if len(rest) == 1:
+        return rest[0]
+    # Shell operators must stay operators, or `cd /tmp && codex ...` is one argv.
+    return " ".join(t if t in _SHELL_OPERATORS else shlex.quote(t) for t in rest)
 
 
 _SHELL_WORD = re.compile(r"(?:^|[\s;&|'\"(/])(?:bash|sh|zsh|dash)(?=[\s'\")]|$)")
@@ -552,11 +557,15 @@ def _classify_target(target: str, args: list[str], via: tuple[str, ...]) -> list
 
     # Find first positional subcommand (if any) before '--'.
     subcommand: str | None = None
+    # `claude -p help`: after -p/--print the positional is the prompt.
+    prompt_mode = False
     for tok in args:
         if tok == "--":
             break
+        if target == "claude" and tok in ("-p", "--print"):
+            prompt_mode = True
         if not tok.startswith("-"):
-            subcommand = tok
+            subcommand = None if prompt_mode else tok
             break
 
     if subcommand in _NON_LAUNCH_SUBCOMMANDS.get(target, ()):
