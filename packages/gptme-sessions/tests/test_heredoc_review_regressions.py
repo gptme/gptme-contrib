@@ -937,3 +937,60 @@ def test_script_that_is_not_run_in_full_has_no_nested_write(
 def test_possible_write_keeps_what_a_later_run_executes(tmp_path, monkeypatch, tree_sitter, later):
     command = _SCRIPT.format("# first\n" + _WRITES_B) + later
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("guard", ["&&", "; true &&", "; false ||"])
+@pytest.mark.parametrize(
+    "writer",
+    [
+        'cat alias.sh > "$PWD/run.sh"',
+        'cat alias.sh >& "$PWD/run.sh"',
+        "cat alias.sh >& run.sh",
+        'cat alias.sh &> "$PWD/run.sh"',
+        'cat alias.sh >> "$PWD/run.sh"',
+        'cp alias.sh "$PWD/run.sh"',
+        'mv alias.sh "$PWD/run.sh"',
+        'tee "$PWD/run.sh" < alias.sh',
+        'cat alias.sh | tee "$PWD/run.sh"',
+        'cat alias.sh > "${PWD}/run.sh"',
+        'cat alias.sh > "$(pwd)/run.sh"',
+        'cp -t "$PWD" inputs/run.sh',
+    ],
+)
+def test_conditional_unresolved_destination_invalidates_a_short_copy(
+    tmp_path, monkeypatch, tree_sitter, guard, writer
+):
+    (tmp_path / "alias.sh").symlink_to("a.sh")
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "inputs" / "run.sh").symlink_to("../a.sh")
+    command = _SCRIPT.format("# first\n" + _WRITES_B) + f"{_CUT} {guard} {writer}; bash run.sh"
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("guard", ["true &&", "false ||", "if true; then"])
+@pytest.mark.parametrize(
+    "redirect", ["2>/dev/null", "2>>/dev/null", "2>&1", "2>&-", "2>errors.log", "3>errors.log"]
+)
+def test_conditional_descriptor_redirect_keeps_a_short_copy(
+    tmp_path, monkeypatch, tree_sitter, guard, redirect
+):
+    end = "; fi" if guard.startswith("if") else ""
+    command = (
+        _SCRIPT.format("# first\n" + _WRITES_B)
+        + f"{_CUT}; {guard} wc -l run.sh {redirect}{end}; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("destination", ["run.sh", '"$PWD/run.sh"'])
+@pytest.mark.parametrize("descriptor", [2, 3, 10])
+def test_conditional_descriptor_can_overwrite_a_script(
+    tmp_path, monkeypatch, tree_sitter, destination, descriptor
+):
+    (tmp_path / "alias.sh").symlink_to("a.sh")
+    writer = f"bash -c 'cat alias.sh >&{descriptor}' {descriptor}>{destination}"
+    command = _SCRIPT.format("# first\n" + _WRITES_B) + f"{_CUT} && {writer}; bash run.sh"
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])

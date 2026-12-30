@@ -409,9 +409,29 @@ class CompoundTracker:
         return skipped
 
 
-def writes_files(masked: str) -> bool:
-    """Whether a segment (quoted text masked) has a redirect, tee, cp or mv."""
-    return bool(re.search(r">|\b(?:tee|cp|mv)\b", masked))
+def writes_files(segment: str, masked: str, paths: set[str], *, related: bool) -> bool:
+    """Whether a segment may overwrite a script or write a copy of it.
+
+    Expanded destinations cannot be compared with the tracked paths. Keep them
+    unknown even when neither the input nor the output names a known copy.
+    Descriptor duplication is not a file write, and an unrelated stderr file
+    does not receive a reader's stdout.
+    """
+    dynamic = r"[$`*?\[~]"
+    for redirect in re.finditer(r"(?<![<>\d])(?P<fd>\d+|&)?>(?:>|\||(?P<dup>&))?(?![>&])", masked):
+        targets = _shell_tokens(segment[redirect.end() :])
+        if not targets:
+            return True
+        target = os.path.normpath(targets[0])
+        if redirect["dup"] and re.fullmatch(r"\d+-?|-", target):
+            continue
+        if target in paths or re.search(dynamic, target):
+            return True
+        if related and redirect["fd"] in (None, "1", "&"):
+            return True
+    if re.search(r"\b(?:tee|cp|mv)\b", masked):
+        return related or any(re.search(dynamic, word) for word in _shell_tokens(segment))
+    return False
 
 
 def tee_content(words: list[str], known: Mapping[str, bytes], stdin: bytes | None) -> bytes | None:

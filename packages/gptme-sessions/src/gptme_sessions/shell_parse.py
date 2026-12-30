@@ -782,7 +782,8 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         masked = _mask_quoted(segment)
         if unsure or repeated:
             contents.clear()
-        unsure = writes_files(masked) and bool(piped or _segment_mentions_path(segment, paths))
+        related = bool(piped or _segment_mentions_path(segment, paths))
+        unsure = writes_files(segment, masked, paths, related=related)
         if compounds.may_skip(masked, conditional):
             conditional = True
             if unsure and compounds.runs_again and not repeated:
@@ -793,7 +794,6 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         unsure = unsure and conditional
         if segment.strip():  # Empty lines after &&/|| continue the same conditional list.
             conditional = separator in ("&&", "||") or (conditional and separator == "|")
-
         copies = reader_copy_paths(segment, masked, words)
         truncated = reader_copy_paths(segment, masked, words, truncating_only=True)
         # What an append adds to; a truncated copy starts empty.
