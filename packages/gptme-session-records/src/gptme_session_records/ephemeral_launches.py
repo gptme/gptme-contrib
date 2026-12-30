@@ -109,7 +109,10 @@ _SSH_ARG_OPTS = frozenset(
 )
 
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n\s*\2\b|\Z)", re.DOTALL)
+_HEREDOC = re.compile(
+    r"<<(-)?[ \t]*(['\"]?)(\w+)\2[^\n]*\n(.*?)(?:^(?(1)\t*)\3(?=\n|\Z)|\Z)",
+    re.DOTALL | re.MULTILINE,
+)
 _BAD_EXIT = re.compile(r"(?i)(?:(?:command |process )?exit(?:ed with)? code:? )[1-9]\d*\.?")
 _BAD_JOB = re.compile(r"(?m)^\*\*Job #\d+\*\* - Finished \(exit code: [1-9]\d*\)")
 # gptme's watch tool returns "Armed watch wN (kind): ..." when the probe is
@@ -226,10 +229,17 @@ def _without_heredocs(s: str) -> str:
     def repl(m: re.Match[str]) -> str:
         line = s[s.rfind("\n", 0, m.start()) + 1 : m.start()]
         segments = _split_segments(line)
+        body = m.group(4)
+        if m.group(1):  # <<- strips tabs, never arbitrary leading spaces.
+            body = re.sub(r"(?m)^\t+", "", body)
         if segments and _reads_shell_stdin(_tokenize(segments[-1][0])):
-            body = re.sub(r"^[^\n]*\n", "", m.group(0), count=1)
-            body = re.sub(r"\n\s*" + re.escape(m.group(2)) + r"\b\s*$", "", body)
             return "\n" + body + "\n"
+        if not m.group(2):
+            # Unquoted delimiters expand substitutions even for cat/tee. Keep
+            # those in the header's segment so its conditional status survives;
+            # literal commands and quotes in the heredoc body remain data.
+            substitutions = _double_quoted_substitutions(body, heredoc=True)
+            return " " + " ".join(f'"$({inner})"' for inner in substitutions) + "\n"
         return "\n"
 
     return _HEREDOC.sub(repl, s)
@@ -333,13 +343,24 @@ def _split_segments(cmd: str) -> list[tuple[str, bool]]:
     base = False  # `hard` value a new list inside the current ( ) starts from
     list_id = 0
     stack: list[tuple[bool, bool]] = []
+    compound: list[str] = []
     i = 0
     n = len(cmd)
 
     def flush() -> None:
         seg = "".join(buf).strip()
         if seg:
-            raw.append((seg, hard, soft, list_id, bool(stack)))
+            words = _tokenize(seg)
+            # Compound bodies can span many list segments. A successful shell
+            # exit does not establish that any particular branch/iteration ran.
+            while words and words[0] in ("then", "else", "do", "{", "}"):
+                words = words[1:]
+            first = words[0] if words else ""
+            if compound and first == compound[-1]:
+                compound.pop()
+            elif first in ("if", "for", "while", "until", "select"):
+                compound.append("fi" if first == "if" else "done")
+            raw.append((seg, hard or bool(compound), soft, list_id, bool(stack)))
         buf.clear()
 
     while i < n:
@@ -457,10 +478,11 @@ def _basename(token: str) -> str:
     return os.path.basename(token)
 
 
-def _double_quoted_substitutions(cmd: str) -> list[str]:
-    """Bodies of ``$(...)`` inside double quotes, which the shell executes."""
+def _double_quoted_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
+    """Substitutions executed inside double quotes or an unquoted heredoc body."""
     out: list[str] = []
-    in_single = in_double = escaped = False
+    in_single = escaped = False
+    in_double = heredoc
     i = 0
     while i < len(cmd):
         ch = cmd[i]
@@ -470,8 +492,19 @@ def _double_quoted_substitutions(cmd: str) -> list[str]:
             escaped = True
         elif ch == "'" and not in_double:
             in_single = not in_single
-        elif ch == '"' and not in_single:
+        elif ch == '"' and not in_single and not heredoc:
             in_double = not in_double
+        elif in_double and ch == "`":
+            j = i + 1
+            while j < len(cmd):
+                if cmd[j] == "\\":
+                    j += 2
+                    continue
+                if cmd[j] == "`":
+                    out.append(cmd[i + 1 : j])
+                    i = j
+                    break
+                j += 1
         elif in_double and cmd.startswith("$(", i):
             depth, j = 1, i + 2
             while j < len(cmd) and depth:
@@ -479,6 +512,7 @@ def _double_quoted_substitutions(cmd: str) -> list[str]:
                 j += 1
             if depth == 0:
                 out.append(cmd[i + 2 : j - 1])
+                i = j - 1
         i += 1
     return out
 

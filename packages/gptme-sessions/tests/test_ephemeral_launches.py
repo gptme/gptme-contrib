@@ -560,3 +560,58 @@ def test_heredoc_shell_named_arguments_are_not_shell_executables() -> None:
         cmd = prefix + " <<'EOF'\ncodex exec --ephemeral x\nEOF"
         got = ephemeral_launches(_shell_call(cmd), "claude-code")
         assert got["count"] == got["observable_launches"] == 0, cmd
+
+
+def test_heredoc_delimiter_must_fill_the_line() -> None:
+    for first_line in ("", "notes\n"):
+        for middle in ("EOF example", " EOF", "\tEOF"):
+            cmd = f"cat <<'EOF'\n{first_line}{middle}\ncodex exec --ephemeral task\nEOF"
+            got = ephemeral_launches(_shell_call(cmd), "claude-code")
+            assert got["count"] == got["observable_launches"] == 0, cmd
+    cmd = "cat <<-'EOF'\nEOF example\ncodex exec --ephemeral task\n\tEOF"
+    got = ephemeral_launches(_shell_call(cmd), "claude-code")
+    assert got["count"] == got["observable_launches"] == 0
+
+
+def test_whole_conditional_body_is_unconfirmed() -> None:
+    for cmd in (
+        "if false; then echo skipped; codex exec --ephemeral task; fi",
+        "if true; then echo yes; else echo skipped; codex exec --ephemeral task; fi",
+        "while false; do echo skipped; codex exec --ephemeral task; done",
+        "for x in; do echo skipped; codex exec --ephemeral task; done",
+        "if true; then if false; then echo skipped; fi; codex exec --ephemeral task; fi",
+    ):
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == 1, cmd
+        assert got["confirmed"] == got["confirmed_launches"] == 0, cmd
+        got = ephemeral_launches(
+            _shell_call(cmd + "; claude -p --no-session-persistence actual"), "claude-code"
+        )
+        assert got["count"] == 2, cmd
+        assert got["confirmed"] == 1, cmd
+
+
+def test_unquoted_heredoc_expands_substitutions_but_not_literal_commands() -> None:
+    for body in (
+        "$(codex exec --ephemeral task)",
+        "'$(codex exec --ephemeral task)'",  # quotes in the body are literal
+        "`codex exec --ephemeral task`",
+        '"$(codex exec --ephemeral task)"',
+    ):
+        got = ephemeral_launches(_shell_call("cat <<EOF\n" + body + "\nEOF"), "claude-code")
+        assert got["count"] == got["confirmed"] == 1, body
+        got = ephemeral_launches(_shell_call("true || cat <<EOF\n" + body + "\nEOF"), "claude-code")
+        assert got["count"] == 1, body
+        assert got["confirmed"] == 0, body
+        for delimiter in ("'EOF'", '"EOF"'):
+            got = ephemeral_launches(
+                _shell_call("cat <<" + delimiter + "\n" + body + "\nEOF"), "claude-code"
+            )
+            assert got["count"] == got["observable_launches"] == 0, body
+    got = ephemeral_launches(
+        _shell_call(
+            "cat <<EOF\ncodex exec --ephemeral literal\n\\$(codex exec --ephemeral escaped)\nEOF"
+        ),
+        "claude-code",
+    )
+    assert got["count"] == got["observable_launches"] == 0
