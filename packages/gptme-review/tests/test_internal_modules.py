@@ -163,3 +163,58 @@ def test_other_files_count_with_githubs_own_number(
 def test_a_library_decorator_registers_nothing() -> None:
     shape = _shape("@functools.lru_cache(maxsize=8)")
     assert new_modules_are_internal("fix: x", [shape], {NEW})
+
+
+def _module(*lines: str) -> dict:
+    body = "\n".join(f"+{line}" for line in lines)
+    patch = f"@@ -0,0 +1,{len(lines)} @@\n{body}"
+    return {
+        "path": NEW,
+        "status": "added",
+        "additions": len(lines),
+        "patch": patch,
+    }
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # gptme#7586: gptme/util/processes.py tags a child and finds it again.
+        ['return {**os.environ, name: "1"}, f"{name}=1"'],
+        ["env = dict(os.environ)"],
+        ["env = os.environ.copy()"],
+        ['environ = Path(f"/proc/{entry}/environ").read_bytes()'],
+        [
+            'environ = Path(f"/proc/{entry}/environ").read_bytes()',
+            "found = environ.split()",
+        ],
+        ["from os import path", "x = environ"],
+    ],
+)
+def test_a_copied_environment_or_a_local_named_environ_is_not_a_read(
+    lines: list[str],
+) -> None:
+    assert new_modules_are_internal("fix(precommit): x", [_module(*lines)], {NEW})
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["from os import environ"],
+        ["from os import path, environ as env"],
+        ["from os import (", "    path,", "    environ,", ")"],
+        ["from os import *", "x = environ.get(name)"],
+        ['x = os.environ["GPTME_X"]'],
+        ["x = os.environ.get(name)"],
+        ["import os as o", 'x = o.environ["GPTME_X"]'],
+        ['x = {**os.environ}["GPTME_X"]'.replace("{**os.environ}", "os.environ")],
+    ],
+)
+def test_a_real_environment_read_still_counts(lines: list[str]) -> None:
+    assert not new_modules_are_internal("fix(x): y", [_module(*lines)], {NEW})
+
+
+def test_a_bare_environ_in_an_edited_file_still_counts() -> None:
+    # An import outside the patch could bring it in, so an edit stays strict.
+    shapes = [_shape("def check(): ..."), _edit("gptme/chat.py", "x = environ", "+")]
+    assert not new_modules_are_internal("fix(x): y", shapes, {NEW})

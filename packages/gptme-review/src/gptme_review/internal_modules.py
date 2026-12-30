@@ -39,6 +39,16 @@ _NAMED_ENV_READ_RE = re.compile(
 )
 
 
+# Copying the whole environment to hand it to a child reads no variable by name.
+_ENV_COPY_RE = re.compile(
+    r"\*\*\s*os\.environ\b|\bdict\(\s*os\.environ\s*\)|\bos\.environ\.copy\("
+)
+# A bare `environ` (a local name, or the `/proc/<pid>/environ` file) is the
+# process environment only when the module imports it from os.
+_BARE_ENVIRON_RE = re.compile(r"(?<![.\w\"'])environ\b")
+_FROM_OS_IMPORT_RE = re.compile(r"\bfrom\s+os\s+import\s+(?:\([^)]*\)|[^\n]*)")
+
+
 def _lines(patch: str | None, sign: str) -> list[str]:
     return [
         line[1:]
@@ -92,6 +102,11 @@ def new_modules_are_internal(
             return False
         if path not in new_modules and not _is_product(path):
             continue
+        # A new module's patch is the whole file, so its imports are all in view.
+        imports_environ = path not in new_modules or any(
+            "environ" in m or "*" in m
+            for m in _FROM_OS_IMPORT_RE.findall("\n".join(added))
+        )
         for line in added:
             if path == "pyproject.toml" and _ENTRY_POINT_RE.search(line):
                 return False
@@ -103,9 +118,12 @@ def new_modules_are_internal(
                 and _NAMED_ENTRY_RE.match(line)
             ):
                 return False
-            if not _SURFACE_RE.search(line):
+            scan = _ENV_COPY_RE.sub("", line)
+            if not imports_environ:
+                scan = _BARE_ENVIRON_RE.sub("", scan)
+            if not _SURFACE_RE.search(scan):
                 continue
-            if _SURFACE_RE.search(_NAMED_ENV_READ_RE.sub("", line)):
+            if _SURFACE_RE.search(_NAMED_ENV_READ_RE.sub("", scan)):
                 return False
             if removed[line.strip()] < 1:
                 return False
