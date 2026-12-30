@@ -65,7 +65,10 @@ unsandboxed fallback.
   never entered the sandbox. An earlier live run whose agent failed to start
   published nothing. Fake-agent runs of the same workflow showed that a plain
   comment skips both jobs and that a repeat trigger updates the same branch
-  without opening a second PR.
+  without opening a second PR. The draft PR branch is named `gptme-bot/issue-N`, where N is the issue number.
+            without opening a second PR. The draft PR branch is named `gptme-bot/issue-N`, where N is the issue number.
+            without opening a second PR. The draft PR branch is named
+            `gptme-bot/issue-N`, where N is the issue number.
 
 Not yet exercised: the hash-locked install on a runner (the smoke installed
 unhashed `gptme==0.39.0`; all 79 locked wheels download with the workflow's pip
