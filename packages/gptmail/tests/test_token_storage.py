@@ -117,16 +117,16 @@ ORIGINAL_ENV = 'KEEP=me\nTOKEN=old\nAFTER="quoted"\n'
 @pytest.mark.parametrize(
     "value",
     [
-        "tok\nINJECTED=1",
-        "tok\rINJECTED=1",
-        "tok\r\nINJECTED=1",
+        "tok\nOTHER=1",
+        "tok\rOTHER=1",
+        "tok\r\nOTHER=1",
         "tok\n",
         "tok\x00",
         '"tok',  # an open quote swallows the lines after it
         "'tok",
         "tok${KEEP}",  # dotenv expands this
         "tok #cut",
-        "tok\u2028INJECTED=1",
+        "tok\u2028OTHER=1",
         "tok$(id)",  # a shell running `source .env` would run this
         "tok`id`",
         "tok;touch PWNED",
@@ -151,7 +151,7 @@ def test_value_that_is_not_one_plain_assignment_is_refused(
     assert env_path.read_text() == ORIGINAL_ENV
 
 
-@pytest.mark.parametrize("name", ["A\nINJECTED", "A=1\nB", "", "1A", "A B", "A\n"])
+@pytest.mark.parametrize("name", ["A\nOTHER", "A=1\nB", "", "1A", "A B", "A\n"])
 def test_invalid_variable_name_is_refused(tmp_path: Path, name: str) -> None:
     env_path = tmp_path / ".env"
     env_path.write_text(ORIGINAL_ENV)
@@ -163,7 +163,7 @@ def test_invalid_variable_name_is_refused(tmp_path: Path, name: str) -> None:
 def test_multi_line_comment_is_refused(tmp_path: Path) -> None:
     env_path = tmp_path / ".env"
     env_path.write_text(ORIGINAL_ENV)
-    assert save_token_to_env("NEW", "tok", env_path, comment="note\nINJECTED=1") is False
+    assert save_token_to_env("NEW", "tok", env_path, comment="note\nOTHER=1") is False
     assert env_path.read_text() == ORIGINAL_ENV
 
 

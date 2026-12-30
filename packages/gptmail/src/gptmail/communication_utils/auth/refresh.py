@@ -36,7 +36,7 @@ def token_refresh_lock(env_path: Path):
     """
     lock_path = env_path.parent / ".twitter-oauth-refresh.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # O_NOFOLLOW: never follow a planted symlink; no O_TRUNC: never rewrite an
+    # O_NOFOLLOW: never follow a symlink; no O_TRUNC: never rewrite an
     # existing file just to lock it; 0600: the lock file is private to the owner.
     fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as lock_file:
