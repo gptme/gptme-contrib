@@ -11,7 +11,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
-from .collect import COSTS, KIND, UNKNOWN_MINUTES, module_of
+from .collect import COSTS, GIVE_UP, KIND, UNKNOWN_MINUTES, module_of
 from .config import GUARDS, Config, Repo
 from .github import iso, parse_time
 
@@ -197,17 +197,33 @@ def _is_push(run: dict[str, Any]) -> str | None:
     return "pr" if run["stage"] in ("draft", "pr") else None
 
 
-def per_push(all_runs: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
+def _still_running(db: sqlite3.Connection, repo: str, now: datetime) -> set[str]:
+    """Commits with a run that has not ended, unless that run is lost."""
+    return {
+        row["head_sha"]
+        for row in db.execute(
+            "SELECT DISTINCT head_sha FROM runs "
+            "WHERE repo = ? AND created >= ? AND status != 'completed'",
+            (repo, iso(now - GIVE_UP)),
+        )
+    }
+
+
+def per_push(
+    all_runs: list[dict[str, Any]], now: datetime, running: set[str]
+) -> dict[str, Any]:
     """Runner minutes per commit pushed to a pull request and to the default branch.
 
     A push counts on the day of its first run. One whose workflows were all skipped
     counts too, with zero minutes: skipping is how a push gets cheap. Several commits
     pushed at once are one push, because GitHub tests only the last. Merge queue and
-    deployment runs are in neither.
+    deployment runs are in neither. A push that is still ``running`` waits for the next
+    report: with a part of its minutes it would look cheap.
     """
     pushes: dict[str, dict[Any, dict[str, Any]]] = {"pr": {}, "master": {}}
     for run in all_runs:  # oldest first
-        if kind := _is_push(run):
+        kind = _is_push(run)
+        if kind and run["head_sha"] not in running:
             key = (run["pr"], run["head_sha"])
             push = pushes[kind].setdefault(key, {"at": run["created"], "minutes": 0.0})
             push["minutes"] += run["minutes"]
@@ -581,10 +597,10 @@ def report(db: sqlite3.Connection, config: Config, now: datetime) -> dict[str, A
     fortnight = iso(now - FORTNIGHT)
     for repo in config.repos:
         runs = run_minutes(db, repo.name, fortnight, iso(now))
-        if not runs:
+        finished = all_finished(db, repo.name, fortnight, iso(now), runs)
+        if not finished:
             missing.append(repo.name)
             continue
-        finished = all_finished(db, repo.name, fortnight, iso(now), runs)
         week = [run for run in runs if run["created"] >= iso(now - WEEK)]
         alarms = false_alarms(db, repo, runs)
         merged = len(_merged(db, repo.name, fortnight, iso(now)))
@@ -593,7 +609,7 @@ def report(db: sqlite3.Connection, config: Config, now: datetime) -> dict[str, A
             "collected_at": collected.get(repo.name),
             "cost": cost(db, repo, runs, now),
             "per_pr": prs,
-            "per_push": per_push(finished, now),
+            "per_push": per_push(finished, now, _still_running(db, repo.name, now)),
             "outcomes": outcomes(finished, now),
             "workflows": workflows(
                 [run for run in finished if run["created"] >= iso(now - WEEK)],
@@ -611,7 +627,7 @@ def report(db: sqlite3.Connection, config: Config, now: datetime) -> dict[str, A
     return {
         "generated_at": now.isoformat(),
         "repos": repos,
-        # Configured, but with no run in 14 days: not measured is not free.
+        # Configured, but with no finished run in 14 days: not measured is not free.
         "missing": missing,
     }
 

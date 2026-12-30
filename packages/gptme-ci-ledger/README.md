@@ -60,14 +60,15 @@ For each repository, over the last 7 days unless a key says otherwise:
 | `collected_at` | every run up to this time was listed. It stops at a gap (passes that failed for longer than `--hours`) until one `collect --hours N` reaches back over it |
 
 The averages have different denominators, so compare each one only with its own past. A
-number that could not be measured is `null`, not 0. A configured repository with no run in
-14 days is under `missing`.
+number that could not be measured is `null`, not 0. A configured repository with no
+finished run in 14 days is under `missing`; one whose runs were all skipped is not.
 
 - `per_pr.without_runs` counts merged pull requests with no known run. They are left out of
   the distribution. `older_than_ledger` counts those that may have had runs before the
   ledger began, so their cost is a lower bound.
 - A push whose workflows were all skipped counts with 0 minutes. Several commits pushed at
-  once are one push, because GitHub tests only the last.
+  once are one push, because GitHub tests only the last. A push with a run still going is
+  left out until it ends.
 - Outcomes count workflow runs. A job skipped inside a run that went on is not in them.
 
 ## How far to trust the numbers

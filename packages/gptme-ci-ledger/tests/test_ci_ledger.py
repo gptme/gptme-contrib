@@ -1153,3 +1153,23 @@ def test_a_repository_without_runs_is_named_as_missing(db) -> None:
     config = Config((REPO, Repo("o/quiet")), DEFAULT_LIMITS)
     found = measure.report(db, config, NOW)
     assert (found["missing"], list(found["repos"])) == (["o/quiet"], ["o/r"])
+
+
+def test_a_repository_that_skipped_everything_is_cheap_not_missing(db) -> None:
+    skipped = {"conclusion": "skipped", "minutes": None}
+    add_run(db, 1, ago(days=2), stage="pr", pr=1, **skipped)
+    found = numbers(db)
+    assert found["outcomes"]["runs"]["skipped"] == 1
+    assert (found["per_push"]["pr"]["count"], found["per_push"]["pr"]["mean"]) == (1, 0)
+    assert found["cost"]["read_share"] is None
+
+
+def test_a_push_that_is_still_running_is_not_a_cheap_one(db) -> None:
+    waits = {"status": "in_progress", "conclusion": "", "minutes": None}
+    for sha, hours in (("now", 1), ("lost", 72)):
+        add_run(db, hours, ago(hours=hours), stage="pr", pr=1, head_sha=sha, minutes=4)
+        add_run(
+            db, hours + 1, ago(hours=hours), stage="pr", pr=1, head_sha=sha, **waits
+        )
+    # The run of three days ago has lost its result; its push is not held back forever.
+    assert numbers(db)["per_push"]["pr"]["count"] == 1
