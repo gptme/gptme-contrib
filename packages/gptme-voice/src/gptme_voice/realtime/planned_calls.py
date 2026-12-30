@@ -230,6 +230,21 @@ def _brief_delivered(
     return bool(prepared) and len(prepared & spoken) / len(prepared) >= share
 
 
+def _keeps_later_call(answer: str) -> bool:
+    """Whether an answer to the skip question asks for the later call anyway.
+
+    A wrong yes only leaves the call scheduled; a wrong no asks once more.
+    """
+    answer = re.sub(r"\bno (?:need|problem|worries)\b", "", answer.lower())
+    return bool(
+        re.search(
+            r"\b(?:no|nope|nah|keep|still (?:call|want)|call me)\b|"
+            r"(?:don.t|do not|not) (?:skip|cancel)\b",
+            answer,
+        )
+    )
+
+
 def unasked_skip_question(
     workspace: str,
     plans: list[dict],
@@ -252,11 +267,22 @@ def unasked_skip_question(
     for plan in plans:
         # On 2026-12-30 the caller answered "Yeah. But how many ...?". That was
         # rejected, the question counted as asked, and the scheduled call rang.
-        # Only a question asked since the rejected answer counts.
-        since = transcript[attempted.get(plan["plan_id"], 0) :]
-        asked = any(
-            _is_combined_question(text, plan["purpose"])
-            for text in _turns(since, "assistant")
+        # Only a question asked since the rejected answer counts, unless that
+        # answer kept the later call: then there is nothing left to ask.
+        attempt = attempted.get(plan["plan_id"], 0)
+        questions = [
+            index
+            for index, turn in enumerate(transcript)
+            if any(
+                _is_combined_question(text, plan["purpose"])
+                for text in _turns([turn], "assistant")
+            )
+        ]
+        asked = bool(questions) and (
+            questions[-1] >= attempt
+            or _keeps_later_call(
+                " ".join(_turns(transcript[questions[-1] : attempt], "user"))
+            )
         )
         if (
             _brief_delivered(
