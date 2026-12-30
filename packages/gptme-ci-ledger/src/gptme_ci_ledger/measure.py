@@ -11,7 +11,15 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
-from .collect import COSTS, GIVE_UP, KIND, UNKNOWN_MINUTES, module_of
+from .collect import (
+    COSTS,
+    GIVE_UP,
+    KIND,
+    OUTCOMES,
+    UNKNOWN_MINUTES,
+    ended,
+    module_of,
+)
 from .config import GUARDS, Config, Repo
 from .github import iso, parse_time
 
@@ -60,10 +68,6 @@ def run_minutes(
     return rows
 
 
-#: How a finished run ended. "failed" also holds timed out and broken workflow files.
-OUTCOMES = ("ok", "failed", "cancelled", "skipped")
-
-
 def all_finished(
     db: sqlite3.Connection, repo: str, start: str, end: str, runs: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -79,15 +83,8 @@ def all_finished(
             (repo, start, end),
         )
     ]
-    ends = {
-        "success": "ok",
-        "neutral": "ok",
-        "cancelled": "cancelled",
-        "stale": "cancelled",  # GitHub gave up on it: it never came to a verdict
-    }
     return sorted(
-        [{**run, "ended": ends.get(run["conclusion"], "failed")} for run in runs]
-        + skipped,
+        [{**run, "ended": ended(run["conclusion"])} for run in runs] + skipped,
         key=lambda run: run["created"],
     )
 
@@ -285,7 +282,7 @@ def per_push(
 def outcomes(all_runs: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
     """Workflow runs by how they ended, and what the cancelled ones had used.
 
-    These are runs. A job skipped inside a run that went on is not counted.
+    These are runs; ``jobs`` has the jobs inside them.
     """
     week = iso(now - WEEK)
     days: dict[str, dict[str, int]] = {}
@@ -299,6 +296,45 @@ def outcomes(all_runs: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
             if run["ended"] == "cancelled":
                 cancelled += run["minutes"]
     return {"runs": total, "days": days, "cancelled_minutes": cancelled}
+
+
+def jobs(
+    db: sqlite3.Connection, repo: str, week: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The jobs inside the week's runs by how they ended, estimated from the read runs.
+
+    Each kind of run counts with its own mean, because the sample reads the expensive
+    kinds more often. Kinds with no read run are left out, and ``covered`` says how
+    much of the runs the estimate stands for. A run that was skipped whole started no
+    job; ``outcomes`` has those.
+    """
+    read = {
+        row["run"]: row
+        for row in db.execute("SELECT * FROM job_ends WHERE repo = ?", (repo,))
+    }
+    kinds: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+    for run in week:
+        kinds[run["workflow"], run["stage"], run["outcome"]].append(run)
+    total = dict.fromkeys(OUTCOMES, 0.0)
+    read_runs = covered = 0
+    for runs in kinds.values():
+        # Minutes are unread again after a new attempt, and so are the jobs.
+        known = [
+            read[run["id"]]
+            for run in runs
+            if run["id"] in read and not run["estimated"]
+        ]
+        if not known:
+            continue
+        read_runs += len(known)
+        covered += len(runs)
+        for end in OUTCOMES:
+            total[end] += statistics.fmean(row[end] for row in known) * len(runs)
+    return {
+        "ended": total if read_runs else dict.fromkeys(OUTCOMES),
+        "read_runs": read_runs,
+        "covered": covered / len(week) if week else None,
+    }
 
 
 def workflows(
@@ -652,6 +688,7 @@ def report(db: sqlite3.Connection, config: Config, now: datetime) -> dict[str, A
                 db, repo.name, finished, now, _still_running(db, repo.name, now)
             ),
             "outcomes": outcomes(finished, now),
+            "jobs": jobs(db, repo.name, week),
             "workflows": workflows(
                 [run for run in finished if run["created"] >= iso(now - WEEK)],
                 prs_by_workflow,

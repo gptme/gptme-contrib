@@ -576,6 +576,7 @@ def test_failures_the_guards_need_are_always_read(db, monkeypatch) -> None:
     def jobs(repo: str, run_id: int) -> list[dict[str, Any]]:
         job = {
             "id": run_id * 10,
+            "name": "test",
             "conclusion": "failure",
             "runner_name": "r",
             "run_attempt": 1,
@@ -700,6 +701,7 @@ def test_job_budget_never_loses_required_failure_logs(db, monkeypatch, stage, at
         return [
             {
                 "id": run_id * 10,
+                "name": "test",
                 "conclusion": "failure",
                 "runner_name": "r",
                 "run_attempt": 1,
@@ -832,6 +834,7 @@ def test_failed_log_download_keeps_run_retryable(db, monkeypatch):
         lambda *_: [
             {
                 "id": 10,
+                "name": "test",
                 "conclusion": "failure",
                 "run_attempt": 1,
                 "runner_name": "r",
@@ -1363,3 +1366,81 @@ def test_a_run_whose_pr_was_found_between_the_reads_still_counts(
 
     monkeypatch.setattr(measure, "_still_running", found_late)
     assert numbers(db)["per_push"]["pr"]["count"] == 1
+
+
+# --- jobs inside the runs -----------------------------------------------------
+
+
+def job(name: str, conclusion: str | None, attempt: int = 1) -> dict[str, Any]:
+    return {
+        "id": 1,
+        "name": name,
+        "conclusion": conclusion,
+        "started_at": None,
+        "completed_at": None,
+        "runner_name": None,
+        "run_attempt": attempt,
+    }
+
+
+def test_a_job_that_was_started_again_counts_once_by_its_last_attempt() -> None:
+    jobs = [
+        job("lint", "success"),
+        job("test", "failure"),
+        job("test", "success", attempt=2),
+        job("same name", "skipped"),
+        job("same name", "skipped"),
+        job("slow", "cancelled"),
+        job("lost", "stale"),
+        job("late", "timed_out"),
+        job("unfinished", None),
+    ]
+    assert collect.job_ends(jobs) == {
+        "ok": 2,
+        "failed": 1,
+        "cancelled": 2,
+        "skipped": 2,
+    }
+
+
+def add_jobs(db: sqlite3.Connection, run: int, *ends: int) -> None:
+    db.execute("INSERT INTO job_ends VALUES ('o/r', ?, ?, ?, ?, ?)", (run, *ends))
+
+
+def test_jobs_are_estimated_by_kind_of_run(db) -> None:
+    add_run(db, 1, ago(days=1))
+    add_jobs(db, 1, 4, 0, 0, 2)
+    add_run(db, 2, ago(days=2))
+    add_jobs(db, 2, 2, 0, 0, 4)
+    add_run(db, 3, ago(days=3), minutes=None)  # as runs 1 and 2: 3 ok, 3 skipped
+    add_run(db, 4, ago(days=1), conclusion="cancelled")
+    add_jobs(db, 4, 1, 0, 5, 0)
+    add_run(db, 5, ago(days=1), workflow="unread.yml")
+    add_run(db, 6, ago(days=1), conclusion="skipped", minutes=None)
+    add_run(db, 7, ago(days=9))
+    add_jobs(db, 7, 100, 0, 0, 0)
+    jobs = numbers(db)["jobs"]
+    assert jobs["ended"] == {"ok": 10, "failed": 0, "cancelled": 5, "skipped": 9}
+    assert jobs["read_runs"] == 3
+    assert jobs["covered"] == pytest.approx(4 / 5)
+
+
+def test_jobs_are_unknown_not_zero_until_a_run_is_read(db) -> None:
+    add_run(db, 1, ago(days=1))
+    # Started again since: what was read is out of date, like its minutes.
+    add_run(db, 2, ago(days=1), minutes=None, attempt=2)
+    add_jobs(db, 2, 9, 0, 0, 0)
+    jobs = numbers(db)["jobs"]
+    assert set(jobs["ended"].values()) == {None}
+    assert (jobs["read_runs"], jobs["covered"]) == (0, 0)
+
+
+def test_reading_a_run_keeps_how_its_jobs_ended(db, monkeypatch) -> None:
+    add_run(db, 1, ago(days=1), minutes=None)
+    add_jobs(db, 1, 9, 9, 9, 9)  # from an earlier attempt
+    monkeypatch.setattr(
+        github, "jobs", lambda repo, run: [job("a", "success"), job("b", "skipped")]
+    )
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    row = db.execute("SELECT ok, failed, cancelled, skipped FROM job_ends").fetchall()
+    assert [tuple(r) for r in row] == [(1, 0, 0, 1)]

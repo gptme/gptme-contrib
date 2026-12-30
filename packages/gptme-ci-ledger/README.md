@@ -57,6 +57,7 @@ For each repository, over the last 7 days unless a key says otherwise:
 | `per_pr` | count, mean, p25, p50, p90 and p99 of the minutes of each pull request merged in the 7 days: all its draft, pull request and merge queue runs, whenever they ran |
 | `per_push` | the same per commit pushed to a pull request (`pr`) and to the default branch (`master`), with the 7 days before (`previous_week`) and each of the 14 `days` |
 | `outcomes` | finished runs that were ok (also neutral), failed, cancelled (also stale) or skipped, per day too, and the minutes the cancelled ones had used |
+| `jobs` | the jobs inside the runs by how they `ended`, estimated from `read_runs` read runs; `covered` is the share of runs whose kind has at least one read run |
 | `workflows` | minutes, outcomes and minutes per pull request of the ten most expensive workflows; the rest is `(other)` |
 | `collected_at` | every run up to this time was listed. It stops at a gap (passes that failed for longer than `--hours`) until one `collect --hours N` reaches back over it |
 
@@ -75,7 +76,10 @@ finished run in 14 days is under `missing`; one whose runs were all skipped is n
 - A failed listing conservatively moves `collected_at` back to the earliest known gap,
   even if a concurrent short pass has already reported success. A successful backfill
   never moves it backwards.
-- Outcomes count workflow runs. A job skipped inside a run that went on is not in them.
+- `outcomes` counts workflow runs and `jobs` counts the jobs inside them. A run that was
+  skipped whole is only in `outcomes`. A job that was started again counts once, by its
+  last attempt. Runs read before the ledger kept job results have none, so `covered`
+  starts low and rises as new runs are read; the kinds it leaves out are not in the sum.
 
 ## How far to trust the numbers
 
