@@ -717,6 +717,12 @@ def test_a_rejected_answer_to_the_skip_question_owes_it_once_more(tmp_path):
         ("Yeah, I still want to hear about the CI. How long did it take?", True),
         ("Yeah, no, that covers it. What about the budget?", True),
         ("Yep, no, that is done. How long did it take?", True),
+        ("Yes, don't call me later. How many minutes did you save?", True),
+        ("Yeah, no need to call me back. What about the budget?", True),
+        ("Yes, you don't have to keep the later call. How is the CI?", True),
+        ("Yes, I do not want you to call me again. How is the CI?", True),
+        ("Yeah, but don't cancel, call me later.", False),
+        ("Not now, call me later.", False),
     ],
 )
 def test_a_caller_who_keeps_the_later_call_is_not_asked_again(

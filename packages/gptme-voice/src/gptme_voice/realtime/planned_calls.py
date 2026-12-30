@@ -237,7 +237,16 @@ def _keeps_later_call(answer: str) -> bool:
     covers it" is assent, and a bare "no" counts only as the way the answer
     begins. A wrong no asks once more.
     """
-    answer = re.sub(r"\bno (?:need|problem|worries)\b", "", answer.lower())
+    answer = answer.lower()
+    # "Don't call me later" and "no need to keep the call" ask for the opposite.
+    answer = re.sub(
+        r"\b(?:don.t|do not|not|never|no need|needn.t|no reason)"
+        r"(?:\s+(?:have|need|want|you|to|ever|even|bother|please))*"
+        r"\s+(?:call me|calling me|keep|still call)\b",
+        "",
+        answer,
+    )
+    answer = re.sub(r"\bno (?:need|problem|worries)\b", "", answer)
     return bool(
         re.match(r"\W*no\b", answer)
         or re.search(
