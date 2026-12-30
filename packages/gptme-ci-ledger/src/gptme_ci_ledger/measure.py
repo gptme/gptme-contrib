@@ -256,9 +256,11 @@ def per_push(
     for run in all_runs:  # oldest first
         kind = _is_push(run)
         identity = (kind, run["pr"], run["head_sha"])
-        if kind and identity not in running and first[identity] >= fortnight:
+        # A run whose pull request was found between the two reads has no first yet.
+        began = first.get(identity, run["created"])
+        if kind and identity not in running and began >= fortnight:
             push = pushes[kind].setdefault(
-                (run["pr"], run["head_sha"]), {"at": first[identity], "minutes": 0.0}
+                (run["pr"], run["head_sha"]), {"at": began, "minutes": 0.0}
             )
             push["minutes"] += run["minutes"]
     week = iso(now - WEEK)

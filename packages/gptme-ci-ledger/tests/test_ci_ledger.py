@@ -1331,3 +1331,18 @@ def test_a_push_is_dated_by_its_first_run_even_one_that_never_finished(db) -> No
     push = numbers(db)["per_push"]["pr"]
     assert (push["count"], push["previous_week"]["count"]) == (0, 1)
     assert push["days"][ago(days=8)[:10]]["count"] == 1
+
+
+def test_a_run_whose_pr_was_found_between_the_reads_still_counts(
+    db, monkeypatch
+) -> None:
+    add_run(db, 1, ago(days=1), stage="pr", pr=1, head_sha="a", minutes=5)
+    real = measure._still_running
+
+    def found_late(db, repo, now):
+        # The collector attaches the pull request after the finished runs were read.
+        db.execute("UPDATE runs SET pr = 2")
+        return real(db, repo, now)
+
+    monkeypatch.setattr(measure, "_still_running", found_late)
+    assert numbers(db)["per_push"]["pr"]["count"] == 1
