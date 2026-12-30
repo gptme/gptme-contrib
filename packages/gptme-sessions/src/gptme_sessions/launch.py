@@ -78,12 +78,13 @@ class CommandMetadata:
     persistence_off: bool = False
 
 
-def default_ledger_path() -> Path:
-    """Return the default path for the local launch JSONL ledger."""
-    override = os.environ.get(LAUNCH_LEDGER_ENV)
+def default_ledger_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return the default path for the local launch JSONL ledger (from *env*, else ``os.environ``)."""
+    env = os.environ if env is None else env
+    override = env.get(LAUNCH_LEDGER_ENV)
     if override:
         return Path(override).expanduser()
-    base = os.environ.get("XDG_DATA_HOME") or "~/.local/share"
+    base = env.get("XDG_DATA_HOME") or "~/.local/share"
     return Path(base).expanduser() / "gptme-sessions" / "launches.jsonl"
 
 
@@ -369,6 +370,10 @@ def _exec_child(
     Each nesting level halves the grace period (see :func:`_grace_for`), so an
     inner wrapper always finishes its own SIGKILL before its parent's deadline.
     """
+    # The child stays in our process group on purpose: a new session/group would
+    # detach it from the controlling terminal, so interactive agents (claude,
+    # codex) would stop on SIGTTIN. Only the direct child is signalled; its own
+    # workers are the child's to clean up, as with ``env``/``nice``/``timeout --foreground``.
     try:
         proc = subprocess.Popen(list(cmd), env=dict(env))
     except FileNotFoundError:
@@ -495,7 +500,7 @@ def run_launch(
     elif isinstance(nested_ledger, str) and nested_ledger:
         target_ledger = Path(nested_ledger)
     else:
-        target_ledger = default_ledger_path()
+        target_ledger = default_ledger_path(base_env)
 
     launch_id = uuid.uuid4().hex
     resolved_host = (host or "").strip() or str(nested.get("host") or "") or host_name()

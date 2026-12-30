@@ -807,3 +807,13 @@ def test_group_level_sessions_dir_wrapper_is_unwrapped_and_recorded_once(
     )
     assert proc.returncode == 0, proc.stderr
     assert [e["event"] for e in read_launch_events(ledger)] == ["start", "end"]
+
+
+def test_run_launch_default_ledger_comes_from_the_passed_env(tmp_path: Path) -> None:
+    ledger = tmp_path / "from-env.jsonl"
+    code = run_launch(
+        [sys.executable, "-c", "pass"],
+        env={**os.environ, LAUNCH_LEDGER_ENV: str(ledger)},
+    )
+    assert code == 0
+    assert [e["event"] for e in read_launch_events(ledger)] == ["start", "end"]
