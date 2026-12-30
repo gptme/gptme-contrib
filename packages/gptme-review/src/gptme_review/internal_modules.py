@@ -47,6 +47,19 @@ _CHILD_CALLS = {
     "asyncio.create_subprocess_exec",
     "asyncio.create_subprocess_shell",
 }
+_CHILD_FUNCTIONS = {call.rpartition(".")[2] for call in _CHILD_CALLS}
+# Bound here, or reached as `sys.modules`, these can make a child call another call.
+_REPLACING_NAMES = {"dict", "os", "modules"}
+# An import inside a string is no import to the parser.
+_ENVIRON_IMPORT_TEXT_RE = re.compile(
+    r"\bfrom\s+[\w.]+\s+import\b\s*(?:\([^)]*?|[^\n]*?)(?:\benviron\b|\*)"
+)
+# With one of these a module can bind or read a name that its text does not show.
+_DYNAMIC_NAMES = {
+    *("exec", "eval", "compile", "globals", "locals", "vars", "setattr"),
+    *("__import__", "__builtins__"),
+}
+_DYNAMIC_MODULES = {"builtins", "importlib"}
 
 
 def _lines(patch: str | None, sign: str) -> list[str]:
@@ -70,30 +83,93 @@ def _copied_environ(value: ast.expr) -> list[ast.expr]:
     return [node for node in found if ast.unparse(node) == "os.environ"]
 
 
+def _is_dynamic(node: ast.AST) -> bool:
+    """Whether ``node`` can bind a name out of sight of the parser."""
+    if isinstance(node, ast.Name):
+        return node.id in _DYNAMIC_NAMES
+    if isinstance(node, ast.Attribute):
+        return node.attr == "__dict__"
+    if isinstance(node, ast.Import):
+        return any(a.name.split(".")[0] in _DYNAMIC_MODULES for a in node.names)
+    if isinstance(node, ast.ImportFrom):
+        return (node.module or "").split(".")[0] in _DYNAMIC_MODULES or any(
+            alias.name == "*" for alias in node.names
+        )
+    return False
+
+
+def _bound_names(node: ast.AST) -> list[str]:
+    """The names ``node`` binds, except by a plain ``import x``."""
+    if isinstance(node, ast.Name):
+        return [] if isinstance(node.ctx, ast.Load) else [node.id]
+    if isinstance(node, ast.arg):
+        return [node.arg]
+    if isinstance(node, ast.Import):
+        return [alias.asname for alias in node.names if alias.asname]
+    if isinstance(node, ast.ImportFrom):
+        return [alias.asname or alias.name for alias in node.names]
+    if isinstance(node, ast.Global | ast.Nonlocal):
+        return node.names
+    if isinstance(node, ast.alias):
+        return []
+    # def, class, `except ... as`, a match capture and a type parameter
+    names = (getattr(node, "name", None), getattr(node, "rest", None))
+    return [name for name in names if isinstance(name, str)]
+
+
+def _trusted_child_calls(tree: ast.Module, nodes: list[ast.AST]) -> set[str]:
+    """The calls in ``_CHILD_CALLS`` that surely mean the standard library here."""
+    bound = {name for node in nodes for name in _bound_names(node)}
+    replaced = any(
+        isinstance(node, ast.Attribute)
+        and (
+            node.attr == "modules"
+            or (not isinstance(node.ctx, ast.Load) and node.attr in _CHILD_FUNCTIONS)
+        )
+        for node in nodes
+    )
+    if replaced or bound & _REPLACING_NAMES:
+        return set()
+    imported = {
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if not alias.asname
+    }
+    modules = imported - bound
+    return {call for call in _CHILD_CALLS if call.partition(".")[0] in modules}
+
+
 def _without_harmless_environ(lines: list[str]) -> list[str]:
     """Blank the mentions of ``environ`` in a whole module that read no variable.
 
     Those are a copy passed straight to a child process as ``env=``, and a bare
     ``environ`` that no import brings in. A copy that goes anywhere else can be
-    indexed later, so it stays. So does everything in a file that does not parse.
+    indexed later, so it stays. So does everything in a file that does not parse,
+    or that can bind names out of sight: `exec`, `globals()`, a star import.
     """
     source = "\n".join(lines) + "\n"
     if "\r" in source.replace("\r\n", "\n"):  # Python would count more lines
         return lines
     try:
-        nodes = list(ast.walk(ast.parse(source)))
+        tree = ast.parse(source)
+        nodes = list(ast.walk(tree))
+        if any(_is_dynamic(node) for node in nodes):
+            return lines
+        child_calls = _trusted_child_calls(tree, nodes)
         copies = [
             copy
             for node in nodes
-            if isinstance(node, ast.Call) and ast.unparse(node.func) in _CHILD_CALLS
+            if isinstance(node, ast.Call) and ast.unparse(node.func) in child_calls
             for keyword in node.keywords
             if keyword.arg == "env"
             for copy in _copied_environ(keyword.value)
         ]
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return lines
-    imported = any(
-        alias.name in ("environ", "*")
+    imported = bool(_ENVIRON_IMPORT_TEXT_RE.search(source)) or any(
+        alias.name == "environ"
         for node in nodes
         if isinstance(node, ast.ImportFrom)
         for alias in node.names
