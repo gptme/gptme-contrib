@@ -282,7 +282,7 @@ def _writer_lock(path: Path) -> Iterator[None]:
 
 
 def _remove_db(path: Path) -> None:
-    for suffix in ("", "-wal", "-shm"):
+    for suffix in ("-journal", "-wal", "-shm", ""):  # a stray one would corrupt the next file
         path.with_name(path.name + suffix).unlink(missing_ok=True)
 
 
@@ -467,7 +467,9 @@ def _open_writer_counting(
     return _connect_writer(path, version is None, carry)
 
 
-def _connect_writer(path: Path, fresh: bool, carry: Path) -> tuple[sqlite3.Connection, int]:
+def _connect_writer(
+    path: Path, fresh: bool, carry: Path, *, stage: bool = False
+) -> tuple[sqlite3.Connection, int]:
     _create_private(path)
     conn = sqlite3.connect(path)
     try:
@@ -482,6 +484,8 @@ def _connect_writer(path: Path, fresh: bool, carry: Path) -> tuple[sqlite3.Conne
             # Keep the recognition schema in the main file, even if a later
             # indexing batch crashes before SQLite checkpoints its WAL.
             conn.execute("PRAGMA wal_checkpoint(FULL)")
+        if stage:
+            index_stage.write_once(conn)
         carried = archived_rows.carry_over(conn, carry) if carry.exists() else 0
         return conn, carried
     except sqlite3.DatabaseError as exc:
@@ -1024,7 +1028,7 @@ def build_index(
         elif carried or pending_reparse:
             archived_rows.mark_reparse_pending(conn, only)
             conn.commit()
-        pending = 0
+        pending, commit_every = 0, index_stage.commit_every(conn)
         for i, source in enumerate(found):
             try:
                 # Stat before reading: a write during the read looks like a
@@ -1064,7 +1068,7 @@ def build_index(
                 else:
                     stats.failed += 1
                 pending += 1
-                if pending >= COMMIT_EVERY:
+                if pending >= commit_every:
                     conn.commit()
                     pending = 0
             if progress:
