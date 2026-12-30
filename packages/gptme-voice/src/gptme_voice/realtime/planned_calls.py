@@ -378,22 +378,31 @@ def fulfillment_tool_schema() -> dict:
     }
 
 
-# Words in the rest of a turn that could take back or qualify an opening yes.
+# A question that asks for a fact. A proposal ("Can we ...?", "Could you ...?",
+# "What about ...?") may be about the call itself, so it needs a new answer.
+_ASKS_FOR_FACT = re.compile(
+    r"(?:(?:but|and|so|um|uh)[, ]+)*"
+    r"(?:how (?:many|much)|who|why|where|what (?:did|does|is|was|are|were))\b"
+)
+# Even then, no word that could take the yes back, qualify it or move the call.
 _QUALIFIES_ANSWER = re.compile(
     r"\b(?:not?|never|nothing|nope|cannot|keep|still|only|except|partly|partially|"
     r"incomplete|instead|actually|wait|hold|first|before|until|unless|later|else|"
-    r"other|rest|remaining|missing|missed|forgot|what about|more|"
-    r"call(?:s|ed|ing)?|ring|phone|skip\w*|cancel\w*|cover\w*|brief\w*)\b|n['’]?t\b"
+    r"other|rest|remaining|missing|missed|forgot|more|again|next|"
+    r"call(?:s|ed|ing)?|ring|phone|skip\w*|cancel\w*|cover\w*|brief\w*|"
+    r"\w*schedul\w*|postpon\w*|mov(?:e|ed|ing)|push\w*|delay\w*|time|\w+day|"
+    r"tomorrow|tonight|morning|afternoon|evening|week)\b|n['’]?t\b"
 )
 
 
 def _opens_with_answer(turn: str, answer: str, purpose: str) -> bool:
-    """Whether ``turn`` is ``answer`` as a full sentence, then an unrelated question.
+    """Whether ``turn`` is ``answer`` as a full sentence, then a factual question.
 
     On 2026-12-30 the caller answered the skip question "Yeah. But how many CPU
     minutes did you save?". That is a yes and a change of topic, but it was
-    rejected and the scheduled call rang. The rest must be a question that
-    mentions neither the call nor its purpose; anything else needs a new answer.
+    rejected and the scheduled call rang. The rest must open by asking for a fact
+    and mention neither the call, its purpose nor a time; anything else needs a
+    new answer.
     Both arguments are lowercase with single spaces.
     """
     answer = answer.rstrip(".! ")
@@ -401,7 +410,7 @@ def _opens_with_answer(turn: str, answer: str, purpose: str) -> bool:
         return False
     rest = turn[len(answer) :]
     return bool(
-        re.match(r"[.!]\s", rest)
+        re.match(rf"[.!]+\s{_ASKS_FOR_FACT.pattern}", rest)
         and "?" in rest
         and not _QUALIFIES_ANSWER.search(rest)
         and not set(_words(rest)) & set(_words(purpose))

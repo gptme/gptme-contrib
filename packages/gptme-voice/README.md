@@ -455,8 +455,8 @@ the later call is unnecessary. Assent after a greeting, partial coverage or an
 unrelated call leaves the schedule intact. Only IDs offered to this authenticated
 caller are accepted. Successful fulfillment writes an immutable receipt under
 `state/voice-calls/fulfilled/`; repeated processing preserves the first receipt.
-An answer that opens with a complete yes and then asks about something else also
-counts; the receipt keeps the whole turn.
+An answer that opens with a complete yes and then asks an unrelated factual
+question also counts; the receipt keeps the whole turn.
 The voice agent remains responsible for assessing full-purpose coverage; transcript
 validation is a conservative confirmation gate, not semantic proof of delivery.
 The scheduler must check `is_planned_call_fulfilled(workspace, plan_id)` immediately

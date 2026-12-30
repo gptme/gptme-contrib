@@ -355,11 +355,13 @@ def _lookup_caller_identity(
 ) -> CallerIdentity | None:
     if workspace:
         people_dir = Path(workspace) / "people"
+        # The whole number: one person's number can be a prefix of another's.
+        listed = re.compile(rf"(?<!\d){re.escape(from_number)}(?!\d)")
         if people_dir.is_dir():
             for md_file in people_dir.glob("*.md"):
                 try:
                     text = md_file.read_text(encoding="utf-8")
-                    if from_number in text:
+                    if listed.search(text):
                         first_h1 = next(
                             (
                                 line.lstrip("# ").strip()

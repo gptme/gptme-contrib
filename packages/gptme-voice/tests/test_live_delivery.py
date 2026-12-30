@@ -217,6 +217,31 @@ def test_the_same_person_on_another_number_receives_it(run):
     run(scenario)
 
 
+def test_a_number_that_only_starts_like_another_is_a_different_person(run):
+    async def scenario(h):
+        async with h.call(caller=PHONE[:-2]) as client:
+            assert await h.schedule() == "no_live_call"
+            assert client.injected == []
+
+    run(scenario)
+
+
+def test_delivery_is_remembered_when_no_receipt_can_be_written(run, monkeypatch):
+    def full_disk(*_args):
+        raise OSError("no space")
+
+    monkeypatch.setattr("gptme_voice.realtime.live_calls._write_once", full_disk)
+
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak(BRIEF)
+        assert await scheduled == "delivered"
+
+    run(scenario)
+
+
 def test_no_live_call_dials_at_once(run):
     async def scenario(h):
         assert await h.schedule() == "no_live_call"

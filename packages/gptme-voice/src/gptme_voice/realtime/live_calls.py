@@ -121,6 +121,9 @@ class LiveCalls:
         self._workspace = workspace
         self._same_person = same_person
         self._calls: list[LiveCall] = []
+        # Also kept here: without a workspace, or when the write fails, there is
+        # no receipt, and the scheduler may ask only after the call has ended.
+        self._delivered: set[str] = set()
 
     def open(self, call: LiveCall) -> None:
         self._calls.append(call)
@@ -153,6 +156,7 @@ class LiveCalls:
         if not injected.was_spoken(call.transcript, call.attempted):
             return False
         request = injected.request
+        self._delivered.add(request.request_id)
         path = self._receipt(request.request_id)
         if path is not None:
             try:
@@ -175,9 +179,13 @@ class LiveCalls:
     async def deliver(self, request: LiveRequest) -> str:
         """Return ``delivered``, ``injected``, ``busy`` or ``no_live_call``."""
         path = self._receipt(request.request_id)
-        if path is not None and (
-            path.is_file()
-            or is_planned_call_fulfilled(self._workspace or "", request.request_id)
+        if (
+            request.request_id in self._delivered
+            or path is not None
+            and (
+                path.is_file()
+                or is_planned_call_fulfilled(self._workspace or "", request.request_id)
+            )
         ):
             return "delivered"
         calls = [

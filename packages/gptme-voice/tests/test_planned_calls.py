@@ -708,6 +708,10 @@ def test_a_yes_followed_by_a_new_question_confirms(tmp_path):
     "turn",
     [
         "Yeah. But what about the pricing?",
+        "Yeah. Can we reschedule?",
+        "Yeah. Could we do it Thursday?",
+        "Yeah. Why today?",
+        "Yeah. What is a good time?",
         "Yeah. Can you still call me at ten?",
         "Yeah. Wait, what was the first item?",
         "Yeah. Is there more?",
