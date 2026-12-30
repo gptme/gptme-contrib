@@ -774,3 +774,18 @@ def test_outer_shell_runs_substitutions_of_a_heredoc_fed_to_a_shell(
     got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
     assert got is not None
     assert (got["count"], got["confirmed"]) == (count, confirmed)
+
+
+def test_a_parser_failure_leaves_only_this_counter_unknown() -> None:
+    """A generated script chaining ~1500 commands overflows the parser's recursion.
+
+    Before the fix that RecursionError escaped ``count_messages``, so
+    ``count_record`` returned None and the session lost its other five counters.
+    """
+    chain = " && ".join(["true"] * 1500) + " && codex exec --ephemeral 'x'"
+    msgs = _shell_call(chain)
+    with pytest.raises(RecursionError):
+        ephemeral_launches(msgs, "claude-code")
+    counts = count_messages(msgs, "claude-code")
+    assert counts.ephemeral_launches is None
+    assert counts.failed_calls["calls"] == 1
