@@ -523,6 +523,8 @@ async def test_unreadable_transcript_does_not_block_the_hangup():
         "I don't want to but I have to go.",
         "I can't talk anymore but I have to go",
         "I'm not done but I gotta go.",
+        "I'm not feeling well so I have to go.",
+        "I didn't sleep and I gotta go.",
     ],
 )
 def test_caller_ends_the_call(text):
@@ -553,6 +555,9 @@ def test_caller_ends_the_call(text):
         "Do not stop the call and do not hang up yet.",
         "Don't hang up, disconnect, or say goodbye.",
         "I don't want you to hang up.",
+        "Don't be so quick to hang up.",
+        "Don't just go and hang up.",
+        "It's not because I have to go.",
     ],
 )
 def test_caller_does_not_end_the_call(text):
@@ -599,3 +604,21 @@ async def test_a_failed_re_read_during_the_wait_lets_the_hangup_through():
     # Not counted as a hold: the next hangup is judged on its own words.
     assert guard._holds == 0
     assert guard._deferred_at_turn == ()
+
+
+@pytest.mark.asyncio
+async def test_speech_during_the_wait_holds_the_hangup_even_if_the_re_read_fails():
+    turns = ["How many minutes did the build use?"]
+    generation = 0
+    guard = hangup_guard.UnrequestedHangupGuard(
+        lambda: [], lambda turn: None, lambda: generation
+    )
+    guard._caller_turns = lambda: list(turns)  # type: ignore[method-assign]
+    pending = asyncio.create_task(guard.should_defer())
+    await asyncio.sleep(0.02)
+    assert not pending.done()
+
+    # The caller starts talking and the transcript can't be read any more.
+    generation = 1
+    turns.clear()
+    assert await pending is True

@@ -35,10 +35,12 @@ _ENDING_PHRASE = (
     r"|(?:end|ending|conclude|finish|stop)\s+(?:(?:the|this|our)\s+)?call"
     r"|(?:have\s+to|got(?:ta|\s+to))\s+go|(?:say\s+)?good\s*night)"
 )
-# One negation covers a whole list: "don't hang up or disconnect". It stops at
-# "but" (transcripts often drop the comma): "I don't want to but I have to go".
+# One negation covers a whole list: "don't hang up or disconnect". It stops at a
+# new clause (transcripts often drop the comma): "I don't want to but I have to
+# go", "I'm not well so I have to go". "because" stays inside the negation:
+# "it's not because I have to go" is no goodbye.
 _NOT_AN_END_RE = re.compile(
-    r"\b(?:\w+n't|not|never)\s+(?:(?!but\b)\w+\s+){0,4}?"
+    r"\b(?:\w+n't|not|never)\s+(?:(?!but\b|(?:so|and)\s+(?:i|we)\b)\w+\s+){0,4}?"
     + _ENDING_PHRASE
     + r"(?:(?:\s*,)?\s+(?:(?:or|and|nor)\s+)?"
     + _ENDING_PHRASE
@@ -175,6 +177,7 @@ class UnrequestedHangupGuard:
         )
         if allowed or not caller_turns or repeated or exhausted:
             return False
+        latest_turns = caller_turns
         deadline = asyncio.get_running_loop().time() + _LATE_TRANSCRIPT_SECONDS
         while True:
             # Speech can interrupt this tool, then a new response can clear the
@@ -186,6 +189,10 @@ class UnrequestedHangupGuard:
             ):
                 self._count_hold(tuple(caller_turns))
                 return True
+            if not latest_turns:
+                # Same as the entry check: no readable caller words to judge.
+                return False
+            caller_turns = latest_turns
             if caller_ended_call(caller_turns):
                 return False
             if asyncio.get_running_loop().time() >= deadline:
@@ -194,7 +201,4 @@ class UnrequestedHangupGuard:
                 self._count_hold(tuple(caller_turns))
                 return True
             await asyncio.sleep(_POLL_SECONDS)
-            caller_turns = self._caller_turns()
-            if not caller_turns:
-                # Same as the entry check: no readable caller words to judge.
-                return False
+            latest_turns = self._caller_turns()
