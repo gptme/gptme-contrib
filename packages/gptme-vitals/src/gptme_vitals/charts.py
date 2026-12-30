@@ -69,6 +69,7 @@ __all__ = [
 
 #: Categorical slots, fixed order (never cycled). Index into ``--s1``..``--s6``.
 MAX_SERIES = 6
+UNKNOWN_HBAR_W = 20
 
 _BASE_CSS = """
 /* Ink, surface and grid follow the page's own tokens, so a chart matches its page
@@ -327,6 +328,14 @@ def _hbar_path(x: float, y: float, w: float, h: float, r: float = 4.0) -> str:
     return (
         f"M{x:.1f},{y:.1f}H{x + w - r:.1f}Q{x + w:.1f},{y:.1f} {x + w:.1f},{y + r:.1f}"
         f"V{y + h - r:.1f}Q{x + w:.1f},{y + h:.1f} {x + w - r:.1f},{y + h:.1f}H{x:.1f}Z"
+    )
+
+
+def _unknown_hbar(x: float, y: float, h: float, attrs: str = "") -> str:
+    """Dashed outline where a horizontal bar would start: a gap, never a zero."""
+    return (
+        f'<rect x="{x:.1f}" y="{y}" width="{UNKNOWN_HBAR_W}" height="{h}" rx="3" fill="none" '
+        f'stroke="var(--viz-ink2)" stroke-dasharray="4 3" {attrs}/>'
     )
 
 
@@ -801,26 +810,40 @@ def ranked_bars(
     emphasize: str | None = None,
 ) -> str:
     """Horizontal bars, largest first, one hue; the tail folds into 'Other'."""
-    items = sorted(((n, float(v or 0)) for n, v in items), key=lambda kv: -kv[1])
+    # A non-finite value ranks last and keeps its row, outlined and labelled "—".
+    items = sorted(
+        ((n, float(v or 0)) for n, v in items),
+        key=lambda kv: (not _finite(kv[1]), -_num(kv[1])),
+    )
     if len(items) > limit:
-        rest = sum(v for _, v in items[limit - 1 :])
-        items = items[: limit - 1] + [(f"Other ({len(items) - limit + 1})", rest)]
+        tail = [v for _, v in items[limit - 1 :]]
+        # The total covers the known values only, so the label says what it lacks.
+        unknown = sum(not _finite(v) for v in tail)
+        missing = f", {unknown} unknown" if unknown else ""
+        other = f"Other ({len(tail)}{missing})"
+        rest = math.nan if unknown == len(tail) else sum(_num(v) for v in tail)
+        items = items[: limit - 1] + [(other, rest)]
     W, L, R, rowh, bh = 880, 150, 70, 26, 14
     H = rowh * len(items) + 6
     # A magnitude chart: scale by the largest absolute value and clamp
     # negatives to a hairline rather than inverting the bar widths.
-    vmax = max((abs(v) for _, v in items), default=1) or 1
+    vmax = max((abs(_num(v)) for _, v in items), default=1) or 1
     parts = []
     for i, (name, v) in enumerate(items):
         y = 4 + i * rowh
-        w = (W - L - R) * max(v, 0.0) / vmax
         color = "var(--s1)" if emphasize in (None, name) else "var(--viz-deemph)"
+        if _finite(v):
+            w = (W - L - R) * max(v, 0.0) / vmax
+            bar = f'<path d="{_hbar_path(L, y, max(w, 0.5), bh)}" fill="{color}" pointer-events="none"/>'
+        else:
+            w = UNKNOWN_HBAR_W
+            bar = _unknown_hbar(L, y, bh, 'pointer-events="none"')
         label = name if len(name) <= 22 else name[:21] + "…"
         parts.append(
             f'<text x="{L - 8}" y="{y + bh - 2}" text-anchor="end">{escape(label)}</text>'
             f'<rect x="{L}" y="{y - 4}" width="{W - L}" height="{rowh - 2}" fill="transparent" '
             f'data-tip="{_tip(name, fmt_num(v, unit))}" tabindex="0"/>'
-            f'<path d="{_hbar_path(L, y, max(w, 0.5), bh)}" fill="{color}" pointer-events="none"/>'
+            f"{bar}"
             f'<text class="viz-val" x="{L + w + 6:.1f}" y="{y + bh - 2}">{escape(fmt_num(v, unit))}</text>'
         )
     parts.append(f'<line class="viz-axis" x1="{L}" x2="{L}" y1="0" y2="{H}"/>')
@@ -841,7 +864,7 @@ def segmented_bar(
     note: str = "",
 ) -> str:
     """Tall segmented bar: one whole split into <= 6 parts, share printed where it fits."""
-    parts_in = [(n, float(v or 0)) for n, v in parts_in if v and v > 0]
+    parts_in = [(n, float(v or 0)) for n, v in parts_in if _num(v) > 0]
     if len(parts_in) > MAX_SERIES:
         rest = sum(v for _, v in parts_in[MAX_SERIES - 1 :])
         parts_in = parts_in[: MAX_SERIES - 1] + [("Other", rest)]
@@ -896,7 +919,7 @@ def meter_list(
     for r in rows:
         ratio = r.get("ratio")
         fig = escape(str(r.get("figure", "")))
-        if ratio is None:
+        if ratio is None or math.isnan(ratio):
             fill = ""
         else:
             good_high = bool(r.get("good_high"))
@@ -924,7 +947,7 @@ def meter_list(
         [
             [
                 r.get("name", ""),
-                fmt_num(r.get("ratio")) if r.get("ratio") is not None else "—",
+                "∞" if r.get("ratio") == math.inf else fmt_num(r.get("ratio")),
                 r.get("figure", ""),
             ]
             for r in rows
@@ -1027,7 +1050,7 @@ def diverging_bars(
     items = [(n, float(v or 0)) for n, v in items]
     W, L, rowh, bh = 880, 150, 24, 14
     H = rowh * len(items) + 22
-    vmax = max((abs(v) for _, v in items), default=1) or 1
+    vmax = max((abs(_num(v)) for _, v in items), default=1) or 1
     mid = L + (W - L) / 2
     half = (W - L) / 2 - 50
     pos = "var(--viz-div-pos)" if positive_is_good else "var(--viz-div-neg)"
@@ -1035,6 +1058,14 @@ def diverging_bars(
     out = []
     for i, (name, v) in enumerate(items):
         y = 4 + i * rowh
+        if not _finite(v):
+            tip = f'data-tip="{_tip(name, "unknown")}" tabindex="0"'
+            out.append(
+                f'<text x="{L - 8}" y="{y + bh - 2}" text-anchor="end">{escape(name[:24])}</text>'
+                f"{_unknown_hbar(mid, y, bh, tip)}"
+                f'<text class="viz-val" x="{mid + UNKNOWN_HBAR_W + 5:.1f}" y="{y + bh - 2}">—</text>'
+            )
+            continue
         w = half * abs(v) / vmax
         if v >= 0:
             d = _hbar_path(mid, y, max(w, 0.5), bh)
@@ -1585,7 +1616,7 @@ def ridgeline(
     """Distributions compared across groups: one smoothed histogram per row on
     a shared x scale, overlapping slightly; a tick marks each row's median."""
     clean: list[tuple[str, list[float]]] = [
-        (n, [float(v) for v in vs if v is not None]) for n, vs in groups
+        (n, [float(v) for v in vs if _finite(v)]) for n, vs in groups
     ]
     groups = [(n, vs) for n, vs in clean if vs]
     if not groups:
@@ -1599,8 +1630,8 @@ def ridgeline(
     if sort_by_median:
         groups.sort(key=lambda g: median(g[1]))
     all_v = [v for _, vs in groups for v in vs]
-    lo = min(all_v) if lo is None else lo
-    hi = max(all_v) if hi is None else hi
+    lo = min(all_v) if lo is None or not _finite(lo) else lo
+    hi = max(all_v) if hi is None or not _finite(hi) else hi
     span = (hi - lo) or 1.0
     W, L, R, rowh, peak_h = 880, 140, 16, 26, 40
     H = rowh * len(groups) + peak_h + 20
