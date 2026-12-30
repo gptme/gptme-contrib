@@ -1080,11 +1080,32 @@ class OpenAIRealtimeClient:
 
         Used to deliver async subagent results, and scheduled requests for the
         caller, into the voice conversation. ``label`` names the source.
-        With ``wait_until_idle`` a reply under way is finished first: the provider
-        would reject a second ``response.create`` and leave the message unanswered.
+        With ``wait_until_idle`` the session is configured and greeted, and a
+        reply under way is finished first: the provider would reject a second
+        ``response.create`` and leave the message unanswered.
         """
-        while wait_until_idle and not self._response_idle.is_set():
+        if not wait_until_idle:
+            await self._send_injected(text, label)
+            return
+        await self.wait_until_ready()
+        async with self._tool_response_lock:
+            await self._wait_response_idle()
+            if self._closing:  # The call ended while this waited its turn.
+                return
+            await self._send_injected(
+                text, label, before_reply=self._wait_response_idle
+            )
+
+    async def _wait_response_idle(self) -> None:
+        while not self._response_idle.is_set():
             await self._response_idle.wait()
+
+    async def _send_injected(
+        self,
+        text: str,
+        label: str,
+        before_reply: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         logger.info(f"Injecting message: {text[:100]}...")
         # A subagent task spawned from a tool callback inherits that tool's
         # socket binding. Its result is a new user message for the current
@@ -1106,6 +1127,11 @@ class OpenAIRealtimeClient:
                     }
                 },
             )
+            # A reply can start while the item is sent.
+            if before_reply is not None:
+                await before_reply()
+                if self._closing:
+                    return
             await self._send_event("response.create", {})
         finally:
             _TOOL_TASK_SOCKET.reset(token)
@@ -1366,11 +1392,14 @@ class OpenAIRealtimeClient:
             return
 
         logger.info("%s received — marking session ready", event_type)
-        self._session_ready.set()
-        if self._session_settled is not None:
-            self._session_settled.set()
-        await self._flush_pending_audio()
-        await self._send_initial_response_if_needed()
+        # The greeting goes first: a request waiting for this session (see
+        # inject_message) needs the same lock before it may ask for a reply.
+        async with self._tool_response_lock:
+            self._session_ready.set()
+            if self._session_settled is not None:
+                self._session_settled.set()
+            await self._flush_pending_audio()
+            await self._send_initial_response_if_needed()
 
     async def _send_initial_response_if_needed(self) -> None:
         """Trigger a one-shot startup response once the provider session is ready."""
@@ -1758,8 +1787,7 @@ class OpenAIRealtimeClient:
                     # originating response.done. Serialize reply requests and
                     # wait for the preceding reply to finish before each send.
                     async with self._tool_response_lock:
-                        while not self._response_idle.is_set():
-                            await self._response_idle.wait()
+                        await self._wait_response_idle()
                         # The call may have ended while this waited its turn.
                         if not self._closing:
                             await self._send_event("response.create", {})

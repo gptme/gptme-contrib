@@ -127,7 +127,8 @@ class LiveCall:
     is_ending: Callable[[], bool]
     # Plan IDs the agent tried to fulfill on this call (shared with the server).
     attempted: Collection[str]
-    # None until the realtime session is ready.
+    # None until the realtime client is connected. It waits for the session to be
+    # configured itself.
     inject: Callable[[str], Awaitable[None]] | None = None
     injected: dict[str, _Injected] = field(default_factory=dict)
 

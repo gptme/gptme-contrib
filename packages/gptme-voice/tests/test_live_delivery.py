@@ -219,24 +219,123 @@ def test_a_dropped_stream_that_never_returns_falls_back_to_dialing(run):
     run(scenario)
 
 
-def test_injection_waits_for_the_reply_under_way():
-    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+class _Socket:
+    """Records what the client sends; every send yields, as a real one can."""
 
-    class Client(OpenAIRealtimeClient):
-        sent: list[str] = []
+    def __init__(self):
+        self.sent: list[dict] = []
+        self.on_send = None
 
-        async def _send_event(self, event_type, data):
-            self.sent.append(event_type)
+    async def send(self, raw):
+        event = json.loads(raw)
+        self.sent.append(event)
+        if self.on_send is not None:
+            await self.on_send(event)
+        await asyncio.sleep(0)
 
+
+def _realtime_client(**config):
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient, SessionConfig
+
+    client = OpenAIRealtimeClient(
+        api_key="test", session_config=SessionConfig(**config)
+    )
+    client._ws = _Socket()
+    client._session_ready = asyncio.Event()
+    client._session_settled = asyncio.Event()
+    return client, client._ws
+
+
+def _types(socket):
+    return [event["type"] for event in socket.sent]
+
+
+def test_injection_waits_for_the_configured_session_and_its_greeting():
     async def main():
-        client = Client(api_key="test")
-        client._response_idle.clear()
+        client, socket = _realtime_client(initial_response_instructions="Say hello.")
+        # Speech from before the session was ready is flushed ahead of the
+        # greeting, which gives the waiting request a chance to run first.
+        client._pending_audio = [b"\1\1", b"\1\1"]
         task = asyncio.create_task(client.inject_message("x", wait_until_idle=True))
         await asyncio.sleep(0.01)
-        assert client.sent == []
-        client._response_idle.set()
+        assert socket.sent == []
+
+        await client._handle_event({"type": "session.updated"})
+        await asyncio.sleep(0.01)
+        assert _types(socket) == ["input_audio_buffer.append"] * 2 + ["response.create"]
+        assert socket.sent[-1]["response"] == {"instructions": "Say hello."}
+
+        await client._handle_event({"type": "response.created"})
+        await client._handle_event({"type": "response.done"})
         await task
-        assert client.sent == ["conversation.item.create", "response.create"]
+        assert _types(socket)[3:] == ["conversation.item.create", "response.create"]
+
+    asyncio.run(main())
+
+
+def test_injection_waits_for_a_reply_that_starts_while_it_is_sent():
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+
+        async def caller_speaks(event):
+            if event["type"] == "conversation.item.create":
+                await client._handle_event({"type": "response.created"})
+
+        socket.on_send = caller_speaks
+        task = asyncio.create_task(client.inject_message("x", wait_until_idle=True))
+        await asyncio.sleep(0.01)
+        assert _types(socket) == ["conversation.item.create"]
+
+        await client._handle_event({"type": "response.done"})
+        await task
+        assert _types(socket) == ["conversation.item.create", "response.create"]
+
+    asyncio.run(main())
+
+
+def test_a_waiting_injection_asks_for_nothing_once_the_call_is_closing():
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+        await client._handle_event({"type": "response.created"})
+        task = asyncio.create_task(client.inject_message("x", wait_until_idle=True))
+        await asyncio.sleep(0.01)
+        client._closing = True
+        await client._handle_event({"type": "response.done"})
+        await task
+        assert socket.sent == []
+
+    asyncio.run(main())
+
+
+def test_injection_and_a_tool_result_do_not_request_replies_together():
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+        client.on_function_call = lambda _name, _arguments: {"ok": True}
+        await client._handle_event({"type": "response.created"})
+        tasks = [
+            asyncio.create_task(client.inject_message("x", wait_until_idle=True)),
+            asyncio.create_task(
+                client._handle_event(
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "call_id": "c1",
+                        "name": "lookup",
+                        "arguments": "{}",
+                    }
+                )
+            ),
+        ]
+        await asyncio.sleep(0.01)
+        assert "response.create" not in _types(socket)
+        for expected in (1, 2):
+            await client._handle_event({"type": "response.done"})
+            await asyncio.sleep(0.01)
+            assert _types(socket).count("response.create") == expected
+            await client._handle_event({"type": "response.created"})
+        await asyncio.gather(*tasks)
 
     asyncio.run(main())
 
