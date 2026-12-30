@@ -157,7 +157,15 @@ def test_files_api_diff_does_not_call_a_copy_a_rename():
 
 
 @pytest.mark.parametrize(
-    "name", ["a.py\n+++ b/dist/b.js", "a.py\r", "a\u2028b.py", "a.md\tb"]
+    "name",
+    [
+        "a.py\n+++ b/dist/b.js",
+        "a.py\r",
+        "a\u2028b.py",
+        "a.md\tb",
+        '"dist/app.js"',
+        "a\\b.py",
+    ],
 )
 @pytest.mark.parametrize("key", ["filename", "previous_filename"])
 def test_files_api_diff_is_refused_when_a_name_has_control_characters(name, key):

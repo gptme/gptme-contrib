@@ -9,7 +9,7 @@ import sys
 #: The list-files endpoint stops here without saying that more files changed.
 LISTING_LIMIT = 3000
 
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_QUOTED = re.compile(r'[\x00-\x1f\x7f"\\]')
 
 
 def _section(entry: dict) -> str | None:
@@ -18,11 +18,10 @@ def _section(entry: dict) -> str | None:
     if not path:
         return None
     old = entry.get("previous_filename") or path
-    # git quotes such a name. Written raw, a line break starts another header line
-    # and a tab ends the name early for whoever reads the diff.
-    if any(
-        name.splitlines() != [name] or _CONTROL.search(name) for name in (old, path)
-    ):
+    # git quotes such a name. Written raw, a line break starts another header line,
+    # a tab ends the name early for whoever reads the diff, and a quote or backslash
+    # makes them unquote it into another name.
+    if any(name.splitlines() != [name] or _QUOTED.search(name) for name in (old, path)):
         return None
     header = f"diff --git a/{old} b/{path}\n"
     if old != path:
