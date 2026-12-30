@@ -295,3 +295,37 @@ def test_own_outdated_thread_requires_post_marker_rest_timestamp(
     )
     assert bool([row for row in rows if row.get("unanchored")]) is (not covered)
     assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")
+
+
+@pytest.mark.parametrize("severity", ["P0", "P1"])
+def test_unanchored_fixed_claim_reports_missing_provenance_and_can_recover(
+    alice_io, severity
+):
+    """No root means unknown evidence, not a silently accepted fixed claim."""
+    w = writer.bind_io(alice_io)
+    fp = "cf0fa961d63c"
+    finding = {"fp": fp, "severity": severity}
+    disposition = {fp: {"fp": fp, "reason": "fixed", "sha": "a" * 40}}
+    calls = []
+
+    def verify(sha, reviewed):
+        calls.append((sha, reviewed))
+        return True
+
+    missing = w.build_disposition_rows([], disposition, [finding], verify_fix=verify)
+    assert missing[0]["blocking"]
+    assert calls == []
+    assert "unverified: fixed disposition has no reviewed commit provenance" in (
+        core.render_disposition_table(missing)
+    )
+
+    # Once the actual root is available, the same claim is verifiable. Never
+    # invent the reviewed commit from the claim or a colliding historical row.
+    root = _disposition_thread(w, fp, outdated=False)
+    root["body"] = root["body"].replace("**P1**", f"**{severity}**")
+    root["replyCount"] = 1
+    recovered = w.build_disposition_rows(
+        [root], disposition, [finding], verify_fix=verify
+    )
+    assert not recovered[0]["blocking"]
+    assert calls == [("a" * 40, "c" * 40)]
