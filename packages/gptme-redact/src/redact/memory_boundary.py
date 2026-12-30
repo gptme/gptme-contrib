@@ -411,15 +411,49 @@ def _classify(
     )
 
 
-def _read_text(file_path: Path) -> tuple[str, bool]:
-    """Return ``(text, inspectable)`` for one file.
+def _read_regular_file(base: Path, rel: Path) -> bytes:
+    """Read ``base / rel`` without following a symlink below ``base``.
+
+    The path may change after the caller looked at it, so the check is made on
+    what was opened: each directory is opened from its parent, a symlink at any
+    step is an ``OSError``, and so is anything but a regular file. ``O_NONBLOCK``
+    keeps the open of a FIFO from waiting for a writer.
+    """
+    if os.open not in os.supports_dir_fd:
+        # Windows. By name, the folders on the way can change between the check
+        # and the open, so the audit reports the file as unreadable instead.
+        raise OSError("this platform cannot open a file from its directory")
+    # O_PATH needs only search permission on a directory, as a plain open does.
+    dir_flags = os.O_DIRECTORY | getattr(os, "O_PATH", os.O_RDONLY)
+    dir_fd = os.open(base, dir_flags)
+    try:
+        for part in rel.parts[:-1]:
+            child_fd = os.open(part, dir_flags | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = child_fd
+        fd = os.open(
+            rel.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
+        )
+    finally:
+        os.close(dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        with open(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(fd)
+
+
+def _read_text(base: Path, rel: Path) -> tuple[str, bool]:
+    """Return ``(text, inspectable)`` for the file ``base / rel``.
 
     ``inspectable`` is False when the bytes are not plain UTF-8 text: invalid
     UTF-8, or NUL bytes. BOM-less UTF-16 of ASCII is *valid* UTF-8 with a NUL
     between characters, which splits every credential past all the patterns.
     The lossy text is still returned so metadata and cache markers can be read.
     """
-    raw = file_path.read_bytes()
+    raw = _read_regular_file(base, rel)
     try:
         # utf-8-sig: a leading BOM would otherwise hide the frontmatter block.
         text = raw.decode("utf-8-sig")
@@ -443,7 +477,7 @@ def classify_file(
     try:
         rel = file_path.relative_to(base)
     except ValueError:
-        rel = Path(file_path.name)
+        base, rel = file_path.parent, Path(file_path.name)
 
     if file_path.is_symlink():
         # Never silently omit linked directories or follow links outside the
@@ -466,7 +500,11 @@ def classify_file(
             },
         )
 
-    text, inspectable = _read_text(file_path)
+    try:
+        text, inspectable = _read_text(base, rel)
+    except OSError:
+        # E.g. chmod 000 inside a readable directory.
+        return _unreadable_file_verdict(file_path, base=base)
     frontmatter = _frontmatter_scalars(text)
     classification, confidence, rationale = _classify(text, rel, frontmatter)
     cache_dir = bool({p.lower() for p in rel.parts[:-1]} & _CACHE_DIRNAME)
@@ -678,8 +716,8 @@ def audit_workspace(root: str | Path) -> AuditResult:
             try:
                 result.verdicts.append(classify_file(path, root=base))
             except OSError:
-                # A file can be lstat-able yet unreadable (e.g. chmod 000 inside a
-                # readable directory); refuse it instead of aborting the audit.
+                # The check for a symlink can fail as well; refuse the file
+                # instead of aborting the audit.
                 result.verdicts.append(_unreadable_file_verdict(path, base=base))
 
     _mark_conflicts(result)
