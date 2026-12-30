@@ -235,3 +235,38 @@ def test_token_refresh_lock_is_exclusive(tmp_path: Path) -> None:
     assert order.index("first-out") < order.index(
         "second-in"
     ), f"Lock was not exclusive; order: {order}"
+
+
+# ---------------------------------------------------------------------------
+# Lock file must not follow symlinks
+# ---------------------------------------------------------------------------
+
+
+def test_token_refresh_lock_does_not_truncate_symlink_target(tmp_path: Path) -> None:
+    """A planted lock-file symlink must neither be followed nor truncate its target."""
+    env_path = tmp_path / ".env"
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious", encoding="utf-8")
+    (tmp_path / ".twitter-oauth-refresh.lock").symlink_to(victim)
+
+    with pytest.raises(OSError):
+        with token_refresh_lock(env_path):
+            pytest.fail("lock must not be granted through a symlink")
+
+    assert victim.read_text(encoding="utf-8") == "precious"
+
+
+def test_token_refresh_lock_file_is_owner_only(tmp_path: Path) -> None:
+    """The lock file is created 0600 regardless of the process umask."""
+    import os
+    import stat
+
+    old = os.umask(0)
+    try:
+        with token_refresh_lock(tmp_path / ".env"):
+            pass
+    finally:
+        os.umask(old)
+
+    mode = stat.S_IMODE((tmp_path / ".twitter-oauth-refresh.lock").stat().st_mode)
+    assert mode == 0o600
