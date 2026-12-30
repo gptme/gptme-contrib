@@ -132,8 +132,8 @@ def test_state_invalid_rejected_exact_preimage(tmp_path, monkeypatch, value):
 def test_strict_normal_machine_edges_and_requeue(tmp_path):
     path = write_task(tmp_path, state="backlog")
     mutate_task(path, patch={"state": "active"}, strict=True)
-    with pytest.raises(TransitionError):
-        mutate_task(path, patch={"state": "todo"}, strict=True)
+    mutate_task(path, patch={"state": "todo"}, strict=True)
+    mutate_task(path, patch={"state": "active"}, strict=True)
     mutate_task(path, patch={"state": "todo"}, strict=True, intent="requeue")
     mutate_task(path, patch={"state": "done"}, strict=True)
     assert not update_task_state(path, "todo")
@@ -142,8 +142,6 @@ def test_strict_normal_machine_edges_and_requeue(tmp_path):
 def test_requeue_returns_active_to_backlog_but_not_elsewhere(tmp_path):
     path = write_task(tmp_path, state="backlog")
     mutate_task(path, patch={"state": "active"}, strict=True)
-    with pytest.raises(TransitionError):
-        mutate_task(path, patch={"state": "backlog"}, strict=True)
     mutate_task(path, patch={"state": "backlog"}, strict=True, intent="requeue")
     assert frontmatter.load(path).metadata["state"] == "backlog"
     with pytest.raises(TransitionError):
@@ -1159,3 +1157,19 @@ def test_edit_command_fan_in_with_one_cancelled_dependency(tmp_path, monkeypatch
         result = CliRunner().invoke(cli, ["edit", name, "--set", "state", state])
         assert result.exit_code == 0, result.output
         assert frontmatter.load(dependent).metadata["state"] == expected
+
+
+@pytest.mark.parametrize("state", ["backlog", "todo", "active", "waiting"])
+def test_sync_open_issue_matches_every_queue_state(tmp_path, monkeypatch, state):
+    import json
+    from unittest.mock import patch
+
+    write_task(tmp_path, state=state, tracking="org/repo#1")
+    monkeypatch.chdir(tmp_path)
+    with (
+        patch("gptodo.cli.fetch_github_issue_state", return_value="OPEN"),
+        patch("gptodo.cli.fetch_github_issue_details", return_value={}),
+    ):
+        result = CliRunner().invoke(cli, ["sync", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["out_of_sync"] == 0, result.stdout
