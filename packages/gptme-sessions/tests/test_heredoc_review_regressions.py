@@ -1038,3 +1038,54 @@ def test_link_and_dd_replacements_invalidate_a_cut_copy(
 ):
     command = setup + _SCRIPT.format(_FIRST) + later
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, written or ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "link",
+    [
+        "ln -sf short.sh d/run.sh",
+        "ln --symbolic --force short.sh d/run.sh",
+        "ln -s -f short.sh d/run.sh",
+        "ln -fsT short.sh d/run.sh",
+        "ln short.sh d/run.sh -sf",
+        "ln -sf -t d inputs/short.sh",
+        "ln -sftd inputs/short.sh",
+        "ln --symbolic --force --target-directory=d inputs/short.sh",
+        "ln inputs/short.sh --symbolic --force --target-directory d",
+    ],
+)
+def test_relative_symlink_does_not_inherit_current_directory_cut(
+    tmp_path, monkeypatch, tree_sitter, link
+):
+    # The same relative name is cut in cwd but full in the link's directory.
+    script = "d/short.sh" if "run.sh" not in link else "d/run.sh"
+    command = (
+        _SCRIPT.format(_FIRST)
+        + "head -n 1 a.sh > short.sh; mkdir -p d/inputs inputs; cp a.sh d/short.sh; "
+        + "cp short.sh inputs/short.sh; cp a.sh d/inputs/short.sh; "
+        + f"{link}; bash {script}"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "link",
+    [
+        "ln -f short.sh d/run.sh",
+        "ln -f -Ss short.sh d/run.sh",
+        "ln -f --suffix --symbolic short.sh d/run.sh",
+        "ln -ftds short.sh",
+    ],
+)
+def test_hard_link_option_values_do_not_enable_symlink_mode(
+    tmp_path, monkeypatch, tree_sitter, link
+):
+    script = "d/run.sh" if "run.sh" in link else "ds/short.sh"
+    command = (
+        _SCRIPT.format(_FIRST)
+        + "head -n 1 a.sh > short.sh; mkdir d ds; cp a.sh ds/short.sh; "
+        + f"{link}; bash {script}"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])

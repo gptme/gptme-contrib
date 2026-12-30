@@ -282,7 +282,7 @@ def track_copies(
     if os.path.basename(words[0]) == "dd":
         return track_dd(words, paths, contents)
     link = os.path.basename(words[0]) == "ln"
-    words, directory, may_skip = _copy_words(words, link=link)
+    words, directory, may_skip, symbolic = _copy_words(words, link=link)
     if len(words) < 3:
         return
     sources = {os.path.normpath(word) for word in words[1:-1]}
@@ -304,7 +304,7 @@ def track_copies(
             return
         for dest in dests - sources:
             contents.pop(dest, None)
-        if link and _relative_symlink(words[:-1], words[-1], directory):
+        if symbolic and _relative_symlink(words[1:-1], words[-1], directory):
             # A relative symlink target is read from the link's directory, not the
             # current one: the name of a tracked copy no longer says what it points at.
             for dest in dests:
@@ -330,25 +330,23 @@ def track_dd(words: list[str], paths: set[str], contents: dict[str, bytes]) -> N
                 contents[dest] = contents[src]
 
 
-def _relative_symlink(args: list[str], dest: str, directory: bool) -> bool:
+def _relative_symlink(sources: list[str], dest: str, directory: bool) -> bool:
     """Whether ``ln -s`` stores a relative target for a link that is not in the current directory."""
-    if not any(re.fullmatch("-[a-zA-Z]*s[a-zA-Z]*", word) or word == "--symbolic" for word in args):
-        return False
     links_elsewhere = bool(os.path.dirname(os.path.normpath(dest))) or directory
-    return links_elsewhere and any(
-        not os.path.isabs(word) for word in args[1:] if not word.startswith("-")
-    )
+    return links_elsewhere and any(not os.path.isabs(word) for word in sources)
 
 
-def _copy_words(words: list[str], *, link: bool = False) -> tuple[list[str], bool, bool]:
+def _copy_words(words: list[str], *, link: bool = False) -> tuple[list[str], bool, bool, bool]:
     """Normalize cp/mv/ln operands, keeping an explicit target directory separate from sources.
 
     Also returns whether the last operand comes from a target-directory option, and
     whether an option (no-clobber, interactive, update) can leave an existing
     destination as it was. ``ln`` leaves an existing destination alone unless it
-    is forced (``-f``) or backed up (``-b``).
+    is forced (``-f``) or backed up (``-b``). The final flag preserves symbolic-link
+    mode before options are removed from the operands.
     """
     operands = []
+    symbolic = False
     target_directory = None
     may_skip = link
     replaces = r"[^tS]*[fb]" if link else None
@@ -367,6 +365,7 @@ def _copy_words(words: list[str], *, link: bool = False) -> tuple[list[str], boo
         elif options and word.startswith("-") and not word.startswith("--"):
             # -t and -S consume the rest of a cluster or the next word. A 't'
             # inside a suffix is data, not another option.
+            symbolic = symbolic or (link and bool(re.match(r"[^tS]*s", word[1:])))
             if replaces:
                 may_skip = may_skip and not re.match(replaces, word[1:])
             else:
@@ -375,6 +374,8 @@ def _copy_words(words: list[str], *, link: bool = False) -> tuple[list[str], boo
                 value = word[match.end() + 1 :] or next(args, "")
                 if match[0] == "t":
                     target_directory = value
+        elif options and link and word == "--symbolic":
+            symbolic = True
         elif options and link and re.match("--(?:force|backup)", word):
             may_skip = False
         elif options and not link and re.match("--(?:no-c|i|u)", word):
@@ -383,7 +384,7 @@ def _copy_words(words: list[str], *, link: bool = False) -> tuple[list[str], boo
             operands.append(word)
     if target_directory is not None:
         operands.append(target_directory)
-    return [words[0], *operands], target_directory is not None, may_skip
+    return [words[0], *operands], target_directory is not None, may_skip, symbolic
 
 
 _COMPOUND_ENDS = {
