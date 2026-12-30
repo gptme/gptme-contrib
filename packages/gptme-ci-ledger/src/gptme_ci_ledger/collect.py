@@ -204,15 +204,10 @@ def ended(conclusion: str) -> str:
 
 
 def job_ends(jobs: Iterable[dict[str, Any]]) -> dict[str, int]:
-    """How the jobs ended. One that was started again counts once, by its last attempt."""
-    jobs = [job for job in jobs if job["conclusion"]]
-    last: dict[str, int] = {}
-    for job in jobs:
-        last[job["name"]] = max(last.get(job["name"], 0), job["run_attempt"])
+    """How GitHub's latest jobs ended. Names need not identify distinct jobs."""
     count = dict.fromkeys(OUTCOMES, 0)
     for job in jobs:
-        # Two jobs of one attempt may share a name, and both count.
-        if job["run_attempt"] == last[job["name"]]:
+        if job["conclusion"]:
             count[ended(job["conclusion"])] += 1
     return count
 
@@ -285,7 +280,14 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
                     # Keep required evidence retryable when a log download fails.
                     tests = github.job_failures(repo.name, job["id"])
                     failures += [(job["run_attempt"], test) for test in tests]
-        return runner_minutes(jobs), job_ends(jobs), failures
+        # Only GitHub can match distinct, same-named jobs across partial reruns.
+        # Minutes and failure evidence still need every execution above.
+        latest = (
+            github.jobs(repo.name, run_id, latest=True)
+            if any(job["run_attempt"] > 1 for job in jobs)
+            else jobs
+        )
+        return runner_minutes(jobs), job_ends(latest), failures
 
     needed_ids = set(needed)
     for run_id, (minutes, ends, failures) in _each(

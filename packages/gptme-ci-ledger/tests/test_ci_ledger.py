@@ -1371,6 +1371,88 @@ def test_a_run_whose_pr_was_found_between_the_reads_still_counts(
 # --- jobs inside the runs -----------------------------------------------------
 
 
+@pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled", "skipped"])
+def test_partial_rerun_preserves_distinct_same_named_jobs(
+    db, monkeypatch, conclusion
+) -> None:
+    add_run(db, 1, ago(days=1), minutes=None, attempt=2)
+    all_jobs = [
+        {**job("test", "success"), "id": 10},
+        {**job("test", "failure"), "id": 11},
+        {**job("test", conclusion, attempt=2), "id": 12},
+    ]
+    for value in all_jobs:
+        value.update(
+            runner_name="runner",
+            started_at="2026-03-19T10:00:00Z",
+            completed_at="2026-03-19T10:01:00Z",
+        )
+    latest_jobs = [all_jobs[0], all_jobs[2]]
+    asked = []
+
+    def gh(url, *args):
+        asked.append(url)
+        if url == "repos/o/r/actions/runs/1/jobs?filter=all&per_page=100&page=1":
+            return json.dumps(all_jobs).encode()
+        if url == "repos/o/r/actions/runs/1/jobs?filter=latest&per_page=100&page=1":
+            return json.dumps(latest_jobs).encode()
+        pytest.fail(f"Unexpected API request: {url}")
+
+    monkeypatch.setattr(github, "_gh", gh)
+    monkeypatch.setattr(github, "job_failures", lambda *_: {"tests/test_a.py::x"})
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    expected = dict.fromkeys(collect.OUTCOMES, 0)
+    expected["ok"] = 1
+    expected[collect.ended(conclusion)] += 1
+    found = db.execute("SELECT ok, failed, cancelled, skipped FROM job_ends").fetchone()
+    assert tuple(found) == tuple(expected.values())
+    # Billing and failed-test evidence still include the earlier failed execution.
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] == 3
+    assert (
+        db.execute("SELECT attempt FROM failures ORDER BY attempt").fetchone()[0] == 1
+    )
+    assert len(asked) == 2
+
+
+@pytest.mark.parametrize("latest", [False, True])
+def test_job_listings_read_every_page(monkeypatch, latest) -> None:
+    asked = []
+    first = [{**job("same name", "success"), "id": i} for i in range(100)]
+    last = [{**job("same name", "skipped"), "id": 100}]
+    filter_ = "latest" if latest else "all"
+    urls = [
+        f"repos/o/r/actions/runs/1/jobs?filter={filter_}&per_page=100&page={page}"
+        for page in (1, 2)
+    ]
+
+    def gh(url, *args):
+        asked.append(url)
+        return json.dumps({urls[0]: first, urls[1]: last}[url]).encode()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.jobs("o/r", 1, latest=latest) == first + last
+    assert asked == urls
+
+
+def test_unavailable_latest_jobs_leave_rerun_retryable(db, monkeypatch) -> None:
+    add_run(db, 1, ago(days=1), minutes=None, attempt=2)
+    available = False
+
+    def gh(url, *args):
+        if "filter=latest" in url and not available:
+            raise github.ApiError("HTTP 503")
+        return json.dumps([job("test", "success", attempt=2)]).encode()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] is None
+    assert db.execute("SELECT count(*) FROM job_ends").fetchone()[0] == 0
+    available = True
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] == 0
+    assert db.execute("SELECT ok FROM job_ends").fetchone()[0] == 1
+
+
 def job(name: str, conclusion: str | None, attempt: int = 1) -> dict[str, Any]:
     return {
         "id": 1,
@@ -1383,10 +1465,10 @@ def job(name: str, conclusion: str | None, attempt: int = 1) -> dict[str, Any]:
     }
 
 
-def test_a_job_that_was_started_again_counts_once_by_its_last_attempt() -> None:
+def test_latest_jobs_count_distinct_jobs_even_with_the_same_name() -> None:
     jobs = [
         job("lint", "success"),
-        job("test", "failure"),
+        job("test", "success"),
         job("test", "success", attempt=2),
         job("same name", "skipped"),
         job("same name", "skipped"),
@@ -1396,7 +1478,7 @@ def test_a_job_that_was_started_again_counts_once_by_its_last_attempt() -> None:
         job("unfinished", None),
     ]
     assert collect.job_ends(jobs) == {
-        "ok": 2,
+        "ok": 3,
         "failed": 1,
         "cancelled": 2,
         "skipped": 2,

@@ -78,8 +78,11 @@ finished run in 14 days is under `missing`; one whose runs were all skipped is n
   never moves it backwards.
 - `outcomes` counts workflow runs and `jobs` counts the jobs inside them. A run that was
   skipped whole is only in `outcomes`. A job that was started again counts once, by its
-  last attempt. Runs read before the ledger kept job results have none, so `covered`
-  starts low and rises as new runs are read; the kinds it leaves out are not in the sum.
+  last attempt, using GitHub's `filter=latest` listing so distinct same-named jobs
+  are preserved. Reading a rerun needs an extra jobs listing; first attempts reuse
+  the listing read for runner minutes. Runs read before the ledger kept job results
+  have none, so `covered` starts low and rises as new runs are read; the kinds it
+  leaves out are not in the sum.
 
 ## How far to trust the numbers
 
