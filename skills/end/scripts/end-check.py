@@ -300,7 +300,7 @@ def _dirty_entries(
     since: datetime | None,
     scope: list[str] | None = None,
     *,
-    ignore_submodules: str | None = None,
+    ignore_submodules: bool = False,
 ) -> tuple[list[str], list[str], list[str], str | None]:
     """Classify `git status` entries: (this-session, older, submodules, error).
 
@@ -318,7 +318,7 @@ def _dirty_entries(
         "-z",
     ]
     if ignore_submodules:
-        status_args.append(f"--ignore-submodules={ignore_submodules}")
+        status_args.append("--ignore-submodules=all")
     rc, out = git(status_args, root)
     if rc != 0:
         return [], [], [], out
@@ -333,7 +333,7 @@ def _dirty_entries(
         if code[0] == "R" or code[1] == "R":  # rename: next entry is the source
             i += 1
         i += 1
-        if ignore_submodules != "all" and _is_submodule(root, rel):
+        if not ignore_submodules and _is_submodule(root, rel):
             submods.append(rel)
             continue
         label = f"{code.strip() or '??'} {rel}"
@@ -350,9 +350,7 @@ def _dirty_entries(
 
 
 def check_dirty(rep: Report, scope: list[str] | None = None) -> None:
-    mine, others, submods, err = _dirty_entries(
-        rep.root, rep.since, scope, ignore_submodules="dirty"
-    )
+    mine, others, submods, err = _dirty_entries(rep.root, rep.since, scope)
     if err is not None:
         rep.add(Check("uncommitted", "warn", "git status failed", [err]))
         return
@@ -526,21 +524,14 @@ def check_unpushed(
     return Check(label, "ok", f"in sync with {up}"), None
 
 
-def _inspect_worktree(
-    rep: Report,
-    wt: Path,
-    declared_set: set[Path],
-    footprint_given: bool,
-) -> tuple[str | None, str | None]:
+def _inspect_worktree(rep: Report, wt: Path) -> tuple[str | None, str | None]:
     """Inspect one linked worktree, returning (blocked_msg, info_msg)."""
     if not wt.exists():
         return None, f"{wt} (missing on disk — `git worktree prune`)"
-    if footprint_given and wt.resolve() not in declared_set:
-        return None, f"{wt} (not declared in --paths — skipped)"
     # Display the checkout path, not a gitdir (submodule main checkouts list as .git/modules/...)
     rc, top = git(["rev-parse", "--show-toplevel"], wt)
     shown = top if rc == 0 and top else str(wt)
-    mine, others, _, err = _dirty_entries(wt, rep.since, ignore_submodules="all")
+    mine, others, _, err = _dirty_entries(wt, rep.since, ignore_submodules=True)
     if err is not None:
         return None, f"{shown}: git status failed"
     unpushed, newest = check_unpushed(rep, wt, "worktree")
@@ -577,20 +568,16 @@ def check_worktrees(
                 p = Path(line[len("worktree ") :])
                 if p.resolve() != rep.root.resolve():
                     paths.append(p)
-    if len(paths) > 1:
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            results = list(
-                ex.map(
-                    lambda wt: _inspect_worktree(
-                        rep, wt, declared_set, footprint_given
-                    ),
-                    paths,
-                )
-            )
-    else:
-        results = [
-            _inspect_worktree(rep, wt, declared_set, footprint_given) for wt in paths
-        ]
+    # An undeclared worktree can't block, so its state isn't worth the git calls.
+    # Say that it wasn't looked at: it may be one the session forgot to declare.
+    skipped = 0
+    if footprint_given:
+        inspected = [p for p in paths if p.resolve() in declared_set or not p.exists()]
+        skipped = len(paths) - len(inspected)
+        paths = inspected
+    not_checked = f"{skipped} not in --paths, not checked" if skipped else ""
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        results = list(ex.map(lambda wt: _inspect_worktree(rep, wt), paths))
     blocked = [b for b, _ in results if b is not None]
     infos = [info for _, info in results if info is not None]
     if blocked:
@@ -603,11 +590,17 @@ def check_worktrees(
             )
         )
     elif infos:
-        rep.add(
-            Check("worktrees", "info", "other worktrees with leftover state", infos)
-        )
+        summary = "other worktrees with leftover state"
+        if not_checked:
+            summary += f" ({not_checked})"
+        rep.add(Check("worktrees", "info", summary, infos))
     elif paths:
-        rep.add(Check("worktrees", "ok", f"{len(paths)} linked worktree(s), all clean"))
+        summary = f"{len(paths)} linked worktree(s), all clean"
+        if not_checked:
+            summary += f" ({not_checked})"
+        rep.add(Check("worktrees", "ok", summary))
+    elif not_checked:
+        rep.add(Check("worktrees", "info", f"linked worktrees: {not_checked}"))
 
 
 def check_journal(rep: Report) -> None:

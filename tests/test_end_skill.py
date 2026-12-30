@@ -881,7 +881,8 @@ def test_multiple_dirty_worktrees_preserve_order_and_ignore_submodules(
 
     root_calls = [args for cwd, args in seen_status_args if cwd == repo.resolve()]
     wt_calls = [args for cwd, args in seen_status_args if cwd != repo.resolve()]
-    assert root_calls and "--ignore-submodules=dirty" in root_calls[0]
+    # The session's own checkout still reports edits inside a submodule.
+    assert root_calls and not any("submodules" in arg for arg in root_calls[0])
     assert len(wt_calls) == 2
     assert all("--ignore-submodules=all" in args for args in wt_calls)
 
@@ -896,3 +897,44 @@ def test_multiple_dirty_worktrees_preserve_order_and_ignore_submodules(
     rep2 = _report(check, repo, since=datetime.now(timezone.utc) - timedelta(hours=1))
     check.check_worktrees(rep2, declared=[wt_a], footprint_given=True)
     assert [cwd for cwd, _ in seen_status_args] == [wt_a.resolve()]
+
+
+def test_skipped_worktrees_are_not_reported_as_leftover_state(
+    repo: Path, tmp_path: Path, check
+):
+    for name in ("a", "b"):
+        _git(repo, "worktree", "add", "-q", "-b", name, str(tmp_path / name))
+
+    def summary(declared: list[Path]) -> tuple[str, str]:
+        rep = _report(check, repo, since=None)
+        check.check_worktrees(rep, declared=declared, footprint_given=True)
+        (result,) = (c for c in rep.checks if c.name == "worktrees")
+        assert not result.items
+        return result.status, result.summary
+
+    assert summary([]) == ("info", "linked worktrees: 2 not in --paths, not checked")
+    status, text = summary([tmp_path / "a"])
+    assert "leftover" not in text
+    assert text.endswith("(1 not in --paths, not checked)")
+
+
+def test_edit_inside_a_submodule_is_reported(repo: Path, tmp_path: Path, check):
+    source = tmp_path / "lib"
+    source.mkdir()
+    _git(source, "init", "-q")
+    _git(source, "config", "user.email", "t@example.com")
+    _git(source, "config", "user.name", "t")
+    (source / "f.txt").write_text("one\n")
+    _git(source, "add", "f.txt")
+    _git(source, "commit", "-q", "-m", "init")
+    _git(
+        repo,
+        *("-c", "protocol.file.allow=always"),
+        *("submodule", "add", "-q", str(source), "lib"),
+    )
+    _git(repo, "commit", "-q", "-m", "add lib")
+    (repo / "lib" / "f.txt").write_text("two\n")
+
+    rep = _report(check, repo, since=None)
+    check.check_dirty(rep)
+    assert any("lib" in str(c.items) for c in rep.checks if c.name == "submodules")
