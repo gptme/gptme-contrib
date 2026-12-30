@@ -611,6 +611,85 @@ def test_failed_receive_only_reply_stays_pending(workspace: Path) -> None:
     )
 
 
+def test_pending_messages_skips_old_outbox_stats_while_preserving_old_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Old outbox files are not stat'd when only recent replies can match, while
+    replies to old outbox threads (by filename or custom message_id) still work.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    messages = tmp_path / "messages"
+    inbox = messages / "inbox"
+    outbox = messages / "outbox"
+    inbox.mkdir(parents=True)
+    outbox.mkdir(parents=True)
+
+    now = datetime.now(timezone.utc)
+    recent_ts = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_prefix = (now - timedelta(hours=1)).strftime("%Y%m%d-%H%M%S")
+    old_outbox_name = "20260101-120000-bob-old-thread.md"
+    old_outbox = outbox / old_outbox_name
+    old_outbox.write_text(
+        "---\nfrom: bob\nto: alice\nsubject: Old thread\ntimestamp: 2026-01-01T12:00:00Z\n---\n\nHi\n"
+    )
+    old_custom = outbox / "20260102-120000-bob-custom.md"
+    old_custom.write_text(
+        "---\nfrom: bob\nto: alice\nsubject: Custom\n"
+        "message_id: custom-old-id\ntimestamp: 2026-01-02T12:00:00Z\n---\n\nHi\n"
+    )
+
+    # 1) Recent inbox reply to an old outbox filename: eliminated without stat'ing any outbox file.
+    thread_reply = inbox / f"{recent_prefix}-alice-re-old.md"
+    thread_reply.write_text(
+        f"---\nfrom: alice\nto: bob\nsubject: 'Re: Old thread'\n"
+        f"timestamp: {recent_ts}\nin_reply_to: {old_outbox_name}\n---\n\nAck\n"
+    )
+    seen_outbox: list[str] = []
+    real_meta_of = agent_cli.meta_of
+
+    def spy_meta_of(path: Path) -> dict | None:
+        if path.parent == outbox:
+            seen_outbox.append(path.name)
+        return real_meta_of(path)
+
+    monkeypatch.setattr(agent_cli, "meta_of", spy_meta_of)
+    assert (
+        agent_cli._pending_messages(messages, "bob", 7, agents={}, no_reply_subject_patterns=[])
+        == []
+    )
+    assert seen_outbox == []
+
+    # 2) Recent inbox ask + recent outbox reply: only recent outbox file is stat'd, not old ones.
+    recent_ask_name = f"{recent_prefix}-alice-fresh-ask.md"
+    (inbox / recent_ask_name).write_text(
+        f"---\nfrom: alice\nto: bob\nsubject: Fresh ask\ntimestamp: {recent_ts}\n---\n\nPlease do X\n"
+    )
+    recent_reply_name = f"{recent_prefix}-bob-re-fresh-ask.md"
+    (outbox / recent_reply_name).write_text(
+        f"---\nfrom: bob\nto: alice\nsubject: 'Re: Fresh ask'\n"
+        f"timestamp: {recent_ts}\nin_reply_to: {recent_ask_name}\n---\n\nDone\n"
+    )
+    seen_outbox.clear()
+    assert (
+        agent_cli._pending_messages(messages, "bob", 7, agents={}, no_reply_subject_patterns=[])
+        == []
+    )
+    assert seen_outbox == [recent_reply_name]
+
+    # 3) Recent inbox reply to an old outbox custom message_id: falls back to scanning outbox.
+    (inbox / f"{recent_prefix}-alice-re-custom.md").write_text(
+        f"---\nfrom: alice\nto: bob\nsubject: 'Re: Custom'\n"
+        f"timestamp: {recent_ts}\nin_reply_to: custom-old-id\n---\n\nAck\n"
+    )
+    seen_outbox.clear()
+    assert (
+        agent_cli._pending_messages(messages, "bob", 7, agents={}, no_reply_subject_patterns=[])
+        == []
+    )
+    assert old_custom.name in seen_outbox
+
+
 def test_receive_selects_workspace_without_git_or_login_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

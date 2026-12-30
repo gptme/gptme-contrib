@@ -43,7 +43,7 @@ import sys
 import tempfile
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -641,7 +641,20 @@ def _track_sent(
 # share one frontmatter parser and can never silently diverge.
 
 
-def _age_days(meta: dict, now: datetime) -> float | None:
+_FILENAME_TS_RE = re.compile(r"^(\d{8})-(\d{6})(?:-|\.)")
+
+
+def _parse_filename_timestamp(name: str) -> datetime | None:
+    m = _FILENAME_TS_RE.match(name)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(f"{m[1]}{m[2]}", "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_meta_timestamp(meta: dict) -> datetime | None:
     ts = meta.get("timestamp")
     if not ts:
         return None
@@ -649,9 +662,12 @@ def _age_days(meta: dict, now: datetime) -> float | None:
         dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
     except ValueError:
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return (now - dt).total_seconds() / 86400.0
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _age_days(meta: dict, now: datetime) -> float | None:
+    dt = _parse_meta_timestamp(meta)
+    return None if dt is None else (now - dt).total_seconds() / 86400.0
 
 
 def _addressed_to(meta: dict, self_name: str) -> bool:
@@ -716,6 +732,8 @@ def _pending_messages(
     still means a transient failure, so the message stays pending to retry.
     """
     inbox = messages_dir / "inbox"
+    if not inbox.exists():
+        return []
     outbox = messages_dir / "outbox"
     now = datetime.now(timezone.utc)
     if agents is None:
@@ -723,66 +741,76 @@ def _pending_messages(
     if no_reply_subject_patterns is None:
         no_reply_subject_patterns = _no_reply_subject_patterns()
 
-    # (recipient, in_reply_to) pairs. in_reply_to echoes the sender-chosen
-    # message_id, so a reply only answers a message from the agent it went to:
-    # otherwise carol could name alice's inbox file as her message_id and a
-    # reply to carol would clear alice's message.
-    # The third item is the machine the reply went to ("" when it named none and
-    # answers the message whichever machine sent it).
-    replied_to: set[tuple[str, str, str]] = set()
+    # List outbox filenames without stat() to drop replies to our own threads first.
+    outbox_files: list[Path] = []
     my_outbox_ids: set[str] = set()
     if outbox.exists():
-        for f in outbox.glob("*.md"):
-            m = meta_of(f)
-            if m and m.get("in_reply_to") and not m.get("receipt_for"):
-                recipient = str(m.get("to") or "")
-                delivered_ok = m.get("delivered") is not False
-                key = entry_key(agents, recipient.strip().lower(), m.get("to_host"))
-                if delivered_ok or not _is_push_reachable(key, agents):
-                    replied_to.add(
-                        (
-                            recipient.strip().lower(),
-                            str(m["in_reply_to"]),
-                            str(m.get("to_host") or "").strip().lower(),
-                        )
-                    )
-            my_outbox_ids.add(normalize_message_id(f.name))
-            if m and m.get("message_id"):
-                my_outbox_ids.add(normalize_message_id(m["message_id"]))
+        with os.scandir(outbox) as entries:
+            for entry in entries:
+                if entry.name.endswith(".md"):
+                    outbox_files.append(Path(entry.path))
+                    my_outbox_ids.add(normalize_message_id(entry.name))
 
-    pending: list[dict] = []
-    if not inbox.exists():
-        return pending
+    candidates: list[tuple[Path, dict, list[Any], datetime | None]] = []
     for f in sorted(inbox.glob("*.md")):
         m = meta_of(f)
-        if not m:
+        if not m or m.get("receipt_for") or m.get("replied"):
             continue
         if m.get("from") is None or (is_own_message(m, self_name) and not m.get("to_session")):
             continue
-        if m.get("receipt_for"):
-            continue  # a status note about our message, never an ask
-        if not _addressed_to(m, self_name):
+        if not _addressed_to(m, self_name) or not _reply_expected(m, no_reply_subject_patterns):
             continue
-        if not _reply_expected(m, no_reply_subject_patterns):
+        ts = _parse_meta_timestamp(m)
+        if window > 0 and ts is not None and (now - ts).total_seconds() / 86400.0 > window:
             continue
-        if m.get("replied"):
+        in_reply_to = m.get("in_reply_to")
+        thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
+        if any(normalize_message_id(tid) in my_outbox_ids for tid in thread_ids):
             continue
+        candidates.append((f, m, thread_ids, ts))
+
+    if not candidates or not outbox_files:
+        return [{**m, "file": f.name} for f, m, _, _ in candidates]
+
+    # Stat only outbox files that can affect surviving candidates: all of them
+    # if a candidate has an unresolved in_reply_to (custom message_id) or no
+    # timestamp; otherwise only outbox files at/after earliest candidate - 1d.
+    needs_full = any(
+        bool(normalize_message_id(tid)) for _, _, tids, _ in candidates for tid in tids
+    )
+    outbox_cutoff: datetime | None = None
+    if not needs_full and all(ts is not None for _, _, _, ts in candidates):
+        outbox_cutoff = min(
+            t for f, _, _, ts in candidates for t in (ts, _parse_filename_timestamp(f.name)) if t
+        ) - timedelta(days=1)
+
+    replied_to: set[tuple[str, str, str]] = set()
+    for f in outbox_files:
+        if outbox_cutoff is not None:
+            fn_ts = _parse_filename_timestamp(f.name)
+            if fn_ts is not None and fn_ts < outbox_cutoff:
+                continue
+        m = meta_of(f)
+        if m and m.get("in_reply_to") and not m.get("receipt_for"):
+            recipient = str(m.get("to") or "").strip().lower()
+            key = entry_key(agents, recipient, m.get("to_host"))
+            if m.get("delivered") is not False or not _is_push_reachable(key, agents):
+                replied_to.add(
+                    (recipient, str(m["in_reply_to"]), str(m.get("to_host") or "").strip().lower())
+                )
+        if m and m.get("message_id"):
+            my_outbox_ids.add(normalize_message_id(m["message_id"]))
+
+    pending: list[dict] = []
+    for f, m, thread_ids, _ in candidates:
         sender = str(m.get("from")).strip().lower()
         sent_from = str(m.get("from_host") or "").strip().lower()
         if any(
             (sender, mid, host) in replied_to
             for mid in (f.name, str(m.get("message_id") or ""))
             for host in {"", sent_from}
-        ):
+        ) or any(normalize_message_id(tid) in my_outbox_ids for tid in thread_ids):
             continue
-        in_reply_to = m.get("in_reply_to")
-        thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
-        if any(normalize_message_id(thread_id) in my_outbox_ids for thread_id in thread_ids):
-            continue
-        if window > 0:
-            age = _age_days(m, now)
-            if age is not None and age > window:
-                continue
         m["file"] = f.name
         pending.append(m)
     return pending
