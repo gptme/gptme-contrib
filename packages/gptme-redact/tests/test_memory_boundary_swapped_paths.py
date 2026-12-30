@@ -96,6 +96,15 @@ def test_refused_where_a_file_cannot_be_opened_from_its_directory(
     """Windows: a check by name says nothing about the file that was opened."""
     monkeypatch.setattr(os, "supports_dir_fd", set())
     _assert_refused(audit_workspace(workspace.parent))
+    verdict = classify_file(workspace / "notes" / "note.md")
+    assert verdict.provenance["inspected"] is False
+
+
+def test_file_behind_a_linked_directory_is_refused(workspace: Path):
+    (workspace / "linked").symlink_to(workspace.parents[1] / "outside")
+    verdict = classify_file(workspace / "linked" / "note.md", root=workspace)
+    assert verdict.migration_preview["action"] == "refuse"
+    assert verdict.provenance["inspected"] is False
 
 
 def test_symlinked_root_is_still_audited(workspace: Path):

@@ -500,7 +500,11 @@ def classify_file(
             },
         )
 
-    text, inspectable = _read_text(base, rel)
+    try:
+        text, inspectable = _read_text(base, rel)
+    except OSError:
+        # E.g. chmod 000 inside a readable directory.
+        return _unreadable_file_verdict(file_path, base=base)
     frontmatter = _frontmatter_scalars(text)
     classification, confidence, rationale = _classify(text, rel, frontmatter)
     cache_dir = bool({p.lower() for p in rel.parts[:-1]} & _CACHE_DIRNAME)
@@ -712,8 +716,8 @@ def audit_workspace(root: str | Path) -> AuditResult:
             try:
                 result.verdicts.append(classify_file(path, root=base))
             except OSError:
-                # A file can be lstat-able yet unreadable (e.g. chmod 000 inside a
-                # readable directory); refuse it instead of aborting the audit.
+                # The check for a symlink can fail as well; refuse the file
+                # instead of aborting the audit.
                 result.verdicts.append(_unreadable_file_verdict(path, base=base))
 
     _mark_conflicts(result)
