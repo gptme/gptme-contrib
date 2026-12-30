@@ -1775,16 +1775,30 @@ def changed_paths(diff: str) -> list[str]:
 
     Broader than :func:`commentable_lines`, which only knows paths that have a
     NEW-side line — a pure deletion is ``+++ /dev/null`` and would be missed.
-    The source of a copy is not touched. Used to check the change description
-    against the diff.
+    A file without hunks (binary, pure rename) counts, and so does the old name
+    of a rename. The source of a copy is not touched. Used to check the change
+    description against the diff.
     """
+    from .shard import split_file_sections
+
+    # A dict keeps the order and drops repeats.
+    out: dict[str, None] = {}
+    for section in split_file_sections(diff):
+        paths = _section_header_paths(section.text)
+        if not paths and section.path:
+            paths = [section.path]
+        out.update(dict.fromkeys(paths))
+    return list(out)
+
+
+def _section_header_paths(section: str) -> list[str]:
+    """The paths in the ``rename from``, ``---`` and ``+++`` lines of one file."""
     from .shard import _unquote_path
 
     out: list[str] = []
-    seen: set[str] = set()
     old_left = new_left = 0
     copied = False
-    for raw in diff.split("\n"):
+    for raw in section.split("\n"):
         # Inside a hunk, ``--- x`` is a removed ``-- x`` line, not a header.
         if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(("-", " ")):
@@ -1796,8 +1810,10 @@ def changed_paths(diff: str) -> list[str]:
         if hunk := re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", raw):
             old_left, new_left = (1 if n is None else int(n) for n in hunk.groups())
             continue
-        if raw.startswith(("diff --git ", "copy from ")):
-            copied = raw.startswith("copy from ")
+        copied = copied or raw.startswith("copy from ")
+        if raw.startswith(("rename from ", "rename to ")):
+            out.append(_unquote_path(raw.split(" ", 2)[2].removesuffix("\r")))
+            continue
         if not raw.startswith(("--- ", "+++ ")) or (copied and raw[0] == "-"):
             continue
         # Split timestamps before unquoting: an escaped tab belongs to the path.
@@ -1805,10 +1821,8 @@ def changed_paths(diff: str) -> list[str]:
         # Strip only this side's prefix, once: ``--- a/b/foo.py`` is a file
         # under a directory named ``b/``, not ``foo.py`` (#3572).
         path = target.removeprefix("a/" if raw.startswith("--- ") else "b/")
-        if not path or path == "/dev/null" or path in seen:
-            continue
-        seen.add(path)
-        out.append(path)
+        if path and path != "/dev/null":
+            out.append(path)
     return out
 
 

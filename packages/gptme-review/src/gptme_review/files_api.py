@@ -31,7 +31,10 @@ def _section(entry: dict) -> str | None:
         header += f"{verb} from {old}\n{verb} to {path}\n"
     patch = entry.get("patch")
     if patch:
-        return f"{header}--- a/{old}\n+++ b/{path}\n{patch}"
+        status = entry.get("status")
+        before = "/dev/null" if status == "added" else f"a/{old}"
+        after = "/dev/null" if status == "removed" else f"b/{path}"
+        return f"{header}--- {before}\n+++ {after}\n{patch}"
     # GitHub also leaves ``patch`` out of large text diffs. Only a file with no
     # changed lines (binary, empty, rename, copy, mode) has nothing to show.
     if entry.get("changes") != 0:

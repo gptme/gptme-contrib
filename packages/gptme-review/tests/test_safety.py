@@ -118,6 +118,23 @@ def test_files_api_diff_names_files_without_changed_lines():
     assert "diff --git a/my logo.png b/my logo.png\nNo text diff: binary" in reviewable
     assert "rename from old/b.py" in reviewable
     assert elided == []
+    # the check of the description knows them as well
+    assert core.changed_paths(diff) == [
+        "docs/a.md",
+        "my logo.png",
+        "old/b.py",
+        "new/b.py",
+    ]
+
+
+def test_files_api_diff_marks_added_and_deleted_files():
+    added = {"filename": "new.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+a"}
+    gone = {"filename": "old.py", "status": "removed", "patch": "@@ -1 +0,0 @@\n-b"}
+    diff = _files_api_diff(added, gone)
+    assert "--- /dev/null\n+++ b/new.py" in diff
+    assert "--- a/old.py\n+++ /dev/null" in diff
+    assert core.commentable_lines(diff) == {"new.py": {1}}
+    assert core.changed_paths(diff) == ["new.py", "old.py"]
 
 
 def test_files_api_diff_names_both_sides_of_an_edited_rename():
