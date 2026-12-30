@@ -124,9 +124,8 @@ def validate_transition(
         return str(new)
     if intent == "sync_reopen" and old == "done" and new == "active":
         return str(new)
-    # active -> todo/backlog is on the table; the intent is kept for callers that name it.
-    if intent == "requeue" and old == "active" and new in ("todo", "backlog"):
-        return str(new)
+    # "requeue" needs no rule here: active -> todo/backlog is on the table. The name
+    # stays accepted for callers that pass it.
     if intent == "alert_refire" and old in ("done", "cancelled") and new in ("todo", "waiting"):
         return str(new)
     if old in ("done", "cancelled"):

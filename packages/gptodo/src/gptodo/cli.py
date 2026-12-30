@@ -3200,7 +3200,8 @@ def edit(
                 console.print(
                     f"[yellow]Warning: {_plain(task.name)} is back in "
                     f"'{result.effective_state}' but still has {' and '.join(left)}. "
-                    "Clear it with --set FIELD none, or use state 'waiting'.[/]"
+                    "Clear it (--set waiting_for none; remove a gate from the file), "
+                    "or use state 'waiting'.[/]"
                 )
             # Same states as mutate_task: a cancelled task releases its dependents too.
             if result.requested_state in ("done", "cancelled") and result.effective_state in (
