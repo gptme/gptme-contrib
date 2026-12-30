@@ -575,7 +575,8 @@ def check_worktrees(
         inspected = [p for p in paths if p.resolve() in declared_set or not p.exists()]
         skipped = len(paths) - len(inspected)
         paths = inspected
-    not_checked = f"{skipped} not in --paths, not checked" if skipped else ""
+    not_checked = f"{skipped} not in --paths, not checked"
+    note = f" ({not_checked})" if skipped else ""
     with ThreadPoolExecutor(max_workers=2) as ex:
         results = list(ex.map(lambda wt: _inspect_worktree(rep, wt), paths))
     blocked = [b for b, _ in results if b is not None]
@@ -585,21 +586,17 @@ def check_worktrees(
             Check(
                 "worktrees",
                 "block",
-                f"{len(blocked)} worktree(s) with unsaved work from this session",
+                f"{len(blocked)} worktree(s) with unsaved work from this session{note}",
                 blocked,
             )
         )
     elif infos:
-        summary = "other worktrees with leftover state"
-        if not_checked:
-            summary += f" ({not_checked})"
+        summary = f"other worktrees with leftover state{note}"
         rep.add(Check("worktrees", "info", summary, infos))
     elif paths:
-        summary = f"{len(paths)} linked worktree(s), all clean"
-        if not_checked:
-            summary += f" ({not_checked})"
+        summary = f"{len(paths)} linked worktree(s), all clean{note}"
         rep.add(Check("worktrees", "ok", summary))
-    elif not_checked:
+    elif skipped:
         rep.add(Check("worktrees", "info", f"linked worktrees: {not_checked}"))
 
 

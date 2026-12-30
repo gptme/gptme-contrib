@@ -909,12 +909,17 @@ def test_skipped_worktrees_are_not_reported_as_leftover_state(
         rep = _report(check, repo, since=None)
         check.check_worktrees(rep, declared=declared, footprint_given=True)
         (result,) = (c for c in rep.checks if c.name == "worktrees")
-        assert not result.items
+        assert not any(str(tmp_path / "b") in item for item in result.items)
         return result.status, result.summary
 
     assert summary([]) == ("info", "linked worktrees: 2 not in --paths, not checked")
     status, text = summary([tmp_path / "a"])
     assert "leftover" not in text
+    assert text.endswith("(1 not in --paths, not checked)")
+    # Unsaved work in a declared worktree doesn't hide that another was skipped.
+    (tmp_path / "a" / "new.txt").write_text("x\n")
+    status, text = summary([tmp_path / "a"])
+    assert status == "block"
     assert text.endswith("(1 not in --paths, not checked)")
 
 
