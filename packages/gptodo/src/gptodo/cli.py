@@ -639,6 +639,8 @@ def explain_readiness(task_id: str) -> None:
     state = normalize_state(task.state or "", warn=False) if task.state else ""
     if state in ("done", "cancelled"):
         check("state", False, f"terminal state ({state}) — work is complete or cancelled")
+    elif state == "expired":
+        check("state", False, "expired — went stale without being finished; revive it first")
     elif state == "someday":
         check("state", False, "someday — explicitly deferred, not in ready pool")
     elif state == "draft":
