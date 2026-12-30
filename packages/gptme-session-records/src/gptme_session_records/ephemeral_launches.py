@@ -394,6 +394,8 @@ def _word(node: Any) -> str:
     A substitution outside single quotes becomes ``_``: this shell runs it, so a
     ``bash -c`` that gets the argument only sees the output.
     """
+    if node.type == "command_substitution":
+        return "_"
     text = _text(node)
     for sub in _substitutions(node):
         text = text.replace(_text(sub), "_", 1)
@@ -452,6 +454,11 @@ class _Walk:
             for child in commands:
                 last = decides and child == commands[-1] and _text(node)[-1:] != "&"
                 self.visit(child, conditional, last)
+        elif kind in ("subshell", "compound_statement"):
+            # A group's status is its last command's.
+            commands = [c for c in node.named_children if c.type != "comment"]
+            for child in commands:
+                self.visit(child, conditional, decides and child == commands[-1])
         elif kind == "list":
             left, operator, right = children[0], children[1].type, children[-1]
             either = operator == "||"

@@ -684,6 +684,34 @@ def test_codex_option_operands_are_not_subcommands(opt: str) -> None:
     assert (got["observable_launches"], got["count"]) == (1, 1)
 
 
+def test_bare_substitution_bash_c_argument_counts_once() -> None:
+    cmd = "bash -c $(codex exec --ephemeral task)"
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["observable_launches"], got["count"]) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "(cd repo && codex exec --ephemeral task)",
+        "{ cd repo && codex exec --ephemeral task; }",
+        "bash -c '(cd repo && codex exec --ephemeral task)'",
+    ],
+)
+def test_group_status_confirms_the_chain_that_ends_it(cmd: str) -> None:
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["count"], got["confirmed"]) == (1, 1)
+
+
+def test_group_followed_by_another_command_does_not_confirm_its_chain() -> None:
+    cmd = "(false && codex exec --ephemeral task); echo ok"
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["count"], got["confirmed"]) == (1, 0)
+
+
 def test_unknown_without_the_bash_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("gptme_session_records.ephemeral_launches._PARSER", None)
     assert ephemeral_launches(_shell_call("codex exec a", call_id="c"), "codex") is None
