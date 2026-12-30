@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from html import escape as _html_escape
 from pathlib import Path
@@ -17,6 +18,8 @@ from gptme.config import get_config
 logger = logging.getLogger(__name__)
 
 _DEFAULT_STREAM_PATH = "/twilio"
+PREPARE_PATH = "/outbound/prepare"
+STATUS_PATH = "/outbound/status"
 _PUBLIC_BASE_URL_ENV_NAMES = (
     "GPTME_VOICE_PUBLIC_BASE_URL",
     "TWILIO_PUBLIC_BASE_URL",
@@ -213,6 +216,37 @@ def build_connect_stream_twiml(
 </Response>"""
 
 
+def _server_url(stream_url: str, path: str) -> str:
+    """The HTTP URL of *path* on the voice server that serves *stream_url*."""
+    parsed = urlsplit(stream_url)
+    scheme = {"ws": "http", "wss": "https"}[parsed.scheme]
+    prefix = parsed.path.removesuffix(_DEFAULT_STREAM_PATH)
+    return urlunsplit((scheme, parsed.netloc, prefix + path, "", ""))
+
+
+def _request_preparation(
+    settings: OutboundCallSettings, to_number: str, call_sid: str
+) -> None:
+    """Have the voice server prepare the greeting while the callee's phone rings.
+
+    Never raises: the call is already placed, and without a prepared session it
+    starts the way it did before.
+    """
+    params = outbound_identity_params(
+        to_number, {**(settings.custom_params or {}), "call_sid": call_sid}
+    )
+    try:
+        request = urllib.request.Request(
+            _server_url(settings.stream_url, PREPARE_PATH),
+            data=json.dumps(sign_stream_params(params, settings.auth_token)).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=5):
+            pass
+    except Exception as exc:
+        logger.warning("Voice server did not prepare call %s: %s", call_sid, exc)
+
+
 def resolve_outbound_call_settings(
     *,
     from_number: str | None = None,
@@ -281,7 +315,10 @@ def create_outbound_call(
         to=to_number,
         from_=settings.from_number,
         twiml=build_connect_stream_twiml(settings.stream_url, custom_params),
+        # Sent once, when the call is over or was never answered.
+        status_callback=_server_url(settings.stream_url, STATUS_PATH),
     )
+    _request_preparation(settings, to_number, str(call.sid))
     if workspace is not None and (
         missed_call_context is not None or context_file is not None
     ):

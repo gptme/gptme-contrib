@@ -76,6 +76,15 @@ def test_resolve_outbound_call_settings_uses_config_fallbacks(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_voice_server(monkeypatch):
+    """Placing a call also asks the voice server to prepare it."""
+    monkeypatch.setattr(
+        "gptme_voice.realtime.twilio_integration._request_preparation",
+        lambda *args: None,
+    )
+
+
 def test_create_outbound_call_uses_twilio_client(monkeypatch):
     monkeypatch.setattr(
         "gptme_voice.realtime.twilio_integration.time.time", lambda: 1_800_000_000
@@ -116,6 +125,7 @@ def test_create_outbound_call_uses_twilio_client(monkeypatch):
             "wss://voice.example/twilio",
             sign_stream_params(outbound_identity_params("+46701234567"), "secret"),
         ),
+        "status_callback": "https://voice.example/outbound/status",
     }
     assert 'name="stream_token"' in captured["twiml"]
 
