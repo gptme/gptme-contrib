@@ -83,8 +83,7 @@ def _unheard_turns(
     That is a reply started after the phone transport closed (the teardown
     still drains replies the model generates), and every reply started in a run
     that the caller spoke over: the clear drops the audio queued for all of
-    them. A cut also belongs to the latest turn that started before it. Turns
-    without a start time are never cut.
+    them. Turns without a start time are never cut.
     """
     starts = [
         (index, start)
@@ -92,18 +91,12 @@ def _unheard_turns(
         if getattr(turn, "role", None) == "assistant"
         and (start := getattr(turn, "at", None)) is not None
     ]
-    unheard = {
+    return {
         index
         for index, start in starts
         if (ended is not None and start > ended)
         or any(cut.since <= start <= cut.at for cut in cuts)
     }
-    unheard |= {
-        max(index for index, start in starts if start <= cut.at)
-        for cut in cuts
-        if any(start <= cut.at for _, start in starts)
-    }
-    return unheard
 
 
 @dataclass
@@ -172,9 +165,10 @@ class _Injected:
         ):
             return True
         # Or a paraphrase that never names it. Only words new to the call count,
-        # so ordinary conversation does not add up to a delivery.
+        # so ordinary conversation does not add up to a delivery, and a part of
+        # the brief is no more a delivery here than above.
         new = prepared & _spoken(after) - _spoken(before)
-        return len(new) / len(prepared) >= _DELIVERED_SHARE_AFTER_ATTEMPT
+        return len(new) / len(prepared) >= needed
 
 
 @dataclass

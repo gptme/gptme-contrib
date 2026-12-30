@@ -488,6 +488,34 @@ def test_a_reply_generated_after_the_transport_closed_is_not_the_delivery():
     assert injected.was_spoken([late], set(), (), "2026-12-30T09:00:06.000")
 
 
+def test_a_heard_reply_before_the_run_the_caller_cut_stays_delivered():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    # A delivered the brief and finished playing. B (a function call, no
+    # transcript) began later and was spoken over: that cut is not A's.
+    a = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T09:00:01.000")
+    assert injected.was_spoken([a], set(), [_cut("09:00:20.000", "09:00:22.000")])
+
+
+def test_part_of_a_brief_is_not_a_delivery():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    part = TranscriptTurn(
+        role="assistant",
+        text="Release shipped yesterday.",
+        at="2026-12-30T09:00:01.000",
+    )
+    assert not injected.was_spoken([part], set())
+    # Once the agent judged it covered, a paraphrase is enough.
+    assert injected.was_spoken([part], {"r"})
+
+
 def test_an_earlier_reply_the_caller_spoke_over_does_not_cover_the_brief():
     from gptme_voice.realtime.live_calls import LiveRequest, _Injected
 
