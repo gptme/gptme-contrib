@@ -854,3 +854,92 @@ def test_empty_session_id_does_not_attribute_sibling_work(repo: Path):
     assert rc == 0, rep
     assert _status(rep, "journal") != "block"
     assert rep["verdict"] == "CLEAN_LIGHT"
+
+
+def test_multiple_dirty_worktrees_preserve_order_and_ignore_submodules(
+    repo: Path, tmp_path: Path, check, monkeypatch: pytest.MonkeyPatch
+):
+    wt_a = tmp_path / "wt-a"
+    wt_b = tmp_path / "wt-b"
+    _git(repo, "worktree", "add", "-q", "-b", "branch-a", str(wt_a))
+    _git(repo, "worktree", "add", "-q", "-b", "branch-b", str(wt_b))
+    (wt_a / "a.txt").write_text("a\n")
+    (wt_b / "b.txt").write_text("b\n")
+
+    seen_status_args: list[tuple[Path, list[str]]] = []
+    real_git = check.git
+
+    def spy_git(args: list[str], cwd: Path, timeout: int = 20):
+        if "status" in args:
+            seen_status_args.append((cwd.resolve(), list(args)))
+        return real_git(args, cwd, timeout=timeout)
+
+    monkeypatch.setattr(check, "git", spy_git)
+    rep = _report(check, repo, since=datetime.now(timezone.utc) - timedelta(hours=1))
+    check.check_dirty(rep)
+    check.check_worktrees(rep)
+
+    root_calls = [args for cwd, args in seen_status_args if cwd == repo.resolve()]
+    wt_calls = [args for cwd, args in seen_status_args if cwd != repo.resolve()]
+    # The session's own checkout still reports edits inside a submodule.
+    assert root_calls and not any("submodules" in arg for arg in root_calls[0])
+    assert len(wt_calls) == 2
+    assert all("--ignore-submodules=all" in args for args in wt_calls)
+
+    wt_check = next(c for c in rep.checks if c.name == "worktrees")
+    assert wt_check.status == "block"
+    assert len(wt_check.items) == 2
+    assert str(wt_a) in wt_check.items[0]
+    assert str(wt_b) in wt_check.items[1]
+
+    # Under --paths, undeclared worktrees are skipped without calling git status.
+    seen_status_args.clear()
+    rep2 = _report(check, repo, since=datetime.now(timezone.utc) - timedelta(hours=1))
+    check.check_worktrees(rep2, declared=[wt_a], footprint_given=True)
+    assert [cwd for cwd, _ in seen_status_args] == [wt_a.resolve()]
+
+
+def test_skipped_worktrees_are_not_reported_as_leftover_state(
+    repo: Path, tmp_path: Path, check
+):
+    for name in ("a", "b"):
+        _git(repo, "worktree", "add", "-q", "-b", name, str(tmp_path / name))
+
+    def summary(declared: list[Path]) -> tuple[str, str]:
+        rep = _report(check, repo, since=None)
+        check.check_worktrees(rep, declared=declared, footprint_given=True)
+        (result,) = (c for c in rep.checks if c.name == "worktrees")
+        assert not any(str(tmp_path / "b") in item for item in result.items)
+        return result.status, result.summary
+
+    assert summary([]) == ("info", "linked worktrees: 2 not in --paths, not checked")
+    status, text = summary([tmp_path / "a"])
+    assert "leftover" not in text
+    assert text.endswith("(1 not in --paths, not checked)")
+    # Unsaved work in a declared worktree doesn't hide that another was skipped.
+    (tmp_path / "a" / "new.txt").write_text("x\n")
+    status, text = summary([tmp_path / "a"])
+    assert status == "block"
+    assert text.endswith("(1 not in --paths, not checked)")
+
+
+def test_edit_inside_a_submodule_is_reported(repo: Path, tmp_path: Path, check):
+    source = tmp_path / "lib"
+    source.mkdir()
+    _git(source, "init", "-q")
+    _git(source, "config", "user.email", "t@example.com")
+    _git(source, "config", "user.name", "t")
+    (source / "f.txt").write_text("one\n")
+    _git(source, "add", "f.txt")
+    _git(source, "commit", "-q", "-m", "init")
+    _git(
+        repo,
+        *("-c", "protocol.file.allow=always"),
+        *("submodule", "add", "-q", str(source), "lib"),
+    )
+    _git(repo, "commit", "-q", "-m", "add lib")
+    (repo / "lib" / "f.txt").write_text("two\n")
+
+    rep = _report(check, repo, since=None)
+    check.check_dirty(rep)
+    assert any("lib" in str(c.items) for c in rep.checks if c.name == "submodules")
