@@ -399,6 +399,37 @@ def test_it_leaves_quota_for_others(db, monkeypatch) -> None:
         collect.collect(db, REPO, NOW, timedelta(hours=1), 10)
 
 
+def test_another_pass_can_write_while_the_runs_are_listed(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "ci.sqlite"
+    db = connect(path)
+    other = sqlite3.connect(path, timeout=0)
+    node: dict[str, Any] = {
+        "number": 1,
+        "headRepository": None,
+        "headRefName": "b",
+        "createdAt": ago(days=1),
+        "mergedAt": None,
+        "isDraft": False,
+        "timelineItems": {"nodes": []},
+    }
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [node])
+    monkeypatch.setattr(github, "default_branch", lambda *_: "master")
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+
+    def listing(items: Any, read: Any) -> list[Any]:
+        # Raises "database is locked" while the pull requests are uncommitted.
+        other.execute("INSERT INTO notes SELECT 'o/r', count(*) FROM notes")
+        other.commit()
+        return [(item, []) for item in items]
+
+    monkeypatch.setattr(collect, "_each", listing)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=1), 0)
+    assert other.execute("SELECT count(*) FROM notes").fetchone()[0] > 0
+
+
 def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
     def runs(repo: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
         if start == NOW - timedelta(days=1):

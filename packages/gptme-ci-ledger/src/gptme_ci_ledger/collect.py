@@ -379,6 +379,7 @@ def collect(
     since = now - lookback
     default_branch = github.default_branch(repo.name)
     store_prs(db, repo.name, github.pull_requests(repo.name, since))
+    db.commit()  # listing the runs can take longer than another pass waits for the lock
     # A day at a time: a long range would only be halved again and again.
     slices = []
     start = since
