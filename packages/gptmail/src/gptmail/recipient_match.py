@@ -17,18 +17,23 @@ def recipients_among(values: Iterable[str], known: set[str]) -> set[str]:
     a valid To. Repeated headers arrive joined with commas, so each comma-separated
     piece is checked too.
     """
-    values = list(values)
     found: set[str] = set()
-    for value in [*values, *(piece for value in values for piece in value.split(","))]:
-        addresses = {addr.strip().lower() for _, addr in getaddresses([value]) if addr}
+    for value in values:
         text = value.lower()
-        if not addresses:
-            # Unparseable value: match its raw text instead, so the caller sees
-            # at least what inbound_recipient_role's raw-text fallback sees.
-            # Not a blanket match: "undisclosed-recipients:;" parses the same
-            # way and is ordinary Bcc'd mail.
-            addresses = {k for k in known if re.search(_BEFORE + re.escape(k) + _AFTER, text)}
         # An open quote in one value can pair with the next one's display name
         # and swallow its address, so match the bracketed form directly.
-        found |= (addresses & known) | {k for k in known if f"<{k}>" in text}
+        found |= {k for k in known if f"<{k}>" in text}
+        for piece in (text, *text.split(",")):
+            addresses = {addr.strip() for _, addr in getaddresses([piece]) if addr}
+            if addresses:
+                found |= addresses & known
+            elif piece is text:
+                # Unparseable value: match its raw text instead, so the caller sees
+                # at least what inbound_recipient_role's raw-text fallback sees.
+                # Not a blanket match: "undisclosed-recipients:;" parses the same
+                # way and is ordinary Bcc'd mail.
+                found |= {k for k in known if k in text}
+            else:
+                # Cutting at a comma can break a good value, so look closer here.
+                found |= {k for k in known if re.search(_BEFORE + re.escape(k) + _AFTER, piece)}
     return found

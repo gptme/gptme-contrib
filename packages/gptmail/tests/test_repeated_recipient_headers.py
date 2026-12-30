@@ -5,7 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from gptmail.lib import AgentEmail, _same_stored_message, quarantined_recipient_hit
+from gptmail.lib import (
+    AgentEmail,
+    _same_stored_message,
+    inbound_recipient_role,
+    quarantined_recipient_hit,
+)
 
 OWN = "test@example.com"
 TAGGED = "test+canary@example.com"
@@ -174,11 +179,20 @@ def test_open_quote_does_not_swallow_the_next_named_address(
     "value",
     [
         f'"Doe, John" <not{TAGGED}>',
-        f'"open, not{TAGGED}',
-        f'"open, x.{TAGGED}',
-        f'"open, {TAGGED}.org',
+        f'"Doe, not{TAGGED}" <a@example.com>',
+        f'"Doe, x.{TAGGED}" <a@example.com>',
+        f'"Doe, {TAGGED}.org" <a@example.com>',
     ],
 )
 def test_longer_address_is_not_quarantined(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("EMAIL_QUARANTINE_RECIPIENTS", TAGGED)
     assert quarantined_recipient_hit({"To": value}) is None
+
+
+@pytest.mark.parametrize("value", [f"(Ops ,={TAGGED}", f"[.{TAGGED}!", f'"open, not{TAGGED}'])
+def test_quarantine_sees_every_unparseable_value_that_counts_as_ours(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("EMAIL_QUARANTINE_RECIPIENTS", TAGGED)
+    assert inbound_recipient_role({"To": value}, (TAGGED,)) == "to"
+    assert quarantined_recipient_hit({"To": value}) == TAGGED
