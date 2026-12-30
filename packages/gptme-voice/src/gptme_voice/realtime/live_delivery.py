@@ -80,7 +80,14 @@ def _may_have_arrived(exc: Exception) -> bool:
     """Whether the server may have processed a request whose answer was lost."""
     if isinstance(exc, urllib.error.URLError):
         exc = exc.reason if isinstance(exc.reason, Exception) else exc
-    return isinstance(exc, http.client.HTTPException | TimeoutError)
+    return isinstance(
+        exc,
+        http.client.HTTPException
+        | TimeoutError
+        | ConnectionResetError
+        | ConnectionAbortedError
+        | BrokenPipeError,
+    )
 
 
 def deliver_into_live_call(

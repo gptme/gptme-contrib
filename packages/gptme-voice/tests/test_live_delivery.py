@@ -194,6 +194,48 @@ def test_request_is_spoken_on_the_live_call_once(run, tmp_path):
     assert not is_planned_call_fulfilled(str(tmp_path), "standup-1")
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "error_type", [ConnectionResetError, ConnectionAbortedError, BrokenPipeError]
+)
+def test_a_lost_http_response_after_injection_is_retried(
+    run, monkeypatch, wrapped, error_type
+):
+    urlopen = live_delivery.urllib.request.urlopen
+    lost = []
+
+    @contextlib.contextmanager
+    def lose_first_response(*args, **kwargs):
+        with urlopen(*args, **kwargs) as response:
+            if not lost:
+                # The real route has already processed the POST. Model a reset
+                # while the real scheduler's _post reads its first response.
+                read = response.read
+
+                def lose_read(*read_args, **read_kwargs):
+                    read(*read_args, **read_kwargs)
+                    lost.append(True)
+                    error = error_type("connection lost after processing")
+                    if wrapped:
+                        error = urllib.error.URLError(error)
+                    raise error
+
+                response.read = lose_read
+            yield response
+
+    monkeypatch.setattr(live_delivery.urllib.request, "urlopen", lose_first_response)
+
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected and lost)
+            await client.speak(f"Your standup is due. {BRIEF}")
+            assert await scheduled == "delivered"
+            assert len(client.injected) == 1
+
+    run(scenario)
+
+
 def test_a_brief_already_covered_on_this_call_is_not_owed_again(run):
     async def scenario(h):
         async with h.call() as client:
