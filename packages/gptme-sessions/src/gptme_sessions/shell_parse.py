@@ -52,6 +52,8 @@ from .shell_readers import (
     writes_files,
 )
 from .shell_readers import _shell_tokens as _shell_tokens
+from .shell_substitutions import _command_substitution_positions as _command_substitution_positions
+from .shell_substitutions import _subst_end as _subst_end
 
 # ---------------------------------------------------------------------------
 # Optional tree-sitter-bash parser
@@ -1311,37 +1313,6 @@ def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
 
-def _subst_end(cmd: str, i: int) -> int:
-    """Index just past the substitution starting at ``cmd[i]``.
-
-    ``cmd[i]`` is ``$``/``<``/``>`` followed by ``(``, or a backtick.
-    Quotes inside the body are honoured when matching the closing paren.
-    """
-    n = len(cmd)
-    if cmd[i] == "`":
-        end = cmd.find("`", i + 1)
-        return n if end < 0 else end + 1
-    j, depth, inner = i + 2, 1, None
-    while j < n:
-        d = cmd[j]
-        if d == "\\" and inner != "'":
-            j += 2
-            continue
-        if inner:
-            if d == inner:
-                inner = None
-        elif d in "'\"":
-            inner = d
-        elif d == "(":
-            depth += 1
-        elif d == ")":
-            depth -= 1
-            if depth == 0:
-                return j + 1
-        j += 1
-    return n
-
-
 def _split_shell_segments(cmd: str) -> list[str]:
     """Split a shell command on ``|``, ``||``, ``&&``, ``;`` and newlines.
 
@@ -1405,64 +1376,11 @@ def _split_shell_segments_with_separators(cmd: str) -> list[tuple[str, str]]:
 
 
 def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
-    """Bodies of ``$(...)``, backtick and ``<(...)``/``>(...)`` substitutions
-    that bash would execute.
-
-    Substitutions run unquoted and inside double quotes
-    (``x="$(gh api ... -f body=x)"``) but not inside single quotes or shell
-    comments, so ``printf '$(gh api ... -f x)'`` yields nothing. Process
-    substitution only happens unquoted. Only
-    outermost bodies are returned; callers recurse for nested ones.
-    In an unquoted heredoc, quotes and comment markers are literal and only
-    command substitutions (not process substitutions) expand.
-    """
-    bodies: list[str] = []
-    quote: str | None = None
-    i, n = 0, len(cmd)
-    while i < n:
-        c = cmd[i]
-        if c == "\\" and quote != "'":
-            i += 2
-            continue
-        if heredoc:
-            if c == "`" or cmd.startswith("$(", i):
-                end = _subst_end(cmd, i)
-                offset, closing = (1, "`") if c == "`" else (2, ")")
-                body_end = end - 1 if cmd[end - 1 : end] == closing else end
-                bodies.append(cmd[i + offset : body_end])
-                i = end
-                continue
-            i += 1
-            continue
-        if quote == "'":
-            if c == "'":
-                quote = None
-        elif (c == "$" or (c in "<>" and quote is None)) and cmd[i + 1 : i + 2] == "(":
-            end = _subst_end(cmd, i)
-            body_end = end - 1 if cmd[end - 1 : end] == ")" else end
-            bodies.append(cmd[i + 2 : body_end])
-            i = end
-            continue
-        elif c == "`":
-            end = _subst_end(cmd, i)
-            body_end = end - 1 if cmd[end - 1 : end] == "`" else end
-            bodies.append(cmd[i + 1 : body_end])
-            i = end
-            continue
-        elif quote == '"':
-            if c == '"':
-                quote = None
-        elif c in "'\"":
-            quote = c
-        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n(;|&"):
-            while i < n and cmd[i] != "\n":
-                i += 1
-            continue
-        i += 1
-    return bodies
+    """Bodies of executed substitutions, without their source positions."""
+    return [body for _, body in _command_substitution_positions(cmd, heredoc=heredoc)]
 
 
-def _mask_substitutions(segment: str) -> str:
+def _mask_substitutions(segment: str, *, placeholder: str = "SUBST") -> str:
     """Replace each substitution in the raw segment with one opaque word.
 
     Process substitution (``<(...)``/``>(...)``), command substitution
@@ -1485,7 +1403,7 @@ def _mask_substitutions(segment: str) -> str:
         if quote != "'" and (
             c == "`" or (c in "$<>" and segment[i + 1 : i + 2] == "(" and (c == "$" or not quote))
         ):
-            out.append("/dev/fd/63" if c in "<>" else "SUBST")
+            out.append("/dev/fd/63" if c in "<>" else placeholder)
             i = _subst_end(segment, i)
             continue
         if quote:
@@ -1912,7 +1830,7 @@ def _shell_reads_stdin(segment: str) -> bool:
 _HEREDOC_OP_RE = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?)([A-Za-z0-9_.@%+-]+))")
 
 
-def _strip_heredoc_bodies(cmd: str) -> str:
+def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
     """Drop here-document bodies, which bash feeds as data, not commands.
 
     A body line such as ``gh api ... -f body=x`` inside ``cat > doc.md <<'EOF'``
@@ -1922,9 +1840,14 @@ def _strip_heredoc_bodies(cmd: str) -> str:
     substitutions are kept, one per line. ``<<-`` strips leading tabs before
     matching the terminator; ``<<<`` (here-string) is not a heredoc. Bodies
     supplied as a shell's stdin script are retained for recursive matching.
+
+    With *stdin*, a dropped body is stored there and its ``<<EOF`` becomes the
+    key, ``__REFS_STDIN_<n>__``, so the caller sees which command reads it.
+    Heredocs on other descriptors use ``__REFS_FD_<n>__`` instead.
     """
     out: list[str] = []
-    pending: list[tuple[str, bool, bool, int]] = []  # delimiter, quoted, strip_tabs, header_start
+    # delimiter, quoted, strip_tabs, header_start, operator index in out, reads stdin
+    pending: list[tuple[str, bool, bool, int, int, bool]] = []
     quote: str | None = None
     in_backticks = False
     i, n = 0, len(cmd)
@@ -1965,7 +1888,18 @@ def _strip_heredoc_bodies(cmd: str) -> str:
                 quoted = bare is None or bool(m.group(4))
                 header = "".join(out)
                 start = len(header) - len(_split_shell_segments(header)[-1])
-                pending.append((bare if word is None else word, quoted, bool(m.group(1)), start))
+                descriptor = re.search(r"(?:^|[\s;|&()])(\d+)$", cmd[:i])
+                reads_stdin = descriptor is None or int(descriptor[1]) == 0
+                pending.append(
+                    (
+                        bare if word is None else word,
+                        quoted,
+                        bool(m.group(1)),
+                        start,
+                        len(out),
+                        reads_stdin,
+                    )
+                )
                 out.append(" ")
                 i = m.end()
                 continue
@@ -1973,7 +1907,7 @@ def _strip_heredoc_bodies(cmd: str) -> str:
             header = "".join(out)
             out.append(c)
             i += 1
-            for word, quoted, strip_tabs, start in pending:
+            for word, quoted, strip_tabs, start, operator, reads_stdin in pending:
                 script = _shell_reads_stdin(_split_shell_segments(header[start:])[0])
                 body: list[str] = []
                 while i < n:
@@ -1984,6 +1918,18 @@ def _strip_heredoc_bodies(cmd: str) -> str:
                     if (line.lstrip("\t") if strip_tabs else line) == word:
                         break
                     body.append(line.lstrip("\t") if strip_tabs else line)
+                if stdin is not None and not script:
+                    marker_id = len(stdin)
+                    marker = f"__REFS_{'STDIN' if reads_stdin else 'FD'}_{marker_id}__"
+                    while marker in cmd or marker in stdin:
+                        marker_id += 1
+                        marker = f"__REFS_{'STDIN' if reads_stdin else 'FD'}_{marker_id}__"
+                    text = "\n".join(body)
+                    # Restored bodies must be literal: unquoted heredocs allow
+                    # expansions and escaped newlines that can change links.
+                    dynamic = not quoted and any(ch in text for ch in ("$", "`", "\\"))
+                    stdin[marker] = "" if dynamic else text
+                    out[operator] = f" {marker} "
                 if script:
                     script_body = "\n".join(body)
                     out.append(f"$({script_body})\n")

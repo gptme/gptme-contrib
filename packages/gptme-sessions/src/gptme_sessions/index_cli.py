@@ -356,25 +356,26 @@ def schema_command(as_json: bool) -> None:
     click.echo("For an id prefix use GLOB 'abc*' (indexed), not LIKE 'abc%'.")
 
 
-_SINCE_REL_RE = re.compile(r"^(\d+)\s*([smhdw])$", re.IGNORECASE)
-
-
 def _parse_since(value: str | None) -> str | None:
-    if not value:
+    """Start of the ``refs --since`` window: what ``discover`` takes, or an ISO time."""
+    from .reader_cli import _parse_since as _parse_since_days  # it imports this module
+
+    text = (value or "").strip()
+    if len(text) > len("YYYY-MM-DD"):
+        try:
+            moment = datetime.fromisoformat(re.sub(r"[zZ]$", "+00:00", text))
+            # Without an offset it is local time, like a date without a time.
+            return (moment if moment.tzinfo else moment.astimezone()).isoformat()
+        except (OverflowError, ValueError):
+            pass
+    days = _parse_since_days(text)
+    if days is None:
         return None
-    m = _SINCE_REL_RE.fullmatch(value.strip())
-    if m:
-        amount = int(m.group(1))
-        unit = m.group(2).lower()
-        delta = {
-            "s": timedelta(seconds=amount),
-            "m": timedelta(minutes=amount),
-            "h": timedelta(hours=amount),
-            "d": timedelta(days=amount),
-            "w": timedelta(weeks=amount),
-        }[unit]
-        return (datetime.now(timezone.utc) - delta).isoformat(timespec="seconds")
-    return value.strip()
+    try:
+        start = datetime.now(timezone.utc) - timedelta(days=days)
+    except OverflowError as exc:
+        raise click.BadParameter(f"out of range: {value!r}", param_hint="'--since'") from exc
+    return start.isoformat(timespec="seconds")
 
 
 def _gh_head_branch(repo: str, number: int) -> tuple[str, str] | None:
