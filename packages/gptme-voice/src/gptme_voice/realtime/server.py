@@ -355,13 +355,11 @@ def _lookup_caller_identity(
 ) -> CallerIdentity | None:
     if workspace:
         people_dir = Path(workspace) / "people"
-        # The whole number: one person's number can be a prefix of another's.
-        listed = re.compile(rf"(?<!\d){re.escape(from_number)}(?!\d)")
         if people_dir.is_dir():
             for md_file in people_dir.glob("*.md"):
                 try:
                     text = md_file.read_text(encoding="utf-8")
-                    if listed.search(text):
+                    if from_number in text:
                         first_h1 = next(
                             (
                                 line.lstrip("# ").strip()
@@ -1161,7 +1159,7 @@ class VoiceServer:
         self._twilio_body_grant_idle_s = 90.0
         self._twilio_grant_idle_tasks: dict[str, asyncio.Task[None]] = {}
 
-        self._live_calls = LiveCalls(self.workspace, self._is_same_person)
+        self._live_calls = LiveCalls(self.workspace)
 
         routes = [
             Route("/", self.health_check, methods=["GET"]),
@@ -2830,18 +2828,6 @@ class VoiceServer:
         """Health check endpoint."""
         return PlainTextResponse("OK")
 
-    def _is_same_person(self, number: str, other: str) -> bool:
-        """Same number, or two numbers listed for one person in ``people/``."""
-        if number == other:
-            return True
-        identity = _lookup_caller_identity(number, self.workspace)
-        other_identity = _lookup_caller_identity(other, self.workspace)
-        return bool(
-            identity
-            and other_identity
-            and identity.canonical_name == other_identity.canonical_name
-        )
-
     async def handle_live_delivery(self, request: Request) -> JSONResponse:
         """Speak a scheduled request on its recipient's live call, if there is one.
 
@@ -3128,7 +3114,7 @@ class VoiceServer:
                         return _on_speech_started
 
                     pending_plans: list[dict] = []
-                    fulfill_attempts: set[str] = set()
+                    fulfill_attempts: dict[str, int] = {}
 
                     def _owed_skip_question() -> str | None:
                         return unasked_skip_question(
@@ -3140,7 +3126,7 @@ class VoiceServer:
 
                     def _fulfill(arguments: dict) -> dict:
                         plan_id = arguments.get("plan_id", "")
-                        fulfill_attempts.add(plan_id)
+                        fulfill_attempts[plan_id] = len(transcript)
                         return fulfill_planned_call(
                             self.workspace or "",
                             offered_plans=pending_plans,

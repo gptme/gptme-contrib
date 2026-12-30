@@ -455,8 +455,8 @@ the later call is unnecessary. Assent after a greeting, partial coverage or an
 unrelated call leaves the schedule intact. Only IDs offered to this authenticated
 caller are accepted. Successful fulfillment writes an immutable receipt under
 `state/voice-calls/fulfilled/`; repeated processing preserves the first receipt.
-An answer that opens with a complete yes and then asks an unrelated factual
-question also counts; the receipt keeps the whole turn.
+When a yes is followed by other speech, the answer is rejected and the question is
+owed once more before hangup.
 The voice agent remains responsible for assessing full-purpose coverage; transcript
 validation is a conservative confirmation gate, not semantic proof of delivery.
 The scheduler must check `is_planned_call_fulfilled(workspace, plan_id)` immediately
@@ -469,8 +469,7 @@ Before dialing, a scheduler can call the stdlib-only
 `realtime.live_delivery.deliver_into_live_call(base_url, auth_token, request_id=...,
 caller=..., purpose=..., text=..., notes=...)`. It posts to `/calls/deliver`, signed
 with a key derived from `TWILIO_AUTH_TOKEN`. If that person is on an authenticated
-Twilio call (same number, or another number in the same `people/` file), the server
-hands the request to the voice agent, which covers it at the next pause. The function
+Twilio call with that number, the server hands the request to the voice agent, which covers it at the next pause. The function
 blocks until the outcome is known:
 
 - `delivered`: spoken on the live call. Do not dial.

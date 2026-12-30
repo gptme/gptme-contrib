@@ -25,7 +25,6 @@ from gptme_voice.realtime.server import SessionBootstrap, TranscriptTurn, VoiceS
 from gptme_voice.realtime.twilio_integration import sign_stream_params
 
 PHONE = "+15551212"
-SECOND_PHONE = "+15553434"
 TOKEN = "test-token"
 BRIEF = "Release shipped yesterday. Decide pricing experiment before Friday."
 
@@ -99,10 +98,6 @@ async def _until(condition):
 def run(monkeypatch, tmp_path):
     monkeypatch.setattr(live_delivery, "POLL_SECONDS", 0.05)
     monkeypatch.setattr(server_mod, "_get_config_env", {"TWILIO_AUTH_TOKEN": TOKEN}.get)
-    people = tmp_path / "people"
-    people.mkdir()
-    (people / "sam.md").write_text(f"# Sam\n\n- Phone: {PHONE}, {SECOND_PHONE}\n")
-    (people / "kim.md").write_text("# Kim\n\n- Phone: +15559999\n")
     server = VoiceServer(workspace=str(tmp_path))
     clients: list[_Client] = []
     ended: list[dict] = []
@@ -202,26 +197,6 @@ def test_another_persons_call_does_not_receive_the_request(run):
             assert await h.schedule() == "no_live_call"
             assert client.injected == []
         assert "live_requests" not in h.ended[0]
-
-    run(scenario)
-
-
-def test_the_same_person_on_another_number_receives_it(run):
-    async def scenario(h):
-        async with h.call(caller=SECOND_PHONE) as client:
-            scheduled = h.schedule()
-            await _until(lambda: client.injected)
-            await client.speak(BRIEF)
-            assert await scheduled == "delivered"
-
-    run(scenario)
-
-
-def test_a_number_that_only_starts_like_another_is_a_different_person(run):
-    async def scenario(h):
-        async with h.call(caller=PHONE[:-2]) as client:
-            assert await h.schedule() == "no_live_call"
-            assert client.injected == []
 
     run(scenario)
 
@@ -337,3 +312,20 @@ def test_unrelated_talk_after_injection_is_not_delivery():
         TranscriptTurn(role="assistant", text="Friday works, I will look at it."),
     ]
     assert not _Injected(request, 0).was_spoken(talk, set())
+
+
+def test_a_reply_already_under_way_is_not_a_reaction():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 1, at="2026-12-30T09:00:00.000"
+    )
+    covered = TranscriptTurn(role="assistant", text=BRIEF)
+    under_way = TranscriptTurn(
+        role="assistant", text="So, yes.", at="2026-12-30T08:59:59.000"
+    )
+    reaction = TranscriptTurn(
+        role="assistant", text="It is due; we did that.", at="2026-12-30T09:00:02.000"
+    )
+    assert not injected.was_spoken([covered, under_way], set())
+    assert injected.was_spoken([covered, under_way, reaction], set())

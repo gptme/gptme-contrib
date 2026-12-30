@@ -11,8 +11,9 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Awaitable, Callable, Sequence
+from typing import Awaitable, Callable, Collection, Sequence
 
+from .call_record import utc_now_iso
 from .planned_calls import (
     _DELIVERED_SHARE,
     _DELIVERED_SHARE_AFTER_ATTEMPT,
@@ -75,10 +76,19 @@ def _spoken(transcript: Sequence[object]) -> set[str]:
 class _Injected:
     request: LiveRequest
     turns_before: int
+    at: str = field(default_factory=utc_now_iso)
 
-    def was_spoken(self, transcript: Sequence[object], attempted: set[str]) -> bool:
+    def was_spoken(
+        self, transcript: Sequence[object], attempted: Collection[str]
+    ) -> bool:
         """Whether the assistant conveyed the request after receiving it."""
-        after = transcript[self.turns_before :]
+        # A reply already under way when the request arrived is not a reaction to
+        # it: turns are stamped with the time their speech started.
+        after = [
+            turn
+            for turn in transcript[self.turns_before :]
+            if (getattr(turn, "at", None) or self.at) >= self.at
+        ]
         if not any(turn.strip() for turn in _turns(after, "assistant")):
             return False
         prepared = {word for word in _words(self.request.text) if len(word) > 3}
@@ -110,16 +120,15 @@ class LiveCall:
     transcript: Sequence[object]
     is_ending: Callable[[], bool]
     # Plan IDs the agent tried to fulfill on this call (shared with the server).
-    attempted: set[str]
+    attempted: Collection[str]
     # None until the realtime session is ready.
     inject: Callable[[str], Awaitable[None]] | None = None
     injected: dict[str, _Injected] = field(default_factory=dict)
 
 
 class LiveCalls:
-    def __init__(self, workspace: str | None, same_person: Callable[[str, str], bool]):
+    def __init__(self, workspace: str | None):
         self._workspace = workspace
-        self._same_person = same_person
         self._calls: list[LiveCall] = []
         # Also kept here: without a workspace, or when the write fails, there is
         # no receipt, and the scheduler may ask only after the call has ended.
@@ -188,11 +197,7 @@ class LiveCalls:
             )
         ):
             return "delivered"
-        calls = [
-            call
-            for call in reversed(self._calls)
-            if self._same_person(call.party, request.caller)
-        ]
+        calls = [call for call in reversed(self._calls) if call.party == request.caller]
         for call in calls:
             injected = call.injected.get(request.request_id)
             if injected is not None:

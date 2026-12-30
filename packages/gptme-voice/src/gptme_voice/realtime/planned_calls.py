@@ -11,7 +11,8 @@ import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Collection, Sequence
+from types import MappingProxyType
+from typing import Callable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -228,7 +229,7 @@ def unasked_skip_question(
     workspace: str,
     plans: list[dict],
     transcript: Sequence[object],
-    attempted: Collection[str] = (),
+    attempted: Mapping[str, int] = MappingProxyType({}),
 ) -> str | None:
     """The skip question still owed before hanging up, or None.
 
@@ -236,14 +237,22 @@ def unasked_skip_question(
     prompt guidance alone lost the question (2026-12-03): the brief was
     delivered, nobody asked, and the scheduled call rang anyway.
 
-    ``attempted`` holds plan IDs this call already tried to fulfill. A rejected
+    ``attempted`` maps plan IDs this call already tried to fulfill to the
+    transcript length at the last attempt. A rejected
     attempt shows the agent judged the purpose covered, so a paraphrased brief
     counts as delivered at a lower share: on 2026-12-21 a paraphrased standup
     matched 53% of the prepared words, the confirmation was rejected, nobody
     asked again, and the scheduled call rang 25 minutes after the standup.
     """
-    asked = _turns(transcript, "assistant")
     for plan in plans:
+        # On 2026-12-30 the caller answered "Yeah. But how many ...?". That was
+        # rejected, the question counted as asked, and the scheduled call rang.
+        # Only a question asked since the rejected answer counts.
+        since = transcript[attempted.get(plan["plan_id"], 0) :]
+        asked = any(
+            _is_combined_question(text, plan["purpose"])
+            for text in _turns(since, "assistant")
+        )
         if (
             _brief_delivered(
                 plan,
@@ -253,7 +262,7 @@ def unasked_skip_question(
                 else _DELIVERED_SHARE,
             )
             and not is_planned_call_fulfilled(workspace, plan["plan_id"])
-            and not any(_is_combined_question(t, plan["purpose"]) for t in asked)
+            and not asked
         ):
             return skip_question(plan)
     return None
@@ -343,7 +352,8 @@ def planned_call_guidance(
         + " / ".join(f"'{skip_question(plan)}'" for plan in plans)
         + " Ask it when the caller starts wrapping up, BEFORE any farewell and before "
         "calling hangup. This is the one exception to the rule against asking for "
-        "confirmation at goodbye. Ask at most once; if the caller ignores it, says "
+        "confirmation at goodbye. Ask at most once, or once more if "
+        "fulfill_planned_call asks you to; if the caller ignores it, says "
         "no, or repeats goodbye, hang up and leave the call scheduled. "
         "Do not ask it if the brief was not delivered. If the caller "
         "explicitly confirms (for example, 'yes, skip it'), "
@@ -376,45 +386,6 @@ def fulfillment_tool_schema() -> dict:
             "additionalProperties": False,
         },
     }
-
-
-# A question that asks for a fact. A proposal ("Can we ...?", "Could you ...?",
-# "What about ...?") may be about the call itself, so it needs a new answer.
-_ASKS_FOR_FACT = re.compile(
-    r"(?:(?:but|and|so|um|uh)[, ]+)*"
-    r"(?:how (?:many|much)|who|why|where|what (?:did|does|is|was|are|were))\b"
-)
-# Even then, no word that could take the yes back, qualify it or move the call.
-_QUALIFIES_ANSWER = re.compile(
-    r"\b(?:not?|never|nothing|nope|cannot|keep|still|only|except|partly|partially|"
-    r"incomplete|instead|actually|wait|hold|first|before|until|unless|later|else|"
-    r"other|rest|remaining|missing|missed|forgot|more|again|next|"
-    r"call(?:s|ed|ing)?|ring|phone|skip\w*|cancel\w*|cover\w*|brief\w*|"
-    r"\w*schedul\w*|postpon\w*|mov(?:e|ed|ing)|push\w*|delay\w*|time|\w+day|"
-    r"tomorrow|tonight|morning|afternoon|evening|week)\b|n['’]?t\b"
-)
-
-
-def _opens_with_answer(turn: str, answer: str, purpose: str) -> bool:
-    """Whether ``turn`` is ``answer`` as a full sentence, then a factual question.
-
-    On 2026-12-30 the caller answered the skip question "Yeah. But how many CPU
-    minutes did you save?". That is a yes and a change of topic, but it was
-    rejected and the scheduled call rang. The rest must open by asking for a fact
-    and mention neither the call, its purpose nor a time; anything else needs a
-    new answer.
-    Both arguments are lowercase with single spaces.
-    """
-    answer = answer.rstrip(".! ")
-    if not answer or not turn.startswith(answer):
-        return False
-    rest = turn[len(answer) :]
-    return bool(
-        re.match(rf"[.!]+\s{_ASKS_FOR_FACT.pattern}", rest)
-        and "?" in rest
-        and not _QUALIFIES_ANSWER.search(rest)
-        and not set(_words(rest)) & set(_words(purpose))
-    )
 
 
 def fulfill_planned_call(
@@ -457,17 +428,16 @@ def fulfill_planned_call(
         ),
         None,
     )
-    latest_text = (
-        ""
-        if latest_user is None
-        else getattr(transcript[latest_user], "text", "") or ""
-    )
-    latest_turn = " ".join(latest_text.lower().split())
-    if latest_user is None or not (
-        latest_turn == confirmation
-        or _opens_with_answer(latest_turn, confirmation, plan["purpose"])
+    if (
+        latest_user is None
+        or " ".join(getattr(transcript[latest_user], "text", "").lower().split())
+        != confirmation
     ):
-        return {"error": "The exact confirmation must be the latest caller turn."}
+        return {
+            "error": "The exact confirmation must be the latest caller turn. If they "
+            "agreed and went on to something else, respond to that first, then ask the "
+            "same question once more before the call ends."
+        }
     if not any(
         getattr(turn, "role", None) == "assistant" and getattr(turn, "text", "").strip()
         for turn in transcript[:latest_user]
@@ -557,8 +527,6 @@ def fulfill_planned_call(
         "call_sid": call_sid,
         "fulfilled_at": _now(now).isoformat(),
         "caller_confirmation": caller_confirmation,
-        # The whole turn, so an audit sees what followed the quoted answer.
-        "caller_turn": latest_text,
         "summary": summary,
         "purpose": plan["purpose"],
     }
