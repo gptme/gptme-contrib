@@ -375,9 +375,11 @@ gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 
 `index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
 FTS5 database, one row per turn. It is a cache of the transcripts on disk. `--rebuild`
-is safe at any time; deleting the file is safe only if you have never run `prune`. `index` reads only
-transcripts on disk, so a pruned session's rows live only in the index. `--rebuild` carries them across, but deleting the file
-loses them, even when a bundle still holds the bytes. After `prune --receipt` there may be no local copy at all.
+is safe at any time; deleting the file is safe only while every indexed session still has its **complete** transcript on disk.
+A Claude Code session continued after `prune` does not: its recreated file holds only the new segment,
+while the sealed prefix lives only in the index (see below).
+`index` reads only transcripts on disk, so the rows of a session whose transcript is gone (removed by `prune`, or
+removed some other way and kept by `index --archive`) live only in the index. `--rebuild` carries them across, but deleting the file loses them, even when a bundle still holds the bytes. After `prune --receipt` there may be no local copy at all.
 It also indexes Claude Code subagents and gptme eval runs, which `discover` and `sync` leave out.
 
 If a Claude Code UUID session continues after `prune`, its recreated file holds only the

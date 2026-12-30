@@ -12,7 +12,8 @@ So the split is made at write time, by construction:
 The two roots must not overlap, or the private root would be reachable through
 the public one. A partial rebuild re-reads the other pages from the **private** root, so a
 private page that feeds a dimension counts the same whether it was rebuilt this
-run or not. Only ``status``/``headline``/``lines``/``core`` are read back;
+run or not. Only ``status``/``page_status``/``headline``/``lines``/``core`` (and the
+slug and ``generated_at``) are read back;
 ``detail`` is dropped on load, and ``core.json`` is derived from ``core`` alone.
 """
 
