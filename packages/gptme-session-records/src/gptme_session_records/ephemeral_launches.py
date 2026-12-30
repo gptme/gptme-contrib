@@ -176,7 +176,45 @@ def _watch_command(m: NormalizedMessage) -> str:
     return rest[0] if len(rest) == 1 else shlex.join(rest)
 
 
-_SHELL_WORD = re.compile(r"(?:^|[\s;&|'\"(/])(?:bash|sh|zsh|dash)(?=[\s'\")]|$)")
+def _reads_shell_stdin(tokens: list[str], depth: int = 0) -> bool:
+    """Recognize a shell executable reading stdin, not a shell-named argument.
+
+    Conservatively support direct shells, simple prefixes and SSH. Script files
+    and ``-c`` commands consume stdin as data, not as the script itself.
+    """
+    if not tokens or depth > _MAX_UNWRAP_DEPTH:
+        return False
+    if _ENV_ASSIGN.match(tokens[0]) or _basename(tokens[0]) in _SIMPLE_WRAPPERS:
+        return _reads_shell_stdin(tokens[1:], depth + 1)
+    base = _basename(tokens[0])
+    if base == "env":
+        i = 1
+        while i < len(tokens) and (tokens[i].startswith("-") or _ENV_ASSIGN.match(tokens[i])):
+            i += 2 if tokens[i] in ("-u", "--unset", "-C", "--chdir") else 1
+        return _reads_shell_stdin(tokens[i:], depth + 1)
+    if base == "ssh":
+        i = 1
+        while i < len(tokens) and tokens[i].startswith("-"):
+            i += 2 if tokens[i] in _SSH_ARG_OPTS else 1
+        # ssh joins its command arguments for the remote shell.
+        remote = " ".join(tokens[i + 1 :])
+        return _reads_shell_stdin(_tokenize(remote), depth + 1)
+    if base not in ("bash", "sh", "zsh", "dash"):
+        return False
+    stdin_mode = False
+    for i, token in enumerate(tokens[1:], 1):
+        if token == "--":
+            return stdin_mode or i == len(tokens) - 1
+        if not token.startswith("-"):
+            return stdin_mode
+        if not token.startswith("--"):
+            if "c" in token[1:]:
+                return False
+            stdin_mode = stdin_mode or "s" in token[1:]
+        else:
+            # Unknown long options may consume an operand: do not guess.
+            return False
+    return True
 
 
 def _without_heredocs(s: str) -> str:
@@ -187,7 +225,8 @@ def _without_heredocs(s: str) -> str:
 
     def repl(m: re.Match[str]) -> str:
         line = s[s.rfind("\n", 0, m.start()) + 1 : m.start()]
-        if _SHELL_WORD.search(line):
+        segments = _split_segments(line)
+        if segments and _reads_shell_stdin(_tokenize(segments[-1][0])):
             body = re.sub(r"^[^\n]*\n", "", m.group(0), count=1)
             body = re.sub(r"\n\s*" + re.escape(m.group(2)) + r"\b\s*$", "", body)
             return "\n" + body + "\n"
@@ -235,6 +274,43 @@ def _result_confirms_execution(body: str, is_error: bool) -> bool:
     return True
 
 
+def _function_body_end(cmd: str, start: int, opening: str) -> int:
+    """Skip a function body, respecting quotes, comments and literal braces."""
+    closing = "}" if opening == "{" else ")"
+    level = 1
+    single = double = escaped = False
+    i = start
+    while i < len(cmd):
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+        elif ch == "\\" and not single:
+            escaped = True
+        elif ch == "'" and not double:
+            single = not single
+        elif ch == '"' and not single:
+            double = not double
+        elif not single and not double:
+            if ch == "#" and (i == 0 or cmd[i - 1].isspace()):
+                while i < len(cmd) and cmd[i] != "\n":
+                    i += 1
+                continue
+            # Braces are shell reserved words only as complete words. A literal
+            # ``echo foo}`` or ``${name}`` must not end the function body.
+            boundary = opening == "(" or (
+                (i == 0 or cmd[i - 1].isspace() or cmd[i - 1] in ";&|()")
+                and (i + 1 == len(cmd) or cmd[i + 1].isspace() or cmd[i + 1] in ";&|()")
+            )
+            if boundary and ch == opening:
+                level += 1
+            elif boundary and ch == closing:
+                level -= 1
+                if level == 0:
+                    return i + 1
+        i += 1
+    return len(cmd)
+
+
 def _split_segments(cmd: str) -> list[tuple[str, bool]]:
     """Split a shell command on unquoted separators (; && || | & \\n ( ) `).
 
@@ -267,6 +343,17 @@ def _split_segments(cmd: str) -> list[tuple[str, bool]]:
         buf.clear()
 
     while i < n:
+        # A definition stores its body; no command within it runs here. Leave
+        # function invocation tracing to the same opaque-script blind spot as
+        # external wrapper scripts.
+        if not in_single and not in_double and not escaped and all(c.isspace() for c in buf):
+            definition = re.match(
+                r"(?:(?:function\s+)?[A-Za-z_]\w*\s*\(\s*\)|function\s+[A-Za-z_]\w*)\s*([({])",
+                cmd[i:],
+            )
+            if definition:
+                i = _function_body_end(cmd, i + definition.end(), definition.group(1))
+                continue
         ch = cmd[i]
         if escaped:
             buf.append(ch)
@@ -358,7 +445,9 @@ def _split_segments(cmd: str) -> list[tuple[str, bool]]:
 
 def _tokenize(segment: str) -> list[str]:
     try:
-        return shlex.split(segment, comments=True)
+        # _split_segments already removes comments at shell word boundaries.
+        # shlex's comments=True would also discard literal hashes in arguments.
+        return shlex.split(segment, comments=False)
     except ValueError:
         # Unbalanced quotes: fall back to whitespace split so we don't crash.
         return segment.split()
@@ -399,14 +488,16 @@ def _extract_from_command(cmd: str, via: tuple[str, ...], depth: int = 0) -> lis
         return []
     found: list[_ParsedLaunch] = []
     cmd = _without_heredocs(cmd)
-    for inner in _double_quoted_substitutions(cmd):
-        found.extend(_extract_from_command(inner, via, depth + 1))
     for segment, conditional in _split_segments(cmd):
         tokens = _tokenize(segment)
         if not tokens:
             continue
         conditional = conditional or tokens[0] in _CONDITIONAL_KEYWORDS
-        for launch in _extract_from_tokens(tokens, via, depth):
+        launches = []
+        for inner in _double_quoted_substitutions(segment):
+            launches.extend(_extract_from_command(inner, via, depth + 1))
+        launches.extend(_extract_from_tokens(tokens, via, depth))
+        for launch in launches:
             found.append(replace(launch, conditional=True) if conditional else launch)
     return found
 

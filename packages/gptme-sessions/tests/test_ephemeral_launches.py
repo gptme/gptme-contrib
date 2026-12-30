@@ -389,11 +389,10 @@ def test_subshell_group_and_substitution_launches_are_counted() -> None:
         *_shell_call("(codex exec --ephemeral 'task') &", call_id="a"),
         *_shell_call("out=$(claude --no-session-persistence -p hi)", call_id="b"),
         *_shell_call("{ codex exec --ephemeral x; }", call_id="c"),
-        *_shell_call("run() { codex exec --ephemeral x; }", call_id="d"),
     ]
     got = ephemeral_launches(msgs, "claude-code")
-    assert got["count"] == 4
-    assert got["targets"] == {"codex": 3, "claude": 1}
+    assert got["count"] == 3
+    assert got["targets"] == {"codex": 2, "claude": 1}
 
 
 def test_npx_package_specs_resolve_to_their_target() -> None:
@@ -506,3 +505,58 @@ def test_hash_that_is_not_a_comment_does_not_hide_a_launch() -> None:
         got = ephemeral_launches(_shell_call(cmd), "claude-code")
         assert got["count"] == 1, cmd
         assert got["confirmed"] == 1, cmd
+
+
+def test_quoted_substitutions_obey_comments_and_conditionals() -> None:
+    for cmd in (
+        'true || echo "$(codex exec --ephemeral task)"',
+        'false && echo "$(codex exec --ephemeral task)"; echo done',
+        'if false; then echo "$(codex exec --ephemeral task)"; fi',
+    ):
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == 1, cmd
+        assert got["confirmed"] == got["confirmed_launches"] == 0, cmd
+        assert got["evidence"][0]["conditional"] is True, cmd
+    for cmd in (
+        'echo ok # "$(codex exec --ephemeral task)"',
+        '# "$(codex exec --ephemeral task)"\necho ok',
+    ):
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == got["observable_launches"] == 0, cmd
+    got = ephemeral_launches(
+        _shell_call('cd repo && echo "$(codex exec --ephemeral task)"'), "claude-code"
+    )
+    assert got["count"] == got["confirmed"] == 1
+
+
+def test_uncalled_function_definitions_are_not_launch_attempts() -> None:
+    for cmd in (
+        "run() { codex exec --ephemeral x; }",
+        "run () {\n codex exec --ephemeral x\n}",
+        "function run { codex exec --ephemeral x; }",
+        "function run() { codex exec --ephemeral x; }",
+        "run() ( codex exec --ephemeral x )",
+        "run() { echo foo}; codex exec --ephemeral x; }",
+        "run() { echo ${name}; codex exec --ephemeral x; }",
+        'run() { echo "}"; { codex exec --ephemeral x; }; }',
+        'run() { echo "$(codex exec --ephemeral x)"; }',
+        "run() {\n# } is a comment\ncodex exec --ephemeral x;\n}",
+    ):
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == got["observable_launches"] == 0, cmd
+        got = ephemeral_launches(
+            _shell_call(cmd + "; claude -p --no-session-persistence real"), "claude-code"
+        )
+        assert got["count"] == got["confirmed"] == 1, cmd
+        assert got["targets"] == {"claude": 1}, cmd
+
+
+def test_heredoc_shell_named_arguments_are_not_shell_executables() -> None:
+    for prefix in ("cat > bash", "cat bash", "printf bash", "ssh worker cat bash"):
+        cmd = prefix + " <<'EOF'\ncodex exec --ephemeral x\nEOF"
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == got["observable_launches"] == 0, cmd
+    for prefix in ("bash script.sh", "bash -c 'cat'", "ssh worker 'bash script.sh'"):
+        cmd = prefix + " <<'EOF'\ncodex exec --ephemeral x\nEOF"
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == got["observable_launches"] == 0, cmd
