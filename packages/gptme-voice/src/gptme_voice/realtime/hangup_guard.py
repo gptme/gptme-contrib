@@ -22,12 +22,19 @@ _POLL_SECONDS = 0.05
 
 # Transcripts keep fillers and stray punctuation: "done with this uh, call".
 _NOISE_RE = re.compile(r"(?:[^\w']|\b(?:uh|uhm|um|er|erm|eh|ehm)\b)+", re.IGNORECASE)
-_NOT_AN_END_RE = re.compile(
-    r"\b(?:\w+n't|not|never)\s+(?:\w+\s+){0,2}?"
+_ENDING_PHRASE = (
     r"(?:hang(?:ing)?\s*up|disconnect|say\s+(?:good)?bye"
     r"|(?:done|finished)\s+(?:here|with\s+(?:the|this|our)\s+call|for\s+(?:now|today))"
     r"|(?:end|ending|conclude|finish|stop)\s+(?:the|this|our)\s+call"
-    r"|(?:have\s+to|got(?:ta|\s+to))\s+go|(?:say\s+)?good\s*night)\b",
+    r"|(?:have\s+to|got(?:ta|\s+to))\s+go|(?:say\s+)?good\s*night)"
+)
+# One negation covers a whole list: "don't hang up or disconnect".
+_NOT_AN_END_RE = re.compile(
+    r"\b(?:\w+n't|not|never)\s+(?:\w+\s+){0,2}?"
+    + _ENDING_PHRASE
+    + r"(?:\s+(?:(?:or|and|nor)\s+)?"
+    + _ENDING_PHRASE
+    + r")*\b",
     re.IGNORECASE,
 )
 _CALLER_ENDS_CALL_RE = re.compile(

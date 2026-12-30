@@ -228,10 +228,67 @@ async def test_new_speech_without_its_transcript_invalidates_the_old_retry():
 
 
 @pytest.mark.asyncio
+async def test_typed_message_during_the_poll_invalidates_the_old_attempt(monkeypatch):
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    from .voice_fakes import _FakeWebSocket
+
+    fake_ws = _FakeWebSocket()
+
+    async def _fake_connect(*_args, **_kwargs):
+        return fake_ws
+
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+    )
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._TYPED_CANCEL_WAIT_SECONDS", 0.1
+    )
+    client = OpenAIRealtimeClient(api_key="test")
+    await client.connect()
+    await client._handle_event({"type": "session.updated"})
+
+    turns = [_user("How many minutes did the build use?")]
+    polled = asyncio.Event()
+
+    def transcript():
+        polled.set()
+        return turns
+
+    hung_up: list[str | None] = []
+
+    async def on_hangup(reason):
+        hung_up.append(reason)
+
+    bridge = GptmeToolBridge(
+        on_hangup=on_hangup,
+        transcript_provider=transcript,
+        caller_speech_generation=lambda: client.caller_speech_generation,
+    )
+    pending = asyncio.create_task(bridge.handle_function_call("hangup", {}))
+    await asyncio.wait_for(polled.wait(), timeout=1)
+    # What browser_call.handle_typed_message does once the provider has it.
+    await client.send_typed_message(
+        "Wait, answer another question",
+        on_delivered=lambda: turns.append(_user("Wait, answer another question")),
+    )
+    assert (await asyncio.wait_for(pending, timeout=1))[
+        "status"
+    ] == "goodbye_not_recognised"
+    # The interrupted attempt armed no retry for the typed words.
+    assert (await bridge.handle_function_call("hangup", {}))[
+        "status"
+    ] == "goodbye_not_recognised"
+    assert hung_up == []
+    await client.disconnect()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "caller_words",
     [
         ["Please don't hang up"],
+        ["Please don't hang up or disconnect."],
         ["Bye", "Wait, one more thing", "What is next?"],
     ],
 )
@@ -429,6 +486,10 @@ def test_caller_ends_the_call(text):
         "I don't have to go, tell me more.",
         "I don't gotta go, tell me more.",
         "Don't say good night yet.",
+        "Please don't hang up or disconnect.",
+        "Don't hang up, disconnect or say goodbye.",
+        "Never end the call and don't say bye.",
+        "Do not stop the call and do not hang up yet.",
     ],
 )
 def test_caller_does_not_end_the_call(text):

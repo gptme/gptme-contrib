@@ -980,6 +980,9 @@ class OpenAIRealtimeClient:
         # The provider has the message now: record it before anything that
         # waits (cancels, the reply acknowledgement), so it can't be ordered
         # after its own answer or lost to a teardown cancel.
+        # Typed words are caller words: they end any waiting hangup check the
+        # same way speech does.
+        self.caller_speech_generation += 1
         if on_delivered is not None:
             on_delivered()
         # A reply can start while the item is sent (e.g. for an injected
