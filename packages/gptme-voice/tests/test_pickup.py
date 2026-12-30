@@ -3,10 +3,11 @@
 import asyncio
 import json
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from gptme_voice.realtime import server as server_mod
-from gptme_voice.realtime.openai_client import SessionConfig
+from gptme_voice.realtime.openai_client import OpenAIRealtimeClient, SessionConfig
 from gptme_voice.realtime.pickup import CallContext, PreparedGreeting
 
 from .test_server import _DummyToolBridge, _DummyTwilioWebSocket
@@ -95,6 +96,36 @@ def test_silence_is_fed_only_to_a_session_that_needs_it(needs_input) -> None:
         assert all(chunk == bytes(960) for chunk in client.sent_audio)
         await asyncio.sleep(0.05)
         assert len(client.sent_audio) == fed
+
+    asyncio.run(exercise())
+
+
+def test_tool_call_before_pickup_waits_for_the_calls_handler(monkeypatch) -> None:
+    async def exercise() -> None:
+        client = OpenAIRealtimeClient(api_key="test")
+        sent = AsyncMock()
+        monkeypatch.setattr(client, "_send_event", sent)
+        prepared = _prepare(client)
+        event = {
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_1",
+            "name": "subagent",
+            "arguments": "{}",
+        }
+        tool = asyncio.create_task(client._handle_event(event))
+        # Answer now: the greeting may depend on this tool's result.
+        await asyncio.wait_for(prepared.ready.wait(), 1)
+        assert not sent.called
+
+        client.on_function_call = lambda name, arguments: {"ran": name}
+        client._tool_response_lock = asyncio.Lock()
+        client._response_idle = asyncio.Event()
+        client._response_idle.set()
+        await prepared.release({})
+        await asyncio.wait_for(tool, 1)
+        item = sent.call_args_list[0].args[1]["item"]
+        assert item["call_id"] == "call_1"
+        assert json.loads(item["output"]) == {"ran": "subagent"}
 
     asyncio.run(exercise())
 
@@ -222,5 +253,24 @@ def test_private_context_is_not_handed_to_a_stream_without_the_grant(
         assert made[0].disconnect_kwargs is not None
         assert "PRIVATE BRIEF" in made[0].session_config.instructions
         assert "PRIVATE BRIEF" not in made[1].session_config.instructions
+
+    asyncio.run(exercise())
+
+
+def test_dropped_session_is_no_longer_fed(phone) -> None:
+    server, *_ = phone
+
+    async def exercise() -> None:
+        client = _Client()
+        client.NEEDS_INPUT_TO_SPEAK = True
+        prepared = _prepare(client)
+        client.prepared_greeting = prepared
+        prepared.start()
+        await asyncio.sleep(0.05)
+        await server._disconnect_realtime_client(client)
+        fed = len(client.sent_audio)
+        assert fed
+        await asyncio.sleep(0.05)
+        assert len(client.sent_audio) == fed
 
     asyncio.run(exercise())

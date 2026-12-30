@@ -4056,6 +4056,9 @@ class VoiceServer:
         self, realtime_client: OpenAIRealtimeClient
     ) -> None:
         """Drain late transcripts without letting provider errors skip archival."""
+        prepared = getattr(realtime_client, "prepared_greeting", None)
+        if prepared is not None:
+            await prepared.stop()
         try:
             await realtime_client.disconnect(
                 drain_timeout_seconds=_CALL_END_DRAIN_TIMEOUT_SECONDS,

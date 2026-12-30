@@ -69,8 +69,10 @@ class PreparedGreeting:
         self.ready = asyncio.Event()
         self._held: deque[tuple[str, tuple]] = deque()
         self._task: asyncio.Task[None] | None = None
+        self._released = asyncio.Event()
         for name in _HELD_CALLBACKS:
             setattr(client, name, self._recorder(name))
+        client.before_function_call = self._wait_for_call
 
     def _recorder(self, name: str) -> Callable[..., None]:
         # Not a coroutine: recording must not yield, or release() could swap
@@ -81,6 +83,12 @@ class PreparedGreeting:
                 self.ready.set()
 
         return record
+
+    async def _wait_for_call(self) -> None:
+        """Keep a tool call until the call's tool handler is attached."""
+        # Answer now: the greeting may depend on this tool's result.
+        self.ready.set()
+        await self._released.wait()
 
     def start(self) -> None:
         """Watch the connected session, and feed it if it needs input to speak."""
@@ -125,3 +133,4 @@ class PreparedGreeting:
                 await result
         for name in _HELD_CALLBACKS:
             setattr(self.client, name, callbacks.get(name))
+        self._released.set()
