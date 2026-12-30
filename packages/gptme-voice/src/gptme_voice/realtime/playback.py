@@ -73,8 +73,14 @@ class TwilioPlayback:
         if name == self._pending_mark:
             self._played.set()
 
+    def is_playing(self) -> bool:
+        """Whether a reply is generating or its audio is still being played."""
+        return (
+            not self._response_done.is_set() or time.monotonic() < self._playing_until
+        )
+
     def cancel_hangup(self) -> None:
-        if not self._response_done.is_set() or time.monotonic() < self._playing_until:
+        if self.is_playing():
             self.cuts.append(utc_now_iso())
         self._playing_until = 0.0
         self.interrupted = True

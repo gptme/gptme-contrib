@@ -3202,6 +3202,7 @@ class VoiceServer:
                             ),
                             attempted=fulfill_attempts,
                             cuts=stream.cuts,
+                            is_playing=stream.is_playing,
                         )
                         self._live_calls.open(live_call)
                     body_adapter = self._body_adapter_for_websocket(

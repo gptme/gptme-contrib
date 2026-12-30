@@ -446,6 +446,93 @@ def test_a_reply_the_caller_spoke_over_is_not_the_delivery():
     assert injected.was_spoken([reply], set(), ["2026-12-30T08:59:00.000"])
 
 
+def test_an_earlier_reply_the_caller_spoke_over_does_not_cover_the_brief():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    first = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T08:59:00.000")
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 1, at="2026-12-30T09:00:00.000"
+    )
+    ack = TranscriptTurn(
+        role="assistant",
+        text="Your standup is due; we already covered it.",
+        at="2026-12-30T09:00:02.000",
+    )
+    assert injected.was_spoken([first, ack], set())
+    assert not injected.was_spoken([first, ack], set(), ["2026-12-30T08:59:01.000"])
+
+
+def test_delivery_waits_for_the_playback_the_caller_may_still_cut():
+    from gptme_voice.realtime.live_calls import LiveCall, LiveCalls, LiveRequest
+
+    async def main():
+        playing = True
+        cuts: list[str] = []
+        turns: list[TranscriptTurn] = []
+
+        async def inject(text, *, on_send, abandon):
+            on_send()
+            turns.append(TranscriptTurn(role="assistant", text=BRIEF, at=utc_now_iso()))
+
+        calls = LiveCalls(None)
+        call = LiveCall(
+            "CA1",
+            PHONE,
+            turns,
+            lambda: False,
+            (),
+            cuts=cuts,
+            is_playing=lambda: playing,
+        )
+        call.inject = inject
+        calls.open(call)
+        request = LiveRequest("r", PHONE, "daily standup", BRIEF)
+        assert await calls.deliver(request) == "injected"
+        await asyncio.sleep(0.01)
+        # Generated, but still playing: the caller may speak over it.
+        assert await calls.deliver(request) == "injected"
+        playing = False
+        assert await calls.deliver(request) == "delivered"
+
+    asyncio.run(main())
+
+
+def test_a_request_dropped_for_a_farewell_is_injected_again_if_the_call_goes_on():
+    from gptme_voice.realtime.live_calls import LiveCall, LiveCalls, LiveRequest
+
+    async def main():
+        ending = False
+        release = asyncio.Event()
+        sent: list[str] = []
+
+        async def inject(text, *, on_send, abandon):
+            await release.wait()  # Waiting for the current reply to end.
+            if abandon():
+                return  # The farewell's hangup is pending.
+            on_send()
+            sent.append(text)
+
+        calls = LiveCalls(None)
+        call = LiveCall("CA1", PHONE, [], lambda: ending, ())
+        call.inject = inject
+        calls.open(call)
+        request = LiveRequest("r", PHONE, "daily standup", BRIEF)
+        assert await calls.deliver(request) == "injected"
+        ending = True
+        release.set()
+        await asyncio.sleep(0.01)
+        assert sent == []
+        # The caller spoke over the farewell and the call goes on.
+        ending = False
+        release.clear()
+        assert await calls.deliver(request) == "injected"
+        release.set()
+        await asyncio.sleep(0.01)
+        assert len(sent) == 1
+
+    asyncio.run(main())
+
+
 def test_injection_and_a_tool_result_do_not_request_replies_together():
     async def main():
         client, socket = _realtime_client()

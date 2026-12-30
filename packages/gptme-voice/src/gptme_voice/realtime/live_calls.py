@@ -74,28 +74,23 @@ def _spoken(transcript: Sequence[object]) -> set[str]:
     return set(_words(" ".join(_turns(transcript, "assistant"))))
 
 
-def _uncut(turns: list[object], cuts: Sequence[str]) -> list[object]:
-    """The turns the caller did not speak over.
+def _cut_turns(transcript: Sequence[object], cuts: Sequence[str]) -> set[int]:
+    """Indices of the assistant turns the caller spoke over.
 
     A cut belongs to the assistant turn that started last before it. Turns
-    without a start time are kept.
+    without a start time are never owners.
     """
-    starts = [getattr(turn, "at", None) for turn in turns]
-    cut: set[int] = set()
-    for moment in cuts:
-        owner = max(
-            (
-                index
-                for index, start in enumerate(starts)
-                if start is not None
-                and start <= moment
-                and getattr(turns[index], "role", None) == "assistant"
-            ),
-            default=None,
-        )
-        if owner is not None:
-            cut.add(owner)
-    return [turn for index, turn in enumerate(turns) if index not in cut]
+    starts = [
+        (index, start)
+        for index, turn in enumerate(transcript)
+        if getattr(turn, "role", None) == "assistant"
+        and (start := getattr(turn, "at", None)) is not None
+    ]
+    return {
+        max(index for index, start in starts if start <= moment)
+        for moment in cuts
+        if any(start <= moment for _, start in starts)
+    }
 
 
 @dataclass
@@ -122,14 +117,21 @@ class _Injected:
         at = self.at
         if at is None:
             return False
-        after = _uncut(
-            [
-                turn
-                for turn in transcript[self.turns_before :]
-                if (getattr(turn, "at", None) or at) >= at
-            ],
-            cuts,
-        )
+        # What the caller heard: not a reply they spoke over, whenever it began.
+        cut = _cut_turns(transcript, cuts)
+        heard = [turn for index, turn in enumerate(transcript) if index not in cut]
+        before = [
+            turn
+            for index, turn in enumerate(transcript[: self.turns_before])
+            if index not in cut
+        ]
+        after = [
+            turn
+            for index, turn in enumerate(transcript)
+            if index >= self.turns_before
+            and index not in cut
+            and (getattr(turn, "at", None) or at) >= at
+        ]
         if not any(turn.strip() for turn in _turns(after, "assistant")):
             return False
         words = set(_words(self.request.text))
@@ -151,12 +153,12 @@ class _Injected:
         )
         about = {word for word in _words(self.request.purpose) if len(word) > 3}
         if (about | {"due"}) & _spoken(after) and (
-            len(prepared & _spoken(transcript)) / len(prepared) >= needed
+            len(prepared & _spoken(heard)) / len(prepared) >= needed
         ):
             return True
         # Or a paraphrase that never names it. Only words new to the call count,
         # so ordinary conversation does not add up to a delivery.
-        new = prepared & _spoken(after) - _spoken(transcript[: self.turns_before])
+        new = prepared & _spoken(after) - _spoken(before)
         return len(new) / len(prepared) >= _DELIVERED_SHARE_AFTER_ATTEMPT
 
 
@@ -171,6 +173,9 @@ class LiveCall:
     # When the caller spoke over a reply still generating or playing (shared
     # with the playback; empty without Twilio playback).
     cuts: Sequence[str] = ()
+    # True while a reply is generating or its audio is playing: what was said
+    # is not yet what was heard.
+    is_playing: Callable[[], bool] = lambda: False
     # None until the realtime client is connected. It waits for the session to be
     # configured itself.
     # Called with the message, ``on_send`` (to be called as it is handed over)
@@ -270,6 +275,9 @@ class LiveCalls:
         for call in calls:
             injected = call.injected.get(request.request_id)
             if injected is not None:
+                # A caller may still speak over what has been generated.
+                if call.is_playing():
+                    return "injected"
                 return "delivered" if self._settle(call, injected) else "injected"
         for call in calls:
             if call.inject is None or call.is_ending():
@@ -308,7 +316,10 @@ class LiveCalls:
             call.injected.pop(request_id, None)
             return
         if injected.at is None:
-            return  # The call ended first.
+            # Abandoned: the call is ending. A caller who speaks over the
+            # farewell keeps the call, and the next poll must inject again.
+            call.injected.pop(request_id, None)
+            return
         logger.info(
             "Scheduled request %s injected into live call %s", request_id, call.call_sid
         )
