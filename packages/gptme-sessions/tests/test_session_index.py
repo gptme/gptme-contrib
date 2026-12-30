@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import index_stage, session_index
+from gptme_sessions import index_stage, index_upgrade, session_index
 from gptme_sessions.cli import cli
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.store import SessionStore
@@ -267,6 +267,12 @@ def test_corrupt_and_outdated_indexes_are_rebuilt(
     with pytest.raises(IndexMissing):
         open_reader()
     assert build_index(paths=corpus).indexed == 3
+
+
+@pytest.fixture(autouse=True)
+def _version_that_needs_a_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests go back one version for a rebuild; test_index_upgrade.py has upgrades in place."""
+    monkeypatch.setitem(index_upgrade.UPGRADES, session_index.INDEX_VERSION, None)
 
 
 def _downgrade(path: Path, version: int) -> None:

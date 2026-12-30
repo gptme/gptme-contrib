@@ -409,6 +409,17 @@ def test_fresh_index_needs_no_upgrade_descriptor(env: Env) -> None:
         pass
 
 
+def test_version_20_reads_again_without_a_second_index(env: Env) -> None:
+    env.monkeypatch.setattr(session_index, "INDEX_VERSION", 19)
+    env.build()
+    env.monkeypatch.setattr(session_index, "INDEX_VERSION", 20)
+    assert index_upgrade.due_share(env.index) == 1.0
+    env.on_read = lambda _: None if _no_second_index(env) else pytest.fail("built a second index")
+    assert env.build().indexed == 4
+    with closing(open_reader(env.index)):
+        pass
+
+
 def test_every_version_says_how_older_indexes_reach_it() -> None:
     assert session_index.INDEX_VERSION in index_upgrade.UPGRADES
 
@@ -589,3 +600,76 @@ def test_upgrade_killed_while_reading_a_bundle_forgets_no_archived_session(env: 
     env.on_read = lambda _: None
     assert env.build(archives=[env.bundles]).reparsed == 2
     assert index_upgrade.due_share(env.index) == 0
+
+
+def _turn_ids(env: Env) -> dict[str, int]:
+    with closing(open_reader(env.index, allow_older=True)) as conn:
+        return dict(conn.execute("SELECT text, id FROM turns").fetchall())
+
+
+def test_upgrade_that_changes_no_turn_writes_only_the_rest(env: Env, tmp_path: Path) -> None:
+    """Version 20 changed the refs only; writing every turn again would be most of the index."""
+    push = "To github.com:o/r.git\n   1111111..2222222  fix -> fix"
+    call = {"role": "assistant", "timestamp": "2026-03-01T10:00:01+00:00"}
+    call["content"] = "```shell\ngit push origin fix\n```"
+    result = {"role": "system", "content": push, "timestamp": "2026-03-01T10:00:02+00:00"}
+    first = json.loads(env.gptme[0].read_text())
+    _write(env.gptme[0], [first, call, result])
+    monkeypatch = env.monkeypatch
+    real_refs = session_index.extract_transcript_refs
+    with monkeypatch.context() as older:
+        older.setattr(session_index, "extract_transcript_refs", lambda *_a, **_k: [])
+        env.build()
+    before = _turn_ids(env)
+    monkeypatch.setattr(session_index, "INDEX_VERSION", V + 1)
+    monkeypatch.setitem(index_upgrade.UPGRADES, V + 1, (index_upgrade.EVERY_HARNESS,))
+    made: list[int] = []
+
+    def refs(transcript, **kwargs):  # type: ignore[no-untyped-def]
+        found = real_refs(transcript, **kwargs)
+        made.append(len(found))
+        return found
+
+    monkeypatch.setattr(session_index, "extract_transcript_refs", refs)
+    assert env.build().indexed == 4
+
+    assert _turn_ids(env) == before
+    fresh = tmp_path / "fresh.db"
+    build_index(fresh, paths=env.paths)
+    with closing(open_reader(env.index)) as a, closing(open_reader(fresh)) as b:
+        assert content_digest(a) == content_digest(b)
+        assert a.execute("SELECT count(*) FROM session_refs").fetchone() == (sum(made[:4]),)
+        assert sum(made[:4]) > 0
+
+
+@pytest.mark.parametrize("change", ["grows", "edits its last turn", "loses its last turn"])
+def test_reread_session_keeps_its_stored_turns_only_if_all_are_still_there(
+    env: Env, tmp_path: Path, change: str
+) -> None:
+    def rows(*texts: str) -> list[dict]:
+        return [
+            {"role": "user", "content": t, "timestamp": f"2026-03-01T10:00:0{i}+00:00"}
+            for i, t in enumerate(texts)
+        ]
+
+    source = env.gptme[0]
+    _write(source, rows("find the gnu", "then the emu"))
+    env.build()
+    before = _turn_ids(env)
+    now = {
+        "grows": ("find the gnu", "then the emu", "and the ibis"),
+        "edits its last turn": ("find the gnu", "then the kiwi"),
+        "loses its last turn": ("find the gnu",),
+    }[change]
+    _write(source, rows(*now))
+    assert env.build().indexed == 1
+
+    after = _turn_ids(env)
+    assert (after["find the gnu"] == before["find the gnu"]) == (change == "grows")
+    fresh = tmp_path / "fresh.db"
+    build_index(fresh, paths=env.paths)
+    with closing(open_reader(env.index)) as a, closing(open_reader(fresh)) as b:
+        assert content_digest(a) == content_digest(b)
+        for word in ("gnu", "emu", "ibis", "kiwi"):
+            query = "SELECT count(*) FROM turns_fts WHERE turns_fts MATCH ?"
+            assert a.execute(query, (word,)).fetchone() == b.execute(query, (word,)).fetchone()
