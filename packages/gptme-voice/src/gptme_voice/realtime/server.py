@@ -2333,6 +2333,8 @@ class VoiceServer:
                 try:
                     await asyncio.wait_for(asyncio.shield(task), wait_seconds)
                 except asyncio.TimeoutError:
+                    if self._prewarm_call_sids.get(from_number) != prepared_for:
+                        return None  # a redial's; its own stream claims it
                     # The task may have completed (storing its session) between
                     # the timeout firing and now. Claim it: it is ready.
                     entry = self._prewarm_sessions.pop(from_number, None)
@@ -2360,6 +2362,10 @@ class VoiceServer:
                     return None
                 except Exception:
                     pass  # failure already logged by _prewarm_for_inbound
+                if self._prewarm_call_sids.get(from_number) != prepared_for:
+                    # A redial replaced the preparation while this stream waited
+                    # on it: what is stored now is the later call's.
+                    return None
                 entry = self._prewarm_sessions.pop(from_number, None)
         if entry is None:
             return None

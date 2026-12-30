@@ -481,3 +481,38 @@ def test_stream_of_an_earlier_call_does_not_take_a_later_calls_session(
         assert second is not None
 
     asyncio.run(exercise())
+
+
+def test_stream_waiting_for_its_preparation_does_not_take_a_redials_session(
+    phone, monkeypatch
+) -> None:
+    """Call 1's preparation finishes, call 2 rings in, then call 1's stream resumes."""
+    server, *_ = phone
+    first_done = asyncio.Event()
+    stored: list[_Client] = []
+
+    async def prepare(number, *_args) -> None:
+        client = _Client()
+        stored.append(client)
+        if len(stored) == 1:
+            await first_done.wait()
+        server._prewarm_sessions[number] = (client, time.monotonic())
+
+    monkeypatch.setattr(server, "_prewarm_for_inbound", prepare)
+
+    async def exercise() -> None:
+        server._register_prewarm_task(PHONE, call_sid="CA1")
+        await asyncio.sleep(0)
+        claim = asyncio.create_task(
+            server._claim_prewarm(PHONE, wait_seconds=5, call_sid="CA1")
+        )
+        await asyncio.sleep(0)
+        first_done.set()
+        await asyncio.sleep(0)  # the first preparation ends; the claim has not resumed
+        server._register_prewarm_task(PHONE, call_sid="CA2")  # the redial
+        assert await asyncio.wait_for(claim, 1) is None
+        await asyncio.sleep(0)
+        assert server._prewarm_sessions[PHONE][0] is stored[1]
+        assert await server._claim_prewarm(PHONE, call_sid="CA2") is stored[1]
+
+    asyncio.run(exercise())
