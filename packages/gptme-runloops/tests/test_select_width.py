@@ -53,6 +53,37 @@ def test_rank_band_boundary(rank, offset):
         assert width == (None if rank == 0 else 0)
 
 
+HOUR = 1 / 168
+
+
+@pytest.mark.parametrize(
+    ("hours_left", "behind", "width"),
+    [
+        # A day or more left: as before, 1.5 points sit inside rank 1's band.
+        (48, 0.015, 0),
+        (24, 0.015, 0),
+        # 2026-12-29 alice: the same 1.5 points with 3 h left need most sessions.
+        (3, 0.015, 18),
+        (3, 0.02, 24),
+        (3, 0.005, 7),
+        # On the line overflow stays shut, however late it is.
+        (3, 0.0, 0),
+        # A reading at the reset itself is still valid.
+        (0, 0.015, 18),
+    ],
+)
+def test_the_last_day_counts_a_gap_by_the_time_left(hours_left, behind, width):
+    elapsed = 1 - hours_left * HOUR
+    reading = at(0.95 * elapsed - behind, elapsed)
+    policy = pool(rank=1, end_target=0.95, max_width=24)
+    assert compute_width(policy, reading)[0] == width
+
+
+def test_the_last_day_still_stops_at_the_end_target():
+    policy = pool(rank=1, end_target=0.95, max_width=24)
+    assert compute_width(policy, at(0.95, 1 - HOUR))[0] == 0
+
+
 def test_owner_on_pace_has_no_opinion():
     width, why = compute_width(pool(), at(0.50, 0.50))
     assert width is None and "owner width unchanged" in why

@@ -77,6 +77,13 @@ DEFAULT_END_TARGET = 0.98
 RANK_BAND = 0.02
 #: Behind target by this much runs at ``max_width``.
 FULL_PRESSURE_GAP = 0.10
+#: In the last part of the week (one day) both gaps above shrink with the time
+#: left. A fixed gap can be made up early in the week but not in the last hour,
+#: so it would end every week short by about its own size.
+CLOSING_FRACTION = 1 / 7
+#: ``FULL_PRESSURE_GAP`` shrinks no further than this: running sessions go on
+#: spending after the stop, so full width for a tiny gap overshoots the target.
+MIN_PRESSURE_GAP = 0.02
 
 
 def compute_width(
@@ -88,7 +95,9 @@ def compute_width(
     computes the same target from the reset time, so the account's usage
     (which counts every consumer) is compared to one line. Rank is a
     deadband: rank ``r`` widens only when the account is more than
-    ``r * RANK_BAND`` behind, so the owner absorbs its account first.
+    ``r * RANK_BAND`` behind, so the owner absorbs its account first. In the
+    last day of the week that band and ``FULL_PRESSURE_GAP`` shrink with the
+    time left (``CLOSING_FRACTION``).
 
     ``None`` means no opinion (no ``max_width``, usage or reset unknown, or
     the owner on pace); the caller keeps its own width.
@@ -106,14 +115,16 @@ def compute_width(
             # The owner is never capped on its own account; only overflow stops.
             return None, f"{where}: at end target {end:.2f}, owner width unchanged"
         return 0, f"{where}: at end target {end:.2f}"
-    band = pool.rank * RANK_BAND
+    closing = min(1.0, max(0.0, 1.0 - reading.elapsed) / CLOSING_FRACTION)
+    band = pool.rank * RANK_BAND * closing
     if gap >= -band or math.isclose(gap, -band, rel_tol=0.0, abs_tol=1e-12):
         if pool.rank == 0:
             return None, f"{where}: on pace, owner width unchanged"
-        return 0, f"{where}: within rank {pool.rank} band {band:.2f}"
-    pressure = min(1.0, -gap / FULL_PRESSURE_GAP)
+        return 0, f"{where}: within rank {pool.rank} band {band:.3f}"
+    full = max(MIN_PRESSURE_GAP, FULL_PRESSURE_GAP * closing)
+    pressure = min(1.0, -gap / full)
     width = 1 + round(pressure * (pool.max_width - 1))
-    return width, f"{where}: behind {-gap:.2f}, width {width}/{pool.max_width}"
+    return width, f"{where}: behind {-gap:.3f}, width {width}/{pool.max_width}"
 
 
 @dataclass
