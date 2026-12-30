@@ -19,8 +19,8 @@ These tests cover:
      regardless of age.
   8. Expired tasks stamp expired_from and expired_at.
   9. Revival: expired → backlog is a legal transition without --force.
- 10. Auto-expire is idempotent — a second run on the same tree finds
-     nothing new to expire.
+ 10. A second run on the same tree finds nothing new to expire, except a
+     prerequisite whose last open dependent expired in the run before.
  11. --json emits a stable machine-readable contract.
  12. Expired tasks are excluded from `gptodo ready` and `gptodo next`.
  13. High-priority tasks are never reaped regardless of age.
@@ -574,6 +574,36 @@ def test_old_task_returned_to_the_queue_gets_a_full_window(
     assert _expire_at(monkeypatch, NOW + timedelta(days=90)) == ["back"]
 
 
+@pytest.mark.parametrize(
+    ("extra", "command"),
+    [
+        (
+            "gate:\n  kind: time\n  deadline: '2026-06-01T00:00:00+00:00'",
+            ["gate", "sweep", "--apply"],
+        ),
+        (
+            "depends: [first]\nwaiting_for: first",
+            ["edit", "first", "--set", "state", "done"],
+        ),
+    ],
+    ids=["waiting-release", "unblock"],
+)
+def test_old_task_released_by_a_command_gets_a_full_window(
+    tasks_dir: Path, monkeypatch, extra: str, command: list[str]
+) -> None:
+    """The commands that release a waiting task touch its file themselves."""
+    _write(tasks_dir, "first", "active", OLD.isoformat())
+    _write(tasks_dir, "back", "waiting", OLD.isoformat(), extra=extra)
+    result = CliRunner().invoke(cli, command)
+    assert result.exit_code == 0, result.output
+    assert {t.name: t.state for t in load_tasks(tasks_dir)}["back"] == "todo"
+    released = datetime.fromtimestamp((tasks_dir / "back.md").stat().st_mtime, timezone.utc)
+
+    assert _expire_at(monkeypatch, released) == []
+    assert _expire_at(monkeypatch, released + timedelta(days=89, hours=23)) == []
+    assert _expire_at(monkeypatch, released + timedelta(days=91)) == ["back"]
+
+
 @pytest.mark.parametrize("value", ["2026-11-30", "2026-11-30T09:00:00+02:00"])
 def test_passed_wait_restarts_the_window(tasks_dir: Path, monkeypatch, value: str) -> None:
     _write(tasks_dir, "waited", "todo", OLD.isoformat(), extra=f"wait: {value}")
@@ -659,6 +689,16 @@ def test_kept_tasks(tasks_dir: Path, monkeypatch) -> None:
     _write(tasks_dir, "internal", "todo", created, extra="value:\n  kind: internal")
 
     assert _expire_at(monkeypatch, NOW) == ["internal", "was-needed"]
+
+
+def test_dependency_chain_expires_from_the_top(tasks_dir: Path, monkeypatch) -> None:
+    """A prerequisite is kept while its dependent is open, even a quiet one."""
+    created = OLD.isoformat()
+    _write(tasks_dir, "goal", "backlog", created, extra="depends: [step]")
+    _write(tasks_dir, "step", "backlog", created, extra="depends: [base]")
+    _write(tasks_dir, "base", "backlog", created)
+
+    assert [_expire_at(monkeypatch, NOW) for _ in range(4)] == [["goal"], ["step"], ["base"], []]
 
 
 def test_looking_for_expired_tasks_does_not_touch_files(tasks_dir: Path, monkeypatch) -> None:
