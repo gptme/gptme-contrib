@@ -62,9 +62,42 @@ async def test_repeated_hangup_goes_through_so_the_caller_is_not_trapped():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "new_words", ["Okay.", "Thanks.", "mm-hm", "One more question."]
+)
+async def test_new_caller_words_rearm_the_guard_and_receipt_explains_it(new_words):
+    turns = [_user("I already had a standup with you.")]
+    bridge, hung_up = _bridge(turns)
+    first = await bridge.handle_function_call("hangup", {})
+    assert first["status"] == "goodbye_not_recognised"
+    assert "no new caller words" in first["message"]
+    turns.append(_user(new_words))
+    second = await bridge.handle_function_call("hangup", {})
+    assert second["status"] == "goodbye_not_recognised"
+    assert hung_up == []
+    result = await bridge.handle_function_call("hangup", {"reason": "repeat"})
+    assert result["status"] == "hanging_up"
+    assert hung_up == ["repeat"]
+
+
+@pytest.mark.asyncio
+async def test_transcribed_voicemail_is_held_once_with_an_explicit_retry_instruction():
+    bridge, hung_up = _bridge(
+        [_user("Hi, you've reached Erik, please leave a message after the tone")]
+    )
+    first = await bridge.handle_function_call("hangup", {})
+    assert first["status"] == "goodbye_not_recognised"
+    assert "voicemail message" in first["message"]
+    assert hung_up == []
+    result = await bridge.handle_function_call("hangup", {"reason": "message left"})
+    assert result["status"] == "hanging_up"
+    assert hung_up == ["message left"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "turns",
     [
-        [],  # voicemail: the caller never spoke
+        [],  # Silence or no transcript: there are no caller words to judge.
         [_user("Okay, bye!")],
         [_user("Goodbye."), _user("Yeah, thanks.")],
     ],
@@ -85,6 +118,68 @@ async def test_goodbye_transcribed_after_the_tool_call_still_counts():
     result = await bridge.handle_function_call("hangup", {"reason": "bye"})
     assert result["status"] == "hanging_up"
     assert hung_up == ["bye"]
+
+
+@pytest.mark.asyncio
+async def test_speech_during_transcript_poll_cannot_rearm_interrupted_hangup(
+    monkeypatch,
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+    from gptme_voice.realtime.playback import TwilioPlayback
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    turns = [TranscriptTurn(role="user", text="How many minutes did the build use?")]
+    playback = TwilioPlayback(Mock(), "MZ-test")
+    server = VoiceServer(openai_api_key="test")
+    schedule = AsyncMock()
+    monkeypatch.setattr(server, "_schedule_hangup", schedule)
+    _, on_user, on_hangup = server._make_transcript_callbacks(
+        transcript=turns,
+        websocket=playback.websocket,
+        source="twilio",
+        call_sid="CA-test",
+        playback=playback,
+    )
+    client = OpenAIRealtimeClient(
+        api_key="test",
+        on_speech_started=playback.cancel_hangup,
+        on_response_start=playback.response_started,
+        on_user_transcript=on_user,
+    )
+    await client._handle_event({"type": "response.created", "response": {"id": "r1"}})
+    poll_started = asyncio.Event()
+
+    def transcript():
+        poll_started.set()
+        return turns
+
+    bridge = GptmeToolBridge(on_hangup=on_hangup, transcript_provider=transcript)
+    pending = asyncio.create_task(bridge.handle_function_call("hangup", {}))
+    await asyncio.wait_for(poll_started.wait(), timeout=1)
+    assert not pending.done()
+    assert playback.hangup_task is None
+    await client._handle_event({"type": "input_audio_buffer.speech_started"})
+    await client._handle_event(
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "caller-bye",
+            "transcript": "Thanks, bye!",
+        }
+    )
+    assert (await asyncio.wait_for(pending, timeout=1))["status"] == "hanging_up"
+    # cancel_hangup remembers speech even when no task has been registered yet.
+    assert playback.interrupted
+    assert playback.hangup_task is None
+    schedule.assert_not_awaited()
+
+    # Only the next model response can register a genuine farewell again.
+    await client._handle_event({"type": "response.created", "response": {"id": "r2"}})
+    assert (await bridge.handle_function_call("hangup", {}))["status"] == "hanging_up"
+    assert playback.hangup_task is not None
+    await playback.hangup_task
+    schedule.assert_awaited_once()
 
 
 @pytest.mark.asyncio

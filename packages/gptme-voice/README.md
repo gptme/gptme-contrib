@@ -211,8 +211,12 @@ Options: `--from-number`, `--public-base-url`, `--workspace`, `--context-file`,
 
 A `hangup` tool call is held back once per caller turn when neither of the
 caller's last two turns says goodbye or asks to end the call
-(`realtime/hangup_guard.py`). The model is told why; repeating the call ends it,
-so an unrecognised goodbye never traps the caller.
+(`realtime/hangup_guard.py`). The model is told why. Repeating the tool call with
+no new caller words ends it. New caller turns re-arm the check, including short
+acknowledgments such as "okay"; the model must reconsider those words before
+retrying. Calls with no caller transcript are unaffected. A transcribed voicemail
+greeting is checked like any caller turn, so the first hangup may be held back;
+the receipt tells the model to retry once it has finished leaving its message.
 
 A successful `hangup` tool call and the transcript fallback share the same
 termination path. The server lets the current response finish, then waits for

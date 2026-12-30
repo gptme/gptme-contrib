@@ -42,16 +42,19 @@ _CALLER_ENDS_CALL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# The wording was tried on the delegate model: it keeps the call open while the
-# caller waits for something and repeats the hangup after an unusual goodbye.
+# The original wording was tried on the delegate model; the retry scope and
+# voicemail instructions below are clarified but not yet model-evaluated.
 HANGUP_NOT_REQUESTED = {
     "status": "goodbye_not_recognised",
     "message": (
         "Not hung up yet: no goodbye was recognised in the caller's last words. "
-        "Decide from those words, not from your own reply. Is the caller waiting "
-        "for an answer or for something to be done? Then the call goes on: do "
-        "not hang up. Otherwise, if they took leave in any wording or do not "
-        "want this call, call hangup again now: it goes through."
+        "If this is voicemail and you have finished leaving your voicemail message, "
+        "call hangup again now. Otherwise, decide from the caller's words, not "
+        "from your own reply. Is the caller waiting for an answer or for something "
+        "to be done? Then the call goes on: do not hang up. Otherwise, if they "
+        "took leave in any wording or do not want this call, call hangup again now. "
+        "With no new caller words the repeat goes through; new caller words "
+        "are checked again."
     ),
 }
 
@@ -67,7 +70,7 @@ def caller_ended_call(caller_turns: Sequence[str]) -> bool:
 
 
 class UnrequestedHangupGuard:
-    """Defer a hangup at most once per caller turn, so a caller is never trapped."""
+    """Defer once per caller turn; repeats with no new caller words pass."""
 
     def __init__(
         self,
@@ -101,7 +104,8 @@ class UnrequestedHangupGuard:
         caller_turns = self._caller_turns()
         allowed = len(caller_turns) <= self._allowed_until_turn
         self._allowed_until_turn = 0
-        # No caller words: voicemail, silence or no transcript. Nothing to judge.
+        # Silence or no transcript: no caller words to judge. A transcribed
+        # voicemail greeting is checked like any other caller turn.
         if allowed or not caller_turns or self._deferred_at_turn == len(caller_turns):
             return False
         deadline = asyncio.get_running_loop().time() + _LATE_TRANSCRIPT_SECONDS
