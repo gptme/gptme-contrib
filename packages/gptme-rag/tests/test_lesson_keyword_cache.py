@@ -121,3 +121,39 @@ def test_keyword_to_regex_caches_case_variants() -> None:
 )
 def test_match_keyword_parity_with_regex(keyword: str, text: str) -> None:
     assert lm.match_keyword(keyword, text) == _reference_match_keyword(keyword, text)
+
+
+@pytest.mark.parametrize(
+    ("keyword", "text", "expected"),
+    [
+        ("kill", "use the skill", False),
+        ("kill", "use the skill to kill it", True),
+        ("kill*", "use the skill", False),
+        ("*kill", "use the skill", True),
+        ("script", "two scripts", True),
+        ("error", "my_error", True),
+        ("2 files", "12 files", False),
+        ("a*c", "xabc", False),
+        ("*a*c", "xabc", True),
+        (".py", "main.py", True),
+        ("tat", "\u00e9tat", False),
+        # Scripts without spaces between words match anywhere
+        ("\u9519\u8bef", "\u51fa\u73b0\u9519\u8bef", True),
+        ("gptme", "\u4f7f\u7528gptme", True),
+    ],
+)
+def test_keyword_matches_at_word_start(keyword: str, text: str, expected: bool) -> None:
+    assert lm.match_keyword(keyword, text) is expected
+
+
+def test_word_start_agrees_for_every_preceding_character() -> None:
+    """The substring path and the regex path see the same word starts."""
+    pattern = lm.keyword_to_regex("err")
+    assert pattern is not None
+    differing = [
+        hex(code)
+        for code in range(0x110000)
+        if lm._find_word_start("err", lm._ascii_folded(chr(code) + "err"))
+        is not bool(pattern.search(chr(code) + "err"))
+    ]
+    assert differing == []
