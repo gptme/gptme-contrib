@@ -43,6 +43,7 @@ import re
 import subprocess
 import sys
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from email import message_from_bytes
 from email.errors import HeaderParseError
@@ -83,6 +84,7 @@ from gptmail.dedup import (
 from gptmail.from_header import single_sender
 from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
 from gptmail.message_ids import bare_message_id, header_message_ids
+from gptmail.recipient_match import recipients_among
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +152,11 @@ _ENVELOPE_RECIPIENT_HEADERS = (
     "X-Envelope-To",
 )
 
+# A message can carry several of these, one per recipient or delivery hop, and
+# every value is a recipient.
+_RECIPIENT_HEADERS = ("To", "Cc", "Bcc", *_ENVELOPE_RECIPIENT_HEADERS)
+_CANONICAL_RECIPIENT_HEADER = {name.lower(): name for name in _RECIPIENT_HEADERS}
+
 # Headers preserved when importing a maildir message into markdown. Recipient
 # provenance must survive sync or get_unreplied_emails cannot see a BCC.
 _SYNC_HEADERS = (
@@ -183,11 +190,17 @@ _LATE_SYNC_HEADERS = (
 )
 
 
+def _joined_to(email_msg: Message) -> str:
+    """The ``To`` value as ``AgentEmail._parse_headers`` reads it from a stored copy."""
+    return ", ".join(v for v in map(_single_line_header, email_msg.get_all("To", [])) if v)
+
+
 def _same_stored_message(stored: str, incoming: str) -> bool:
     """Whether ``incoming`` is the message already stored as ``stored``.
 
     True when they are equal, or differ only by ``_LATE_SYNC_HEADERS`` that
-    ``stored`` lacks entirely. A late header present in both must match.
+    ``stored`` lacks entirely. A late header present in both must match, except
+    that older versions stored only the first value of a repeated recipient header.
     """
     if stored == incoming:
         return True
@@ -196,9 +209,17 @@ def _same_stored_message(stored: str, incoming: str) -> bool:
     # Without a separator the header block cannot be told apart from the body.
     if not (stored_sep and sep) or body != stored_body:
         return False
-    present = {line.partition(":")[0].lower() for line in stored_head.split("\n")}
-    absent = {name.lower() for name in _LATE_SYNC_HEADERS} - present
-    kept = [line for line in head.split("\n") if line.partition(":")[0].lower() not in absent]
+    stored_names = Counter(line.partition(":")[0].lower() for line in stored_head.split("\n"))
+    absent = {name.lower() for name in _LATE_SYNC_HEADERS} - stored_names.keys()
+    kept = []
+    seen: set[str] = set()
+    for line in head.split("\n"):
+        name = line.partition(":")[0].lower()
+        first_only = name in _CANONICAL_RECIPIENT_HEADER and stored_names[name] == 1
+        if name in absent or (first_only and name in seen):
+            continue
+        seen.add(name)
+        kept.append(line)
     return "\n".join(kept) == stored_head
 
 
@@ -392,22 +413,8 @@ def quarantined_recipient_hit(headers: dict[str, str]) -> str | None:
     quarantine = {entry.strip().lower() for entry in raw.split(",") if "@" in entry}
     if not quarantine:
         return None
-    names = ("To", "Cc", "Bcc") + _ENVELOPE_RECIPIENT_HEADERS
-    # Parse one value at a time: strict getaddresses returns [("", "")] for the
-    # whole batch when any value miscounts commas, so a malformed Cc would hide
-    # a quarantined To.
-    for value in _header_values_ci(headers, names):
-        addresses = {addr.strip().lower() for _, addr in getaddresses([value]) if addr}
-        if not addresses:
-            # Unparseable value: match its raw text instead, so quarantine sees
-            # at least what inbound_recipient_role's raw-text fallback sees.
-            # Not a blanket quarantine: "undisclosed-recipients:;" parses the
-            # same way and is ordinary Bcc'd mail.
-            addresses = {entry for entry in quarantine if entry in value.lower()}
-        hits = addresses & quarantine
-        if hits:
-            return min(hits)
-    return None
+    hits = recipients_among(_header_values_ci(headers, _RECIPIENT_HEADERS), quarantine)
+    return min(hits, default=None)
 
 
 def fix_list_spacing(markdown_text: str) -> str:
@@ -2211,10 +2218,16 @@ class AgentEmail:
             headers_text: Raw header text
 
         Returns:
-            Dict of parsed headers
+            Dict of parsed headers. Repeated recipient headers are joined with
+            ", ", and every recipient header gets its canonical spelling.
         """
         headers: dict[str, str] = {}
         for key, value in self._header_fields(headers_text):
+            if recipient_key := _CANONICAL_RECIPIENT_HEADER.get(key.lower()):
+                headers[recipient_key] = ", ".join(
+                    v for v in (headers.get(recipient_key), value) if v
+                )
+                continue
             # The receiving MTA prepends its verdict. A later, sender-added
             # duplicate must not override it.
             if key != "Authentication-Results" or key not in headers:
@@ -2398,7 +2411,7 @@ class AgentEmail:
         """
         in_reply_to = email_msg.get("In-Reply-To", "").strip().strip("<>")
         subject = email_msg.get("Subject", "").strip()
-        to_addr = email_msg.get("To", "").strip()
+        to_addr = _joined_to(email_msg)
         from_addr = email_msg.get("From", "").strip()
 
         primary_key = f"{in_reply_to}|{subject}|{to_addr}"
@@ -2430,7 +2443,7 @@ class AgentEmail:
         in_reply_to = email_msg.get("In-Reply-To", "").strip().strip("<>")
         references = email_msg.get("References", "").strip()
         subject = email_msg.get("Subject", "").strip()
-        to_addr = email_msg.get("To", "").strip()
+        to_addr = _joined_to(email_msg)
         from_addr = email_msg.get("From", "").strip()
         date_str = email_msg.get("Date", "").strip()
 
@@ -2766,6 +2779,8 @@ class AgentEmail:
                         elif key == "From":
                             headers.extend(imported_from_headers(email_msg))
                             continue
+                        elif key in _RECIPIENT_HEADERS:
+                            values = [_single_line_header(v) for v in email_msg.get_all(key, [])]
                         else:
                             values = [_single_line_header(email_msg[key])]
                         headers.extend(f"{key}: {value}" for value in values)
