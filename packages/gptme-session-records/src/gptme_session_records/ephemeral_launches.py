@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from gptme_sessions.transcript import NormalizedMessage
@@ -118,6 +118,7 @@ _BAD_JOB = re.compile(r"(?m)^\*\*Job #\d+\*\* - Finished \(exit code: [1-9]\d*\)
 _ARMED_WATCH = re.compile(r"(?i)^Armed watch (\S+)")
 _FIRED_WATCH = re.compile(r"(?i)^Watch (\S+)(?:\s+\([^)]+\))? fired:")
 _MAX_EVIDENCE = 50
+_CONDITIONAL_KEYWORDS = ("then", "else", "elif", "do")
 _MAX_UNWRAP_DEPTH = 6
 
 
@@ -127,6 +128,9 @@ class _ParsedLaunch:
     subcommand: str | None
     flags: tuple[str, ...]
     via: tuple[str, ...]
+    # Sits behind &&, || or a then/else/do keyword: the parent call's result
+    # cannot tell whether this launch ran.
+    conditional: bool = False
 
 
 def _command_text(m: NormalizedMessage) -> str:
@@ -231,15 +235,37 @@ def _result_confirms_execution(body: str, is_error: bool) -> bool:
     return True
 
 
-def _split_segments(cmd: str) -> list[str]:
-    """Split a shell command on unquoted separators (; && || | & \\n ( ) `)."""
-    segments: list[str] = []
+def _split_segments(cmd: str) -> list[tuple[str, bool]]:
+    """Split a shell command on unquoted separators (; && || | & \\n ( ) `).
+
+    Each segment carries whether the shell may have skipped it, which the call's
+    exit status cannot reveal (``true || codex exec``). That holds for a segment
+    after ``||``, and for one after ``&&`` unless the whole command is a plain
+    ``a && b`` chain: there a successful exit means every operand ran
+    (``cd repo && codex exec ...``). ``;``, newline, ``&`` and parentheses start
+    a new list.
+    """
+    # (text, after_or, after_and, list_id, in_group)
+    raw: list[tuple[str, bool, bool, int, bool]] = []
+    or_lists: set[int] = set()
     buf: list[str] = []
     in_single = False
     in_double = False
     escaped = False
+    hard = False  # inherited from an enclosing || group, or an earlier || here
+    soft = False  # the previous operator was &&
+    base = False  # `hard` value a new list inside the current ( ) starts from
+    list_id = 0
+    stack: list[tuple[bool, bool]] = []
     i = 0
     n = len(cmd)
+
+    def flush() -> None:
+        seg = "".join(buf).strip()
+        if seg:
+            raw.append((seg, hard, soft, list_id, bool(stack)))
+        buf.clear()
+
     while i < n:
         ch = cmd[i]
         if escaped:
@@ -263,11 +289,30 @@ def _split_segments(cmd: str) -> list[str]:
             i += 1
             continue
         if not in_single and not in_double:
-            if ch in (";", "\n", "(", ")", "`"):
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf.clear()
+            if ch in (";", "\n"):
+                flush()
+                hard, soft = base, False
+                list_id += 1
+                i += 1
+                continue
+            if ch == "`":
+                flush()
+                i += 1
+                continue
+            if ch == "(":
+                flush()
+                stack.append((base, hard))
+                base = hard
+                soft = False
+                list_id += 1
+                i += 1
+                continue
+            if ch == ")":
+                flush()
+                if stack:
+                    base, hard = stack.pop()
+                soft = False
+                list_id += 1
                 i += 1
                 continue
             if ch in ("&", "|"):
@@ -276,21 +321,32 @@ def _split_segments(cmd: str) -> list[str]:
                     buf.append(ch)
                     i += 1
                     continue
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf.clear()
+                flush()
                 if i + 1 < n and cmd[i + 1] == ch:
+                    if ch == "|":
+                        hard, soft = True, False
+                        or_lists.add(list_id)
+                    else:
+                        soft = True
                     i += 2
                 else:
+                    if ch == "&":  # background: next command is a new list
+                        hard, soft = base, False
+                        list_id += 1
                     i += 1
                 continue
         buf.append(ch)
         i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        segments.append(tail)
-    return segments
+    flush()
+
+    last_list = raw[-1][3] if raw else 0
+    return [
+        (
+            text,
+            after_or or (after_and and (lid in or_lists or lid != last_list or in_group)),
+        )
+        for text, after_or, after_and, lid, in_group in raw
+    ]
 
 
 def _tokenize(segment: str) -> list[str]:
@@ -338,11 +394,13 @@ def _extract_from_command(cmd: str, via: tuple[str, ...], depth: int = 0) -> lis
     cmd = _without_heredocs(cmd)
     for inner in _double_quoted_substitutions(cmd):
         found.extend(_extract_from_command(inner, via, depth + 1))
-    for segment in _split_segments(cmd):
+    for segment, conditional in _split_segments(cmd):
         tokens = _tokenize(segment)
         if not tokens:
             continue
-        found.extend(_extract_from_tokens(tokens, via, depth))
+        conditional = conditional or tokens[0] in _CONDITIONAL_KEYWORDS
+        for launch in _extract_from_tokens(tokens, via, depth):
+            found.append(replace(launch, conditional=True) if conditional else launch)
     return found
 
 
@@ -670,12 +728,15 @@ def ephemeral_launches(messages: list[NormalizedMessage], harness: str) -> dict[
         if not launches:
             continue
 
-        confirmed = results.get(m.tool_call_id or "", False)
-        if not confirmed and m.tool_call_id:
+        call_confirmed = results.get(m.tool_call_id or "", False)
+        if not call_confirmed and m.tool_call_id:
             watch_id = armed_by_call.get(m.tool_call_id)
             if watch_id and watch_id in fired_ids:
-                confirmed = True
+                call_confirmed = True
         for launch in launches:
+            # A conditional launch is observable but never confirmed: the call's
+            # result says the shell succeeded, not that this branch ran.
+            confirmed = call_confirmed and not launch.conditional
             observable_launches += 1
             observable_targets[launch.target] = observable_targets.get(launch.target, 0) + 1
             if confirmed:
@@ -694,6 +755,7 @@ def ephemeral_launches(messages: list[NormalizedMessage], harness: str) -> dict[
                             "via": list(launch.via),
                             "tool": m.tool_name,
                             "confirmed": confirmed,
+                            "conditional": launch.conditional,
                             "call_index": call_index,
                         }
                     )

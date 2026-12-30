@@ -445,3 +445,42 @@ def test_claude_prompt_named_like_a_subcommand_and_double_quoted_substitution() 
     got = ephemeral_launches(msgs, "gptme")
     assert got["count"] == 2
     assert got["targets"] == {"codex": 1, "claude": 1}
+
+
+def test_conditional_launch_is_observable_but_not_confirmed() -> None:
+    # The paired result says the shell exited 0, not that the skipped branch ran.
+    for cmd in (
+        "true || codex exec --ephemeral task",
+        "false && codex exec --ephemeral task; echo done",
+        "test -d x && codex exec --ephemeral task || echo failed",
+        "true || (cd repo; codex exec --ephemeral task)",
+        "if false; then codex exec --ephemeral task; fi",
+    ):
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == 1, cmd
+        assert got["confirmed"] == 0, cmd
+        assert got["confirmed_launches"] == 0, cmd
+        assert got["evidence"][0]["conditional"] is True, cmd
+
+
+def test_successful_and_chain_and_plain_launch_stay_confirmed() -> None:
+    for cmd in (
+        "codex exec --ephemeral task",
+        "cd repo && codex exec --ephemeral task",
+        "cd repo && codex exec --ephemeral task && echo ok",
+        "codex exec --ephemeral task || echo failed",
+        "codex exec --ephemeral task; echo done",
+    ):
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == 1, cmd
+        assert got["confirmed"] == 1, cmd
+        assert got["evidence"][0]["conditional"] is False, cmd
+
+
+def test_only_the_conditional_launch_in_a_call_loses_confirmation() -> None:
+    got = ephemeral_launches(
+        _shell_call("codex exec --ephemeral a; true || claude -p --no-session-persistence b"),
+        "claude-code",
+    )
+    assert got["count"] == 2
+    assert got["confirmed"] == 1
