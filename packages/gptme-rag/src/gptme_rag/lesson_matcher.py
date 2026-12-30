@@ -709,7 +709,8 @@ def _ascii_folded(text: str) -> str:
 # the character before a word says nothing about where the word starts there.
 # (?-i:) keeps IGNORECASE from widening the ranges; U+212A is the Kelvin sign,
 # which _ascii_folded turns into "k". Mirrors ``gptme.util.keyword_matching``.
-_WORD_CHAR = r"(?-i:(?=[\x00-\u052f\u1e00-\u1fff\u212a])[^\W_])"
+# U+0300-U+036F are accents stored as their own character, as in macOS file names.
+_WORD_CHAR = r"(?-i:(?=[\x00-\u052f\u1e00-\u1fff\u212a])[^\W_]|[\u0300-\u036f])"
 _is_word_char = re.compile(_WORD_CHAR).match
 
 
@@ -752,9 +753,9 @@ def keyword_to_regex(keyword: str) -> re.Pattern[str] | None:
 
     Examples::
 
-        keyword_to_regex("merge conflict")  # → re.compile(r"merge\\ conflict", ...)
-        keyword_to_regex("git*")            # → re.compile(r"git\\w*", ...)
-        keyword_to_regex("*")               # → None
+        keyword_to_regex("git*")   # matches "git" and "github", not "legit"
+        keyword_to_regex("*git*")  # matches "legit" too
+        keyword_to_regex("*")      # → None
     """
     keyword = keyword.strip()
     if not keyword or not keyword.strip("*"):
