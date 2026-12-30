@@ -213,6 +213,10 @@ default, and log to `state/coordination/worktree-guard.jsonl`; set
 `AGENT_WORKTREE_PUSH_GUARD_DENY=1` to block pushes over a live sibling's branch
 claim. No hook scripts are shipped — call these from your own git hooks.
 
+A claim is made under `AGENT_ID` if it is set. Otherwise the guard builds
+`<agent>-autonomous-<harness>-<session id>`, where `<agent>` is `AGENT_NAME`, then
+`[agent].name` in the workspace's `gptme.toml` (Python 3.11+), then `agent`.
+
 Fork aliases use the `upstream` remote, or `origin` when pushing to the configured
 `fork` remote. Both require the destination and base to have the same repository
 name: an unrelated convenience remote must not create cross-project claims.
