@@ -53,7 +53,7 @@ from .browser_call import (  # noqa: F401 - re-exported: /local and tests use th
     _probe_reporting,
     _same_dir,
 )
-from .call_record import current_transcript_start, turn_payload
+from .call_record import current_transcript_start, turn_payload, utc_now_iso
 
 # Used by browser_call via this module (and patched here in tests).
 from .conversation_link import (  # noqa: F401
@@ -3499,6 +3499,8 @@ class VoiceServer:
             # First: a request must not be injected into a session being torn down.
             if live_call is not None:
                 live_call.inject = None
+                # Replies generated from here on never reach the caller.
+                live_call.ended_at = utc_now_iso()
             if playback is not None:
                 playback.stopped = True
                 if not stop_received:

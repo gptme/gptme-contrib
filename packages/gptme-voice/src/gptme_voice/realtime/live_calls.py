@@ -25,6 +25,7 @@ from .planned_calls import (
     _write_once,
     is_planned_call_fulfilled,
 )
+from .playback import Cut
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +75,16 @@ def _spoken(transcript: Sequence[object]) -> set[str]:
     return set(_words(" ".join(_turns(transcript, "assistant"))))
 
 
-def _cut_turns(transcript: Sequence[object], cuts: Sequence[str]) -> set[int]:
-    """Indices of the assistant turns the caller spoke over.
+def _unheard_turns(
+    transcript: Sequence[object], cuts: Sequence[Cut], ended: str | None
+) -> set[int]:
+    """Indices of the assistant turns whose speech the caller did not hear.
 
-    A cut belongs to the assistant turn that started last before it. Turns
-    without a start time are never owners.
+    That is a reply started after the phone transport closed (the teardown
+    still drains replies the model generates), and every reply started in a run
+    that the caller spoke over: the clear drops the audio queued for all of
+    them. A cut also belongs to the latest turn that started before it. Turns
+    without a start time are never cut.
     """
     starts = [
         (index, start)
@@ -86,11 +92,18 @@ def _cut_turns(transcript: Sequence[object], cuts: Sequence[str]) -> set[int]:
         if getattr(turn, "role", None) == "assistant"
         and (start := getattr(turn, "at", None)) is not None
     ]
-    return {
-        max(index for index, start in starts if start <= moment)
-        for moment in cuts
-        if any(start <= moment for _, start in starts)
+    unheard = {
+        index
+        for index, start in starts
+        if (ended is not None and start > ended)
+        or any(cut.since <= start <= cut.at for cut in cuts)
     }
+    unheard |= {
+        max(index for index, start in starts if start <= cut.at)
+        for cut in cuts
+        if any(start <= cut.at for _, start in starts)
+    }
+    return unheard
 
 
 @dataclass
@@ -104,13 +117,15 @@ class _Injected:
         self,
         transcript: Sequence[object],
         attempted: Collection[str],
-        cuts: Sequence[str] = (),
+        cuts: Sequence[Cut] = (),
+        ended: str | None = None,
     ) -> bool:
         """Whether the assistant conveyed the request after receiving it.
 
         ``cuts`` are the times the caller spoke over a reply still generating or
-        playing. The transcript holds what was generated, so a cut reply may
-        hold the whole brief of which the caller heard the opening.
+        playing; ``ended`` is when the phone transport closed. The transcript
+        holds what was generated, so a cut reply may hold the whole brief of
+        which the caller heard the opening.
         """
         # A reply already under way when the request arrived is not a reaction to
         # it: turns are stamped with the time their speech started.
@@ -118,7 +133,7 @@ class _Injected:
         if at is None:
             return False
         # What the caller heard: not a reply they spoke over, whenever it began.
-        cut = _cut_turns(transcript, cuts)
+        cut = _unheard_turns(transcript, cuts, ended)
         heard = [turn for index, turn in enumerate(transcript) if index not in cut]
         before = [
             turn
@@ -172,7 +187,10 @@ class LiveCall:
     attempted: Collection[str]
     # When the caller spoke over a reply still generating or playing (shared
     # with the playback; empty without Twilio playback).
-    cuts: Sequence[str] = ()
+    cuts: Sequence[Cut] = ()
+    # When the phone transport closed (set by the server before teardown drains
+    # the session); None while the call is up.
+    ended_at: str | None = None
     # True while a reply is generating or its audio is playing: what was said
     # is not yet what was heard.
     is_playing: Callable[[], bool] = lambda: False
@@ -233,7 +251,9 @@ class LiveCalls:
 
         This is not a fulfillment receipt: it claims no caller confirmation.
         """
-        if not injected.was_spoken(call.transcript, call.attempted, call.cuts):
+        if not injected.was_spoken(
+            call.transcript, call.attempted, call.cuts, call.ended_at
+        ):
             return False
         request = injected.request
         self._delivered.add(request.request_id)

@@ -440,3 +440,20 @@ def test_caller_speech_cuts_only_a_reply_still_generating_or_playing():
         assert len(playback.cuts) == 2
 
     asyncio.run(run())
+
+
+def test_a_cut_names_when_the_run_of_replies_it_cleared_began():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.response_started()
+        began = playback._playing_since
+        assert began is not None
+        playback.audio_sent(8000 * 60)
+        playback.response_finished()
+        playback.response_started()  # B, while A's audio is still queued.
+        playback.cancel_hangup()
+        assert playback.cuts[0].since == began
+
+    asyncio.run(run())

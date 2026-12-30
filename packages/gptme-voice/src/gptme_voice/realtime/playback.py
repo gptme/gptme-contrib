@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from typing import NamedTuple
 
 from .call_record import utc_now_iso
 
@@ -15,6 +16,17 @@ HANGUP_DRAIN_TIMEOUT_SECONDS = 30.0
 
 # Twilio media is 8 kHz mu-law: one byte per sample.
 _TWILIO_BYTES_PER_SECOND = 8000
+
+
+class Cut(NamedTuple):
+    """The caller spoke over what was being played, from ``since`` to ``at``.
+
+    ``since`` is when the current run of replies began: the clear drops the audio
+    of every reply in it that was still queued, not only of the latest one.
+    """
+
+    since: str
+    at: str
 
 
 class TwilioPlayback:
@@ -49,12 +61,15 @@ class TwilioPlayback:
         self._playing_until = 0.0
         # When the caller spoke over a reply that was still generating or
         # playing. The transcript holds what was generated, not what was heard.
-        self.cuts: list[str] = []
+        self.cuts: list[Cut] = []
+        # When the current run of generating or playing began; None while idle.
+        self._playing_since: str | None = None
 
     def response_started(self) -> None:
         # The provider runs one response at a time, so every late event of an
         # interrupted response precedes this one. Do not wait for the caller's
         # transcript here: it is asynchronous and often arrives afterwards.
+        self._mark_playing_since()
         self.interrupted = False
         self._revision += 1
         self._response_done.clear()
@@ -62,7 +77,12 @@ class TwilioPlayback:
     def response_finished(self) -> None:
         self._response_done.set()
 
+    def _mark_playing_since(self) -> None:
+        if not self.is_playing():
+            self._playing_since = utc_now_iso()
+
     def audio_sent(self, size: int = 0) -> None:
+        self._mark_playing_since()
         self._revision += 1
         now = time.monotonic()
         self._playing_until = (
@@ -81,7 +101,8 @@ class TwilioPlayback:
 
     def cancel_hangup(self) -> None:
         if self.is_playing():
-            self.cuts.append(utc_now_iso())
+            now = utc_now_iso()
+            self.cuts.append(Cut(self._playing_since or now, now))
         self._playing_until = 0.0
         self.interrupted = True
         if self.hangup_task is not None and not self.terminating:

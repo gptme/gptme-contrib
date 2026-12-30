@@ -33,6 +33,12 @@ TOKEN = "test-token"
 BRIEF = "Release shipped yesterday. Decide pricing experiment before Friday."
 
 
+def _cut(since: str, at: str):
+    from gptme_voice.realtime.playback import Cut
+
+    return Cut(f"2026-12-30T{since}", f"2026-12-30T{at}")
+
+
 class _Client:
     """Stands in for the voice model: records injections, speaks on demand."""
 
@@ -438,12 +444,48 @@ def test_a_reply_the_caller_spoke_over_is_not_the_delivery():
     reply = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T09:00:01.000")
     # Generation is done, but the caller spoke over the first seconds of playback.
     assert injected.was_spoken([reply], set())
-    assert not injected.was_spoken([reply], set(), ["2026-12-30T09:00:03.000"])
+    assert not injected.was_spoken(
+        [reply], set(), [_cut("09:00:00.500", "09:00:03.000")]
+    )
     # Its repetition afterwards is the delivery.
     again = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T09:00:08.000")
-    assert injected.was_spoken([reply, again], set(), ["2026-12-30T09:00:03.000"])
+    assert injected.was_spoken(
+        [reply, again], set(), [_cut("09:00:00.500", "09:00:03.000")]
+    )
     # A cut before the request arrived belongs to an earlier reply.
-    assert injected.was_spoken([reply], set(), ["2026-12-30T08:59:00.000"])
+    assert injected.was_spoken([reply], set(), [_cut("08:58:59.000", "08:59:00.000")])
+
+
+def test_a_clear_drops_the_audio_of_every_reply_still_queued():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    # A generated the brief and queued 30 s of audio; B started generating after
+    # A finished generating; the caller spoke over A's audio during B.
+    a = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T09:00:01.000")
+    b = TranscriptTurn(
+        role="assistant", text="Anything else?", at="2026-12-30T09:00:06.000"
+    )
+    cut = _cut("09:00:00.900", "09:00:08.000")
+    assert injected.was_spoken([a, b], set())
+    assert not injected.was_spoken([a, b], set(), [cut])
+
+
+def test_a_reply_generated_after_the_transport_closed_is_not_the_delivery():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    # Teardown commits the caller's pending audio and drains the model, which
+    # answers with the brief into a closed phone line.
+    late = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T09:00:05.000")
+    assert injected.was_spoken([late], set())
+    assert not injected.was_spoken([late], set(), (), "2026-12-30T09:00:04.000")
+    # A reply that began before the line closed was spoken to the caller.
+    assert injected.was_spoken([late], set(), (), "2026-12-30T09:00:06.000")
 
 
 def test_an_earlier_reply_the_caller_spoke_over_does_not_cover_the_brief():
@@ -459,7 +501,9 @@ def test_an_earlier_reply_the_caller_spoke_over_does_not_cover_the_brief():
         at="2026-12-30T09:00:02.000",
     )
     assert injected.was_spoken([first, ack], set())
-    assert not injected.was_spoken([first, ack], set(), ["2026-12-30T08:59:01.000"])
+    assert not injected.was_spoken(
+        [first, ack], set(), [_cut("08:58:59.000", "08:59:01.000")]
+    )
 
 
 def test_delivery_waits_for_the_playback_the_caller_may_still_cut():
@@ -467,7 +511,7 @@ def test_delivery_waits_for_the_playback_the_caller_may_still_cut():
 
     async def main():
         playing = True
-        cuts: list[str] = []
+        cuts: list = []
         turns: list[TranscriptTurn] = []
 
         async def inject(text, *, on_send, abandon):
