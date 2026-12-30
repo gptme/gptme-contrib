@@ -363,6 +363,15 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 `tts_first_audio_ms` (`response.created` → first audio chunk) and
 `round_trip_ms` (speech stopped → first audio chunk).
 
+### Answering a phone call
+
+An incoming call keeps ringing while the server connects to the provider and
+generates the greeting, and is answered when the greeting is ready to play
+(at most 6 seconds later; after that it is answered anyway, and the greeting
+follows when it is ready).
+Each phone call's record has `metadata.answer_to_first_audio_ms`: the time from
+the start of the media stream to the first audio sent to the caller.
+
 ## Configuration reference
 
 | Variable | Default | Purpose |
@@ -427,6 +436,7 @@ a transient drop. Without this protocol, disconnect ends the call.
 | `realtime/missed_call_context.py` | Callback-history notes and callback context loading |
 | `realtime/twilio_integration.py`, `call.py` | Twilio TwiML, signing, outbound calls |
 | `realtime/client.py` | Local mic/speaker test client |
+| `realtime/pickup.py` | Prepares the greeting while an incoming call rings |
 | `realtime/audio.py`, `latency.py` | PCM ↔ μ-law conversion, latency tracing |
 | `rag.py`, `vision.py`, `handoff.py`, `body/` | Workspace search, camera bridge, handoff protocol, body adapters |
 

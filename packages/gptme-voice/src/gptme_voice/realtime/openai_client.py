@@ -576,6 +576,9 @@ class OpenAIRealtimeClient:
         # Set this on pre-warmed sessions; call activate_session() once the
         # call-side WebSocket is ready to receive audio.
         self._hold_initial_response = hold_initial_response
+        # Awaited before a tool call is handled, while a session prepared ahead
+        # of its call has no tool handler yet.
+        self.before_function_call: Callable[[], Awaitable[None]] | None = None
 
     def _get_ws_url(self) -> str:
         """WebSocket URL for this provider (override in subclasses)."""
@@ -1706,6 +1709,8 @@ class OpenAIRealtimeClient:
             "response.function_call",
             "response.function_call_arguments.done",
         ):
+            if self.before_function_call is not None:
+                await self.before_function_call()
             if self.on_function_call:
                 call_id = event.get("call_id", "")
                 name = event.get("name", "")
