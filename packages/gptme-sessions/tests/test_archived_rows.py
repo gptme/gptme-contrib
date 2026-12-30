@@ -559,9 +559,12 @@ def test_restored_copy_that_is_deleted_again_stays_searchable(env: dict, same_te
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     victim.unlink()
     build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
-    victim.write_text(original if same_text else original.replace("zebra", "okapi"))
+    restored = original if same_text else original.replace("zebra", "okapi")
+    assert len(restored.encode()) == len(original.encode())
+    victim.write_text(restored)
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     assert bool(_citations(index, "zebra")) is same_text
+    assert bool(_citations(index, "okapi")) is not same_text
 
     victim.unlink()
     stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
@@ -571,6 +574,26 @@ def test_restored_copy_that_is_deleted_again_stays_searchable(env: dict, same_te
     assert not _citations(index, "okapi")
     build_index(index, paths=env["paths"][1:])  # the mark holds without --archive
     assert _citations(index, "zebra")
+
+
+def test_restored_copy_of_another_size_is_dropped(env: dict) -> None:
+    """A restored copy that was then resumed matches no sealed member: no member has its size."""
+    index, victim = env["index"], env["paths"][0]
+    original = victim.read_text()
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    victim.unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    victim.write_text(original + original.splitlines()[-1] + "\n")  # a resumed turn
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    assert _citations(index, "zebra")
+
+    victim.unlink()
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert (stats.archived, stats.removed) == (0, 1)
+    assert not _citations(index, "zebra")
+    build_index(index, paths=env["paths"][1:])  # and nothing comes back without --archive
+    assert not _citations(index, "zebra")
 
 
 @pytest.mark.parametrize("copy", ["restored", "unrelated", "bundle_damaged"])
