@@ -378,6 +378,36 @@ def fulfillment_tool_schema() -> dict:
     }
 
 
+# Words in the rest of a turn that could take back or qualify an opening yes.
+_QUALIFIES_ANSWER = re.compile(
+    r"\b(?:not?|never|nothing|nope|cannot|keep|still|only|except|partly|partially|"
+    r"incomplete|instead|actually|wait|hold|first|before|until|unless|later|else|"
+    r"other|rest|remaining|missing|missed|forgot|what about|more|"
+    r"call(?:s|ed|ing)?|ring|phone|skip\w*|cancel\w*|cover\w*|brief\w*)\b|n['’]?t\b"
+)
+
+
+def _opens_with_answer(turn: str, answer: str, purpose: str) -> bool:
+    """Whether ``turn`` is ``answer`` as a full sentence, then an unrelated question.
+
+    On 2026-12-30 the caller answered the skip question "Yeah. But how many CPU
+    minutes did you save?". That is a yes and a change of topic, but it was
+    rejected and the scheduled call rang. The rest must be a question that
+    mentions neither the call nor its purpose; anything else needs a new answer.
+    Both arguments are lowercase with single spaces.
+    """
+    answer = answer.rstrip(".! ")
+    if not answer or not turn.startswith(answer):
+        return False
+    rest = turn[len(answer) :]
+    return bool(
+        re.match(r"[.!]\s", rest)
+        and "?" in rest
+        and not _QUALIFIES_ANSWER.search(rest)
+        and not set(_words(rest)) & set(_words(purpose))
+    )
+
+
 def fulfill_planned_call(
     workspace: str,
     *,
@@ -418,10 +448,15 @@ def fulfill_planned_call(
         ),
         None,
     )
-    if (
-        latest_user is None
-        or " ".join(getattr(transcript[latest_user], "text", "").lower().split())
-        != confirmation
+    latest_text = (
+        ""
+        if latest_user is None
+        else getattr(transcript[latest_user], "text", "") or ""
+    )
+    latest_turn = " ".join(latest_text.lower().split())
+    if latest_user is None or not (
+        latest_turn == confirmation
+        or _opens_with_answer(latest_turn, confirmation, plan["purpose"])
     ):
         return {"error": "The exact confirmation must be the latest caller turn."}
     if not any(
@@ -513,6 +548,8 @@ def fulfill_planned_call(
         "call_sid": call_sid,
         "fulfilled_at": _now(now).isoformat(),
         "caller_confirmation": caller_confirmation,
+        # The whole turn, so an audit sees what followed the quoted answer.
+        "caller_turn": latest_text,
         "summary": summary,
         "purpose": plan["purpose"],
     }

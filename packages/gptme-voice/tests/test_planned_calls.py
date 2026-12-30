@@ -668,3 +668,64 @@ def test_planned_call_guidance_defers_live_feedback(tmp_path):
         in guidance
     )
     assert "unless a post-call workflow is configured" not in guidance
+
+
+# The caller's full turn after the skip question on 2026-12-30.
+MOVED_ON = (
+    "Yeah. But how many CPU... minutes, I guess, did you say you saved in total? "
+    "You said CPU seconds, but that's difficult for me. I mean, I'm... we're being "
+    "hunting like CPU minutes or CPU hours a day potentially"
+)
+
+
+def _answer(tmp_path, turn, question=None, quote="Yeah."):
+    plan = register(tmp_path)
+    return fulfill(
+        tmp_path,
+        plan,
+        transcript=[
+            SimpleNamespace(
+                role="assistant", text=question or f"All done. {skip_question(plan)}"
+            ),
+            SimpleNamespace(role="user", text=turn),
+            SimpleNamespace(role="assistant", text="I will total those."),
+        ],
+        caller_confirmation=quote,
+    )
+
+
+def test_a_yes_followed_by_a_new_question_confirms(tmp_path):
+    """2026-12-30: this answer was rejected twice and the scheduled call rang."""
+    assert _answer(tmp_path, MOVED_ON).get("status") == "fulfilled"
+    receipt = json.loads(
+        (tmp_path / "state/voice-calls/fulfilled/standup-one.json").read_text()
+    )
+    assert receipt["caller_confirmation"] == "Yeah."
+    assert receipt["caller_turn"] == MOVED_ON
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        "Yeah. But what about the pricing?",
+        "Yeah. Can you still call me at ten?",
+        "Yeah. Wait, what was the first item?",
+        "Yeah. Is there more?",
+        "Yeah. Don't you think it's early?",
+        "Yeah. Was that the whole standup?",
+        "Yeah. I guess so, sort of.",
+        "Yeah but how many minutes did you save?",
+        "Yeahs. How many minutes did you save?",
+    ],
+)
+def test_a_yes_with_a_qualifying_or_unclear_rest_does_not_confirm(tmp_path, turn):
+    assert "error" in _answer(tmp_path, turn)
+
+
+def test_a_yes_to_another_question_does_not_confirm(tmp_path):
+    result = _answer(tmp_path, MOVED_ON, question="Is production running today?")
+    assert "error" in result
+
+
+def test_a_quote_the_caller_did_not_open_with_does_not_confirm(tmp_path):
+    assert "error" in _answer(tmp_path, MOVED_ON, quote="Yes, skip it.")

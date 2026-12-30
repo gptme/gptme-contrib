@@ -8,6 +8,7 @@ voice conversations with gptme tool access.
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -29,7 +30,7 @@ import click
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, PlainTextResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocketDisconnect
 
@@ -60,7 +61,14 @@ from .conversation_link import (  # noqa: F401
     fetch_conversation_context,
 )
 from .latency import latency_trace_from_env
+from .live_calls import LiveCall, LiveCalls, LiveRequest, outcomes_metadata
 from .live_client import GPTLiveClient
+from .live_delivery import (
+    DELIVER_PATH,
+    MAX_BODY_BYTES,
+    SIGNATURE_HEADER,
+    verify_body,
+)
 from .local_caller import build_local_call_instructions, client_context_from
 from .local_client import (
     _is_local_client,
@@ -1151,9 +1159,12 @@ class VoiceServer:
         self._twilio_body_grant_idle_s = 90.0
         self._twilio_grant_idle_tasks: dict[str, asyncio.Task[None]] = {}
 
+        self._live_calls = LiveCalls(self.workspace, self._is_same_person)
+
         routes = [
             Route("/", self.health_check, methods=["GET"]),
             Route("/incoming", self.handle_incoming_call, methods=["POST"]),
+            Route(DELIVER_PATH, self.handle_live_delivery, methods=["POST"]),
             WebSocketRoute("/twilio", self.handle_twilio_websocket),
             WebSocketRoute("/local", self.handle_local_websocket),
         ]
@@ -2817,6 +2828,40 @@ class VoiceServer:
         """Health check endpoint."""
         return PlainTextResponse("OK")
 
+    def _is_same_person(self, number: str, other: str) -> bool:
+        """Same number, or two numbers listed for one person in ``people/``."""
+        if number == other:
+            return True
+        identity = _lookup_caller_identity(number, self.workspace)
+        other_identity = _lookup_caller_identity(other, self.workspace)
+        return bool(
+            identity
+            and other_identity
+            and identity.canonical_name == other_identity.canonical_name
+        )
+
+    async def handle_live_delivery(self, request: Request) -> JSONResponse:
+        """Speak a scheduled request on its recipient's live call, if there is one.
+
+        The server is publicly reachable, so the body must be signed with a key
+        derived from the Twilio auth token. Without that token nothing is accepted.
+        """
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY_BYTES:
+                return JSONResponse({"error": "request too large"}, status_code=413)
+        auth_token = _get_config_env("TWILIO_AUTH_TOKEN")
+        if not auth_token or not verify_body(
+            body, request.headers.get(SIGNATURE_HEADER), auth_token
+        ):
+            return JSONResponse({"error": "invalid signature"}, status_code=403)
+        try:
+            live_request = LiveRequest.parse(json.loads(body))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"status": await self._live_calls.deliver(live_request)})
+
     async def serve_browser_client(self, request: Request) -> FileResponse:
         """Serve the browser WebSocket client HTML."""
         static_dir = Path(__file__).parent.parent / "static"
@@ -2975,6 +3020,7 @@ class VoiceServer:
         stop_received = False
         playback: TwilioPlayback | None = None
         started_at: float | None = None
+        live_call: LiveCall | None = None
 
         try:
             async for message in websocket.iter_text():
@@ -3156,6 +3202,19 @@ class VoiceServer:
                         # still applies to the dialed party. Without a Twilio
                         # auth token nothing is verified and nothing is granted.
                         granted_from = remote_party
+                    if granted_from:
+                        stream = playback
+                        live_call = LiveCall(
+                            call_sid=call_sid,
+                            party=granted_from,
+                            transcript=transcript,
+                            is_ending=lambda: (
+                                stream.hangup_task is not None
+                                and not stream.hangup_task.done()
+                            ),
+                            attempted=fulfill_attempts,
+                        )
+                        self._live_calls.open(live_call)
                     body_adapter = self._body_adapter_for_websocket(
                         websocket,
                         transport="twilio",
@@ -3387,6 +3446,10 @@ class VoiceServer:
                         await realtime_client.connect()
 
                     self._connections[call_sid] = (websocket, realtime_client)
+                    if live_call is not None:
+                        live_call.inject = functools.partial(
+                            realtime_client.inject_message, label="Scheduled request"
+                        )
                     # A reconnect arrived inside the idle window — keep grants and auth.
                     self._cancel_twilio_body_grant_idle_revoke(call_sid)
                     self._cancel_stream_auth_idle_discard(call_sid)
@@ -3441,6 +3504,9 @@ class VoiceServer:
         except Exception as e:
             logger.exception("Error handling Twilio connection: %s", e)
         finally:
+            # First: a request must not be injected into a session being torn down.
+            if live_call is not None:
+                live_call.inject = None
             if playback is not None:
                 playback.stopped = True
                 if not stop_received:
@@ -3466,6 +3532,8 @@ class VoiceServer:
             # indefinitely.  On a clean ``stop`` the discard already ran above.
             if not stop_received:
                 self._schedule_stream_auth_idle_discard(call_sid)
+            # After the disconnect drained the last transcript turns.
+            metadata.update(outcomes_metadata(self._live_calls.close(live_call)))
             await self._on_call_end(
                 caller_id,
                 "twilio",

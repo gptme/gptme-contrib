@@ -1,0 +1,314 @@
+"""A scheduled request goes into the recipient's live call instead of ringing them.
+
+The server tests run the real app on a loopback port with the real scheduler
+client and a Twilio media-stream WebSocket; only the voice model is faked.
+"""
+
+import asyncio
+import contextlib
+import json
+import socket
+import time
+
+import pytest
+import uvicorn
+import websockets
+from gptme_voice.realtime import live_delivery
+from gptme_voice.realtime import server as server_mod
+from gptme_voice.realtime.live_delivery import (
+    deliver_into_live_call,
+    sign_body,
+    verify_body,
+)
+from gptme_voice.realtime.planned_calls import is_planned_call_fulfilled
+from gptme_voice.realtime.server import SessionBootstrap, TranscriptTurn, VoiceServer
+from gptme_voice.realtime.twilio_integration import sign_stream_params
+
+PHONE = "+15551212"
+SECOND_PHONE = "+15553434"
+TOKEN = "test-token"
+BRIEF = "Release shipped yesterday. Decide pricing experiment before Friday."
+
+
+class _Client:
+    """Stands in for the voice model: records injections, speaks on demand."""
+
+    def __init__(self, on_ai_transcript):
+        self.speak = on_ai_transcript
+        self.injected: list[tuple[str, str]] = []
+        self.fail = False
+
+    async def connect(self):
+        pass
+
+    async def disconnect(self, **_kwargs):
+        pass
+
+    async def inject_message(self, text, *, label="Subagent result"):
+        if self.fail:
+            raise RuntimeError("socket closed")
+        self.injected.append((label, text))
+
+
+class _Harness:
+    def __init__(self, server, url, clients, ended):
+        self.server, self.url, self.clients, self.ended = server, url, clients, ended
+
+    @contextlib.asynccontextmanager
+    async def call(self, sid="CAlive", caller=PHONE):
+        custom = {
+            "from_number": caller,
+            "body_grant": self.server._mint_twilio_body_grant(caller, sid),
+        }
+        start = {
+            "streamSid": f"MZ{sid}",
+            "callSid": sid,
+            "customParameters": sign_stream_params(custom, TOKEN),
+        }
+        before = len(self.ended)
+        async with websockets.connect(
+            self.url.replace("http", "ws") + "/twilio"
+        ) as stream:
+            await stream.send(json.dumps({"event": "start", "start": start}))
+            await _until(lambda: sid in self.server._connections)
+            yield self.clients[-1]
+            await stream.send(json.dumps({"event": "stop"}))
+            await _until(lambda: len(self.ended) > before)
+
+    def schedule(self, **changes):
+        values = {
+            "request_id": "standup-1",
+            "caller": PHONE,
+            "purpose": "daily standup",
+            "text": BRIEF,
+        }
+        values.update(changes)
+        return asyncio.create_task(
+            asyncio.to_thread(deliver_into_live_call, self.url, TOKEN, **values)
+        )
+
+
+async def _until(condition):
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached"
+        await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+def run(monkeypatch, tmp_path):
+    monkeypatch.setattr(live_delivery, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(server_mod, "_get_config_env", {"TWILIO_AUTH_TOKEN": TOKEN}.get)
+    people = tmp_path / "people"
+    people.mkdir()
+    (people / "sam.md").write_text(f"# Sam\n\n- Phone: {PHONE}, {SECOND_PHONE}\n")
+    (people / "kim.md").write_text("# Kim\n\n- Phone: +15559999\n")
+    server = VoiceServer(workspace=str(tmp_path))
+    clients: list[_Client] = []
+    ended: list[dict] = []
+
+    def make_client(_config, **kwargs):
+        clients.append(_Client(kwargs["on_ai_transcript"]))
+        return clients[-1]
+
+    async def bootstrap(**_kwargs):
+        return SessionBootstrap("Test")
+
+    async def on_end(_caller, _source, _transcript, metadata, **_kwargs):
+        ended.append(dict(metadata))
+
+    monkeypatch.setattr(server, "_make_client", make_client)
+    monkeypatch.setattr(server, "_build_session_bootstrap", bootstrap)
+    monkeypatch.setattr(server, "_on_call_end", on_end)
+
+    def _run(scenario):
+        async def main():
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+                app = uvicorn.Server(uvicorn.Config(server.app, log_level="error"))
+                serving = asyncio.create_task(app.serve(sockets=[sock]))
+                await _until(lambda: app.started)
+                try:
+                    await scenario(
+                        _Harness(server, f"http://127.0.0.1:{port}", clients, ended)
+                    )
+                finally:
+                    app.should_exit = True
+                    await serving
+
+        asyncio.run(asyncio.wait_for(main(), 20))
+
+    return _run
+
+
+def test_request_is_spoken_on_the_live_call_once(run, tmp_path):
+    async def scenario(h):
+        async with h.call() as client:
+            first, duplicate = h.schedule(), h.schedule()
+            await _until(lambda: client.injected)
+            await asyncio.sleep(0.2)
+            assert not first.done(), "injected is not yet delivered"
+            await client.speak(f"Your standup is due. {BRIEF}")
+            assert await first == await duplicate == "delivered"
+            assert len(client.injected) == 1
+            label, text = client.injected[0]
+            assert label == "Scheduled request"
+            assert BRIEF in text and "daily standup" in text
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "delivered"}
+        # A retry after the call must not ring either.
+        assert await h.schedule() == "delivered"
+
+    run(scenario)
+    receipt = json.loads(
+        (tmp_path / "state/voice-calls/delivered/standup-1.json").read_text()
+    )
+    assert receipt["call_sid"] == "CAlive"
+    assert receipt["purpose"] == "daily standup"
+    # Delivery never claims that the caller confirmed anything.
+    assert not is_planned_call_fulfilled(str(tmp_path), "standup-1")
+
+
+def test_a_brief_already_covered_on_this_call_is_not_owed_again(run):
+    async def scenario(h):
+        async with h.call() as client:
+            await client.speak(BRIEF)
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await asyncio.sleep(0.2)
+            assert not scheduled.done(), "the agent has not reacted yet"
+            await client.speak("Your standup is due, and we already covered it.")
+            assert await scheduled == "delivered"
+
+    run(scenario)
+
+
+def test_call_ending_before_delivery_falls_back_to_dialing(run, tmp_path):
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak("Goodbye, Sam.")
+        assert await scheduled == "no_live_call"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "not delivered"}
+
+    run(scenario)
+    assert not (tmp_path / "state/voice-calls/delivered").exists()
+
+
+def test_another_persons_call_does_not_receive_the_request(run):
+    async def scenario(h):
+        async with h.call(caller="+15559999") as client:
+            assert await h.schedule() == "no_live_call"
+            assert client.injected == []
+        assert "live_requests" not in h.ended[0]
+
+    run(scenario)
+
+
+def test_the_same_person_on_another_number_receives_it(run):
+    async def scenario(h):
+        async with h.call(caller=SECOND_PHONE) as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak(BRIEF)
+            assert await scheduled == "delivered"
+
+    run(scenario)
+
+
+def test_no_live_call_dials_at_once(run):
+    async def scenario(h):
+        assert await h.schedule() == "no_live_call"
+
+    run(scenario)
+
+
+def test_a_call_that_is_hanging_up_or_refuses_the_message_is_waited_out(run):
+    async def scenario(h):
+        async with h.call() as client:
+            h.server._live_calls._calls[0].is_ending = lambda: True
+            ending = h.schedule()
+            await asyncio.sleep(0.2)
+            assert not ending.done() and client.injected == []
+            h.server._live_calls._calls[0].is_ending = lambda: False
+            client.fail = True
+            await asyncio.sleep(0.2)
+            assert not ending.done()
+        assert await ending == "no_live_call"
+
+    run(scenario)
+
+
+def test_unsigned_requests_are_refused(run):
+    async def scenario(h):
+        async with h.call() as client:
+            task = asyncio.to_thread(
+                deliver_into_live_call,
+                h.url,
+                "wrong-token",
+                request_id="x",
+                caller=PHONE,
+                purpose="p",
+                text="t",
+            )
+            assert await task == "no_live_call"
+            assert client.injected == []
+
+    run(scenario)
+
+
+def test_signature_is_bound_to_body_and_time():
+    signature = sign_body(b"body", TOKEN, now=1000)
+    assert verify_body(b"body", signature, TOKEN, now=1030)
+    assert not verify_body(b"other", signature, TOKEN, now=1030)
+    assert not verify_body(b"body", signature, TOKEN, now=1100)
+    for bad in (None, "", "v1.x.y", "v1.²." + "0" * 64, signature + "é"):
+        assert not verify_body(b"body", bad, TOKEN, now=1000)
+
+
+def _outcome(statuses, wait_seconds=1000):
+    """Run the client against scripted answers; the clock moves only in sleep."""
+    now = [0.0]
+    answers = iter(statuses)
+
+    def post(*_args):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return deliver_into_live_call(
+        "http://unused",
+        TOKEN,
+        request_id="r",
+        caller=PHONE,
+        purpose="p",
+        text="t",
+        wait_seconds=wait_seconds,
+        post=post,
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+        clock=lambda: now[0],
+    )
+
+
+def test_scheduler_outcomes():
+    down = OSError("refused")
+    # An old or stopped server must never cost the caller their standup.
+    assert _outcome([down]) == "no_live_call"
+    # A reconnecting stream or a short outage is not the end of the call.
+    assert _outcome(["injected", "no_live_call", "delivered"]) == "delivered"
+    assert _outcome(["injected", down, down, "delivered"]) == "delivered"
+    assert _outcome(["injected"] + [down] * 12) == "no_live_call"
+    assert _outcome(["injected"] * 10, wait_seconds=20) == "unconfirmed"
+
+
+def test_unrelated_talk_after_injection_is_not_delivery():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    request = LiveRequest("r", PHONE, "daily standup", BRIEF)
+    talk = [
+        TranscriptTurn(role="user", text=BRIEF),
+        TranscriptTurn(role="assistant", text="Friday works, I will look at it."),
+    ]
+    assert not _Injected(request, 0).was_spoken(talk, set())

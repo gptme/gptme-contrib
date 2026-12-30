@@ -455,11 +455,34 @@ the later call is unnecessary. Assent after a greeting, partial coverage or an
 unrelated call leaves the schedule intact. Only IDs offered to this authenticated
 caller are accepted. Successful fulfillment writes an immutable receipt under
 `state/voice-calls/fulfilled/`; repeated processing preserves the first receipt.
+An answer that opens with a complete yes and then asks about something else also
+counts; the receipt keeps the whole turn.
 The voice agent remains responsible for assessing full-purpose coverage; transcript
 validation is a conservative confirmation gate, not semantic proof of delivery.
 The scheduler must check `is_planned_call_fulfilled(workspace, plan_id)` immediately
 before dialing and suppress only that occurrence. The voice package does not
 change system timers or infer fulfillment from call duration or a hangup.
+
+### Scheduled requests during a live call
+
+Before dialing, a scheduler can call the stdlib-only
+`realtime.live_delivery.deliver_into_live_call(base_url, auth_token, request_id=...,
+caller=..., purpose=..., text=..., notes=...)`. It posts to `/calls/deliver`, signed
+with a key derived from `TWILIO_AUTH_TOKEN`. If that person is on an authenticated
+Twilio call (same number, or another number in the same `people/` file), the server
+hands the request to the voice agent, which covers it at the next pause. The function
+blocks until the outcome is known:
+
+- `delivered`: spoken on the live call. Do not dial.
+- `no_live_call`: no such call, or it ended before the request was spoken. Dial.
+- `unconfirmed`: still on the call after `wait_seconds`, not seen spoken. Dialing
+  would ring them mid-call; send the text another way.
+
+`request_id` makes retries and concurrent schedulers safe. A delivered request is
+recorded in `state/voice-calls/delivered/<request_id>.json`, and the call record's
+`live_requests` metadata names every request the call received. Delivery is not
+fulfillment: it claims no caller confirmation. Local and browser calls do not
+receive requests, since they carry no authenticated phone identity.
 
 ### Tool activity sounds
 

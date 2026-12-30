@@ -1069,10 +1069,13 @@ class OpenAIRealtimeClient:
                 f"Realtime session configuration was rejected: {self.session_error}"
             )
 
-    async def inject_message(self, text: str) -> None:
+    async def inject_message(
+        self, text: str, *, label: str = "Subagent result"
+    ) -> None:
         """Inject a message into the conversation and trigger a response.
 
-        Used to deliver async subagent results back into the voice conversation.
+        Used to deliver async subagent results, and scheduled requests for the
+        caller, into the voice conversation. ``label`` names the source.
         """
         logger.info(f"Injecting message: {text[:100]}...")
         # A subagent task spawned from a tool callback inherits that tool's
@@ -1089,7 +1092,7 @@ class OpenAIRealtimeClient:
                         "content": [
                             {
                                 "type": "input_text",
-                                "text": f"[Subagent result]: {text}",
+                                "text": f"[{label}]: {text}",
                             }
                         ],
                     }
