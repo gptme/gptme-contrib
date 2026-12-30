@@ -14,6 +14,7 @@ from starlette.routing import Route
 
 from .twilio_integration import (
     PREPARE_PATH,
+    PREPARE_PURPOSE,
     STATUS_PATH,
     _get_config_env,
     build_stream_url,
@@ -31,7 +32,7 @@ async def _prepare(server: "VoiceServer", request: Request) -> PlainTextResponse
     """Prepare the session for a call we just placed, while it rings.
 
     ``create_outbound_call`` sends the parameters it put in the call's
-    TwiML plus the CallSid, signed the same way.
+    TwiML plus the CallSid, signed for this purpose only.
     """
     auth_token = _get_config_env("TWILIO_AUTH_TOKEN")
     try:
@@ -41,9 +42,8 @@ async def _prepare(server: "VoiceServer", request: Request) -> PlainTextResponse
     if (
         not auth_token
         or not isinstance(params, dict)
-        or not verify_stream_params(params, auth_token)
+        or not verify_stream_params(params, auth_token, purpose=PREPARE_PURPOSE)
         or params.get("direction") != "outbound"
-        # TwiML parameters carry the same kind of token but no CallSid.
         or not (call_sid := params.get("call_sid"))
         or not (number := params.get("remote_party"))
     ):

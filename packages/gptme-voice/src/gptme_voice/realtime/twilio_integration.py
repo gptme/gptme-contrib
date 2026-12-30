@@ -125,15 +125,16 @@ def outbound_identity_params(
 STREAM_TOKEN_PARAM = "stream_token"
 STREAM_TOKEN_TTL_SECONDS = 600
 _STREAM_TOKEN_VERSION = "v1"
+# What a signature is good for. Parameters signed for one can't be used as the other.
+STREAM_PURPOSE = "gptme-voice-stream-token"
+PREPARE_PURPOSE = "gptme-voice-prepare-token"
 
 
 def _stream_token_digest(
-    auth_token: str, issued_at: int, params: dict[str, str]
+    auth_token: str, issued_at: int, params: dict[str, str], purpose: str
 ) -> str:
     # Derive a purpose-bound key so the token is never a raw Twilio-auth HMAC.
-    key = hmac.new(
-        auth_token.encode(), b"gptme-voice-stream-token", hashlib.sha256
-    ).digest()
+    key = hmac.new(auth_token.encode(), purpose.encode(), hashlib.sha256).digest()
     body = {k: v for k, v in params.items() if k != STREAM_TOKEN_PARAM}
     message = (
         f"{_STREAM_TOKEN_VERSION}.{issued_at}.".encode()
@@ -143,7 +144,11 @@ def _stream_token_digest(
 
 
 def sign_stream_params(
-    params: dict[str, str], auth_token: str, *, now: float | None = None
+    params: dict[str, str],
+    auth_token: str,
+    *,
+    now: float | None = None,
+    purpose: str = STREAM_PURPOSE,
 ) -> dict[str, str]:
     """Return ``params`` plus a ``stream_token`` authenticating all of them.
 
@@ -155,7 +160,7 @@ def sign_stream_params(
     """
     issued_at = int(time.time() if now is None else now)
     signed = {k: v for k, v in params.items() if k != STREAM_TOKEN_PARAM}
-    digest = _stream_token_digest(auth_token, issued_at, signed)
+    digest = _stream_token_digest(auth_token, issued_at, signed, purpose)
     signed[STREAM_TOKEN_PARAM] = f"{_STREAM_TOKEN_VERSION}.{issued_at}.{digest}"
     return signed
 
@@ -166,6 +171,7 @@ def verify_stream_params(
     *,
     now: float | None = None,
     ttl_seconds: int | None = STREAM_TOKEN_TTL_SECONDS,
+    purpose: str = STREAM_PURPOSE,
 ) -> bool:
     """Check that ``params`` carry a valid ``stream_token``.
 
@@ -186,7 +192,7 @@ def verify_stream_params(
         return False
     if ttl_seconds is not None and current > issued_at + ttl_seconds:
         return False
-    expected = _stream_token_digest(auth_token, issued_at, params)
+    expected = _stream_token_digest(auth_token, issued_at, params, purpose)
     return hmac.compare_digest(expected, digest)
 
 
@@ -235,10 +241,14 @@ def _request_preparation(
     params = outbound_identity_params(
         to_number, {**(settings.custom_params or {}), "call_sid": call_sid}
     )
+    signed = sign_stream_params(params, settings.auth_token, purpose=PREPARE_PURPOSE)
     try:
+        url = server_url(settings.stream_url, PREPARE_PATH)
+        if not url.startswith("https://"):
+            raise ValueError("the parameters can be private and need https")
         request = urllib.request.Request(
-            server_url(settings.stream_url, PREPARE_PATH),
-            data=json.dumps(sign_stream_params(params, settings.auth_token)).encode(),
+            url,
+            data=json.dumps(signed).encode(),
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(request, timeout=5):

@@ -27,7 +27,13 @@ BRIEF = "PRIVATE STANDUP BRIEF"
 class _Placed:
     """What Twilio and the voice server were sent for one outbound call."""
 
-    def __init__(self, monkeypatch, custom_params=None, unreachable=False) -> None:
+    def __init__(
+        self,
+        monkeypatch,
+        custom_params=None,
+        unreachable=False,
+        stream_url="wss://voice.example/twilio",
+    ) -> None:
         self.prepare: dict = {}
         self.twilio: dict = {}
 
@@ -48,7 +54,7 @@ class _Placed:
                 account_sid="AC1",
                 auth_token="test-token",
                 from_number="+15550000",
-                stream_url="wss://voice.example/twilio",
+                stream_url=stream_url,
                 custom_params=custom_params,
             ),
             client_cls=lambda *a: SimpleNamespace(calls=SimpleNamespace(create=create)),
@@ -287,7 +293,7 @@ def test_only_a_signed_request_for_a_new_call_opens_a_session(
     forged = {**placed.prepare, "remote_party": "+15559999"}
 
     async def exercise() -> None:
-        # The TwiML's own parameters are signed too, but name no call.
+        # The TwiML's own parameters are signed too, but not for this.
         for body in (forged, placed.stream_params, [], "x"):
             assert await _post(server, "/outbound/prepare", json=body) == 403
         assert await _post(server, "/outbound/prepare", content=b"{") == 403
@@ -298,6 +304,22 @@ def test_only_a_signed_request_for_a_new_call_opens_a_session(
         assert len(server.made) == 1
 
     asyncio.run(exercise())
+
+
+def test_prepare_request_does_not_open_a_stream(server, monkeypatch) -> None:
+    placed = _Placed(monkeypatch, {"standup_brief": BRIEF})
+
+    async def exercise() -> None:
+        assert await _answer(server, placed.prepare) == []
+        assert server.made == []
+
+    asyncio.run(exercise())
+
+
+def test_parameters_are_not_sent_without_encryption(monkeypatch) -> None:
+    placed = _Placed(monkeypatch, stream_url="ws://voice.example/twilio")
+    assert placed.sid == "CA1"
+    assert placed.prepare == {}
 
 
 def test_call_is_placed_when_the_voice_server_is_unreachable(monkeypatch) -> None:

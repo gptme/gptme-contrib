@@ -372,7 +372,7 @@ follows when it is ready).
 
 For a call placed with `create_outbound_call` or `gptme-voice-call`, the greeting
 is prepared while the callee's phone rings. Right after placing the call, the
-client sends the call's signed parameters to `/outbound/prepare`; Twilio reports
+client sends the call's signed parameters over https to `/outbound/prepare`; Twilio reports
 the end of the call to `/outbound/status`, which closes the session of a call
 nobody answered (after 75 seconds it is closed in any case). Both routes must be
 reachable at the public base URL. If the preparation fails or is too slow, the
