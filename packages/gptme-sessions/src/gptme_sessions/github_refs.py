@@ -99,7 +99,7 @@ _REPO_ASSIGNMENT_RE = re.compile(r"\w=['\"]?[\w.:/-]+/[\w.-]+")
 _CAT_HEREDOC_RE = re.compile(
     r"\$\(\s*cat[ \t]*<<(-?)[ \t]*(['\"\\]?)([A-Za-z0-9_.-]+)['\"]?[ \t]*\n"
 )
-_HEREDOC_MARKER_RE = re.compile(r"__REFS_HEREDOC_\d+__:")
+_HEREDOC_MARKER_RE = re.compile(r"__REFS_HEREDOC_\d+__~")
 _CHECKOUT_BRANCH_RE = re.compile(r"Switched to (?:a new )?branch '([^']+)'")
 
 # Flags whose values are free-form text (bodies, titles, commit messages) that
@@ -555,7 +555,7 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
         quoted = _mask_quoted_with_status(prefix)[1]
         # A shell word, but never a valid repository component in flags, URLs
         # or API paths. Only body extraction may restore its literal contents.
-        marker = f"__REFS_HEREDOC_{len(texts)}__:"
+        marker = f"__REFS_HEREDOC_{len(texts)}__~"
         if m.group(1):
             text = "\n".join(line.lstrip("\t") for line in text.split("\n"))
         texts[marker] = text.rstrip("\n") if quoted else ""
@@ -725,6 +725,8 @@ def _parse_git_push(tokens: list[str]) -> tuple[str | None, str | None] | None:
             branch = dst.removeprefix("refs/heads/") or None
         else:
             branch = refspec.removeprefix("refs/heads/") or None
+    if branch and _HEREDOC_MARKER_RE.search(branch):
+        return remote, None
     if branch in (None, "HEAD"):
         return None
     return remote, branch
@@ -1097,6 +1099,8 @@ def _extract_from_shell(
                         # Without --head, historical checkout state is unknown.
                         # Never infer it from a prior push's destination branch.
                         branch = head_flag if kind == "pr" else None
+                        if branch and _HEREDOC_MARKER_RE.search(branch):
+                            branch = head_repo = None
                         if branch and kind == "pr":
                             if ":" in branch:
                                 owner, branch = branch.split(":", 1)

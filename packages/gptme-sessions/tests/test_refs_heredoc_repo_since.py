@@ -717,6 +717,37 @@ def test_a_literal_repository_with_refs_in_its_name_is_preserved(name: str) -> N
     assert refs(f'gh pr view 12 -R "o/{name}"') == [(f"o/{name.lower()}", 12, "viewed", 1)]
 
 
+def test_heredoc_in_a_head_argument_does_not_invent_a_fork() -> None:
+    call = NormalizedMessage(
+        role="assistant",
+        content="",
+        tool_name="Bash",
+        tool_input={"command": "gh pr create -R o/r --head \"$(cat <<'EOF'\nfeat\nEOF\n)\""},
+        tool_call_id="t",
+    )
+    result = NormalizedMessage(role="tool_result", content=URL, tool_result=URL, tool_call_id="t")
+    event = next(e for e in extract_refs([call, result]) if e.action == "created")
+    assert event.repo == "o/r"
+    assert event.head_repo is None
+    assert event.branch is None
+
+
+def test_heredoc_in_a_push_refspec_does_not_hide_the_push() -> None:
+    call = NormalizedMessage(
+        role="assistant",
+        content="",
+        tool_name="Bash",
+        tool_input={"command": "git push origin \"$(cat <<'EOF'\nfeat\nEOF\n)\""},
+        tool_call_id="t",
+    )
+    result = NormalizedMessage(role="tool_result", content="ok", tool_result="ok", tool_call_id="t")
+    events = extract_refs([call, result])
+    assert len(events) == 1
+    assert events[0].action == "pushed"
+    assert events[0].ok == 1
+    assert events[0].branch is None
+
+
 @pytest.mark.parametrize(
     "write",
     [
