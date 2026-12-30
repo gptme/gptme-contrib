@@ -832,3 +832,48 @@ def test_a_subshell_keeps_the_repo_of_its_parent(redirect: str) -> None:
     assert [r[:2] for r in refs(f'R=o/r; (echo x){redirect}; gh pr view 12 -R "$R"')] == [
         ("o/r", 12)
     ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '"Closes #1$(cat <<EOF\n$N\nEOF\n)"',
+        "\"Closes #1\"$(cat <<'EOF'\n2\nEOF\n)",
+        '"$(cat <<EOF\n$N\nEOF\n)Closes #1"',
+    ],
+)
+def test_text_beside_an_unreadable_heredoc_is_no_link(body: str) -> None:
+    """Bash posts ``Closes #13`` here, so ``#1`` would be the wrong issue."""
+    assert refs(f"N=3; gh pr comment 5 -R o/r --body {body}") == [("o/r", 5, "commented", None)]
+
+
+def test_an_expansion_beside_a_link_in_a_stdin_body_is_no_link() -> None:
+    command = "N=3; gh pr comment 5 -R o/r --body-file - <<EOF\nCloses #1$N\nEOF"
+    assert refs(command) == [("o/r", 5, "commented", None)]
+
+
+def test_text_beside_a_literal_heredoc_is_joined_like_bash_does() -> None:
+    body = "\"Closes #1$(cat <<'EOF'\n2\nEOF\n)\""
+    assert LINKED in refs(f"gh pr comment 5 -R o/r --body {body}")
+
+
+@pytest.mark.parametrize("name", ['"$(git branch --show-current)"', '"$B"', "feat/`date`", "x:$B"])
+def test_a_branch_the_shell_computes_is_unknown(name: str) -> None:
+    def branches(command: str) -> list[tuple[str, str | None, str | None]]:
+        call = NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_input={"command": command},
+            tool_call_id="t",
+        )
+        result = NormalizedMessage(
+            role="tool_result", content=URL, tool_result=URL, tool_call_id="t"
+        )
+        return [(e.action, e.branch, e.head_repo) for e in extract_refs([call, result])]
+
+    # A create with a substitution in it is not credited from its output at all.
+    created = branches(f"gh pr create -R o/r --head {name} --body x")
+    assert created in ([], [("created", None, None)])
+    assert branches(f"git push origin {name}") == [("pushed", None, None)]
+    assert branches("git push origin feat/x") == [("pushed", "feat/x", None)]

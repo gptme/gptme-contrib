@@ -101,6 +101,8 @@ _CAT_HEREDOC_RE = re.compile(
     r"\$\(\s*cat[ \t]*<<(-?)[ \t]*(['\"\\]?)([A-Za-z0-9_.-]+)['\"]?[ \t]*\n"
 )
 _HEREDOC_MARKER_RE = re.compile(r"__REFS_HEREDOC_\d+__~")
+# Stands for text only the shell knows. A body that contains it is not read.
+_UNKNOWN_TEXT = "__REFS_PARAMETER__"
 _CHECKOUT_BRANCH_RE = re.compile(r"Switched to (?:a new )?branch '([^']+)'")
 
 # Flags whose values are free-form text (bodies, titles, commit messages) that
@@ -480,18 +482,14 @@ def _expand_repos(text: str, repos: dict[str, str], *, mask_unknown: bool = Fals
             if match:
                 value = repos.get(match[1] or match[2])
                 out.append(
-                    value
-                    if value is not None
-                    else "__REFS_PARAMETER__"
-                    if mask_unknown
-                    else match[0]
+                    value if value is not None else _UNKNOWN_TEXT if mask_unknown else match[0]
                 )
                 i += len(match[0])
                 continue
             if mask_unknown and i + 1 < len(text) and text[i + 1] in "{0123456789@*#?$!-":
                 # Complex and special parameters are not evaluated. A body with
                 # one is opaque, including defaults that themselves contain refs.
-                out.append("__REFS_PARAMETER__")
+                out.append(_UNKNOWN_TEXT)
                 i += 1
                 continue
         out.append(char)
@@ -534,7 +532,7 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
         if not m.group(2) and any(ch in text for ch in ("$", "`", "\\")):
             # Unquoted heredocs expand parameters/arithmetic and remove escaped
             # newlines. Keep the argument opaque, without trusting raw links.
-            text = ""
+            text = _UNKNOWN_TEXT
         # Only a quoted substitution preserves the text as one body argument.
         # An unquoted result undergoes field splitting and globbing; retain the
         # opaque argument but do not claim its complete text as a literal body.
@@ -563,7 +561,7 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
             marker = f"__REFS_HEREDOC_{marker_id}__~"
         if m.group(1):
             text = "\n".join(line.lstrip("\t") for line in text.split("\n"))
-        texts[marker] = text.rstrip("\n") if quoted else ""
+        texts[marker] = text.rstrip("\n") if quoted else _UNKNOWN_TEXT
         out.append(marker)
         pos = end.end() + closing.end()
     return "".join(out) + cmd[pos:]
@@ -687,6 +685,11 @@ def _parse_gh_flags(
     return repo_flag, head_flag, bodies, positionals, stdin_body
 
 
+def _is_computed(branch: str) -> bool:
+    """Whether the shell computes this name, so the branch is not known here."""
+    return "$" in branch or "`" in branch or bool(_HEREDOC_MARKER_RE.search(branch))
+
+
 def _parse_git_push(tokens: list[str]) -> tuple[str | None, str | None] | None:
     """Parse ``git [-C dir] push [opts] [remote] [refspec]`` -> ``(remote, branch)``."""
     if not tokens or tokens[0].rsplit("/", 1)[-1] != "git":
@@ -730,7 +733,7 @@ def _parse_git_push(tokens: list[str]) -> tuple[str | None, str | None] | None:
             branch = dst.removeprefix("refs/heads/") or None
         else:
             branch = refspec.removeprefix("refs/heads/") or None
-    if branch and _HEREDOC_MARKER_RE.search(branch):
+    if branch and _is_computed(branch):
         return remote, None
     if branch in (None, "HEAD"):
         return None
@@ -1087,7 +1090,6 @@ def _extract_from_shell(
                 # a heredoc beside one cannot prove any literal linked reference.
                 body_words = _command_words(_expand_repos(expanded_seg, {}, mask_unknown=True))
                 _, _, bodies, _, _ = _parse_gh_flags(body_words[3:])
-                bodies = [body for body in bodies if "__REFS_PARAMETER__" not in body]
                 default_repo = (
                     _repo_flag_slug(repo_flag)
                     if repo_flag
@@ -1099,6 +1101,7 @@ def _extract_from_shell(
                     _HEREDOC_MARKER_RE.sub(lambda m: heredocs.get(m[0], m[0]), body)
                     for body in bodies
                 ]
+                bodies = [body for body in bodies if _UNKNOWN_TEXT not in body]
 
                 if action == "created":
                     # Recover created ref from paired result URL. Without a paired
@@ -1123,7 +1126,7 @@ def _extract_from_shell(
                         # Without --head, historical checkout state is unknown.
                         # Never infer it from a prior push's destination branch.
                         branch = head_flag if kind == "pr" else None
-                        if branch and _HEREDOC_MARKER_RE.search(branch):
+                        if branch and _is_computed(branch):
                             branch = head_repo = None
                         if branch and kind == "pr":
                             if ":" in branch:
