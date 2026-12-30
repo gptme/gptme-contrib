@@ -182,6 +182,28 @@ def test_unanswered_call_closes_its_session(server, monkeypatch) -> None:
     asyncio.run(exercise())
 
 
+def test_preparation_that_stalls_is_given_up_without_a_status(
+    server, monkeypatch
+) -> None:
+    placed = _Placed(monkeypatch)
+    monkeypatch.setattr(server_mod, "OUTBOUND_TTL_SECONDS", 0.1)
+
+    async def stall(self) -> None:
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(_Client, "connect", stall)
+
+    async def exercise() -> None:
+        await _post(server, "/outbound/prepare", json=placed.prepare)
+        await asyncio.sleep(0.05)
+        assert not _closed(server.made[0])
+        await asyncio.sleep(0.1)
+        assert _closed(server.made[0])
+        assert server._prewarm_tasks == server._prewarm_call_sids == {}
+
+    asyncio.run(exercise())
+
+
 def test_call_that_ended_before_the_request_is_not_prepared(
     server, monkeypatch
 ) -> None:
@@ -344,7 +366,7 @@ def test_placed_call_is_forgotten_once_its_request_has_expired(
     server, monkeypatch
 ) -> None:
     placed = _Placed(monkeypatch)
-    monkeypatch.setattr(server_mod, "STREAM_TOKEN_TTL_SECONDS", -0.9)
+    monkeypatch.setattr(server_mod, "STREAM_TOKEN_TTL_SECONDS", -60.9)
 
     async def exercise() -> None:
         await _post(server, "/outbound/prepare", json=placed.prepare)

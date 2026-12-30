@@ -2100,8 +2100,9 @@ class VoiceServer:
     def _remember_outbound_call(self, call_sid: str) -> None:
         """Refuse to prepare *call_sid* again while a signed request is valid."""
         self._outbound_call_sids.add(call_sid)
+        # A request may be dated up to 60 s ahead of our clock.
         asyncio.get_running_loop().call_later(
-            STREAM_TOKEN_TTL_SECONDS + 1, self._outbound_call_sids.discard, call_sid
+            STREAM_TOKEN_TTL_SECONDS + 61, self._outbound_call_sids.discard, call_sid
         )
 
     def _evict_stale_prewarms(self) -> None:
@@ -2320,6 +2321,9 @@ class VoiceServer:
                 self._forget_prewarm_call_sid(num)
 
         task.add_done_callback(_cleanup)
+        # The limit on a finished session starts when it is stored. One that is
+        # still loading or connecting by then is given up here.
+        asyncio.get_running_loop().call_later(self._prewarm_ttl(key), task.cancel)
 
     async def _wait_until_greeting_ready(self, from_number: str) -> None:
         """Let the phone ring until the greeting is ready, for a bounded time."""
