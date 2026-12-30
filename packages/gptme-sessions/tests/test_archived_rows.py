@@ -559,9 +559,12 @@ def test_restored_copy_that_is_deleted_again_stays_searchable(env: dict, same_te
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     victim.unlink()
     build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
-    victim.write_text(original if same_text else original.replace("zebra", "okapi"))
+    restored = original if same_text else original.replace("zebra", "okapi")
+    assert len(restored.encode()) == len(original.encode())
+    victim.write_text(restored)
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     assert bool(_citations(index, "zebra")) is same_text
+    assert bool(_citations(index, "okapi")) is not same_text
 
     victim.unlink()
     stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])

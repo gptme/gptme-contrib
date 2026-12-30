@@ -452,9 +452,9 @@ lack both; the next `seal` adds them. `--json` counts side files apart, under `s
 gptme-sessions index --archive ~/archive/sessions   # repeatable; the directories passed to 'seal --out'
 ```
 
-When a transcript has left the disk and the index had read it in that place, a sealed bundle holds
+When a transcript has left the disk, the index had read it in that place, and a sealed bundle holds
 the exact file the index read (same size, mtime and inode, and the member's sha256 still verifies),
-and `index --archive` then keeps the session's turns, refs and citations and sets
+`index --archive` keeps the session's turns, refs and citations and sets
 `sessions.archived_at`. `search`, `read` and `sql` work on it as before. A session with no such
 bundle is dropped, as it always was. A transcript that reappears on disk is re-read and is no longer
 archived, so a copy restored from the bundle carries its own inode, mtime and bytes. When that copy
