@@ -87,7 +87,8 @@ class PreparedGreeting:
         # the callbacks while an event is on its way into the queue.
         def record(*args: Any) -> None:
             self._held.append((name, args))
-            if name == "on_audio":
+            # A reply that ends without audio has nothing more to wait for.
+            if name in ("on_audio", "on_response_end"):
                 self.ready.set()
 
         return record

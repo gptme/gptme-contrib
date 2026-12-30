@@ -57,6 +57,18 @@ def _prepare(client, **kwargs) -> PreparedGreeting:
     )
 
 
+def test_greeting_that_ends_without_audio_does_not_keep_the_phone_ringing() -> None:
+    async def exercise() -> None:
+        client = _Client()
+        prepared = _prepare(client)
+        client.on_response_start()
+        assert not prepared.ready.is_set()
+        client.on_response_end()
+        assert prepared.ready.is_set()
+
+    asyncio.run(exercise())
+
+
 def test_held_events_play_in_order_with_ones_arriving_during_playback() -> None:
     async def exercise() -> None:
         client = _Client()

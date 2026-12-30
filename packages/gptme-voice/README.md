@@ -355,7 +355,8 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 
 An incoming call keeps ringing while the server connects to the provider and
 generates the greeting, and is answered when the greeting is ready to play
-(at most 6 seconds later; after that it is answered anyway and starts cold).
+(at most 6 seconds later; after that it is answered anyway, and the greeting
+follows when it is ready).
 Each phone call's record has `metadata.answer_to_first_audio_ms`: the time from
 the start of the media stream to the first audio sent to the caller.
 
