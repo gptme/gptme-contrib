@@ -553,7 +553,12 @@ class GPTLiveClient(OpenAIRealtimeClient):
             )
         if started:
             self._response_started.set()  # a typed message waits for its reply
-            self._caller_answered.set()
+            # The base class waits for ``_response_idle`` after a reply starts;
+            # that is not kept here. A message handed over during a reply would
+            # be counted as not covered by it, so the turn ends with the reply.
+            self._turn_settled.clear()
+        else:
+            self._turn_settled.set()
         callback = self.on_response_start if started else self.on_response_end
         if callback:
             await self._call_callback(callback)

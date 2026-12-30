@@ -545,8 +545,8 @@ class OpenAIRealtimeClient:
         self._response_idle = asyncio.Event()
         self._response_idle.set()
         # Clear from the caller's speech until a reply to it starts.
-        self._caller_answered = asyncio.Event()
-        self._caller_answered.set()
+        self._turn_settled = asyncio.Event()
+        self._turn_settled.set()
         self._response_requested = False
         # Set on response.created; lets a typed message wait for its own reply
         # to be acknowledged before the next one is allowed through.
@@ -889,8 +889,8 @@ class OpenAIRealtimeClient:
         self._response_idle = asyncio.Event()
         self._response_idle.set()
         # Clear from the caller's speech until a reply to it starts.
-        self._caller_answered = asyncio.Event()
-        self._caller_answered.set()
+        self._turn_settled = asyncio.Event()
+        self._turn_settled.set()
         self._response_started = asyncio.Event()
         self._typed_response_tag = None
         self.session_error = None
@@ -1119,13 +1119,13 @@ class OpenAIRealtimeClient:
         await self.wait_until_ready()
         while True:
             # Outside the lock: a tool's reply must not wait for the caller.
-            await self._wait_caller_answered()
+            await self._wait_turn_settled()
             async with self._tool_response_lock:
                 await self._wait_response_idle()
                 # The call ended, or is about to, while this waited its turn.
                 if self._closing or (abandon is not None and abandon()):
                     return False
-                if not self._caller_answered.is_set():
+                if not self._turn_settled.is_set():
                     continue
                 return await self._send_injected(
                     text,
@@ -1135,14 +1135,14 @@ class OpenAIRealtimeClient:
                     abandon=abandon,
                 )
 
-    async def _wait_caller_answered(self) -> None:
+    async def _wait_turn_settled(self) -> None:
         """Wait until the caller's current turn has a reply, or never gets one."""
         try:
             await asyncio.wait_for(
-                self._caller_answered.wait(), _CALLER_TURN_TIMEOUT_SECONDS
+                self._turn_settled.wait(), _CALLER_TURN_TIMEOUT_SECONDS
             )
         except asyncio.TimeoutError:
-            self._caller_answered.set()
+            self._turn_settled.set()
 
     async def _wait_response_idle(self) -> None:
         while not self._response_idle.is_set():
@@ -1184,7 +1184,7 @@ class OpenAIRealtimeClient:
                 await before_reply()
                 if self._closing or (abandon is not None and abandon()):
                     return False
-                if not self._caller_answered.is_set():
+                if not self._turn_settled.is_set():
                     # The caller started to speak. The provider replies to that
                     # by itself, with this message in the conversation.
                     return True
@@ -1745,7 +1745,7 @@ class OpenAIRealtimeClient:
         # VAD events
         elif event_type == "input_audio_buffer.speech_started":
             self.caller_speech_generation += 1
-            self._caller_answered.clear()
+            self._turn_settled.clear()
             logger.debug("Speech detected")
             if self.on_speech_started:
                 await self._call_callback(self.on_speech_started)
@@ -1769,7 +1769,7 @@ class OpenAIRealtimeClient:
             self._reply_audio_bytes = 0
             self._reply_budget_cancelled = False
             self._response_requested = False
-            self._caller_answered.set()
+            self._turn_settled.set()
             self._response_idle.clear()
             if self._typed_response_tag in (None, _typed_response_tag(event)):
                 self._response_started.set()

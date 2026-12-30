@@ -322,7 +322,7 @@ def test_transcripts_are_segmented_by_turn() -> None:
     asyncio.run(_run())
 
 
-def test_a_waiting_message_goes_in_once_the_caller_is_being_answered() -> None:
+def test_a_waiting_message_goes_in_once_the_caller_has_been_answered() -> None:
     async def _run() -> None:
         with pytest.MonkeyPatch.context() as mp:
             client, ws = await _connected(mp)
@@ -334,6 +334,10 @@ def test_a_waiting_message_goes_in_once_the_caller_is_being_answered() -> None:
             assert ws.types() == ["session.start"]
             ws.push(_said("Sure."))
             ws.push(_audio(0.2, loud=True))
+            await _settle()
+            # Handed over now, the reply under way would not count as covering it.
+            assert ws.types() == ["session.start"]
+            ws.push(_audio(1.0, loud=False))
             await asyncio.wait_for(task, 2)
             assert ws.types() == ["session.start", "session.commentary.append"]
             await client.disconnect()
