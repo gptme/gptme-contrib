@@ -59,6 +59,8 @@ _DYNAMIC_NAMES = {
     *("__import__", "__builtins__"),
 }
 _DYNAMIC_MODULES = {"builtins", "importlib"}
+# As an attribute, or as the string that `getattr` takes.
+_DYNAMIC_ATTRIBUTES = {"__dict__", "__setattr__", "__globals__", "f_globals"}
 
 
 def _lines(patch: str | None, sign: str) -> list[str]:
@@ -83,13 +85,17 @@ def _copied_environ(value: ast.expr) -> list[ast.expr]:
 
 
 def _is_dynamic(node: ast.AST) -> bool:
-    """Whether ``node`` can bind a name out of sight of the parser."""
+    """Whether ``node`` can bind a name out of sight of the parser.
+
+    This knows the usual ways, not every way: Python can always build a name at
+    run time. It keeps honest code sorted right, it is no sandbox.
+    """
     if isinstance(node, ast.Name):
         return node.id in _DYNAMIC_NAMES
     if isinstance(node, ast.Attribute):
-        return node.attr == "__dict__"
-    if isinstance(node, ast.Constant):  # `getattr(os, "__dict__")`
-        return bool(node.value == "__dict__")
+        return node.attr in _DYNAMIC_ATTRIBUTES
+    if isinstance(node, ast.Constant):
+        return node.value in _DYNAMIC_ATTRIBUTES
     if isinstance(node, ast.Import):
         return any(a.name.split(".")[0] in _DYNAMIC_MODULES for a in node.names)
     if isinstance(node, ast.ImportFrom):
