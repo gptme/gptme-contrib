@@ -341,6 +341,43 @@ def test_a_waiting_message_goes_in_once_the_caller_is_being_answered() -> None:
     asyncio.run(_run())
 
 
+def test_a_caller_who_answers_in_the_quiet_tail_heard_the_reply() -> None:
+    """The reply is still open then, and its silence may still be queued."""
+    import audioop
+
+    from gptme_voice.realtime.playback import TwilioPlayback, is_quiet
+
+    async def _run(speech_seconds: float) -> int:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            playback = TwilioPlayback(None, "MZ-test")
+
+            async def _on_audio(pcm: bytes) -> None:
+                narrow, _ = audioop.ratecv(pcm, 2, 1, 24000, 8000, None)
+                mulaw = audioop.lin2ulaw(narrow, 2)
+                playback.audio_sent(len(mulaw), quiet=is_quiet(mulaw))
+
+            client.on_audio = _on_audio
+            client.on_response_start = playback.response_started
+            client.on_response_end = playback.response_finished
+            client.on_speech_started = playback.cancel_hangup
+            ws.push({"type": "session.started", "session": {}})
+            ws.push(_said("The brief."))
+            ws.push(_audio(speech_seconds, loud=True))
+            ws.push(_audio(0.5, loud=False))
+            await _settle()
+            await asyncio.sleep(0.15)
+            ws.push(_heard("Thanks"))
+            await _settle()
+            await client.disconnect()
+            (cut,) = playback.cuts
+            return cut.heard
+
+    assert asyncio.run(_run(0.1)) == 1
+    # Still speaking when the caller starts: that is a cut.
+    assert asyncio.run(_run(2.0)) == 0
+
+
 def test_unsupported_events_dropped_and_injected_text_becomes_commentary() -> None:
     async def _run() -> None:
         with pytest.MonkeyPatch.context() as mp:

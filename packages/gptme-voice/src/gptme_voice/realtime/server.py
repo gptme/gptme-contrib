@@ -107,7 +107,7 @@ from .planned_calls import (
     planned_call_guidance,
     unasked_skip_question,
 )
-from .playback import TwilioPlayback
+from .playback import TwilioPlayback, is_quiet
 from .resumable import ResumableSocket
 from .session_brief import record_session_brief
 from .tool_bridge import GptmeToolBridge
@@ -3317,7 +3317,9 @@ class VoiceServer:
                             )
                             assert playback is not None
                             async with playback.send_lock:
-                                playback.audio_sent(len(payload))
+                                playback.audio_sent(
+                                    len(payload), quiet=is_quiet(payload)
+                                )
                                 await self._send_to_twilio(
                                     websocket, _stream_sid, payload
                                 )
