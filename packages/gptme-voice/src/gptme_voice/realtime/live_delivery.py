@@ -8,6 +8,7 @@ installing gptme-voice (as with ``planned_calls``).
 
 import hashlib
 import hmac
+import http.client
 import json
 import time
 import urllib.error
@@ -111,7 +112,13 @@ def deliver_into_live_call(
         try:
             status = post(base_url, auth_token, body)
             errors = 0
-        except (OSError, ValueError, KeyError, TypeError):
+        except (
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+            KeyError,
+            TypeError,
+        ):
             # Includes HTTPError: a server without this route answers 404.
             errors += 1
             if not seen_live or errors >= _MAX_CONSECUTIVE_ERRORS:

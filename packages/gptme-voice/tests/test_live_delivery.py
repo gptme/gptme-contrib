@@ -7,6 +7,7 @@ client and a Twilio media-stream WebSocket; only the voice model is faked.
 import asyncio
 import contextlib
 import functools
+import http.client
 import json
 import socket
 import time
@@ -522,6 +523,9 @@ def test_scheduler_outcomes():
     down = OSError("refused")
     # An old or stopped server must never cost the caller their standup.
     assert _outcome([down]) == "no_live_call"
+    cut_off = http.client.IncompleteRead(b"")
+    assert _outcome([cut_off]) == "no_live_call"
+    assert _outcome(["injected", cut_off, "delivered"]) == "delivered"
     # A reconnecting stream or a short outage is not the end of the call.
     assert _outcome(["injected", "no_live_call", "delivered"]) == "delivered"
     assert _outcome(["injected", down, down, "delivered"]) == "delivered"
