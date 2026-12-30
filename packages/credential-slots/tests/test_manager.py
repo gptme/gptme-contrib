@@ -1128,3 +1128,37 @@ class TestExpiryAndJsonGuards:
         assert fresh is False
         assert reason.startswith(REASON_WITHIN_GRACE)
         assert reason_is_refreshable(reason) is True
+
+
+_BAD_NAMES = ["/../../escaped", "../escaped", "a/b", "a\\b", "a\0b", "", ".", ".."]
+
+
+@pytest.mark.parametrize("sub", _BAD_NAMES)
+def test_slot_name_must_be_a_plain_name(tmp_path: Path, sub: str) -> None:
+    creds = tmp_path / "creds"
+    creds.mkdir()
+    # Exists, so that `.credentials.json./../../escaped` resolves on disk.
+    (creds / ".credentials.json.").mkdir()
+    _write_slot(tmp_path / "escaped", _ms_from_now(3600))
+    before = sorted(tmp_path.rglob("*"))
+    mgr = SlotManager(creds_dir=creds, subscriptions=["bob"])
+    for method in (
+        mgr.slot_path,
+        mgr.fingerprint_path,
+        mgr.read_slot_expiry,
+        mgr.slot_is_fresh,
+        mgr.slot_has_refresh_token,
+        mgr.read_stored_fingerprint,
+        mgr.capture_slot_fingerprint,
+    ):
+        with pytest.raises(ValueError, match="invalid subscription name"):
+            method(sub)
+    assert sorted(tmp_path.rglob("*")) == before
+    with pytest.raises(ValueError, match="invalid subscription name"):
+        SlotManager(creds_dir=creds, subscriptions=["bob", sub])
+
+
+@pytest.mark.parametrize("sub", ["bob", "erik@example.com", "a..b", "work 2", "ö"])
+def test_ordinary_slot_names_are_accepted(tmp_path: Path, sub: str) -> None:
+    mgr = SlotManager(creds_dir=tmp_path, subscriptions=[sub])
+    assert mgr.slot_path(sub) == tmp_path / f".credentials.json.{sub}"
