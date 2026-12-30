@@ -160,7 +160,9 @@ class LiveCalls:
         if call is None or call not in self._calls:
             return {}
         self._calls = [other for other in self._calls if other is not call]
-        if reconnect_seconds > 0:
+        # The old leg can finish closing after the new one has opened.
+        reconnected = any(other.party == call.party for other in self._calls)
+        if reconnect_seconds > 0 and not reconnected:
             self._dropped[call.party] = time.monotonic() + reconnect_seconds
         for injected in call.injected.values():
             if injected.task is not None:

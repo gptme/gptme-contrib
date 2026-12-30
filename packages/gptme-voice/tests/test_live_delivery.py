@@ -222,6 +222,22 @@ def test_a_dropped_stream_that_never_returns_falls_back_to_dialing(run):
     run(scenario)
 
 
+def test_an_old_leg_that_closes_after_the_reconnect_does_not_delay_dialing():
+    from gptme_voice.realtime.live_calls import LiveCall, LiveCalls, LiveRequest
+
+    async def main():
+        calls = LiveCalls(None)
+        old, new = (LiveCall("CA1", PHONE, [], lambda: False, ()) for _ in range(2))
+        calls.open(old)
+        calls.open(new)
+        calls.close(old, reconnect_seconds=90)
+        calls.close(new)
+        request = LiveRequest("r", PHONE, "daily standup", BRIEF)
+        assert await calls.deliver(request) == "no_live_call"
+
+    asyncio.run(main())
+
+
 class _Socket:
     """Records what the client sends; every send yields, as a real one can."""
 
