@@ -396,7 +396,9 @@ class SubscriptionManager:
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if result.returncode == 0 and result.stdout.strip():
-                return dict(json.loads(result.stdout))
+                parsed = json.loads(result.stdout)
+                if isinstance(parsed, dict):
+                    return dict(parsed)
         except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
             pass
         # Stale-cache fallback: prefer a degraded reading over "could not check usage"
@@ -405,7 +407,7 @@ class SubscriptionManager:
             try:
                 now_ts = datetime.now(tz=timezone.utc).timestamp()
                 data = json.loads(stale_cache.read_text(encoding="utf-8"))
-                if data.get("_ok"):
+                if isinstance(data, dict) and data.get("_ok"):
                     scraped = _scrape_epoch(data)
                     observed_ts = (
                         scraped if scraped is not None else stale_cache.stat().st_mtime
@@ -529,7 +531,7 @@ class SubscriptionManager:
                     return None
                 payload["hold_until"] = hold_until
                 return payload
-            except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
                 path.unlink(missing_ok=True)
                 return None
 
