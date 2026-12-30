@@ -5305,6 +5305,20 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         console.print(f"\n[dim]Run with --update to sync {out_of_sync} out-of-sync tasks[/]")
 
 
+#: How much finishing a task helps an open task that depends on it, by that task's
+#: state: work under way first, then scheduled work, then the backlog. The states with 0
+#: don't start just because a dependency is finished. Tasks whose work is done, also
+#: those in review, are not counted: nothing is waiting for the dependency any more.
+PLAN_STATE_WEIGHTS = {
+    "active": 2.0,
+    "todo": 1.5,
+    "backlog": 1.0,
+    "waiting": 0.0,
+    "draft": 0.0,
+    "someday": 0.0,
+}
+
+
 @cli.command()
 @click.argument("task_id")
 @click.option(
@@ -5373,23 +5387,27 @@ def plan(task_id: str, output_json: bool):
     # Find all tasks that depend on this task (reverse dependency lookup)
     dependent_tasks = []
     for t in all_tasks:
-        if task.name in t.requires:
+        if task.name in t.requires and t.state not in (
+            "ready_for_review",
+            "done",
+            "cancelled",
+            "expired",
+        ):
             dependent_tasks.append(t)
 
     # Calculate impact score
     # Scoring:
     # - Base: 1 point per dependent task
     # - Priority bonus: high=3, medium=2, low=1
-    # - State bonus: active=2, backlog=1 (these would benefit most from unblocking)
+    # - State bonus: PLAN_STATE_WEIGHTS
     impact_score = 0.0
     priority_weights = {"high": 3, "medium": 2, "low": 1}
-    state_weights = {"active": 2, "backlog": 1}
 
     impact_details = []
     for dep_task in dependent_tasks:
         task_impact = 1.0  # Base score
         task_impact += priority_weights.get(dep_task.priority or "", 0)
-        task_impact += state_weights.get(dep_task.state or "", 0)
+        task_impact += PLAN_STATE_WEIGHTS.get(normalize_state(dep_task.state or "", warn=False), 0)
         impact_score += task_impact
         impact_details.append(
             {
@@ -5468,7 +5486,7 @@ def plan(task_id: str, output_json: bool):
 
         console.print(table)
     else:
-        console.print("\n[dim]No tasks depend on this task (leaf node).[/]")
+        console.print("\n[dim]No open task depends on this task (leaf node).[/]")
 
     # Summary recommendation
     console.print()
