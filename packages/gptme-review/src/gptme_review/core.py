@@ -15,9 +15,11 @@ Two review engines live here:
     files, follow callers, and check whether a claim in the diff is actually
     true — the capability Greptile approximates with repo-wide RAG.  Slower.
 
-The prompt builder is a faithful port of ``gptme.cli.cmd_review_pr``'s so that
-both engines review against identical instructions and the comparison between
-them is about *capability*, not prompt drift.
+The prompt builder originated from ``gptme.cli.cmd_review_pr``'s, but has
+since diverged (for example, it appends trusted ``extra_context`` after the
+untrusted payload for prefix caching and maintains its own review criteria).
+It is not kept in lockstep, so compare the two engines with prompt drift in
+mind.
 """
 
 from __future__ import annotations
@@ -712,7 +714,7 @@ _JSON_BLOCK_RE = re.compile(r"```json\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
-# Prompt construction (ported from gptme.cli.cmd_review_pr._build_review_prompt)
+# Prompt construction (originally ported from gptme.cli.cmd_review_pr._build_review_prompt; has diverged)
 # ---------------------------------------------------------------------------
 
 
