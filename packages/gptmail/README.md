@@ -346,7 +346,8 @@ for it. `pull` and `watch` leave mail for another machine alone. Mail to the pla
 has no `to_host`, so every machine that pulls gets its own copy, as before: address
 `agent@host` when only one should answer. Set `GPTMAIL_HOST` on every
 machine of such an agent: without it, a machine can't recognize mail meant for another
-one, and sending to your own agent is refused. `broadcast` goes to the plain entry once,
+one, and sending to your own agent is refused. `pull` from an `agent@host` entry also
+refuses mail that doesn't name that host in `from_host`. `broadcast` goes to the plain entry once,
 or to every machine if there is no plain entry.
 
 A status note (`--progress`) carries `receipt_for` instead of `in_reply_to`. It doesn't

@@ -25,7 +25,7 @@ EVERY_HARNESS = "*"
 # Which harnesses' sessions each index version reads again: ``("copilot",)`` names
 # them, ``("*",)`` is all of them. None is a rebuild, for a version that changes a
 # table, or what is stored for harnesses you cannot name.
-UPGRADES: dict[int, tuple[str, ...] | None] = {19: None, 20: None}
+UPGRADES: dict[int, tuple[str, ...] | None] = {19: None, 20: ("*",)}
 _TARGET = "upgrading_to"  # meta key: sessions due for this version are listed in upgrade_due
 
 
@@ -86,7 +86,7 @@ def due_share(path: Path) -> float | None:
     continues a second index instead.
 
     An upgrade in place grows the file too, until SQLite has reused the space of the
-    replaced rows: by a quarter to a third when every session is read again.
+    replaced rows: by up to a third when every session is read again and its turns changed.
     """
     if not path.exists():
         return 0.0

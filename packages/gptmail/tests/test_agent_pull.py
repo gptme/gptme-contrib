@@ -215,6 +215,27 @@ def test_pull_refuses_message_claiming_another_sender(pull_workspace: Path) -> N
     assert not list(local_inbox.glob(".delivery-*")), "temp file must be cleaned up"
 
 
+@pytest.mark.parametrize(("host", "imported"), [(None, False), ("laptop", False), ("server", True)])
+def test_pull_from_a_per_host_entry_imports_only_that_hosts_mail(
+    pull_workspace: Path, host: str | None, imported: bool
+) -> None:
+    registry = pull_workspace / "erik" / "messages" / "agents.yaml"
+    entry = yaml.safe_load(registry.read_text())["gordon"]
+    registry.write_text(yaml.dump({"gordon@server": entry}))
+    outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    name = _write_outbox_msg(outbox, sender="gordon", recipient="erik", subject="From a machine")
+    if host:
+        message = outbox / name
+        message.write_text(message.read_text().replace("to: erik", f"to: erik\nfrom_host: {host}"))
+
+    result = CliRunner().invoke(agent, ["pull"])
+    assert result.exit_code == 0, result.output
+    assert ("refusing" in result.output) is not imported
+
+    inbox = pull_workspace / "erik" / "messages" / "inbox"
+    assert [f.name for f in inbox.glob("*.md")] == ([name] if imported else [])
+
+
 def test_pull_refuses_message_addressed_to_someone_else(
     pull_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

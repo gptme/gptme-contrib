@@ -7,6 +7,7 @@ module under the file-size ratchet.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from collections.abc import Callable
@@ -171,6 +172,88 @@ def _tokenize(command: str) -> list[str] | None:
 # End of one shell command: the fallback reads each pattern match up to here.
 _DIR_CHANGE_RE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)\b|\s-C\s")
 _SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
+_HEREDOC_OPEN_RE = re.compile(r"(?<!<)<<(?!<)")
+_BACKTICK_RE = re.compile(r"`|[<>]\(")
+_SHELL_SINK_RE = re.compile(
+    r"\|&?\s*(?:\S+\s+)*?(?:bash|sh|zsh|dash|xargs|source|eval)\b|\b(?:source|eval)\b"
+)
+# Commands that read a heredoc as data: ``cat`` prints it, ``gh``/``git`` take it
+# as a body or message (``--body-file - <<EOF``). Anything else may run it.
+_HEREDOC_DATA_COMMANDS = {"cat", "gh", "git"}
+
+
+# The only shell text the backtick exemption reads. Anything else, such as
+# ``$(``, ``${``, ``$'``, ``(``, ``<`` or a stray backslash, can change
+# how later quotes pair up, so it ends the exemption instead of being parsed.
+_PLAIN_SHELL_RE = re.compile(
+    r"""(?P<single>'[^']*')
+    | "(?:[^"\\$`]|\\[\s\S]|\$(?=\w))*"
+    | (?P<separator>&&|\|\||[;|\n])
+    | [ \t]+ | \\\n
+    | (?<![^\s;&|])(?<!\\\n)\#[^\n]*
+    | \d?>>?(?:&\d|(?![&|(<>]))
+    | (?:[\w./=:@,+%~^?*\[\]}-]|\{(?=[\w}])|\$(?=\w)|(?<=\w)\#)+
+    """,
+    re.VERBOSE,
+)
+
+
+# ``gh`` commands that treat their arguments as data. Others may run them:
+# ``alias set --shell``, ``codespace ssh``, or an alias or extension.
+_GH_DATA_COMMANDS = {"api", "issue", "pr", "release", "run", "search"}
+
+
+def _single_quoted_gh_backtick_end(
+    text: str,
+    pos: int,
+    assign_re: re.Pattern[str],
+    wrappers: frozenset[str] | set[str],
+) -> int | None:
+    """End of the exempt single-quoted span containing the backtick at ``pos``,
+    or None. Require a direct ``gh`` command, only plain shell text before the
+    quoted word, no heredoc and no shell sink after it."""
+    if text[pos] != "`" or _HEREDOC_OPEN_RE.search(text):
+        return None
+    cmd_start = i = 0
+    while (m := _PLAIN_SHELL_RE.match(text, i)) and m.end() <= pos:
+        i = m.end()
+        if m["separator"]:
+            cmd_start = i
+    if not m or not m["single"] or _SHELL_SINK_RE.search(text[m.end() :]):
+        return None
+    # Include the complete quoted word so tokenization never sees an open
+    # quote. In particular, whitespace in an assignment value is not a new
+    # command word. The plain-shell scan above still bounds what we accept.
+    try:
+        words = shlex.split(_CONTINUATION_RE.sub("", text[cmd_start : m.end()]))
+    except ValueError:
+        return None
+    while words and (assign_re.match(words[0]) or words[0] in wrappers):
+        words.pop(0)
+    if (
+        len(words) > 1
+        and os.path.basename(words[0]) == "gh"
+        and words[1] in _GH_DATA_COMMANDS
+    ):
+        return m.end()
+    return None
+
+
+def _hidden_backtick(
+    text: str, assign_re: re.Pattern[str], wrappers: frozenset[str] | set[str]
+) -> str | None:
+    """Find hidden substitutions, classifying each quoted backtick span once."""
+    literal_end = 0
+    for m in _BACKTICK_RE.finditer(text):
+        if m.group(0) == "`":
+            if m.start() < literal_end:
+                continue
+            end = _single_quoted_gh_backtick_end(text, m.start(), assign_re, wrappers)
+            if end is not None:
+                literal_end = end
+                continue
+        return f"{m.group(0)!r} (backtick or process substitution)"
+    return None
 
 
 def _quote_walk(text: str, ambient: str = "", cut: bool = True) -> tuple[int, str]:

@@ -237,7 +237,16 @@ def _keeps_later_call(answer: str) -> bool:
     covers it" is assent, and a bare "no" counts only as the way the answer
     begins. A wrong no asks once more.
     """
-    answer = re.sub(r"\bno (?:need|problem|worries)\b", "", answer.lower())
+    answer = answer.lower()
+    # "Don't call me later" and "no need to keep the call" ask for the opposite.
+    answer = re.sub(
+        r"\b(?:don.t|do not|not|never|no need|needn.t|no reason)"
+        r"(?:\s+(?:have|need|want|you|to|ever|even|bother|please))*"
+        r"\s+(?:call me|calling me|keep|still call)\b",
+        "",
+        answer,
+    )
+    answer = re.sub(r"\bno (?:need|problem|worries)\b", "", answer)
     return bool(
         re.match(r"\W*no\b", answer)
         or re.search(
@@ -439,6 +448,13 @@ def fulfillment_tool_schema() -> dict:
     }
 
 
+_ASK_AGAIN = (
+    "If they agreed and went on to something else, respond to that first, then ask the "
+    "same question once more before the call ends. If they want to keep the later call, "
+    "leave it and do not ask again."
+)
+
+
 def fulfill_planned_call(
     workspace: str,
     *,
@@ -485,9 +501,7 @@ def fulfill_planned_call(
         != confirmation
     ):
         return {
-            "error": "The exact confirmation must be the latest caller turn. If they "
-            "agreed and went on to something else, respond to that first, then ask the "
-            "same question once more before the call ends."
+            "error": f"The exact confirmation must be the latest caller turn. {_ASK_AGAIN}"
         }
     if not any(
         getattr(turn, "role", None) == "assistant" and getattr(turn, "text", "").strip()
@@ -538,7 +552,10 @@ def fulfill_planned_call(
     answer = rf"(?:{assent_clause}|{soft_assent}|{skip_clause})"
     clause = rf"(?:{answer}|{coverage_clause}|{cancellation_clause}|{courtesy})"
     if not re.fullmatch(rf"{clause}(?:[.!?, ]+{clause})*[.!, ]*", confirmation):
-        return {"error": "Please reconfirm full coverage and skipping the later call."}
+        return {
+            "error": "Only a plain yes confirms full coverage and skipping the later "
+            f"call. {_ASK_AGAIN}"
+        }
     # Confirmations arrive as ordinary speech, so evaluate sentence by sentence:
     # a caller may split coverage from the skip decision into two sentences
     # ("That covers the standup. No need for the later call.").

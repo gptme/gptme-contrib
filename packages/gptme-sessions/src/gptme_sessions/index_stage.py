@@ -14,6 +14,52 @@ from pathlib import Path
 from . import archived_rows, index_upgrade, session_index
 
 
+COMMIT_EVERY = 1000  # files per transaction; an interrupted build loses at most these
+FTS_BUFFER_BYTES = 64 * 1024 * 1024
+LIVE_FTS_BUFFER_BYTES = 1024 * 1024  # SQLite's default
+
+
+def _set_fts_buffer(conn: sqlite3.Connection, size: int) -> None:
+    """Set how much full-text data is held in memory; the index file stores it."""
+    # Only a speed-up: a SQLite that does not know the option keeps its default.
+    with suppress(sqlite3.DatabaseError):
+        conn.execute("INSERT INTO turns_fts(turns_fts, rank) VALUES ('hashsize', ?)", (size,))
+    conn.commit()
+
+
+def write_once(conn: sqlite3.Connection) -> None:
+    """Set up a build to write each page to disk about once.
+
+    A WAL writes every page twice, and it only helps readers, which a build does
+    not have. A rollback journal holds just the pages that existed before the
+    transaction, and a build mostly appends. Small transactions and a small
+    full-text buffer make many small segments, which SQLite then merges again and
+    again: the larger both are, the less is rewritten.
+
+    An interrupted build stays usable: SQLite rolls back the open transaction.
+    """
+    conn.execute("PRAGMA journal_mode=DELETE")
+    conn.execute("PRAGMA synchronous=FULL")
+    _set_fts_buffer(conn, FTS_BUFFER_BYTES)
+
+
+def _roll_back(stage: Path) -> None:
+    """Undo the transaction a killed build had open.
+
+    Until then the file mixes old and new pages, and the read-only checks here,
+    which ignore the journal, would take it for something else.
+    """
+    if stage.exists() and stage.with_name(stage.name + "-journal").exists():
+        with suppress(sqlite3.DatabaseError), closing(sqlite3.connect(stage)) as conn:
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+
+
+def commit_every(conn: sqlite3.Connection) -> int:
+    """Files per transaction: more for a build than for the live index."""
+    mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    return session_index.COMMIT_EVERY if mode == "wal" else COMMIT_EVERY
+
+
 def recover(stage: Path, path: Path) -> None:
     """Turn what an interrupted rebuild left into the index, when the index is gone.
 
@@ -133,6 +179,8 @@ def publish(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
                 f"{path} is being read, so the rebuilt index was not swapped in; "
                 "run 'gptme-sessions index' again to finish"
             )
+    _set_fts_buffer(conn, LIVE_FTS_BUFFER_BYTES)
+    conn.execute("PRAGMA journal_mode=WAL")  # as the live index is: readers beside a writer
     busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
     conn.close()
     stage_wal = stage.with_name(stage.name + "-wal")
@@ -184,6 +232,7 @@ def open_build_writer(
     """
     stage = path.with_name(path.name + session_index.STAGE_SUFFIX)
     carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
+    _roll_back(stage)
     if not path.exists():
         recover(stage, path)
     if not path.exists():
@@ -217,7 +266,7 @@ def open_build_writer(
     if not resume:
         session_index._remove_db(carry)
         archived_rows.park(path, carry, sealing=sealing, empty_dirs=empty_dirs, keep=True)
-    conn, carried = session_index._connect_writer(stage, not resume, carry)
+    conn, carried = session_index._connect_writer(stage, not resume, carry, stage=True)
     if not resume:
         mark_ready(conn)
 

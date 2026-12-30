@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import archive, archived_rows, session_index
+from gptme_sessions import archive, archived_rows, index_upgrade, session_index
 from gptme_sessions.cli import cli
 from gptme_sessions.github_refs import RefEvent
 from gptme_sessions.session_index import SessionIndexError, build_index
@@ -1313,26 +1313,43 @@ def test_upgrade_from_an_index_without_archived_at(env: dict, sealed: bool) -> N
     assert _citations(index, "gnu")
 
 
-def test_copying_archived_sessions_leaves_no_wal_behind(
+def test_copying_archived_sessions_needs_no_second_copy_of_them_on_disk(
     env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The copy is one transaction, so its WAL is as large as all archived text (13 GB once)."""
+    """The copy is one transaction: in a WAL it was all archived text once more (13 GB once)."""
     index = env["index"]
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     env["paths"][0].unlink()
     build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    size = 8_000_000
+    with closing(sqlite3.connect(index)) as conn:
+        conn.execute(
+            "UPDATE turn_rows SET text = hex(randomblob(?)) WHERE id = (SELECT min(id) FROM"
+            " turn_rows JOIN sessions s ON s.key = session_key WHERE s.path = ?)",
+            (size // 2, str(env["paths"][0])),
+        )
+        conn.commit()
     carry_over = archived_rows.carry_over
-    sizes: list[int] = []
+    beside = [index.with_name(index.name + s) for s in (".new-wal", ".new-journal")]
+    peak: list[int] = []
 
     def measured(conn: sqlite3.Connection, carry: Path) -> int:
+        def look() -> int:
+            peak.append(sum(p.stat().st_size for p in beside if p.exists()))
+            return 0
+
+        conn.execute("PRAGMA cache_size=10")  # write during the transaction, not at its end
+        conn.set_progress_handler(look, 10)
         carried = carry_over(conn, carry)
-        sizes.append(index.with_name(index.name + ".new-wal").stat().st_size)
+        conn.set_progress_handler(None, 0)
+        look()
         return carried
 
     monkeypatch.setattr(archived_rows, "carry_over", measured)
     build_index(index, rebuild=True, paths=env["paths"][1:], archives=[env["bundles"]])
 
-    assert sizes == [0]
+    assert len(peak) > 1
+    assert max(peak) < size / 10
     assert _citations(index, "zebra")
 
 
@@ -1431,6 +1448,8 @@ def test_failed_copy_of_the_index_leaves_no_carry(
 def test_upgrade_stopped_before_the_bundles_are_read_still_reads_them(
     env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A version that changed a table, so this is a rebuild.
+    monkeypatch.setitem(index_upgrade.UPGRADES, session_index.INDEX_VERSION, None)
     index = env["index"]
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     env["paths"][0].unlink()

@@ -12,6 +12,8 @@ import contextlib
 import errno
 import json
 import os
+import secrets
+import stat
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -35,6 +37,23 @@ except ImportError:
     )
 
 
+def _new_file_mode(directory: Path) -> int:
+    """The mode a plain ``open()`` would give a new file in *directory*.
+
+    The kernel applies the umask to a short-lived empty file. ``os.umask`` can
+    only be read by setting it, for every thread of the process at once.
+    Not imported from ``evolution``: that module needs gptme_agent_utils, and
+    this one also runs from its own directory with only the standard library.
+    """
+    probe = directory / f".mode-{secrets.token_hex(8)}.probe"
+    fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    try:
+        return stat.S_IMODE(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+        os.unlink(probe)
+
+
 def _target_mode(path: Path) -> int:
     """Mode an atomically replaced file should end up with.
 
@@ -45,9 +64,7 @@ def _target_mode(path: Path) -> int:
     try:
         return path.stat().st_mode & 0o777
     except FileNotFoundError:
-        umask = os.umask(0)
-        os.umask(umask)
-        return 0o666 & ~umask
+        return _new_file_mode(path.parent)
 
 
 @contextlib.contextmanager

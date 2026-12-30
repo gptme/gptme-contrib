@@ -8,7 +8,7 @@ or harness adapter) supplies lesson directories and the query text.
 
 **Scoring model** (additive):
 
-- Keyword / wildcard match: +1.0 per matched keyword (supports ``*`` as
+- Keyword / wildcard match: +1.0 per keyword matched at the start of a word (supports ``*`` as
   ``\\w*`` wildcard, same logic as gptme's ``LessonMatcher``).
 - Pattern match (full regex in ``match.patterns``): +1.0 per pattern.
 - Skill-name exact / near-match: +1.5.
@@ -704,10 +704,37 @@ def _ascii_folded(text: str) -> str:
     return text.lower() if text.isascii() else text.translate(_ASCII_FOLD_TABLE)
 
 
+# A letter or digit of a script that puts spaces between words (Latin, Greek,
+# Cyrillic). Chinese, Japanese, Thai and others are written without spaces, so
+# the character before a word says nothing about where the word starts there.
+# (?-i:) keeps IGNORECASE from widening the ranges; U+212A is the Kelvin sign,
+# which _ascii_folded turns into "k". Mirrors ``gptme.util.keyword_matching``.
+# U+0300-U+036F are accents stored as their own character, as in macOS file names.
+_WORD_CHAR = r"(?-i:(?=[\x00-\u052f\u1e00-\u1fff\u212a])[^\W_]|[\u0300-\u036f])"
+_is_word_char = re.compile(_WORD_CHAR).match
+
+
+def _find_word_start(needle: str, text: str) -> bool:
+    """Whether *needle* occurs in *text*, not inside a word.
+
+    A needle that does not start with a letter or digit matches anywhere.
+    """
+    start = text.find(needle)
+    if start <= 0 or not _is_word_char(needle):
+        return start != -1
+    while start != -1:
+        if start == 0 or _is_word_char(text, start - 1) is None:
+            return True
+        start = text.find(needle, start + 1)
+    return False
+
+
 @lru_cache(maxsize=_KEYWORD_CACHE_SIZE)
 def _keyword_to_regex_cached(keyword: str) -> re.Pattern[str] | None:
     parts = keyword.split("*")
     escaped = r"\w*".join(re.escape(p) for p in parts)
+    if _is_word_char(keyword):
+        escaped = f"(?<!{_WORD_CHAR}){escaped}"
     try:
         return re.compile(escaped, re.IGNORECASE)
     except re.error:
@@ -720,13 +747,15 @@ def keyword_to_regex(keyword: str) -> re.Pattern[str] | None:
     Mirrors gptme's internal ``_keyword_to_pattern``:
 
     * ``*`` → ``\\w*`` (zero or more word characters).
+    * A keyword that starts with a letter or digit matches only at the start of a
+      word. A leading ``*`` makes it match inside words too.
     * A keyword made only of ``*`` characters returns ``None`` (too broad to be useful).
 
     Examples::
 
-        keyword_to_regex("merge conflict")  # → re.compile(r"merge\\ conflict", ...)
-        keyword_to_regex("git*")            # → re.compile(r"git\\w*", ...)
-        keyword_to_regex("*")               # → None
+        keyword_to_regex("git*")   # matches "git" and "github", not "legit"
+        keyword_to_regex("*git*")  # matches "legit" too
+        keyword_to_regex("*")      # → None
     """
     keyword = keyword.strip()
     if not keyword or not keyword.strip("*"):
@@ -738,8 +767,10 @@ def keyword_to_regex(keyword: str) -> re.Pattern[str] | None:
 
 
 def match_keyword(keyword: str, text_lower: str) -> bool:
-    """Return ``True`` if *keyword* matches anywhere in *text_lower*.
+    """Return ``True`` if *keyword* matches in *text_lower*.
 
+    A keyword that starts with a letter or digit matches only at the start of a
+    word: ``kill`` matches "killed", not "skill". ``*kill`` matches both.
     Keyword matching is case-insensitive (caller should pass ``text.lower()``).
     Wildcards (``*``) expand to ``\\w*`` as per :func:`keyword_to_regex`.
     """
@@ -748,9 +779,9 @@ def match_keyword(keyword: str, text_lower: str) -> bool:
         return False
     if "*" not in stripped and stripped.isascii():
         # Literal ASCII keyword in any Unicode text: substring search over
-        # _ascii_folded(text_lower) matches re.compile(re.escape(stripped),
-        # re.IGNORECASE) identically without compiling a regex per keyword.
-        return stripped.lower() in _ascii_folded(text_lower)
+        # _ascii_folded(text_lower) matches keyword_to_regex(stripped)
+        # identically without compiling a regex per keyword.
+        return _find_word_start(stripped.lower(), _ascii_folded(text_lower))
     pattern = keyword_to_regex(stripped)
     if pattern is None:
         return False

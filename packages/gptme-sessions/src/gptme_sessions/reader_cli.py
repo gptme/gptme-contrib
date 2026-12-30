@@ -540,6 +540,7 @@ def transcript(path: Path, as_json: bool, messages_only: bool, include_reasoning
     The JSON output is a stable, versioned contract (schema_version=1) that
     external consumers can depend on across harness updates.
     """
+    from .search import strip_controls
     from .transcript import read_transcript
 
     if not path.is_file() and not (path / "conversation.jsonl").is_file():
@@ -562,41 +563,43 @@ def transcript(path: Path, as_json: bool, messages_only: bool, include_reasoning
         click.echo(t.to_json())
         return
 
-    # Human-readable summary
-    click.echo(f"Harness:      {t.harness}")
-    click.echo(f"Session ID:   {t.session_id}")
+    # Human-readable summary. Every field comes from the log: one line each, no
+    # terminal controls.
+    def echo(line: str) -> None:
+        click.echo(strip_controls(line.replace("\n", "\\n")))
+
+    echo(f"Harness:      {t.harness}")
+    echo(f"Session ID:   {t.session_id}")
     if t.session_name:
-        click.echo(f"Session name: {t.session_name}")
+        echo(f"Session name: {t.session_name}")
     if t.project:
-        click.echo(f"Project:      {t.project}")
+        echo(f"Project:      {t.project}")
     if t.model:
-        click.echo(f"Model:        {t.model}")
+        echo(f"Model:        {t.model}")
     if t.started_at:
-        click.echo(f"Started at:   {t.started_at}")
+        echo(f"Started at:   {t.started_at}")
     if t.last_activity:
-        click.echo(f"Last activity: {t.last_activity}")
+        echo(f"Last activity: {t.last_activity}")
     if t.file_modified_at:
-        click.echo(f"File modified: {t.file_modified_at} (no message timestamps)")
-    click.echo(f"Messages:     {len(t.messages)}")
-    click.echo(f"Capabilities: {', '.join(t.capabilities) or 'none'}")
-    click.echo(f"Schema:       v{t.schema_version}")
+        echo(f"File modified: {t.file_modified_at} (no message timestamps)")
+    echo(f"Messages:     {len(t.messages)}")
+    echo(f"Capabilities: {', '.join(t.capabilities) or 'none'}")
+    echo(f"Schema:       v{t.schema_version}")
 
     if t.messages:
         click.echo("\nTranscript (first 5 messages):")
         for msg in t.messages[:5]:
             ts_str = f"[{msg.timestamp[:19]}] " if msg.timestamp else ""
             if msg.tool_name:
-                click.echo(
-                    f"  {ts_str}{msg.role} → {msg.tool_name}({json.dumps(msg.tool_input or {})})"
-                )
+                echo(f"  {ts_str}{msg.role} → {msg.tool_name}({json.dumps(msg.tool_input or {})})")
             elif msg.role == "tool_result":
-                content_preview = (msg.content or "")[:80].replace("\n", "\\n")
+                content_preview = (msg.content or "")[:80]
                 err_flag = " [ERROR]" if msg.is_error else ""
-                click.echo(f"  {ts_str}tool_result{err_flag}: {content_preview}")
+                echo(f"  {ts_str}tool_result{err_flag}: {content_preview}")
             else:
-                content_preview = (msg.content or "")[:80].replace("\n", "\\n")
+                content_preview = (msg.content or "")[:80]
                 label = "reasoning" if msg.is_reasoning else msg.role
-                click.echo(f"  {ts_str}{label}: {content_preview}")
+                echo(f"  {ts_str}{label}: {content_preview}")
 
 
 @cli.command()

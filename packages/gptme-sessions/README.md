@@ -407,7 +407,7 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
   never leaves you with a shorter index.
 - **Upgrades in place**: a version that only changes how some harnesses are read says so in
   `index_upgrade.UPGRADES`. Then `index` reads just those sessions again, in the
-  live index, and needs no second file. A run that stops part-way is continued, also when a further
+  live index, and needs no second file. Turns that read the same as before are not written again. A run that stops part-way is continued, also when a further
   version arrives in between. The stored version stays old until the run finishes. A
   transcript that cannot be read keeps its old turns, as in any `index` run. Failed upgrade
   reads, including parser errors, stay due and are retried on later runs even if the file has

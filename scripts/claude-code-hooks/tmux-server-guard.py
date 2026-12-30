@@ -48,7 +48,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -56,6 +55,7 @@ from typing import Any, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shell_tokens  # noqa: E402
+from installed_gptme import find_gptme_util, gptme_env  # noqa: E402
 
 # tmux global options that take an argument: [-c shell-command] [-f file]
 # [-L socket-name] [-S socket-path] [-T features].
@@ -461,7 +461,7 @@ def check(payload: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _delegate_to_gptme_util(raw: str) -> str | None:
+def _delegate_to_gptme_util(raw: str, cwd: object) -> str | None:
     """Delegate to ``gptme-util guard check --format claude --only tmux-server``.
 
     Returns the subprocess stdout when ``gptme-util`` exits 0, or ``None`` on
@@ -469,7 +469,7 @@ def _delegate_to_gptme_util(raw: str) -> str | None:
     rule exit 1) so the caller falls back to the local check instead of letting
     a non-zero exit (e.g. exit 2) be read as a hook block.
     """
-    exe = shutil.which("gptme-util")
+    exe = find_gptme_util(cwd)
     if not exe:
         return None
     try:
@@ -480,6 +480,7 @@ def _delegate_to_gptme_util(raw: str) -> str | None:
             text=True,
             timeout=2,
             check=False,
+            env=gptme_env(),
         )
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return None
@@ -490,16 +491,16 @@ def _delegate_to_gptme_util(raw: str) -> str | None:
 
 def main() -> int:
     raw = sys.stdin.read()
-    delegated = _delegate_to_gptme_util(raw)
-    if delegated is not None:
-        if delegated:
-            sys.stdout.write(delegated)
-        return 0
     try:
         payload = json.loads(raw)
     except (json.JSONDecodeError, ValueError):
         return 0  # never break the Bash tool on malformed hook input
     if not isinstance(payload, dict):
+        return 0
+    delegated = _delegate_to_gptme_util(raw, payload.get("cwd"))
+    if delegated is not None:
+        if delegated:
+            sys.stdout.write(delegated)
         return 0
     result = check(payload)
     if result is not None:

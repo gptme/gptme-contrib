@@ -3,6 +3,7 @@
 from pathlib import Path
 
 
+import json
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
@@ -101,10 +102,9 @@ def test_same_state_terminal_is_not_import_backfill(tmp_path, state):
 @pytest.mark.parametrize("intent", ["operator_reopen", "sync_reopen", "alert_refire"])
 def test_exceptional_reopen_clears_completed(tmp_path, intent):
     path = write_task(tmp_path, state="done", completed="2026-01-01")
-    target = "active" if intent == "sync_reopen" else "todo"
-    result = mutate_task(path, patch={"state": target}, intent=intent)
+    result = mutate_task(path, patch={"state": "todo"}, intent=intent)
     assert result.old_state == "done"
-    assert result.effective_state == target
+    assert result.effective_state == "todo"
     assert "completed" not in result.post.metadata
     assert result.post.metadata["tracking_issue"] == "org/repo#1"
 
@@ -132,8 +132,8 @@ def test_state_invalid_rejected_exact_preimage(tmp_path, monkeypatch, value):
 def test_strict_normal_machine_edges_and_requeue(tmp_path):
     path = write_task(tmp_path, state="backlog")
     mutate_task(path, patch={"state": "active"}, strict=True)
-    with pytest.raises(TransitionError):
-        mutate_task(path, patch={"state": "todo"}, strict=True)
+    mutate_task(path, patch={"state": "todo"}, strict=True)
+    mutate_task(path, patch={"state": "active"}, strict=True)
     mutate_task(path, patch={"state": "todo"}, strict=True, intent="requeue")
     mutate_task(path, patch={"state": "done"}, strict=True)
     assert not update_task_state(path, "todo")
@@ -142,12 +142,24 @@ def test_strict_normal_machine_edges_and_requeue(tmp_path):
 def test_requeue_returns_active_to_backlog_but_not_elsewhere(tmp_path):
     path = write_task(tmp_path, state="backlog")
     mutate_task(path, patch={"state": "active"}, strict=True)
-    with pytest.raises(TransitionError):
-        mutate_task(path, patch={"state": "backlog"}, strict=True)
     mutate_task(path, patch={"state": "backlog"}, strict=True, intent="requeue")
     assert frontmatter.load(path).metadata["state"] == "backlog"
     with pytest.raises(TransitionError):
         mutate_task(path, patch={"state": "ready_for_review"}, strict=True, intent="requeue")
+
+
+def test_requeue_intent_allows_exactly_what_the_table_allows():
+    """The name is kept for old callers; it must not open an edge of its own."""
+    from gptodo.checker import VALID_TRANSITIONS
+    from gptodo.lifecycle import validate_transition
+
+    for old, targets in VALID_TRANSITIONS.items():
+        for new in VALID_TRANSITIONS:
+            if new in targets or new == old:
+                assert validate_transition(old, new, intent="requeue", strict=True) == new
+            else:
+                with pytest.raises(TransitionError):
+                    validate_transition(old, new, intent="requeue", strict=True)
 
 
 def test_stale_candidate_does_not_overwrite_terminal(tmp_path):
@@ -731,7 +743,7 @@ def test_unblock_missing_completion_preserves_blocker(tmp_path, missing_from_sna
 
 
 @pytest.mark.parametrize(
-    "initial,remote,target", [("waiting", "CLOSED", "done"), ("done", "OPEN", "active")]
+    "initial,remote,target", [("waiting", "CLOSED", "done"), ("done", "OPEN", "todo")]
 )
 def test_sync_uses_completion_and_reopen_lifecycle(tmp_path, monkeypatch, initial, remote, target):
     from unittest.mock import patch
@@ -750,7 +762,9 @@ def test_sync_uses_completion_and_reopen_lifecycle(tmp_path, monkeypatch, initia
         patch("gptodo.cli.fetch_github_issue_details", return_value={}),
     ):
         result = CliRunner().invoke(cli, ["sync", "--update", "--json"])
+        rerun = CliRunner().invoke(cli, ["sync", "--json"])
     assert result.exit_code == 0, result.output
+    assert json.loads(rerun.output)["out_of_sync"] == 0, rerun.output
     post = frontmatter.load(path)
     assert post.metadata["state"] == target
     if target == "done":
@@ -1159,3 +1173,19 @@ def test_edit_command_fan_in_with_one_cancelled_dependency(tmp_path, monkeypatch
         result = CliRunner().invoke(cli, ["edit", name, "--set", "state", state])
         assert result.exit_code == 0, result.output
         assert frontmatter.load(dependent).metadata["state"] == expected
+
+
+@pytest.mark.parametrize("state", ["backlog", "todo", "active", "waiting"])
+def test_sync_open_issue_matches_every_queue_state(tmp_path, monkeypatch, state):
+    import json
+    from unittest.mock import patch
+
+    write_task(tmp_path, state=state, tracking="org/repo#1")
+    monkeypatch.chdir(tmp_path)
+    with (
+        patch("gptodo.cli.fetch_github_issue_state", return_value="OPEN"),
+        patch("gptodo.cli.fetch_github_issue_details", return_value={}),
+    ):
+        result = CliRunner().invoke(cli, ["sync", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["out_of_sync"] == 0, result.stdout

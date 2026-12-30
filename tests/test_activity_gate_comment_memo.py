@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 GATE = Path(__file__).resolve().parents[1] / "scripts" / "github" / "activity-gate.sh"
@@ -97,5 +99,174 @@ def test_notification_checks_do_not_see_the_repo_checks_copy(tmp_path):
     _, reads = _run(
         tmp_path,
         f"fetch_issue_comments_json o/r 7; {drop}fetch_issue_comments_json o/r 7",
+    )
+    assert reads == 2
+
+
+def _run_with_cache(
+    tmp_path: Path, body: str, *, include_reviews: bool = False
+) -> tuple[list[str], int]:
+    """Run ``body`` with real helpers, GH_CACHE_DIR, and a fake gh."""
+    source = GATE.read_text()
+    c_match = re.search(
+        r"^fetch_issue_comments_json\(\) \{\n.*?^\}\n", source, re.S | re.M
+    )
+    assert c_match
+    helpers = c_match.group(0)
+    if include_reviews:
+        r_match = re.search(
+            r"^fetch_pr_reviews_json\(\) \{\n.*?^\}\n", source, re.S | re.M
+        )
+        assert r_match
+        helpers += "\n" + r_match.group(0)
+    cache_dir = tmp_path / "gh-cache"
+    cache_dir.mkdir(exist_ok=True)
+    calls = tmp_path / "calls"
+    calls.touch()
+    script = f"""set -euo pipefail
+source "{GATE.parent / "activity-gate-comments-cache.sh"}"
+GH_CACHE_DIR="{cache_dir}"
+GH_CACHE_TTL_COMMENTS=180
+GH_CACHE_TTL_REVIEWS=180
+ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=0
+PARALLEL_TMPDIR=""
+gh() {{
+    echo x >> "{calls}"
+    [ ! -e "{tmp_path}/down" ] || return 1
+    local n
+    n=$(wc -l < "{calls}")
+    printf '[{{"id":%s,"body":"%s"}}]\\n' "$n" "$2"
+}}
+{helpers}
+{body}
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    return out.stdout.splitlines(), len(calls.read_text().splitlines())
+
+
+def test_comments_persist_across_runs_in_gh_cache_dir(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        f'PARALLEL_TMPDIR="{tmp_path}/r1"; mkdir -p "$PARALLEL_TMPDIR";'
+        "fetch_issue_comments_json o/r 7;"
+        f'PARALLEL_TMPDIR="{tmp_path}/r2"; mkdir -p "$PARALLEL_TMPDIR";'
+        "fetch_issue_comments_json o/r 7",
+    )
+    assert reads == 1
+    assert len(lines) == 2 and lines[0] == lines[1]
+
+
+def test_reviews_persist_across_runs_in_gh_cache_dir(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        f'PARALLEL_TMPDIR="{tmp_path}/r1"; mkdir -p "$PARALLEL_TMPDIR";'
+        'a=$(fetch_pr_reviews_json o/r 7); echo "$a";'
+        f'PARALLEL_TMPDIR="{tmp_path}/r2"; mkdir -p "$PARALLEL_TMPDIR";'
+        'b=$(fetch_pr_reviews_json o/r 7); echo "$b"',
+        include_reviews=True,
+    )
+    assert reads == 1
+    assert len(lines) == 2 and lines[0] == lines[1]
+
+
+def test_comments_cache_expires_after_ttl(tmp_path, monkeypatch):
+    # Model a host without GNU touch's relative-date extension.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    touch = bin_dir / "touch"
+    touch.write_text('#!/bin/sh\necho "touch: unsupported date syntax" >&2\nexit 1\n')
+    touch.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    cache_file = tmp_path / "gh-cache" / "comments-o__r-7.json"
+    first, reads = _run_with_cache(tmp_path, "fetch_issue_comments_json o/r 7")
+    assert reads == 1
+    old = time.time() - 600
+    os.utime(cache_file, (old, old))
+    second, reads = _run_with_cache(tmp_path, "fetch_issue_comments_json o/r 7")
+    assert reads == 2
+    assert first != second
+
+
+def test_comments_cache_bypass_for_notifications(tmp_path):
+    source = GATE.read_text()
+    bypass = "export ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1\n"
+    after_repo_checks = source.index("# Collect results from all repos")
+    assert after_repo_checks < source.index(bypass)
+    assert source.index(bypass) < source.index("notif_items=$(check_notifications)")
+    lines, reads = _run_with_cache(
+        tmp_path,
+        "fetch_issue_comments_json o/r 7;"
+        "ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1;"
+        "fetch_issue_comments_json o/r 7;"
+        'a=$(fetch_pr_reviews_json o/r 7); echo "$a";'
+        'b=$(fetch_pr_reviews_json o/r 7); echo "$b"',
+        include_reviews=True,
+    )
+    assert reads == 4
+    assert lines[0] != lines[1]
+    assert lines[2] != lines[3]
+
+
+def test_comments_cache_zero_ttl_disables_disk_cache(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        "GH_CACHE_TTL_COMMENTS=0;"
+        "fetch_issue_comments_json o/r 7;"
+        "fetch_issue_comments_json o/r 7",
+    )
+    assert reads == 2
+    assert lines[0] != lines[1]
+
+
+def test_comments_cache_does_not_cache_failed_read(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        f"touch {tmp_path}/down; fetch_issue_comments_json o/r 7 || echo failed;"
+        f"rm {tmp_path}/down; fetch_issue_comments_json o/r 7",
+    )
+    assert reads == 2
+    assert lines[0] == "failed" and '"id":2' in lines[1]
+
+
+def test_persistent_comments_and_reviews_cache_files_are_private(tmp_path):
+    _run_with_cache(
+        tmp_path,
+        "umask 022; fetch_issue_comments_json o/r 7; fetch_pr_reviews_json o/r 7",
+        include_reviews=True,
+    )
+    for prefix in ("comments", "reviews"):
+        cache_file = tmp_path / "gh-cache" / f"{prefix}-o__r-7.json"
+        assert cache_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_fresh_comments_do_not_reuse_disk_backed_memo(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        # Seed the persistent cache, then let an ordinary check memoize it in
+        # the next run before a review decision requests a fresh snapshot.
+        "fetch_issue_comments_json o/r 7;"
+        f'PARALLEL_TMPDIR="{tmp_path}/run"; mkdir -p "$PARALLEL_TMPDIR";'
+        "fetch_issue_comments_json o/r 7;"
+        "ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1;"
+        "fetch_issue_comments_json o/r 7;"
+        "fetch_issue_comments_json o/r 7",
+    )
+    assert reads == 2
+    assert lines[0] == lines[1]
+    assert lines[2] == lines[3]
+    assert lines[1] != lines[2]
+
+
+def test_persistent_cache_harness_ignores_host_cache_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_CACHE_TTL_COMMENTS", "0")
+    monkeypatch.setenv("GH_CACHE_TTL_REVIEWS", "0")
+    monkeypatch.setenv("ACTIVITY_GATE_BYPASS_COMMENTS_CACHE", "1")
+    _, reads = _run_with_cache(
+        tmp_path,
+        "fetch_issue_comments_json o/r 7; fetch_issue_comments_json o/r 7;"
+        "fetch_pr_reviews_json o/r 7; fetch_pr_reviews_json o/r 7",
+        include_reviews=True,
     )
     assert reads == 2

@@ -29,7 +29,7 @@ A capability-oriented map of this repo. Each entry links to a plugin (`plugins/`
 | **Email** | [gptmail](./packages/gptmail/) — universal email for agents, incl. agent-to-agent messaging |
 | **Chat & social** | [gptme-whatsapp](./packages/gptme-whatsapp/), [gptme-forum](./packages/gptme-forum/) (git-native agent forum), [discord](./scripts/discord/) / [telegram](./scripts/telegram/) / [twitter](./scripts/twitter/) / [bluesky](./scripts/bluesky/) scripts |
 | **Voice** | [gptme-voice](./packages/gptme-voice/) (real-time voice via OpenAI/Grok Realtime APIs), [gptme-tts](./plugins/gptme-tts/) (local Kokoro TTS) |
-| **GitHub** | [github](./scripts/github/) scripts (context, notifications), [github_hygiene](./scripts/github_hygiene/), [github_resolver](./scripts/github_resolver/); core's `gh` tool |
+| **GitHub** | [github](./scripts/github/) scripts (context, notifications), [github_hygiene](./scripts/github_hygiene/), [github_isolated_resolver](./scripts/github_isolated_resolver/); core's `gh` tool |
 | **Autonomous operation** | [gptme-runloops](./packages/gptme-runloops/) (run loop framework), [gptme-gupp](./plugins/gptme-gupp/) (work persistence), [gptme-ralph](./plugins/gptme-ralph/) (iterate with context reset), [gptme-coordination](./packages/gptme-coordination/) (work claims, message bus), [credential-slots](./packages/credential-slots/) + [gptme-subscription](./packages/gptme-subscription/) (credential rotation, capacity-aware routing), [gptme-backoff](./packages/gptme-backoff/) |
 | **Context management** | [gptme-ace](./plugins/gptme-ace/), [gptme-attention-tracker](./plugins/gptme-attention-tracker/), [gptme-headroom-compressor](./plugins/gptme-headroom-compressor/), [gptme-tooloutput-trimmer](./plugins/gptme-tooloutput-trimmer/) |
 | **Observability & analytics** | [gptme-sessions](./packages/gptme-sessions/), [gptme-session-records](./packages/gptme-session-records/), [gptme-session-adapters](./packages/gptme-session-adapters/), [gptme-session-router](./packages/gptme-session-router/), [gptme-usage](./packages/gptme-usage/), [gptme-ci-ledger](./packages/gptme-ci-ledger/), [gptme-dashboard](./packages/gptme-dashboard/), [gptme-activity-summary](./packages/gptme-activity-summary/), [gptme-daily-briefing](./packages/gptme-daily-briefing/), [aw-watcher-agent](./packages/aw-watcher-agent/) (ActivityWatch), [status](./scripts/status/) scripts |
@@ -122,7 +122,7 @@ Standalone scripts and integrations — see [scripts/README.md](./scripts/README
 | Area | Scripts |
 |------|---------|
 | Context | [context/](./scripts/context/) — agent system prompt generation |
-| GitHub | [github/](./scripts/github/), [github_hygiene/](./scripts/github_hygiene/), [github_resolver/](./scripts/github_resolver/) |
+| GitHub | [github/](./scripts/github/), [github_hygiene/](./scripts/github_hygiene/), [github_isolated_resolver/](./scripts/github_isolated_resolver/) |
 | Social & messaging | [discord/](./scripts/discord/), [telegram/](./scripts/telegram/), [twitter/](./scripts/twitter/), [bluesky/](./scripts/bluesky/) |
 | Issue tracking | [linear/](./scripts/linear/) |
 | Research | [autoresearch/](./scripts/autoresearch/), [exa.py](./scripts/exa.py), [perplexity.py](./scripts/perplexity.py) |

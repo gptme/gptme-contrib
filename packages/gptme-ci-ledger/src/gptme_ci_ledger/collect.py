@@ -177,50 +177,91 @@ def store_runs(
 
 
 def runner_minutes(jobs: Iterable[dict[str, Any]]) -> float:
-    """Minutes on a runner. A job that never got one only waited."""
-    seconds = 0.0
+    """Minutes on a runner, over every attempt. A job that never got one only waited.
+
+    When only some jobs of a run are started again, GitHub lists the others under the
+    new attempt too, with a new id but their old runner and times. Those ran once.
+    """
+    ran: dict[tuple[str, ...], list[int]] = defaultdict(list)
     for job in jobs:
         if job["runner_name"] and job["started_at"] and job["completed_at"]:
-            took = github.parse_time(job["completed_at"]) - github.parse_time(
-                job["started_at"]
+            key = (
+                job["name"],
+                job["runner_name"],
+                job["started_at"],
+                job["completed_at"],
             )
-            seconds += max(0.0, took.total_seconds())
+            ran[key].append(job["run_attempt"])
+    seconds = 0.0
+    for (_, _, started, completed), attempts in ran.items():
+        took = github.parse_time(completed) - github.parse_time(started)
+        seconds += max(0.0, took.total_seconds()) * attempts.count(min(attempts))
     return seconds / 60
+
+
+#: How a finished run or job ended. "failed" also holds timed out and broken ones.
+OUTCOMES = ("ok", "failed", "cancelled", "skipped")
+_ENDS = {
+    "success": "ok",
+    "neutral": "ok",
+    "cancelled": "cancelled",
+    "stale": "cancelled",  # GitHub gave up on it: it never came to a verdict
+    "skipped": "skipped",
+}
+
+
+def ended(conclusion: str) -> str:
+    return _ENDS.get(conclusion, "failed")
+
+
+def job_ends(jobs: Iterable[dict[str, Any]]) -> dict[str, int]:
+    """How GitHub's latest jobs ended. Names need not identify distinct jobs."""
+    count = dict.fromkeys(OUTCOMES, 0)
+    for job in jobs:
+        if job["conclusion"]:
+            count[ended(job["conclusion"])] += 1
+    return count
 
 
 def pick_sample(
     db: sqlite3.Connection, repo: str, since: str, budget: int, rng: random.Random
 ) -> list[int]:
-    """Unread runs to read next, first where a reading says most about the total."""
+    """Unread runs to read next, first where a reading says most about the total.
+
+    Each day of a kind counts by itself. Otherwise a kind with many readings from last
+    week gets no new ones, and a change in what it costs stays unseen.
+    """
     unread: dict[tuple, list[int]] = defaultdict(list)
     seen: dict[tuple, list[float]] = defaultdict(list)
+    taken: dict[tuple, int] = defaultdict(int)
     for row in db.execute(
-        f"SELECT id, minutes, {KIND} AS outcome FROM runs "
+        f"SELECT id, created, minutes, {KIND} AS outcome FROM runs "
         f"WHERE repo = ? AND created >= ? AND {COSTS}",
         (repo, since),
     ):
         kind = (row["workflow"], row["stage"], row["outcome"])
+        group = (*kind, row["created"][:10])
         if row["minutes"] is None:
-            unread[kind].append(row["id"])
+            unread[group].append(row["id"])
         else:
             seen[kind].append(row["minutes"])
+            taken[group] += 1
     for ids in unread.values():
         rng.shuffle(ids)
     picked: list[int] = []
-    taken: dict[tuple, int] = {kind: len(minutes) for kind, minutes in seen.items()}
-    size = {kind: len(ids) for kind, ids in unread.items()}
+    size = {group: len(ids) for group, ids in unread.items()}
+    usual = {kind: sum(minutes) / len(minutes) for kind, minutes in seen.items()}
     while unread and len(picked) < budget:
 
-        def worth(kind: tuple) -> float:
-            minutes = seen.get(kind)
-            mean = sum(minutes) / len(minutes) if minutes else UNKNOWN_MINUTES
-            return size[kind] * mean / (taken.get(kind, 0) + 1) ** 2
+        def worth(group: tuple) -> float:
+            mean = usual.get(group[:3], UNKNOWN_MINUTES)
+            return size[group] * mean / (taken[group] + 1) ** 2
 
-        kind = max(unread, key=worth)
-        picked.append(unread[kind].pop())
-        taken[kind] = taken.get(kind, 0) + 1
-        if not unread[kind]:
-            del unread[kind]
+        group = max(unread, key=worth)
+        picked.append(unread[group].pop())
+        taken[group] += 1
+        if not unread[group]:
+            del unread[group]
     return picked
 
 
@@ -241,7 +282,7 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
     # sample an overflow required run without its logs and mark its minutes read.
     sample = pick_sample(db, repo.name, since, budget - len(needed), random.Random())
 
-    def read(run_id: int) -> tuple[float, list[tuple[int, str]]]:
+    def read(run_id: int) -> tuple[float, dict[str, int], list[tuple[int, str]]]:
         jobs = github.jobs(repo.name, run_id)
         failures = []
         if run_id in needed_ids:
@@ -250,13 +291,26 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
                     # Keep required evidence retryable when a log download fails.
                     tests = github.job_failures(repo.name, job["id"])
                     failures += [(job["run_attempt"], test) for test in tests]
-        return runner_minutes(jobs), failures
+        # Only GitHub can match distinct, same-named jobs across partial reruns.
+        # Minutes and failure evidence still need every execution above.
+        latest = (
+            github.jobs(repo.name, run_id, latest=True)
+            if any(job["run_attempt"] > 1 for job in jobs)
+            else jobs
+        )
+        return runner_minutes(jobs), job_ends(latest), failures
 
     needed_ids = set(needed)
-    for run_id, (minutes, failures) in _each(dict.fromkeys([*needed, *sample]), read):
+    for run_id, (minutes, ends, failures) in _each(
+        dict.fromkeys([*needed, *sample]), read
+    ):
         db.execute(
             "UPDATE runs SET minutes = ? WHERE repo = ? AND id = ?",
             (minutes, repo.name, run_id),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO job_ends VALUES (?, ?, ?, ?, ?, ?)",
+            (repo.name, run_id, *(ends[end] for end in OUTCOMES)),
         )
         db.executemany(
             "INSERT OR IGNORE INTO failures VALUES (?, ?, ?, ?, NULL)",
@@ -373,12 +427,13 @@ def collect(
     db: sqlite3.Connection, repo: Repo, now: datetime, lookback: timedelta, budget: int
 ) -> None:
     """One pass over one repository. ``budget`` bounds the job reads."""
-    if (left := github.calls_left()) < CALLS_RESERVED:
+    if (left := github.calls_left(repo.name)) < CALLS_RESERVED:
         raise github.QuotaError(f"only {left} API calls left this hour; not started")
     budget = min(budget, (left - CALLS_RESERVED) // 2)
     since = now - lookback
     default_branch = github.default_branch(repo.name)
     store_prs(db, repo.name, github.pull_requests(repo.name, since))
+    db.commit()  # listing the runs can take longer than another pass waits for the lock
     # A day at a time: a long range would only be halved again and again.
     slices = []
     start = since
@@ -391,15 +446,33 @@ def collect(
     db.commit()
     if len(listed) < len(slices):
         # A gap would read as cheap CI, so it must not pass for a good run.
-        missing = len(slices) - len(listed)
-        raise github.ApiError(f"{missing} of {len(slices)} days not listed")
+        done = [day for day, _ in listed]
+        missing = [day for day in slices if day not in done]
+        # Keep the gap even if a shorter concurrent pass already recorded success.
+        db.execute(
+            "INSERT INTO collected VALUES (?, ?) ON CONFLICT (repo) "
+            "DO UPDATE SET at = min(at, excluded.at)",
+            (repo.name, github.iso(missing[0][0])),
+        )
+        db.commit()
+        raise github.ApiError(f"{len(missing)} of {len(slices)} days not listed")
+    # After a gap this pass doesn't reach back to, the time stays where it was: only a
+    # pass that closes the gap (``--hours``) moves it on. A long backfill can end after
+    # a pass that began later, and must not turn it back.
+    db.execute(
+        "INSERT INTO collected VALUES (?, ?) ON CONFLICT (repo) "
+        "DO UPDATE SET at = max(at, excluded.at) WHERE at >= ?",
+        (repo.name, github.iso(now), github.iso(since)),
+    )
+    db.commit()
     late = [
         row["id"]
         for row in db.execute(
-            # A failed run may have been started again after it left the window.
+            # A failed run may have been started again after it left the window, and one
+            # that waited for a maintainer may have been approved.
             # Random, so that over many failures each one is looked at in turn.
             "SELECT id FROM runs WHERE repo = ? AND (status != 'completed' "
-            "OR conclusion IN ('failure', 'timed_out', 'cancelled')) "
+            "OR conclusion IN ('failure', 'timed_out', 'cancelled', 'action_required')) "
             "AND created < ? AND created >= ? ORDER BY RANDOM() LIMIT 50",
             (repo.name, github.iso(since), github.iso(now - GIVE_UP)),
         )

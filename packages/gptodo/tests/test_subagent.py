@@ -558,6 +558,35 @@ def test_loop_counts_auth_failed_as_failure(sessions_dir, monkeypatch):
     assert "1 succeeded, 1 failed" in plain
 
 
+@pytest.mark.parametrize("extra", [[], ["--parallel", "2"]], ids=["sequential", "parallel"])
+def test_loop_only_dispatches_selectable_states(sessions_dir, monkeypatch, extra):
+    """One task per canonical state: only backlog, todo and active reach an agent."""
+    from click.testing import CliRunner
+
+    from gptodo.utils import get_canonical_states
+
+    tasks_dir = sessions_dir / "tasks"
+    tasks_dir.mkdir()
+    states = get_canonical_states()
+    assert {"draft", "someday", "waiting", "done", "cancelled", "expired"} <= set(states)
+    for state in states:
+        _write_task(tasks_dir, f"{state}-task", state=state, created="2026-08-30T00:00:00")
+    (sessions_dir / ".git").mkdir()
+    monkeypatch.chdir(sessions_dir)
+
+    dispatched = []
+
+    def fake_execute(task_id, **kwargs):
+        dispatched.append(task_id)
+        return True
+
+    monkeypatch.setattr("gptodo.cli._execute_task_agent", fake_execute)
+
+    result = CliRunner().invoke(cli, ["loop", "-n", "50", *extra])
+    assert result.exit_code == 0, result.output
+    assert sorted(dispatched) == ["active-task", "backlog-task", "todo-task"]
+
+
 # ── Dispatch lineage tests (BOB_PARENT_SESSION_ID / BOB_DISPATCH_KIND) ────────
 
 

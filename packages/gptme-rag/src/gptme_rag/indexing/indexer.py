@@ -30,6 +30,7 @@ from ..embeddings import (
     ONNXMiniLMEmbedding,
     OpenRouterEmbedding,
     onnx_chunks,
+    sentence_transformer_chunks,
     require_same_model,
     stored_model_error,
 )
@@ -445,14 +446,16 @@ class Indexer:
             self.embedding_function = GenericSentenceTransformerEmbedding(
                 "all-MiniLM-L6-v2", device=device
             )
-            default_chunk_size = 512
-            default_chunk_overlap = 64
+            default_chunk_size, default_chunk_overlap = sentence_transformer_chunks(
+                self.embedding_function, None, None
+            )
         elif embedding_function == "mpnet":
             self.embedding_function = GenericSentenceTransformerEmbedding(
                 "all-mpnet-base-v2", device=device
             )
-            default_chunk_size = 1000
-            default_chunk_overlap = 200
+            default_chunk_size, default_chunk_overlap = sentence_transformer_chunks(
+                self.embedding_function, None, None
+            )
         elif embedding_function == "openrouter":
             try:
                 self.embedding_function = OpenRouterEmbedding()
@@ -537,6 +540,9 @@ class Indexer:
                         self.embedding_function = GenericSentenceTransformerEmbedding(
                             detected, device=device
                         )
+                        self.chunk_size, self.chunk_overlap = sentence_transformer_chunks(
+                            self.embedding_function, chunk_size, chunk_overlap
+                        )
                     except Exception:
                         self.embedding_function = None
                         reuse_auto_peeked_collection = True
@@ -567,6 +573,9 @@ class Indexer:
                                 detected, device=device
                             )
                             _loaded_via_st = True
+                            self.chunk_size, self.chunk_overlap = sentence_transformer_chunks(
+                                self.embedding_function, chunk_size, chunk_overlap
+                            )
                             logger.debug(
                                 "Legacy collection: loaded %r as sentence-transformer "
                                 "(heuristic initially suggested OpenRouter)",

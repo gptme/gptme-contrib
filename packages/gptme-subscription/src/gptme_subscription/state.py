@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import secrets
+import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -17,6 +19,15 @@ try:
     import msvcrt as _msvcrt
 except ImportError:  # pragma: no cover - non-Windows
     _msvcrt = None  # type: ignore[assignment]
+
+
+def check_slot_name(sub: str) -> None:
+    """Raise ``ValueError`` if ``sub`` as a file name could leave its directory.
+
+    ``:`` counts because ``C:x`` names another drive's directory on Windows.
+    """
+    if sub in ("", ".", "..") or any(char in sub for char in "/\\:\0"):
+        raise ValueError(f"invalid subscription name: {sub!r}")
 
 
 @contextmanager
@@ -45,6 +56,21 @@ def locked_state_file(path: Path) -> Iterator[None]:
                 _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_UNLCK, 1)
 
 
+def _new_file_mode(directory: Path) -> int:
+    """The mode ``Path.write_text()`` would give a new file in *directory*.
+
+    The kernel applies the umask to a short-lived empty file. ``os.umask`` can
+    only be read by setting it, for every thread of the process at once.
+    """
+    probe = directory / f".mode-{secrets.token_hex(8)}.probe"
+    fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    try:
+        return stat.S_IMODE(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+        os.unlink(probe)
+
+
 def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
     """Write *text* via a same-directory temporary file and atomic replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -54,11 +80,7 @@ def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None
         try:
             os.fchmod(fd, path.stat().st_mode & 0o777)
         except FileNotFoundError:
-            # New file: mirror the process umask so permissions match what
-            # Path.write_text() would have produced on first creation.
-            current_umask = os.umask(0)
-            os.umask(current_umask)  # restore immediately
-            os.fchmod(fd, 0o666 & ~current_umask)
+            os.fchmod(fd, _new_file_mode(path.parent))
         with os.fdopen(fd, "w", encoding=encoding) as temp_file:
             temp_file.write(text)
             temp_file.flush()

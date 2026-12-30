@@ -44,7 +44,7 @@ def test_successful_delegate_is_used(
     stdout: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen = []
-    monkeypatch.setattr(guard.shutil, "which", lambda name: "/fixture/gptme-util")
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: "/fixture/gptme-util")
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen.append((argv, kwargs))
@@ -128,7 +128,7 @@ def test_successful_delegate_is_used(
 def test_invalid_or_failed_delegate_keeps_fallback(
     code: int, stdout: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(guard.shutil, "which", lambda name: "/fixture/gptme-util")
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: "/fixture/gptme-util")
     monkeypatch.setattr(
         guard.subprocess,
         "run",
@@ -145,7 +145,7 @@ def test_invalid_or_failed_delegate_keeps_fallback(
 def test_delegate_exceptions_keep_fallback(
     error: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(guard.shutil, "which", lambda name: "/fixture/gptme-util")
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: "/fixture/gptme-util")
 
     def failed(*args: Any, **kwargs: Any) -> None:
         raise error
@@ -155,7 +155,7 @@ def test_delegate_exceptions_keep_fallback(
 
 
 def test_missing_delegate_keeps_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(guard.shutil, "which", lambda name: None)
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: None)
     assert guard.check(payload())["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
@@ -207,7 +207,7 @@ def test_actual_shared_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / ".env").write_text("FIXTURE=stand-in\n")
-    monkeypatch.setattr(guard.shutil, "which", lambda name: shared_cli)
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: shared_cli)
 
     def forbidden(*args: Any) -> None:
         pytest.fail("actual shared CLI unexpectedly used the compatibility fallback")
