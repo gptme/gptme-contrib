@@ -208,6 +208,15 @@ def reason_is_refreshable(reason: str) -> bool:
     return any(lowered.startswith(marker) for marker in _REFRESHABLE_REASON_MARKERS)
 
 
+def _check_slot_name(sub: str) -> None:
+    """Raise ``ValueError`` unless ``sub`` is one plain file name part.
+
+    It is filled into the path templates, which may consist of ``{sub}`` alone.
+    """
+    if sub in ("", ".", "..") or any(char in sub for char in "/\\\0"):
+        raise ValueError(f"invalid subscription name: {sub!r}")
+
+
 def _hash_file(path: Path) -> str | None:
     """Return sha256 of a file's contents, or None if unreadable."""
     try:
@@ -318,15 +327,25 @@ class SlotManager:
             )
         if not self.subscriptions:
             raise ValueError("subscriptions must be a non-empty list")
+        for sub in self.subscriptions:
+            _check_slot_name(sub)
 
     # ---- Path helpers ----
 
     def slot_path(self, sub: str) -> Path:
-        """Absolute path to the named slot file."""
+        """Absolute path to the named slot file.
+
+        Raises ``ValueError`` when ``sub`` is not a plain name.
+        """
+        _check_slot_name(sub)
         return self.creds_dir / self.slot_template.format(sub=sub)
 
     def fingerprint_path(self, sub: str) -> Path:
-        """Absolute path to the per-slot fingerprint sidecar file."""
+        """Absolute path to the per-slot fingerprint sidecar file.
+
+        Raises ``ValueError`` when ``sub`` is not a plain name.
+        """
+        _check_slot_name(sub)
         return self.creds_dir / self.fingerprint_template.format(sub=sub)
 
     @property
