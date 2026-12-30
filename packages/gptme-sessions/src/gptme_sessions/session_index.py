@@ -942,8 +942,9 @@ def build_index(
     could not be read last time. Sessions whose
     trajectory no longer exists are dropped, so the result equals a rebuild given
     the same ``records``. With ``records=None``, or a stream that yields no
-    records, an incremental run keeps existing ledger fields, while a rebuild
-    (or index version change) leaves them empty.
+    records, an incremental run or in-place version upgrade keeps existing ledger
+    fields, while a rebuild (including a version change that requires one) leaves
+    them empty.
 
     ``archives`` lists directories of sealed bundles (``seal --out``). A session
     whose transcript is gone but whose exact bytes sit in a verified bundle is

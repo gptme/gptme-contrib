@@ -6,8 +6,9 @@ between the two versions says which harnesses it touches (:data:`UPGRADES`),
 only those sessions are read again, in the live index. A run that stops part-way,
 or a further version deployed meanwhile, keeps the sessions already done.
 
-The stored version stays the old one until the last session is read, so readers
-treat the index as they do any index that waits for a rebuild.
+The stored version stays the old one until the run finishes. Unopenable sources
+keep their old turns and remain due for later runs, without holding the version
+back; archived sessions wait for a run that can read their bundles.
 """
 
 from __future__ import annotations
@@ -74,9 +75,11 @@ def _touched(harnesses: Collection[str]) -> tuple[str, tuple[object, ...]]:
 
 
 def due_share(path: Path) -> float | None:
-    """How much of the index at *path* the next ``index`` run reads again for a new
-    version, from 0 to 1 by turns; 0 when there is none yet. None if it builds a
-    second index instead.
+    """Share of indexed turns due for a version upgrade, from 0 to 1.
+
+    Includes sources still due from a finished run, even at the current version.
+    Returns 0 when there is no index yet, or None if the next run builds or
+    continues a second index instead.
 
     An upgrade in place grows the file too, until SQLite has reused the space of the
     replaced rows: by a quarter to a third when every session is read again.

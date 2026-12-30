@@ -396,9 +396,9 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
   is 0600 and is refused inside a git work tree, because it holds full transcript text.
   Existing non-index files are never overwritten, even with `--rebuild`. An unrecognizable
   corrupt index must be moved aside explicitly before rebuilding.
-- **Rebuilds**: a `--rebuild` or an index version change is built in `index.db.new` next to the
-  index and swapped in when complete, so `search`, `read` and `sql` keep answering from the old
-  index meanwhile. They print a note when it is from an older version, because turn numbers can
+- **Rebuilds**: a `--rebuild` or a version change without an in-place upgrade is built in
+  `index.db.new` next to the index and swapped in when complete, so `search`, `read` and `sql`
+  keep answering from the old index meanwhile. They print a note when it is from an older version, because turn numbers can
   change with the rebuild; an index older than `MIN_READABLE_VERSION` is refused. That needs room for two indexes (three where the disk refuses
   hard links). A run that stops part-way leaves the
   file and the next `index` run continues it, or starts over if the old index was changed since
@@ -408,8 +408,11 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
 - **Upgrades in place**: a version that only changes how some harnesses are read says so in
   `index_upgrade.UPGRADES`. Then `index` reads just those sessions again, in the
   live index, and needs no second file. A run that stops part-way is continued, also when a further
-  version arrives in between. Until it is done the index counts as one of the older version. A
-  transcript that cannot be read keeps its old turns, as in any `index` run.
+  version arrives in between. The stored version stays old until the run finishes. A
+  transcript that cannot be read keeps its old turns, as in any `index` run. Unopenable sources
+  stay due for later runs without holding the version back; archived sessions wait for a run
+  that can read their bundles. In-place upgrades keep existing ledger fields when no records
+  are supplied, unlike rebuilds.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
@@ -489,8 +492,9 @@ sealed nothing yet) cannot vouch for anything. While any indexed session has no 
 and no mark, `index --archive` (rebuild included) refuses before touching the index and says so;
 nothing is dropped. Drop `--archive` until the first `seal` has written a bundle.
 
-`index --rebuild` and an index version change replace the index, which holds the only copy of an
-archived session's rows. Every session whose transcript is gone is first copied into the new index
+`index --rebuild` and version changes without an in-place upgrade replace the index, which holds
+the only copy of an archived session's rows. Every session whose transcript is gone is first
+copied into the new index
 (columns the two versions share); the old one stays in place until the new one is complete. When `--archive` is given, each
 carried session is then re-read from its bundle (sha256 verified) so a parser change reaches it; a
 session whose bundle no longer verifies keeps its carried rows. Values that came from beside the
