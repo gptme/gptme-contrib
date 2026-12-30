@@ -1,6 +1,7 @@
 """Every conversation's state stays in its own file inside the state directory."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,9 @@ def test_absolute_id_stays_in_state_dir(tmp_path: Path) -> None:
         "agent:chat-1:alice|bob",
         "back\\slash",
         "line\nbreak",
+        "sha256-example",
+        "sha256-example=value",
+        "sha256-" + "0" * 64,
         "n" * 236,  # the longest that ever worked
     ],
     ids=lambda value: ascii(value[:30]),
@@ -85,24 +89,24 @@ def test_different_unsafe_ids_do_not_share_state(tmp_path: Path) -> None:
     assert [m.message_id for m in tracker.get_pending_messages("a//b")] == ["msg2"]
 
 
-def test_id_that_looks_like_a_digest_does_not_share_state(tmp_path: Path) -> None:
+def test_id_that_looks_like_a_hashed_name_does_not_share_state(tmp_path: Path) -> None:
     tracker = ConversationTracker(tmp_path)
     tracker.track_message("a/b", "msg1")
-    (state_file,) = tmp_path.glob("*.json")
-    assert tracker.get_pending_messages(state_file.stem) == []
-    tracker.track_message(state_file.stem, "msg2")
+    (hashed,) = tmp_path.glob("*.hashed")
+    for look_alike in (hashed.name, hashed.stem, f"sha256-{hashed.stem}"):
+        assert tracker.get_pending_messages(look_alike) == []
+        tracker.track_message(look_alike, "msg2")
     assert [m.message_id for m in tracker.get_pending_messages("a/b")] == ["msg1"]
+    assert len(_files(tmp_path)) == 8  # state and lock of four conversations
 
 
-def test_older_state_of_an_id_that_starts_like_a_digest_is_still_found(tmp_path: Path) -> None:
-    old = {
-        "conversation_id": "sha256-example",
-        "messages": {"msg1": {"message_id": "msg1", "state": "completed"}},
-    }
-    (tmp_path / "sha256-example.json").write_text(json.dumps(old))
+def test_cleanup_removes_old_hashed_state(tmp_path: Path) -> None:
     tracker = ConversationTracker(tmp_path)
-
-    info = tracker.get_message_state("sha256-example", "msg1")
-    assert info is not None and info.state is MessageState.COMPLETED
-    tracker.track_message("sha256-example", "msg2")
-    assert [p.name for p in tmp_path.glob("*.json")] == ["sha256-example.json"]
+    for conversation_id in ("a/b", "c/d", "plain"):
+        tracker.track_message(conversation_id, "msg1")
+    for path in _files(tmp_path):
+        if json.loads(path.read_text() or "{}").get("conversation_id") != "c/d":
+            os.utime(path, (0, 0))
+    assert tracker.cleanup_old_conversations() == 2
+    assert [m.message_id for m in tracker.get_pending_messages("c/d")] == ["msg1"]
+    assert len(_files(tmp_path)) == 2

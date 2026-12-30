@@ -8,7 +8,6 @@ messages, and completion status across platforms.
 import hashlib
 import json
 import os
-import re
 import tempfile
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
@@ -65,17 +64,18 @@ class MessageInfo:
 # Longest ID that fits in a file name (NAME_MAX is 255 bytes) with what
 # ``_write_state`` puts around it: ``.<id>.json.<8 random characters>.tmp``.
 _MAX_PLAIN_NAME_BYTES = 236
-_DIGEST_PREFIX = "sha256-"
+_HASHED_SUFFIX = ".hashed"
 
 
-def _file_stem(conversation_id: str) -> str:
-    """Return the file name (without suffix) that holds a conversation's state.
+def _file_names(conversation_id: str) -> tuple[str, str]:
+    """Return the names of the state file and the lock file of a conversation.
 
     An ID that cannot be a file name is replaced by its digest. Raising would be
     worse: callers record a message after sending it, and a failure at that point
     makes them send it again. The state file keeps the original ID. Every other ID
-    is used as it is, so that existing state is still found. This module needs
-    ``fcntl``, so ``/`` is the only path separator.
+    is used as it is, so that existing state is still found. A digest has its own
+    file endings, so no ID can name the files of another conversation. This module
+    needs ``fcntl``, so ``/`` is the only path separator.
     """
     try:
         size = len(os.fsencode(conversation_id))
@@ -85,11 +85,10 @@ def _file_stem(conversation_id: str) -> str:
         size is not None
         and size <= _MAX_PLAIN_NAME_BYTES
         and not {"/", "\0"} & set(conversation_id)
-        and not conversation_id.startswith(_DIGEST_PREFIX)  # cannot pose as a digest
     ):
-        return conversation_id
-    raw = conversation_id.encode("utf-8", "surrogatepass")
-    return f"{_DIGEST_PREFIX}{hashlib.sha256(raw).hexdigest()}"
+        return f"{conversation_id}.json", f"{conversation_id}.lock"
+    digest = hashlib.sha256(conversation_id.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"{digest}{_HASHED_SUFFIX}", f"{digest}{_HASHED_SUFFIX}-lock"
 
 
 def _write_state(state_file: Path, data: dict) -> None:
@@ -122,29 +121,13 @@ class ConversationTracker:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
 
-    def _stem(self, conversation_id: str) -> str:
-        """``_file_stem``, or the ID itself where an older version stored it so.
-
-        That is only open for an ID that starts like a digest. The file must name
-        this very ID: it may as well be the digest file of another conversation.
-        """
-        stem = _file_stem(conversation_id)
-        if stem != conversation_id and re.fullmatch(r"sha256-[\w.@|:+-]{1,200}", conversation_id):
-            try:
-                data = json.loads((self.state_dir / f"{conversation_id}.json").read_text("utf-8"))
-            except (OSError, ValueError):
-                return stem
-            if isinstance(data, dict) and data.get("conversation_id") == conversation_id:
-                return conversation_id
-        return stem
-
     def _get_state_file(self, conversation_id: str) -> Path:
         """Get path to state file for conversation."""
-        return self.state_dir / f"{self._stem(conversation_id)}.json"
+        return self.state_dir / _file_names(conversation_id)[0]
 
     def _get_lock_file(self, conversation_id: str) -> Path:
         """Get path to lock file for conversation."""
-        return self.state_dir / f"{self._stem(conversation_id)}.lock"
+        return self.state_dir / _file_names(conversation_id)[1]
 
     def get_message_state(self, conversation_id: str, message_id: str) -> MessageInfo | None:
         """
@@ -335,11 +318,13 @@ class ConversationTracker:
         cutoff = datetime.now() - timedelta(days=days)
         removed = 0
 
-        for state_file in self.state_dir.glob("*.json"):
+        hashed = self.state_dir.glob(f"*{_HASHED_SUFFIX}")
+        for state_file in [*self.state_dir.glob("*.json"), *hashed]:
             if state_file.stat().st_mtime < cutoff.timestamp():
                 state_file.unlink()
                 # Remove associated lock file
-                lock_file = state_file.with_suffix(".lock")
+                lock_suffix = ".lock" if state_file.suffix == ".json" else f"{_HASHED_SUFFIX}-lock"
+                lock_file = state_file.with_suffix(lock_suffix)
                 if lock_file.exists():
                     lock_file.unlink()
                 removed += 1
