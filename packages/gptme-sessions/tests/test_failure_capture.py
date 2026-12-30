@@ -1123,7 +1123,9 @@ def test_error_line_prefers_http_status_over_numeric_substring(tmp_path: Path):
         json.dumps(
             {
                 "type": "assistant",
-                "message": ("HTTP/1.1 402 Payment Required): Grok Build usage balance exhausted"),
+                "message": (
+                    "HTTP/1.1 402 Payment Required): " "Grok Build usage balance exhausted"
+                ),
             }
         )
         + "\n"
@@ -1284,7 +1286,7 @@ def test_empty_stream_is_not_auth_when_401_only_appears_inside_a_number():
         input_tokens=30536,
         has_assistant_turn=False,
         error_text=(
-            "gh issue view 1403\nERROR Provider stream for openai/gpt-5 ended without any output"
+            "gh issue view 1403\n" "ERROR Provider stream for openai/gpt-5 ended without any output"
         ),
     )
     assert result == FAILURE_REASON_MODEL_STREAM_CRASH

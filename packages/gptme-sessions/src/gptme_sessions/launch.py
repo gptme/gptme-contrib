@@ -165,44 +165,73 @@ _LAUNCH_VALUE_OPTIONS = frozenset(
 _LAUNCH_FLAG_OPTIONS = frozenset({"--no-persistence"})
 
 
-def _launch_wrapper_command(args: Sequence[str]) -> tuple[str, ...]:
-    """Return the command a ``gptme-sessions launch`` invocation would run.
+def _parse_launch_wrapper(
+    args: Sequence[str],
+) -> tuple[tuple[str, ...], dict[str, str | bool]]:
+    """Parse the tokens after ``launch`` the way Click does for ``launch_command``.
 
-    *args* are the tokens after ``launch``. Mirrors Click's parse of
-    :func:`launch_cli.launch_command`: its own options are consumed, the first
-    ``--`` is consumed, and every other token (before or after ``--``) is part
-    of the command.
+    Returns ``(command, overrides)``. Own options are consumed, the first ``--``
+    is consumed, and every other token (before or after ``--``) is part of the
+    command. *overrides* holds the explicitly passed metadata options, keyed by
+    ``run_launch`` parameter name.
     """
     positional: list[str] = []
+    overrides: dict[str, str | bool] = {}
     idx = 0
     while idx < len(args):
         arg = args[idx]
         if arg == "--":
             positional.extend(args[idx + 1 :])
             break
-        if arg in _LAUNCH_VALUE_OPTIONS:
-            idx += 2
+        name, eq, inline = arg.partition("=")
+        if name in _LAUNCH_VALUE_OPTIONS:
+            if eq:
+                overrides[name[2:].replace("-", "_")] = inline
+                idx += 1
+            else:
+                if idx + 1 < len(args):
+                    overrides[name[2:].replace("-", "_")] = args[idx + 1]
+                idx += 2
             continue
-        if arg in _LAUNCH_FLAG_OPTIONS or arg.split("=", 1)[0] in _LAUNCH_VALUE_OPTIONS:
+        if arg in _LAUNCH_FLAG_OPTIONS:
+            overrides["persistence_off"] = True
             idx += 1
             continue
         positional.append(arg)
         idx += 1
-    return tuple(positional)
+    return tuple(positional), overrides
 
 
 def _unwrap_nested_launch(cmd: Sequence[str]) -> tuple[str, ...]:
     """Strip leading ``gptme-sessions launch ...`` wrappers to find the inner command."""
+    return _unwrap_with_overrides(cmd)[0]
+
+
+def _unwrap_with_overrides(
+    cmd: Sequence[str],
+) -> tuple[tuple[str, ...], dict[str, str | bool]]:
     items = tuple(cmd)
+    overrides: dict[str, str | bool] = {}
     while len(items) >= 3:
         exe = Path(items[0]).name
         if exe == "gptme-sessions" and items[1] == "launch":
-            inner = _launch_wrapper_command(items[2:])
+            inner, found = _parse_launch_wrapper(items[2:])
             if inner:
+                # An outer wrapper's explicit option beats an inner one's.
+                overrides = {**found, **overrides}
                 items = inner
                 continue
         break
-    return items
+    return items, overrides
+
+
+def nested_launch_overrides(cmd: Sequence[str]) -> dict[str, str | bool]:
+    """Metadata options passed to ``gptme-sessions launch`` wrappers inside *cmd*.
+
+    The outermost wrapper records the only ledger row for a nested launch, so it
+    must honor the options its inner wrappers were given.
+    """
+    return _unwrap_with_overrides(cmd)[1]
 
 
 def command_fingerprint(cmd: Sequence[str]) -> str:
@@ -400,6 +429,11 @@ def _exec_child_recording(
             signal.signal(signal.SIGTERM, previous)
 
 
+def _first_set(*values: Any) -> Any:
+    """First value that is not ``None`` (an explicit empty string still counts)."""
+    return next((v for v in values if v is not None), None)
+
+
 def run_launch(
     cmd: Sequence[str],
     *,
@@ -440,19 +474,24 @@ def run_launch(
         base_env, ancestry=process_ancestry_harnesses() if env is None else ()
     )
     meta = inspect_command(cmd)
+    nested = nested_launch_overrides(cmd)
 
     launch_id = uuid.uuid4().hex
-    resolved_host = (host or "").strip() or host_name()
-    resolved_caller_harness = (
-        caller_harness if caller_harness is not None else detected_caller_harness
+    resolved_host = (host or "").strip() or str(nested.get("host") or "") or host_name()
+    resolved_caller_harness = _first_set(
+        caller_harness, nested.get("caller_harness"), detected_caller_harness
     )
-    resolved_caller_sid = (
-        caller_session_id if caller_session_id is not None else detected_caller_sid
+    resolved_caller_sid = _first_set(
+        caller_session_id, nested.get("caller_session_id"), detected_caller_sid
     )
-    resolved_child_harness = child_harness if child_harness is not None else meta.child_harness
-    resolved_child_sid = child_session_id if child_session_id is not None else meta.child_session_id
-    resolved_persistence_off = (
-        persistence_off if persistence_off is not None else meta.persistence_off
+    resolved_child_harness = _first_set(
+        child_harness, nested.get("child_harness"), meta.child_harness
+    )
+    resolved_child_sid = _first_set(
+        child_session_id, nested.get("child_session_id"), meta.child_session_id
+    )
+    resolved_persistence_off = _first_set(
+        persistence_off, nested.get("persistence_off"), meta.persistence_off
     )
 
     common: dict[str, Any] = {

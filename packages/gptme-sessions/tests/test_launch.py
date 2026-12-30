@@ -674,3 +674,40 @@ def test_nested_grace_keeps_shrinking_below_half_a_second(tmp_path: Path) -> Non
         == 0
     )
     assert float(out.read_text()) < 0.5
+
+
+def test_nested_wrapper_overrides_reach_the_single_ledger_row(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    shim = _make_stub_bin(
+        tmp_path,
+        "gptme-sessions",
+        f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n',
+    )
+    proc = subprocess.run(
+        [
+            str(shim),
+            "launch",
+            "--",
+            str(shim),
+            "launch",
+            "--child-session-id",
+            "explicit-sid-7",
+            "--child-harness=custom",
+            "--no-persistence",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ],  # fmt: skip
+        env={**os.environ, LAUNCH_LEDGER_ENV: str(ledger)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    events = read_launch_events(ledger)
+    assert [e["event"] for e in events] == ["start", "end"]
+    for event in events:
+        assert event["child_session_id"] == "explicit-sid-7"
+        assert event["child_harness"] == "custom"
+        assert event["persistence_off"] is True

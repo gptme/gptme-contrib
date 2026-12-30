@@ -250,7 +250,7 @@ def test_bare_nested_block_keeps_the_saved_body():
     doc = f"Run:\n{FENCE}\nmake test\n{FENCE}\nDone.\n"
     content = f"{FENCE}save README.md\n{doc}{FENCE}\n"
     assert _calls(content) == [("save", {"path": "README.md", "content": doc.rstrip("\n")})]
-    assert _calls(f"{FENCE}text\n{doc.replace('make test', '@shell(c1): {}')}{FENCE}\n") == []
+    assert _calls(f'{FENCE}text\n{doc.replace("make test", "@shell(c1): {}")}{FENCE}\n') == []
 
 
 def test_call_right_after_a_closed_save_block_is_a_call():

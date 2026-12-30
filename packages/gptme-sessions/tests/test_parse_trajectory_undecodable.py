@@ -76,7 +76,8 @@ def test_undecodable_format_header_stays_strict(tmp_path: Path) -> None:
         parse_trajectory(_write(tmp_path / "pi.jsonl", pi_header + b"\n", _row(pi_entry)))
 
     codex_header = (
-        b'{"type":"session_meta","payload":{"id":"s","cwd":"/caf\xe9","originator":"codex_exec"}}'
+        b'{"type":"session_meta","payload":{"id":"s","cwd":"/caf\xe9",'
+        b'"originator":"codex_exec"}}'
     )
     with pytest.raises(UnicodeDecodeError):
         parse_trajectory(_write(tmp_path / "codex.jsonl", codex_header + b"\n", _row(CLAUDE)))
