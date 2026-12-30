@@ -6,6 +6,7 @@ import time
 
 import pytest
 from gptme_voice.realtime import server as server_mod
+from gptme_voice.realtime.call_record import current_transcript_start, transcript_start
 from gptme_voice.realtime.live_client import GPTLiveClient
 from gptme_voice.realtime.openai_client import OpenAIRealtimeClient, SessionConfig
 from gptme_voice.realtime.pickup import CallContext, PreparedGreeting
@@ -91,6 +92,25 @@ def test_held_events_play_in_order_with_ones_arriving_during_playback() -> None:
         await prepared.release(callbacks)
         assert heard == ["start", b"1", b"2", b"3"]
         assert client.on_audio is on_audio
+
+    asyncio.run(exercise())
+
+
+def test_held_greeting_is_dated_when_it_was_said() -> None:
+    async def exercise() -> None:
+        client = _Client()
+        prepared = _prepare(client)
+        said_at = "2026-12-30T08:33:16.500+00:00"
+        with transcript_start(said_at):
+            client.on_ai_transcript("Hi Erik.")
+        turns: list = []
+
+        async def on_ai_transcript(text: str) -> None:
+            await asyncio.sleep(0)
+            turns.append((text, current_transcript_start()))
+
+        await prepared.release({"on_ai_transcript": on_ai_transcript})
+        assert turns == [("Hi Erik.", said_at)]
 
     asyncio.run(exercise())
 

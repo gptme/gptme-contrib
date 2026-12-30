@@ -14,6 +14,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
+from .call_record import current_transcript_start, transcript_start
+
 logger = logging.getLogger(__name__)
 
 # How long an incoming call may keep ringing while the greeting is prepared.
@@ -71,7 +73,7 @@ class PreparedGreeting:
         self.greets = greets
         self.context = context
         self.ready = asyncio.Event()
-        self._held: deque[tuple[str, tuple]] = deque()
+        self._held: deque[tuple[str, tuple, str]] = deque()
         self._task: asyncio.Task[None] | None = None
         self._released = asyncio.Event()
         for name in _HELD_CALLBACKS:
@@ -86,7 +88,8 @@ class PreparedGreeting:
         # Not a coroutine: recording must not yield, or release() could swap
         # the callbacks while an event is on its way into the queue.
         def record(*args: Any) -> None:
-            self._held.append((name, args))
+            # The call record dates a turn by when it was said, not replayed.
+            self._held.append((name, args, current_transcript_start()))
             # A reply that ends without audio has nothing more to wait for.
             if name in ("on_audio", "on_response_end"):
                 self.ready.set()
@@ -133,13 +136,14 @@ class PreparedGreeting:
         # Events that arrive during an await below are queued behind the held
         # ones. Nothing is awaited between the last check and the swap.
         while self._held:
-            name, args = self._held.popleft()
+            name, args, at = self._held.popleft()
             callback = callbacks.get(name)
             if callback is None:
                 continue
-            result = callback(*args)
-            if inspect.isawaitable(result):
-                await result
+            with transcript_start(at):
+                result = callback(*args)
+                if inspect.isawaitable(result):
+                    await result
         for name in _HELD_CALLBACKS:
             setattr(self.client, name, callbacks.get(name))
         self._released.set()
