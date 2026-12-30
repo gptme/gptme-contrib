@@ -84,9 +84,17 @@ def default_branch(repo: str) -> str:
     return _gh(f"repos/{repo}", "--jq", ".default_branch").decode().strip()
 
 
-def calls_left() -> int:
-    """REST calls left this hour. Asking is free."""
-    return int(_gh("rate_limit", "--jq", ".resources.core.remaining"))
+def calls_left(repo: str) -> int:
+    """REST calls left this hour for reading runs and jobs.
+
+    GitHub can count one token on two hourly counters, and ``rate_limit`` shows only
+    one of them. Runs and jobs are on the other, the one this request is on too.
+    """
+    answer = _gh(f"repos/{repo}", "-i").decode("utf-8", "replace")
+    found = re.search(r"^x-ratelimit-remaining:\s*(\d+)", answer, re.I | re.M)
+    if found is None:
+        raise ApiError(f"gh api repos/{repo}: no rate limit in the answer")
+    return int(found[1])
 
 
 def runs(repo: str, start: datetime, end: datetime) -> Iterator[dict[str, Any]]:

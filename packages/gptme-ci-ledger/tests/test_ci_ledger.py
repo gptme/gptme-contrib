@@ -411,9 +411,27 @@ def test_a_long_range_is_halved(monkeypatch) -> None:
 
 
 def test_it_leaves_quota_for_others(db, monkeypatch) -> None:
-    monkeypatch.setattr(github, "calls_left", lambda: collect.CALLS_RESERVED - 1)
+    monkeypatch.setattr(github, "calls_left", lambda _: collect.CALLS_RESERVED - 1)
     with pytest.raises(github.QuotaError, match="not started"):
         collect.collect(db, REPO, NOW, timedelta(hours=1), 10)
+
+
+def test_the_quota_is_the_one_that_runs_and_jobs_are_counted_on(monkeypatch) -> None:
+    def gh(path: str, *args: str) -> bytes:
+        # The other counter, which these reads never touch, is nearly full.
+        if path == "rate_limit":
+            return b"4900"
+        assert (path, args) == ("repos/o/r", ("-i",))
+        return b'HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: 12\r\n\r\n{"id": 1}'
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.calls_left("o/r") == 12
+
+
+def test_an_answer_without_a_quota_is_an_error(monkeypatch) -> None:
+    monkeypatch.setattr(github, "_gh", lambda *_: b"HTTP/2.0 200 OK\r\n\r\n{}")
+    with pytest.raises(github.ApiError, match="no rate limit"):
+        github.calls_left("o/r")
 
 
 def test_another_pass_can_write_while_the_runs_are_listed(
@@ -431,7 +449,7 @@ def test_another_pass_can_write_while_the_runs_are_listed(
         "isDraft": False,
         "timelineItems": {"nodes": []},
     }
-    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "calls_left", lambda _: 5000)
     monkeypatch.setattr(github, "pull_requests", lambda *_: [node])
     monkeypatch.setattr(github, "default_branch", lambda *_: "master")
     monkeypatch.setattr(github, "budget", lambda *_: None)
@@ -460,7 +478,7 @@ def test_collected_at_stops_at_a_gap_until_it_is_closed(
     db, monkeypatch, before, hours, expected
 ) -> None:
     db.execute("INSERT INTO collected VALUES ('o/r', ?)", (before,))
-    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "calls_left", lambda _: 5000)
     monkeypatch.setattr(github, "pull_requests", lambda *_: [])
     monkeypatch.setattr(github, "default_branch", lambda *_: "master")
     monkeypatch.setattr(github, "budget", lambda *_: None)
@@ -475,7 +493,7 @@ def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
             raise github.ApiError("server error")
         return [api_run()]
 
-    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "calls_left", lambda _: 5000)
     monkeypatch.setattr(github, "pull_requests", lambda *_: [])
     monkeypatch.setattr(github, "default_branch", lambda *_: "master")
     monkeypatch.setattr(github, "runs", runs)
@@ -506,7 +524,7 @@ def test_a_failed_backfill_records_gap_after_an_overlapping_short_pass(
             raise github.ApiError("server error")
         return []
 
-    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "calls_left", lambda _: 5000)
     monkeypatch.setattr(github, "pull_requests", lambda *_: [])
     monkeypatch.setattr(github, "default_branch", lambda *_: "master")
     monkeypatch.setattr(github, "runs", runs)
@@ -793,7 +811,7 @@ def test_collect_classifies_listed_and_late_pushes_with_default_branch(
             )
         ],
     )
-    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "calls_left", lambda _: 5000)
     monkeypatch.setattr(github, "default_branch", lambda repo: "main")
     monkeypatch.setattr(github, "pull_requests", lambda *_: [])
     monkeypatch.setattr(
@@ -1019,7 +1037,7 @@ def test_a_completed_failure_started_again_after_the_window_is_refreshed(
         "o/r",
         [api_run(id=10, conclusion="failure", created_at=ago(hours=30))],
     )
-    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "calls_left", lambda _: 5000)
     monkeypatch.setattr(github, "default_branch", lambda repo: "master")
     monkeypatch.setattr(github, "pull_requests", lambda *_: [])
     monkeypatch.setattr(github, "runs", lambda *_: [])
@@ -1072,7 +1090,7 @@ def test_a_skipped_test_is_no_evidence_that_it_ran(db, monkeypatch):
 
 def test_a_removed_budget_file_restores_the_configured_budget(db, monkeypatch):
     db.execute("INSERT INTO budgets VALUES ('o/r', 500)")
-    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "calls_left", lambda _: 5000)
     monkeypatch.setattr(github, "default_branch", lambda repo: "master")
     monkeypatch.setattr(github, "pull_requests", lambda *_: [])
     monkeypatch.setattr(github, "runs", lambda *_: [])
