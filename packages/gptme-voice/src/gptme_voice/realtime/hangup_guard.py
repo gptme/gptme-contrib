@@ -37,7 +37,7 @@ _ENDING_PHRASE = (
 )
 # One negation covers a whole list: "don't hang up or disconnect".
 _NOT_AN_END_RE = re.compile(
-    r"\b(?:\w+n't|not|never)\s+(?:\w+\s+){0,2}?"
+    r"\b(?:\w+n't|not|never)\s+(?:\w+\s+){0,4}?"
     + _ENDING_PHRASE
     + r"(?:(?:\s*,)?\s+(?:(?:or|and|nor)\s+)?"
     + _ENDING_PHRASE
@@ -97,9 +97,9 @@ class UnrequestedHangupGuard:
         self._caller_speech_generation = caller_speech_generation
         self._transcript_provider = transcript_provider
         self._extract_turn = extract_turn
-        self._deferred_at_turn = 0
+        self._deferred_at_turn: tuple[str, ...] = ()
         self._deferred_at_speech_generation: int | None = None
-        self._holds_at_turn = 0
+        self._holds_at_turn: tuple[str, ...] = ()
         self._holds = 0
         self._allowed_until_turn = 0
 
@@ -121,9 +121,9 @@ class UnrequestedHangupGuard:
         """
         self._allowed_until_turn = len(self._caller_turns()) + _RECENT_CALLER_TURNS
 
-    def _count_hold(self, turn_count: int) -> None:
-        if self._holds_at_turn != turn_count:
-            self._holds_at_turn, self._holds = turn_count, 0
+    def _count_hold(self, turns: tuple[str, ...]) -> None:
+        if self._holds_at_turn != turns:
+            self._holds_at_turn, self._holds = turns, 0
         self._holds += 1
 
     async def should_defer(self) -> bool:
@@ -136,11 +136,11 @@ class UnrequestedHangupGuard:
         # Silence or no transcript: no caller words to judge. A transcribed
         # voicemail greeting is checked like any other caller turn.
         repeated = (
-            self._deferred_at_turn == len(caller_turns)
+            self._deferred_at_turn == tuple(caller_turns)
             and self._deferred_at_speech_generation == speech_generation
         )
         exhausted = (
-            self._holds_at_turn == len(caller_turns)
+            self._holds_at_turn == tuple(caller_turns)
             and self._holds >= _MAX_HOLDS_PER_TURN
         )
         if allowed or not caller_turns or repeated or exhausted:
@@ -154,14 +154,14 @@ class UnrequestedHangupGuard:
                 self._caller_speech_generation
                 and self._caller_speech_generation() != speech_generation
             ):
-                self._count_hold(len(caller_turns))
+                self._count_hold(tuple(caller_turns))
                 return True
             if caller_ended_call(caller_turns):
                 return False
             if asyncio.get_running_loop().time() >= deadline:
-                self._deferred_at_turn = len(caller_turns)
+                self._deferred_at_turn = tuple(caller_turns)
                 self._deferred_at_speech_generation = speech_generation
-                self._count_hold(len(caller_turns))
+                self._count_hold(tuple(caller_turns))
                 return True
             await asyncio.sleep(_POLL_SECONDS)
             caller_turns = self._caller_turns()

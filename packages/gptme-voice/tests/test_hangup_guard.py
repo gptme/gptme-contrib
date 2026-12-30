@@ -228,6 +228,21 @@ async def test_new_speech_without_its_transcript_invalidates_the_old_retry():
 
 
 @pytest.mark.asyncio
+async def test_words_added_to_the_same_turn_re_arm_the_guard():
+    turns = [_user("Please")]
+    bridge, hung_up = _bridge(turns)
+    assert (await bridge.handle_function_call("hangup", {}))[
+        "status"
+    ] == "goodbye_not_recognised"
+    # The same transcript entry is completed in place: same count, new words.
+    turns[0] = _user("Please don't hang up, I have a question.")
+    assert (await bridge.handle_function_call("hangup", {}))[
+        "status"
+    ] == "goodbye_not_recognised"
+    assert hung_up == []
+
+
+@pytest.mark.asyncio
 async def test_noise_that_never_gets_a_transcript_cannot_trap_the_call():
     from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
 
@@ -534,6 +549,7 @@ def test_caller_ends_the_call(text):
         "I'm not saying goodbye; I still need help.",
         "Do not stop the call and do not hang up yet.",
         "Don't hang up, disconnect, or say goodbye.",
+        "I don't want you to hang up.",
     ],
 )
 def test_caller_does_not_end_the_call(text):
