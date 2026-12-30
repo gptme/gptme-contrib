@@ -141,6 +141,24 @@ def test_check_usage_stale_cache_skipped_when_not_ok(tmp_path: Path) -> None:
     assert sm.check_usage(stale_cache=stale_cache) is None
 
 
+@pytest.mark.parametrize(
+    "cache_json", ["null", "123", "false", '"err"', "[]", '["err"]', '[["a", 1]]']
+)
+@pytest.mark.parametrize("script_body", ["exit 1", "echo null"])
+def test_check_usage_rejects_non_object_stale_cache(
+    tmp_path: Path, cache_json: str, script_body: str
+) -> None:
+    """Both failed and non-object live probes must tolerate a corrupt fallback."""
+    usage_script = tmp_path / "check-usage.sh"
+    usage_script.write_text(f"#!/bin/sh\n{script_body}\n", encoding="utf-8")
+    usage_script.chmod(0o755)
+    sm = _make_manager(tmp_path, usage_script=usage_script)
+    stale_cache = tmp_path / "claude-usage-bob.json"
+    stale_cache.write_text(cache_json, encoding="utf-8")
+
+    assert sm.check_usage(stale_cache=stale_cache) is None
+
+
 def test_detect_external_switch_ignores_unreadable_log(tmp_path: Path) -> None:
     sm = _make_manager(tmp_path)
     sm.config.switch_log.mkdir()

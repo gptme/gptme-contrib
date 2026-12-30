@@ -407,7 +407,7 @@ class SubscriptionManager:
             try:
                 now_ts = datetime.now(tz=timezone.utc).timestamp()
                 data = json.loads(stale_cache.read_text(encoding="utf-8"))
-                if data.get("_ok"):
+                if isinstance(data, dict) and data.get("_ok"):
                     scraped = _scrape_epoch(data)
                     observed_ts = (
                         scraped if scraped is not None else stale_cache.stat().st_mtime
