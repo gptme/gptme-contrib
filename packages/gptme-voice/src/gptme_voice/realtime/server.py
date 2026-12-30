@@ -1145,8 +1145,8 @@ class VoiceServer:
         # The CallSid each from_number's preparation was made for. Two calls
         # from one number can overlap; a stream may only take its own.
         self._prewarm_call_sids: dict[str, str] = {}
-        # CallSids of calls we placed and prepared a session for. Each is
-        # prepared once, so a replayed request opens no second session.
+        # CallSids of calls we placed that are prepared or already answered.
+        # A late or replayed request to prepare one opens no second session.
         self._outbound_call_sids: set[str] = set()
         # Max seconds a pre-warm session is kept before being discarded
         self._prewarm_ttl_seconds = 30
@@ -3404,6 +3404,10 @@ class VoiceServer:
                         )
                     ):
                         prewarm_eligible = False
+                    if call_direction == "outbound":
+                        # Too late to prepare this call now: nothing would
+                        # claim the session.
+                        self._outbound_call_sids.add(call_sid)
                     prewarm_client = (
                         await self._claim_prewarm(
                             from_number,

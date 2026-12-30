@@ -239,6 +239,27 @@ def test_call_without_a_usable_session_starts_after_pickup(
     asyncio.run(exercise())
 
 
+def test_request_that_arrives_after_pickup_opens_no_session(
+    server, monkeypatch
+) -> None:
+    placed = _Placed(monkeypatch, {"standup_brief": BRIEF})
+    statuses: list[int] = []
+
+    async def connect(self) -> None:
+        # The stream is still connecting: it is not in _connections yet.
+        statuses.append(await _post(server, "/outbound/prepare", json=placed.prepare))
+
+    monkeypatch.setattr(_Client, "connect", connect)
+
+    async def exercise() -> None:
+        await _answer(server, placed.stream_params)
+        await asyncio.sleep(0.05)
+        assert statuses == [200]
+        assert len(server.made) == 1
+
+    asyncio.run(exercise())
+
+
 def test_inbound_call_does_not_get_the_brief(server, monkeypatch) -> None:
     placed = _Placed(monkeypatch, {"standup_brief": BRIEF})
     inbound = sign_stream_params(
