@@ -119,7 +119,7 @@ def render_envelope_page(
 ) -> str:
     """A minimal page for a route that has an envelope but no dedicated renderer.
 
-    Shows status, headline and preview lines (the same three fields as a portal
+    Shows the ``shown_status`` badge, headline and preview lines (as on a portal
     card) under the shared nav, so the nav and portal link never lead to a
     directory listing. Like the portal it reads only public envelope fields.
     """
