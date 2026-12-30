@@ -447,13 +447,21 @@ def test_a_cut_names_when_the_run_of_replies_it_cleared_began():
 
     async def run():
         playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
-        playback.response_started()
-        began = playback._playing_since
-        assert began is not None
+        created = playback._generated_at  # The player is idle from here.
+        await asyncio.sleep(0.01)
+        playback.response_started()  # A
         playback.audio_sent(8000 * 60)
         playback.response_finished()
         playback.response_started()  # B, while A's audio is still queued.
         playback.cancel_hangup()
-        assert playback.cuts[0].since == began
+        # The cut reaches back to when the player went idle, so it covers A as
+        # well as B, and A's start stamp may precede the call to response_started.
+        assert playback.cuts[0].since == created
+        playback.response_finished()
+        await asyncio.sleep(0.01)
+        playback.response_started()  # C, after everything went quiet.
+        playback.cancel_hangup()
+        # C's run began after A and B were done and cleared.
+        assert playback.cuts[1].since >= playback.cuts[0].at
 
     asyncio.run(run())
