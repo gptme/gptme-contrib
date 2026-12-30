@@ -39,13 +39,6 @@ from typing import (
 )
 
 import click
-from gptodo import expiry
-from gptodo.archive import _to_utc
-from gptodo.expiry import (
-    EXPIRE_DEFAULT_DAYS,
-    EXPIRE_DEFAULT_STATES,
-    EXPIRE_ELIGIBLE_STATES,
-)
 from gptodo.frontmatter_compat import frontmatter
 from rich.console import Console
 from rich.markup import escape as markup_escape
@@ -111,6 +104,13 @@ from gptodo.subagent import (
 )
 
 # Import greedy sequential ("what's next, then next") simulation
+from gptodo import expiry
+from gptodo.archive import _to_utc
+from gptodo.expiry import (
+    EXPIRE_DEFAULT_DAYS,
+    EXPIRE_DEFAULT_STATES,
+    EXPIRE_ELIGIBLE_STATES,
+)
 from gptodo.sequence import SequenceStep, shortfall_note, simulate_sequence
 
 # Import unblocking functionality with fan-in support
