@@ -583,10 +583,28 @@ def test_a_withdrawn_goodbye_does_not_count():
         "Hang on, before you go.",
         "Just a moment, I have another question.",
         "Not yet.",
+        "Oh wait.",
+        "Okay, one second.",
+        "Actually hold on.",
+        "Thanks wait a minute.",
+        "I have one more quick question.",
     ],
 )
 def test_a_take_back_without_a_negation_withdraws_the_goodbye(takeback):
     assert not caller_ended_call(["Bye.", takeback])
+
+
+@pytest.mark.parametrize(
+    "farewell",
+    [
+        "I'll call you back in a minute.",
+        "Can't wait to see you.",
+        "Thanks one more time.",
+        "It was good to talk for a moment.",
+    ],
+)
+def test_a_farewell_with_take_back_words_keeps_the_goodbye(farewell):
+    assert caller_ended_call(["I gotta go.", farewell])
 
 
 def test_a_take_back_that_says_goodbye_again_still_ends_the_call():

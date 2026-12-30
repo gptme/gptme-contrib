@@ -47,11 +47,16 @@ _NOT_AN_END_RE = re.compile(
     + r"|(?:\s*,)?\s+(?:or|and|nor)\s+(?:good)?bye)*\b",
     re.IGNORECASE,
 )
-# A turn that reopens the conversation without saying "don't hang up".
+# A turn that reopens the conversation without saying "don't hang up". "Wait" and
+# "a minute" count only as an interjection that opens a clause: "can't wait to see
+# you" and "I'll call you back in a minute" are farewells.
+_MOMENT = r"(?:a|one)\s+(?:sec|second|moment|minute)"
 _TAKES_BACK_RE = re.compile(
-    r"\b(?:wait|hold\s+on|hang\s+on|not\s+yet|before\s+you\s+go"
-    r"|one\s+(?:more|last)|(?:just\s+)?(?:a|one)\s+(?:sec|second|moment|minute)"
-    r"|another\s+(?:question|thing))(?!\w)",
+    r"(?:^|,)\s*(?:(?:oh|no|sorry|actually|please|okay|ok|well|but|and|just)\s+)*"
+    r"(?:wait|hold\s+on|hang\s+on|not\s+yet|" + _MOMENT + r")(?!\w)"
+    r"|\b(?:wait|hold\s+on|hang\s+on)\s+(?:just\s+)?" + _MOMENT + r"(?!\w)"
+    r"|\b(?:before\s+you\s+go"
+    r"|(?:one\s+(?:more|last)|another|a\s+second)\s+(?:\w+\s+)?(?:question|thing))(?!\w)",
     re.IGNORECASE,
 )
 _CALLER_ENDS_CALL_RE = re.compile(
