@@ -23,14 +23,14 @@ def _section(entry: dict) -> str | None:
     # makes them unquote it into another name.
     if any(name.splitlines() != [name] or _QUOTED.search(name) for name in (old, path)):
         return None
+    status = entry.get("status")
     header = f"diff --git a/{old} b/{path}\n"
     if old != path:
         # A copy has a previous name too, but that file is still there, unchanged.
-        verb = "copy" if entry.get("status") == "copied" else "rename"
+        verb = "copy" if status == "copied" else "rename"
         header += f"{verb} from {old}\n{verb} to {path}\n"
     patch = entry.get("patch")
     if patch:
-        status = entry.get("status")
         before = "/dev/null" if status == "added" else f"a/{old}"
         after = "/dev/null" if status == "removed" else f"b/{path}"
         return f"{header}--- {before}\n+++ {after}\n{patch}"
@@ -38,6 +38,9 @@ def _section(entry: dict) -> str | None:
     # changed lines (binary, empty, rename, copy, mode) has nothing to show.
     if entry.get("changes") != 0:
         return None
+    # In words, not as git's ``new file mode``: the API doesn't give the mode.
+    if status in ("added", "removed"):
+        return f"{header}File {status}, no text diff: binary or empty file"
     return f"{header}No text diff: binary file, empty file, rename, copy or mode change"
 
 

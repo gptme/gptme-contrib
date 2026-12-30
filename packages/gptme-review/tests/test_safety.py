@@ -137,6 +137,16 @@ def test_files_api_diff_marks_added_and_deleted_files():
     assert core.changed_paths(diff) == ["new.py", "old.py"]
 
 
+@pytest.mark.parametrize("status", ["added", "removed"])
+def test_files_api_diff_says_that_a_binary_file_was_added_or_removed(status):
+    row = {"filename": "logo.png", "status": status, "changes": 0}
+    diff = files_api.diff_from_listing(json.dumps(row))
+    assert (
+        diff == "diff --git a/logo.png b/logo.png\n"
+        f"File {status}, no text diff: binary or empty file\n"
+    )
+
+
 def test_files_api_diff_names_both_sides_of_an_edited_rename():
     row = {**PATCHED, "filename": "new.md", "previous_filename": "old.md"}
     diff = _files_api_diff(row)
