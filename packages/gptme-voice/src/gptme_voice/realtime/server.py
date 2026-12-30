@@ -2365,7 +2365,17 @@ class VoiceServer:
                         self._reap_prewarm_entry(from_number)
                     return None
                 except asyncio.CancelledError:
-                    if not task.cancelled():
+                    # Our own cancellation (server shutdown cancels this handler
+                    # along with the preparation) must reach the handler, or it
+                    # opens a cold provider session during teardown. Python 3.11+
+                    # counts requested cancellations of the current task; before
+                    # that only a preparation that is not cancelled tells them apart.
+                    current = asyncio.current_task()
+                    cancelling = getattr(current, "cancelling", None)
+                    if cancelling is not None:
+                        if cancelling():
+                            raise
+                    elif not task.cancelled():
                         raise
                     # A redial replaced it; what is stored now is that call's.
                     return None

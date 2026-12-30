@@ -632,3 +632,31 @@ def test_call_sid_is_forgotten_when_the_session_lands_as_the_claim_times_out(
         task.cancel()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("preparation_cancelled", [False, True])
+def test_cancelling_the_stream_while_it_waits_is_not_swallowed(
+    phone, monkeypatch, preparation_cancelled
+) -> None:
+    """Server shutdown cancels the handler and the preparation alike."""
+    server, *_ = phone
+
+    async def never(*_args) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "_prewarm_for_inbound", never)
+
+    async def exercise() -> None:
+        server._register_prewarm_task(PHONE, call_sid="CA1")
+        preparation = server._prewarm_tasks[PHONE]
+        claim = asyncio.create_task(server._claim_prewarm(PHONE, call_sid="CA1"))
+        await asyncio.sleep(0)
+        if preparation_cancelled:
+            preparation.cancel()
+        claim.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await claim
+        assert claim.cancelled()
+        preparation.cancel()
+
+    asyncio.run(exercise())
