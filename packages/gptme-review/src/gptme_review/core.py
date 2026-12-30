@@ -81,6 +81,7 @@ if _AGENT_UTILS_SRC.is_dir() and str(_AGENT_UTILS_SRC) not in sys.path:
 from gptme_agent_utils.jsonl import iter_jsonl  # noqa: E402
 from gptme_block_registry import BlockRegistry  # noqa: E402
 
+from gptme_review.files_api import diff_from_listing  # noqa: E402
 from gptme_review.lockfile_diff import is_lockfile  # noqa: E402
 from gptme_review.policy import blocking_shortfall  # noqa: E402
 from gptme_review.untrusted_text import (  # noqa: E402
@@ -1776,14 +1777,30 @@ def changed_paths(diff: str) -> list[str]:
 
     Broader than :func:`commentable_lines`, which only knows paths that have a
     NEW-side line — a pure deletion is ``+++ /dev/null`` and would be missed.
-    Used to check the change description against the diff.
+    A file without hunks (binary, pure rename) counts, and so does the old name
+    of a rename. The source of a copy is not touched. Used to check the change
+    description against the diff.
     """
+    from .shard import split_file_sections
+
+    # A dict keeps the order and drops repeats.
+    out: dict[str, None] = {}
+    for section in split_file_sections(diff):
+        paths = _section_header_paths(section.text)
+        if not paths and section.path:
+            paths = [section.path]
+        out.update(dict.fromkeys(paths))
+    return list(out)
+
+
+def _section_header_paths(section: str) -> list[str]:
+    """The paths in the ``rename from``, ``---`` and ``+++`` lines of one file."""
     from .shard import _unquote_path
 
     out: list[str] = []
-    seen: set[str] = set()
     old_left = new_left = 0
-    for raw in diff.split("\n"):
+    copied = False
+    for raw in section.split("\n"):
         # Inside a hunk, ``--- x`` is a removed ``-- x`` line, not a header.
         if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(("-", " ")):
@@ -1795,17 +1812,19 @@ def changed_paths(diff: str) -> list[str]:
         if hunk := re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", raw):
             old_left, new_left = (1 if n is None else int(n) for n in hunk.groups())
             continue
-        if not raw.startswith(("--- ", "+++ ")):
+        copied = copied or raw.startswith("copy from ")
+        if raw.startswith(("rename from ", "rename to ")):
+            out.append(_unquote_path(raw.split(" ", 2)[2].removesuffix("\r")))
+            continue
+        if not raw.startswith(("--- ", "+++ ")) or (copied and raw[0] == "-"):
             continue
         # Split timestamps before unquoting: an escaped tab belongs to the path.
         target = _unquote_path(_header_target(raw))
         # Strip only this side's prefix, once: ``--- a/b/foo.py`` is a file
         # under a directory named ``b/``, not ``foo.py`` (#3572).
         path = target.removeprefix("a/" if raw.startswith("--- ") else "b/")
-        if not path or path == "/dev/null" or path in seen:
-            continue
-        seen.add(path)
-        out.append(path)
+        if path and path != "/dev/null":
+            out.append(path)
     return out
 
 
@@ -1824,10 +1843,10 @@ def fetch_pr_diff_via_files_api(
     (a blog resync bundling required OG images, a lockfile bump, a bulk
     rename). The REST list-files endpoint serves up to 3,000 files with
     per-file ``patch`` fields, so rebuild the ``diff --git`` framing the
-    diff consumers expect. Files with no patch (binary / above the API's
-    patch limit) are skipped, matching how binary content is already
-    handled. Returns ``""`` when the API itself fails, so callers keep
-    their existing fail-closed path.
+    diff consumers expect. Files without changed lines (binary, rename) get a
+    section without hunks, like in ``gh pr diff``. Returns ``""`` when the API
+    itself fails or doesn't give the text of every changed file, so callers
+    keep their existing fail-closed path.
 
     ``run`` is the caller's command runner (a ``subprocess.run``-compatible
     callable) so tests can stub it; defaults to :func:`subprocess.run`.
@@ -1838,7 +1857,7 @@ def fetch_pr_diff_via_files_api(
         f"repos/{repo}/pulls/{number}/files?per_page=100",
         "--paginate",
         "--jq",
-        ".[] | {filename, patch}",
+        ".[] | {filename, previous_filename, status, changes, patch}",
     ]
     # The caller's runner (ai-review.py's `run`) already sets
     # capture_output/text/check and forwards **kwargs, so pass only timeout.
@@ -1850,25 +1869,7 @@ def fetch_pr_diff_via_files_api(
         proc = run(cmd, timeout=timeout)
     if proc.returncode != 0 or not proc.stdout.strip():
         return ""
-    blocks: list[str] = []
-    for ln in proc.stdout.splitlines():
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            entry = json.loads(ln)
-        except json.JSONDecodeError:
-            continue
-        path = entry.get("filename")
-        patch = entry.get("patch")
-        if not path or not patch:
-            continue
-        blocks.append(
-            f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{patch}"
-        )
-    # End every block with a newline (a patch usually lacks a final one), so
-    # the result is a terminated unified diff like ``gh pr diff`` output.
-    return "".join(b if b.endswith("\n") else f"{b}\n" for b in blocks)
+    return diff_from_listing(proc.stdout)
 
 
 def reconcile_change_summary(
