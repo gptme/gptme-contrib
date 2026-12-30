@@ -30,6 +30,7 @@ TRANSCRIPT_LAYER = {
     "archived_rows",
     "continued_rows",
     "index_stage",
+    "index_upgrade",
     "atif",
     "cc_usage",
     "codex_legacy",

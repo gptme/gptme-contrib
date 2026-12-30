@@ -36,7 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows, continued_rows, index_stage, lineage
+from . import archived_rows, continued_rows, index_stage, index_upgrade, lineage
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .compressed import DecompressorUnavailable, other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -102,6 +102,7 @@ class IndexRecord(Protocol):
 # 19: retain the archived prefix when a pruned UUID session continues.
 # 20: refs of commands with a heredoc body, and no shell variable stored as a repo.
 INDEX_VERSION = 20
+# Add an entry to index_upgrade.UPGRADES with every bump.
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
 # and 16 renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
@@ -536,16 +537,18 @@ def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]
     snapshot covers, which changed since the last build, and which are missing.
     Sources whose file identity changed (including atomic rewrites with the
     same size and timestamp) are omitted so callers schedule a rebuild without
-    changing the public fingerprint tuple. Missing sources are omitted too.
+    changing the public fingerprint tuple. Missing sources are omitted too, and
+    those that still wait for a version upgrade (:func:`.index_upgrade.outdated`).
     Raises :class:`IndexMissing` if the index is unusable.
     """
     with closing(open_reader(path)) as conn:
         fingerprints = {}
+        outdated = index_upgrade.outdated(conn)
         for source, size, mtime_ns, file_id in conn.execute(
             "SELECT path, size, mtime_ns, file_id FROM files WHERE error IS NULL"
         ):
             try:
-                if _source_identity(Path(source)) == file_id:
+                if source not in outdated and _source_identity(Path(source)) == file_id:
                     fingerprints[source] = (size, mtime_ns)
             except OSError:
                 continue
@@ -738,13 +741,15 @@ def _index_file(
     *,
     data: bytes | None = None,
     data_mtime_ns: int | None = None,
+    same_file: bool = False,
 ) -> bool:
     """(Re)index one trajectory. Returns False when it could not be parsed.
 
     ``file_id`` comes from :func:`_source_identity`, taken by the caller before
     the read along with (size, mtime_ns), so a rewrite during the read shows up
     as a change on the next build. ``data`` is the sealed copy of the bytes the
-    row at ``path`` was read from, checked by the caller.
+    row at ``path`` was read from, checked by the caller. ``same_file`` says the
+    file is still the one the row was read from, so only the parser changed.
     """
     error = None
     refs_error = None
@@ -777,14 +782,8 @@ def _index_file(
         continued = (
             continued_rows.prepare(conn, path, transcript, rendered) if data is None else None
         )
-        joined = _carried_join(conn, path, transcript, verified=data is not None)
-        if (
-            continued is None
-            and joined is None
-            and conn.execute(
-                "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NOT NULL", (str(path),)
-            ).fetchone()
-        ):
+        joined = _carried_join(conn, path, transcript, verified=same_file or data is not None)
+        if continued is None and joined is None and archived_rows.is_archived(conn, path):
             # An unrelated session now sits at the path of an archived one. The
             # rows may be the only index of a transcript that left the disk, and
             # the path cannot hold both: keep them, and leave this file unread.
@@ -855,6 +854,8 @@ def _index_file(
                     for r in refs
                 ],
             )
+    if error and archived_rows.is_archived(conn, path):
+        return False  # the stored fingerprint is what finds the archived session's bundle
     # Failures are remembered too, so a broken file is retried only when it changes
     # (see _RETRY_PREFIX for the ones that are always retried).
     conn.execute(
@@ -943,8 +944,9 @@ def build_index(
     could not be read last time. Sessions whose
     trajectory no longer exists are dropped, so the result equals a rebuild given
     the same ``records``. With ``records=None``, or a stream that yields no
-    records, an incremental run keeps existing ledger fields, while a rebuild
-    (or index version change) leaves them empty.
+    records, an incremental run or in-place version upgrade keeps existing ledger
+    fields, while a rebuild (including a version change that requires one) leaves
+    them empty.
 
     ``archives`` lists directories of sealed bundles (``seal --out``). A session
     whose transcript is gone but whose exact bytes sit in a verified bundle is
@@ -984,19 +986,12 @@ def build_index(
             path, rebuild, sealed, sealing=bool(archives), empty_dirs=unmounted
         )
         stack.callback(conn.close)
-        found += sorted(set(owed).difference(found))
-        stats.discovered = len(found)
         known = {
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
-        retry = {
-            row[0]
-            for row in conn.execute(
-                "SELECT path FROM files WHERE substr(error, 1, ?) = ?",
-                (len(_RETRY_PREFIX), _RETRY_PREFIX),
-            )
-        }
+        errors = dict(conn.execute("SELECT path, error FROM files WHERE error IS NOT NULL"))
+        retry = {p for p, error in errors.items() if error.startswith(_RETRY_PREFIX)}
         gone = [p for p in known if not os.path.lexists(p)]
         if gone:
             _check_configured_roots(gone)
@@ -1012,6 +1007,9 @@ def build_index(
             conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
             stats.removed += 1
         stats.archived, stats.unverified = len(kept.newly), len(kept.unverified)
+        due = index_upgrade.hand_to_reparse(conn, index_upgrade.due(conn))
+        found += sorted({*owed, *map(Path, due)}.difference(found))
+        stats.discovered = len(found)
         # A version bump on a plain ``index`` run carries the archived rows
         # without a bundle to re-read them from, and the next ``--archive`` run
         # no longer sees a carry. Remember it, so the parser change still
@@ -1040,8 +1038,9 @@ def build_index(
             except OSError:
                 file_id = None
             stored = known.get(str(source))
-            again = str(source) in retry
-            if stored == (size, mtime_ns, file_id) and not again:
+            again = str(source) in retry or str(source) in due
+            same_file = stored == (size, mtime_ns, file_id)
+            if same_file and not again:
                 stats.unchanged += 1
             else:
                 if stored and file_id and not again and _only_device_changed(source, stored):
@@ -1050,8 +1049,18 @@ def build_index(
                         (mtime_ns, file_id, str(source)),
                     )
                     stats.unchanged += 1
-                elif _index_file(conn, source, size, mtime_ns, file_id=file_id):
+                elif _index_file(
+                    conn,
+                    source,
+                    size,
+                    mtime_ns,
+                    file_id=file_id,
+                    # After a failure the fingerprint is that file's, the row an older one's.
+                    same_file=same_file and str(source) not in errors,
+                ):
                     stats.indexed += 1
+                    if str(source) in due:
+                        index_upgrade.done(conn, str(source))
                 else:
                     stats.failed += 1
                 pending += 1
@@ -1070,6 +1079,7 @@ def build_index(
         lineage.label_sessions(conn)
         if records is not None:
             _join_records(conn, records)
+        index_upgrade.finish(conn)
         conn.execute(
             "INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"),),
@@ -1148,6 +1158,7 @@ def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
         " (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, file_id TEXT)"
     )
     rows = []
+    outdated = index_upgrade.outdated(conn)
     for source, expected in sources.items():
         source = Path(source)
         canonical = source.resolve()
@@ -1157,7 +1168,7 @@ def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
             raise SessionIndexError("invalid source fingerprint")
         try:
             file_id = _source_identity(source)
-            if _source_fingerprint(source) != expected:
+            if str(source) in outdated or _source_fingerprint(source) != expected:
                 continue
         except OSError:
             continue
