@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 from gptmail.communication_utils.auth.token_storage import (
     save_token_to_env,
     save_tokens_to_env,
@@ -107,3 +108,91 @@ def test_save_tokens_empty_dict(tmp_path: Path) -> None:
     env_path.write_text("KEEP=me\n")
     save_tokens_to_env({}, env_path=env_path)
     assert env_path.read_text() == "KEEP=me\n"
+
+
+ORIGINAL_ENV = 'KEEP=me\nTOKEN=old\nAFTER="quoted"\n'
+
+
+@pytest.mark.parametrize("name", ["TOKEN", "NEW_TOKEN"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "tok\nOTHER=1",
+        "tok\rOTHER=1",
+        "tok\r\nOTHER=1",
+        "tok\n",
+        "tok\x00",
+        '"tok',  # an open quote swallows the lines after it
+        "'tok",
+        "tok${KEEP}",  # dotenv expands this
+        "tok #cut",
+        "tok\u2028OTHER=1",
+        "tok$(id)",  # a shell running `source .env` would run this
+        "tok`id`",
+        "tok;touch PWNED",
+        "tok&touch PWNED",
+        "tok|touch PWNED",
+        "tok<PWNED",
+        "tok>PWNED",
+        "tok$HOME",
+        "tok*",
+        "~root",  # a shell would read a home directory here
+        "tok:~root",
+    ],
+)
+def test_value_that_is_not_one_plain_assignment_is_refused(
+    tmp_path: Path, name: str, value: str
+) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(ORIGINAL_ENV)
+
+    assert save_token_to_env(name, value, env_path=env_path) is False
+    # One bad value stops the whole batch, so no half-updated token set is left.
+    assert save_tokens_to_env({"GOOD": "ok", name: value}, env_path=env_path) is False
+
+    assert env_path.read_text() == ORIGINAL_ENV
+
+
+@pytest.mark.parametrize("name", ["A\nOTHER", "A=1\nB", "", "1A", "A B", "A\n"])
+def test_invalid_variable_name_is_refused(tmp_path: Path, name: str) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(ORIGINAL_ENV)
+    assert save_token_to_env(name, "tok", env_path=env_path) is False
+    assert save_tokens_to_env({name: "tok"}, env_path=env_path) is False
+    assert env_path.read_text() == ORIGINAL_ENV
+
+
+def test_multi_line_comment_is_refused(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(ORIGINAL_ENV)
+    assert save_token_to_env("NEW", "tok", env_path, comment="note\nOTHER=1") is False
+    assert env_path.read_text() == ORIGINAL_ENV
+
+
+def test_refusal_does_not_log_the_value(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    save_token_to_env("TOKEN", "hidden-part\nX=1", env_path=tmp_path / ".env")
+    assert "TOKEN" in caplog.text
+    assert "hidden-part" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "abc-._~+/123==",
+        "bXl0b2tlbg:1700000000000:1:0:at:1",
+        "1//0gAbC-dEf_123",
+        "abc.def_ghi-JKL~mno+pqr/stu=vwx:yz,0@1%2",
+        "2026-01-02T03:04:05.678901+00:00",
+    ],
+)
+def test_real_token_shapes_read_back_unchanged(tmp_path: Path, value: str) -> None:
+    dotenv = pytest.importorskip("dotenv")
+    env_path = tmp_path / ".env"
+    env_path.write_text(ORIGINAL_ENV)
+    assert save_token_to_env("TOKEN", value, env_path=env_path) is True
+    assert dotenv.dotenv_values(env_path) == {
+        "KEEP": "me",
+        "TOKEN": value,
+        "AFTER": "quoted",
+    }

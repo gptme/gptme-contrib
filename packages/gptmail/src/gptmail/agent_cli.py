@@ -1995,8 +1995,9 @@ def _pull_destination(row: dict, *, fallback_mailbox: str) -> Path | None:
 def _pulled_binding_error(path: Path, *, peer: str, recipient: str) -> str | None:
     """Why a message pulled from ``peer`` must not be imported, or ``None``.
 
-    The pulled bytes come from the peer's own outbox, so ``from`` must name that
-    peer, the same binding ``receive`` enforces on its per-sender key. ``to``
+    The pulled bytes come from the peer's own outbox, so ``from`` (and, for an
+    ``agent@host`` peer, ``from_host``) must name that peer, the same binding
+    ``receive`` enforces on its per-sender key. ``to``
     is checked against the fetched file, not the peer-supplied listing row.
     """
     try:
@@ -2012,7 +2013,9 @@ def _pulled_binding_error(path: Path, *, peer: str, recipient: str) -> str | Non
     if sender != name:
         return f"'from' is {sender or '(missing)'!r}, not the peer {peer!r}"
     from_host = str(meta.get("from_host") or "").strip().lower()
-    if host and from_host and from_host != host:
+    if host and not from_host:
+        return f"'from_host' is missing; set GPTMAIL_HOST={host} on the peer {peer!r}"
+    if host and from_host != host:
         return f"'from_host' is {from_host!r}, not the peer {peer!r}"
     to = meta.get("to")
     targets = to if isinstance(to, list) else [to]
