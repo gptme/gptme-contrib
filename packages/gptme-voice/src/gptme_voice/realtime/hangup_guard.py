@@ -35,13 +35,30 @@ _ENDING_PHRASE = (
     r"|(?:end|ending|conclude|finish|stop)\s+(?:(?:the|this|our)\s+)?call"
     r"|(?:have\s+to|got(?:ta|\s+to))\s+go|(?:say\s+)?good\s*night)"
 )
-# One negation covers a whole list: "don't hang up or disconnect".
+# One negation covers a whole list: "don't hang up or disconnect". It stops at a
+# new clause (transcripts often drop the comma): "I don't want to but I have to
+# go", "I'm not well so I have to go". "because" stays inside the negation:
+# "it's not because I have to go" is no goodbye.
 _NOT_AN_END_RE = re.compile(
-    r"\b(?:\w+n't|not|never)\s+(?:\w+\s+){0,4}?"
+    r"\b(?:\w+n't|not|never)\s+"
+    # A clause may drop its pronoun: "not feeling well so gotta go".
+    r"(?:(?!but\b|(?:so|and)\s+(?:i|we|have\s+to\s+go|got(?:ta|\s+to)\s+go)\b)\w+\s+){0,4}?"
     + _ENDING_PHRASE
     + r"(?:(?:\s*,)?\s+(?:(?:or|and|nor)\s+)?"
     + _ENDING_PHRASE
     + r"|(?:\s*,)?\s+(?:or|and|nor)\s+(?:good)?bye)*\b",
+    re.IGNORECASE,
+)
+# A turn that reopens the conversation without saying "don't hang up". "Wait" and
+# "a minute" count only as an interjection that opens a clause: "can't wait to see
+# you" and "I'll call you back in a minute" are farewells.
+_MOMENT = r"(?:a|one)\s+(?:sec|second|moment|minute)"
+_TAKES_BACK_RE = re.compile(
+    r"(?:^|,)\s*(?:(?:oh|no|sorry|actually|please|okay|ok|well|but|and|just)\s+)*"
+    r"(?:wait|hold\s+on|hang\s+on|not\s+yet|" + _MOMENT + r")(?!\w)"
+    r"|\b(?:wait|hold\s+on|hang\s+on)\s+(?:just\s+)?" + _MOMENT + r"(?!\w)"
+    r"|\b(?:before\s+you\s+go"
+    r"|(?:one\s+(?:more|last)|another|a\s+second)\s+(?:\w+\s+)?(?:question|thing))(?!\w)",
     re.IGNORECASE,
 )
 _CALLER_ENDS_CALL_RE = re.compile(
@@ -84,17 +101,22 @@ def _says_the_call_is_over(text: str) -> bool:
 
 
 def _withdraws_a_goodbye(text: str) -> bool:
-    """The turn tells the model not to end the call, with no goodbye of its own."""
-    return bool(_NOT_AN_END_RE.search(_normalise(text))) and not _says_the_call_is_over(
-        text
-    )
+    """The turn takes an earlier goodbye back, with no goodbye of its own.
+
+    Either by telling the model not to end the call, or by reopening the
+    conversation ("Wait, I have one more question.").
+    """
+    if _says_the_call_is_over(text):
+        return False
+    normalised = _normalise(text)
+    return bool(_NOT_AN_END_RE.search(normalised) or _TAKES_BACK_RE.search(normalised))
 
 
 def caller_ended_call(caller_turns: Sequence[str]) -> bool:
     """Whether one of the caller's latest turns says goodbye or asks to end.
 
     An earlier goodbye does not count once the latest turn takes it back
-    ("Bye." then "Wait, don't hang up.").
+    ("Bye." then "Wait, don't hang up." or "Bye." then "Wait, one more question.").
     """
     recent = caller_turns[-_RECENT_CALLER_TURNS:]
     if recent and _withdraws_a_goodbye(recent[-1]):
@@ -162,6 +184,7 @@ class UnrequestedHangupGuard:
         )
         if allowed or not caller_turns or repeated or exhausted:
             return False
+        latest_turns = caller_turns
         deadline = asyncio.get_running_loop().time() + _LATE_TRANSCRIPT_SECONDS
         while True:
             # Speech can interrupt this tool, then a new response can clear the
@@ -173,6 +196,10 @@ class UnrequestedHangupGuard:
             ):
                 self._count_hold(tuple(caller_turns))
                 return True
+            if not latest_turns:
+                # Same as the entry check: no readable caller words to judge.
+                return False
+            caller_turns = latest_turns
             if caller_ended_call(caller_turns):
                 return False
             if asyncio.get_running_loop().time() >= deadline:
@@ -181,4 +208,4 @@ class UnrequestedHangupGuard:
                 self._count_hold(tuple(caller_turns))
                 return True
             await asyncio.sleep(_POLL_SECONDS)
-            caller_turns = self._caller_turns()
+            latest_turns = self._caller_turns()
