@@ -291,7 +291,7 @@ def test_the_sample_reads_new_runs_of_a_well_known_kind(db) -> None:
         add_run(db, i, ago(days=5), minutes=20 if i < 80 else None)
         add_run(db, 1000 + i, ago(days=1), minutes=None)
     picked = collect.pick_sample(db, "o/r", ago(days=7), 20, random.Random(1))
-    assert sum(run >= 1000 for run in picked) > 15
+    assert sum(run >= 1000 for run in picked) == 20
 
 
 def test_publishing_on_master_is_not_a_repeat(db) -> None:
