@@ -416,7 +416,7 @@ def collect(
     db: sqlite3.Connection, repo: Repo, now: datetime, lookback: timedelta, budget: int
 ) -> None:
     """One pass over one repository. ``budget`` bounds the job reads."""
-    if (left := github.calls_left()) < CALLS_RESERVED:
+    if (left := github.calls_left(repo.name)) < CALLS_RESERVED:
         raise github.QuotaError(f"only {left} API calls left this hour; not started")
     budget = min(budget, (left - CALLS_RESERVED) // 2)
     since = now - lookback
