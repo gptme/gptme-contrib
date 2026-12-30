@@ -317,20 +317,27 @@ def test_next_skip_claimed_when_everything_is_claimed(tasks_dir: Path) -> None:
     assert "claimed" in data["error"]
 
 
-@pytest.mark.parametrize("args", [["next"], ["ready", "--overdue"]])
-def test_json_says_claims_are_unknown_when_nothing_is_ready(tmp_path: Path, args) -> None:
+@pytest.mark.parametrize("args", [["next"], ["ready"], ["ready", "--overdue"]])
+@pytest.mark.parametrize("task_state", [None, "todo", "done"])
+def test_json_says_claims_are_unknown_when_nothing_is_ready(
+    tmp_path: Path, args, task_state: str | None
+) -> None:
     tasks = tmp_path / "tasks"
     tasks.mkdir()
-    write_task(
-        tasks,
-        "blocked",
-        state="todo",
-        created="2026-01-01T00:00:00",
-        waiting_for="x",
-        wait="2026-01-02",
-    )
+    if task_state is not None:
+        write_task(
+            tasks,
+            "blocked",
+            state=task_state,
+            created="2026-01-01T00:00:00",
+            waiting_for="x",
+            wait="2026-01-02",
+        )
     assert "claims_unknown" not in json.loads(_run(tasks, *args, "--skip-claimed", "--json").stdout)
     _corrupt(tmp_path / DB)
-    assert (
-        json.loads(_run(tasks, *args, "--skip-claimed", "--json").stdout)["claims_unknown"] is True
-    )
+    result = _run(tasks, *args, "--skip-claimed", "--json")
+    assert json.loads(result.stdout)["claims_unknown"] is True
+    assert "cannot read claims" in result.stderr
+    without_flag = _run(tasks, *args, "--json")
+    assert "claims_unknown" not in json.loads(without_flag.stdout)
+    assert "cannot read claims" not in without_flag.stderr

@@ -202,7 +202,12 @@ def last_changes(
         if git_times
         else None
     )
-    clean = set(git_times or ()) - set(edited.split("\0")) if edited is not None else set()
+    tracked = _tracked_names(tasks_dir) if git_times else None
+    clean = (
+        (set(git_times or ()) & tracked) - set(edited.split("\0"))
+        if tracked is not None and edited is not None
+        else set()
+    )
     found: Dict[str, datetime] = {}
     for task in tasks:
         stamp: Optional[datetime]

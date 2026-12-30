@@ -3713,10 +3713,11 @@ def ready(
     else:
         # Checkboxes are counted below, for the ready tasks only.
         all_tasks = load_tasks(tasks_dir, include_subtasks=overdue)
+    claimed = get_claimed_task_ids(repo_root) if skip_claimed else set()
+    claims_unknown = claimed is None
+    unknown = {"claims_unknown": True} if claims_unknown else {}
     if overdue:
-        held = get_claimed_task_ids(repo_root) if skip_claimed else set()
-        all_tasks = [task for task in all_tasks if not is_claimed(task, held or set())]
-        unknown = {"claims_unknown": True} if held is None else {}
+        all_tasks = [task for task in all_tasks if not is_claimed(task, claimed or set())]
         _print_overdue_waiting(
             all_tasks, output_json, output_jsonl, pool_filter, exclude_pool, unknown
         )
@@ -3725,7 +3726,7 @@ def ready(
     if not all_tasks:
         if output_json:
             print("No tasks found", file=sys.stderr)
-            print(json.dumps({"ready_tasks": [], "count": 0}, indent=2))
+            print(json.dumps({"ready_tasks": [], "count": 0, **unknown}, indent=2))
             return
         if output_jsonl:
             print("No tasks found", file=sys.stderr)
@@ -3813,7 +3814,7 @@ def ready(
     if not ready_tasks:
         if output_json:
             print("No ready tasks found", file=sys.stderr)
-            print(json.dumps({"ready_tasks": [], "count": 0}, indent=2))
+            print(json.dumps({"ready_tasks": [], "count": 0, **unknown}, indent=2))
             return
         if output_jsonl:
             print("No ready tasks found", file=sys.stderr)
@@ -3831,10 +3832,7 @@ def ready(
     )
 
     # Filter out tasks claimed by another coordination session
-    claims_unknown = False
     if skip_claimed:
-        claimed = get_claimed_task_ids(repo_root)
-        claims_unknown = claimed is None
         if claimed:
             ready_tasks = [t for t in ready_tasks if not is_claimed(t, claimed)]
         if not ready_tasks:
@@ -4011,12 +4009,15 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order, skip_
         all_tasks, dep_dict = load_store_keyed_tasks(stores)
     else:
         all_tasks = load_tasks(tasks_dir)
+    claimed = get_claimed_task_ids(repo_root) if skip_claimed else set()
+    claims_unknown = claimed is None
+    unknown = {"claims_unknown": True} if claims_unknown else {}
     if not all_tasks:
         if output_json:
             print("No tasks found", file=sys.stderr)
             print(
                 json.dumps(
-                    {"next_task": None, "alternatives": [], "error": "No tasks found"},
+                    {"next_task": None, "alternatives": [], "error": "No tasks found", **unknown},
                     indent=2,
                 )
             )
@@ -4068,6 +4069,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order, skip_
                         "next_task": None,
                         "alternatives": [],
                         "error": "No new or active tasks found",
+                        **unknown,
                     },
                     indent=2,
                 )
@@ -4076,10 +4078,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order, skip_
         console.print("[yellow]No new or active tasks found![/]")
         return
 
-    claims_unknown = False
     if skip_claimed:
-        claimed = get_claimed_task_ids(repo_root)
-        claims_unknown = claimed is None
         if claimed:
             workable_tasks = [t for t in workable_tasks if not is_claimed(t, claimed)]
         if not workable_tasks:

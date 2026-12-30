@@ -69,6 +69,25 @@ def test_last_change_clock_in_git(tasks_dir: Path) -> None:
     assert _stale(tasks_dir) == {"old": 60, "touched": 60, "untracked-old": 90}
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_recreated_archived_name_keeps_its_fresh_mtime(tasks_dir: Path, staged: bool) -> None:
+    repo = tasks_dir.parent
+    _git(repo, "init", "-q")
+    _task(tasks_dir, "reused", 90)
+    _task(tasks_dir, "old", 90)
+    _git(repo, "add", "tasks/reused.md", "tasks/old.md")
+    _git(repo, "commit", "-qm", "original tasks", when=NOW - timedelta(days=90))
+    (tasks_dir / "archive").mkdir()
+    _git(repo, "mv", "tasks/reused.md", "tasks/archive/reused.md")
+    _git(repo, "commit", "-qm", "archive task", when=NOW - timedelta(days=60))
+
+    # The archived name is reused for a new task, before or after git add.
+    _task(tasks_dir, "reused", 0)
+    if staged:
+        _git(repo, "add", "tasks/reused.md")
+    assert _stale(tasks_dir) == {"old": 90}
+
+
 def test_repository_without_commits_uses_mtime(tasks_dir: Path) -> None:
     _git(tasks_dir.parent, "init", "-q")
     _task(tasks_dir, "old", 90)
