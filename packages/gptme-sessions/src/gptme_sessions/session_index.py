@@ -36,7 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows, continued_rows, index_stage, index_upgrade, lineage
+from . import archived_rows, continued_rows, index_stage, index_upgrade, lineage, stored_turns
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .compressed import DecompressorUnavailable, other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -684,11 +684,12 @@ def _check_configured_roots(gone: Sequence[str] | None = None) -> None:
         )
 
 
-def _delete_session(conn: sqlite3.Connection, path: str) -> None:
+def _delete_session(conn: sqlite3.Connection, path: str, *, keep_turns: bool = False) -> None:
     row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
     if row:
         conn.execute("DELETE FROM session_refs WHERE session_key = ?", row)
-        conn.execute("DELETE FROM turn_rows WHERE session_key = ?", row)
+        if not keep_turns:  # the caller stores the session again under the same key
+            conn.execute("DELETE FROM turn_rows WHERE session_key = ?", row)
         conn.execute("DELETE FROM sessions WHERE key = ?", row)
 
 
@@ -799,14 +800,21 @@ def _index_file(
             rendered = rendered[skip:]
             refs = [r for r in refs if r.seq >= skip]
             offset -= skip
-        else:
-            _delete_session(conn, str(path))
+        rows: list[stored_turns.TurnRow] = [
+            (seq + offset, m.timestamp, m.role, m.tool_name, int(m.is_error), text)
+            for seq, m, text in rendered
+        ]
+        if continued is None:
+            reused, stored = stored_turns.reusable(conn, str(path), rows)
+            rows = rows[stored:]
+            _delete_session(conn, str(path), keep_turns=reused is not None)
             cur = conn.execute(
-                "INSERT INTO sessions (session_id, harness, session_name, project, model,"
+                "INSERT INTO sessions (key, session_id, harness, session_name, project, model,"
                 " started_at, last_activity, recency_at, path, turn_count,"
                 " parent_session_id, parent_reason)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
+                    reused,
                     citable_session_id(transcript, path),
                     transcript.harness,
                     transcript.session_name,
@@ -829,14 +837,7 @@ def _index_file(
                     " WHERE key = ?",
                     (*joined, key),
                 )
-        conn.executemany(
-            "INSERT INTO turn_rows (session_key, seq, ts, role, tool_name, is_error, text)"
-            " VALUES (?,?,?,?,?,?,?)",
-            [
-                (key, seq + offset, m.timestamp, m.role, m.tool_name, int(m.is_error), text)
-                for seq, m, text in rendered
-            ],
-        )
+        stored_turns.insert(conn, key, rows)
         if refs:
             conn.executemany(
                 "INSERT INTO session_refs"

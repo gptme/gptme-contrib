@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import archive, archived_rows, session_index
+from gptme_sessions import archive, archived_rows, index_upgrade, session_index
 from gptme_sessions.cli import cli
 from gptme_sessions.github_refs import RefEvent
 from gptme_sessions.session_index import SessionIndexError, build_index
@@ -1448,6 +1448,8 @@ def test_failed_copy_of_the_index_leaves_no_carry(
 def test_upgrade_stopped_before_the_bundles_are_read_still_reads_them(
     env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A version that changed a table, so this is a rebuild.
+    monkeypatch.setitem(index_upgrade.UPGRADES, session_index.INDEX_VERSION, None)
     index = env["index"]
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     env["paths"][0].unlink()
