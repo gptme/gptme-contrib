@@ -129,7 +129,8 @@ class LiveCall:
     attempted: Collection[str]
     # None until the realtime client is connected. It waits for the session to be
     # configured itself.
-    inject: Callable[[str], Awaitable[None]] | None = None
+    # Called with the message and ``on_send``, to be called as it is handed over.
+    inject: Callable[..., Awaitable[None]] | None = None
     injected: dict[str, _Injected] = field(default_factory=dict)
 
 
@@ -240,18 +241,25 @@ class LiveCalls:
     async def _inject(
         self,
         call: LiveCall,
-        inject: Callable[[str], Awaitable[None]],
+        inject: Callable[..., Awaitable[None]],
         injected: _Injected,
     ) -> None:
         request_id = injected.request.request_id
+
+        def on_send() -> None:
+            # Not when ``inject`` returns: a reply that starts right after the
+            # handover, before its own is requested, can already deliver it.
+            injected.at = utc_now_iso()
+
         try:
-            await inject(injected.request.message())
+            await inject(injected.request.message(), on_send=on_send)
         except Exception:
             # Forgotten, so the scheduler's next poll tries again.
             logger.exception("Could not inject request %s", request_id)
             call.injected.pop(request_id, None)
             return
-        injected.at = utc_now_iso()
+        if injected.at is None:
+            return  # The call ended first.
         logger.info(
             "Scheduled request %s injected into live call %s", request_id, call.call_sid
         )

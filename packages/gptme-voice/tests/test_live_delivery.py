@@ -6,6 +6,7 @@ client and a Twilio media-stream WebSocket; only the voice model is faked.
 
 import asyncio
 import contextlib
+import functools
 import json
 import socket
 import time
@@ -15,6 +16,7 @@ import uvicorn
 import websockets
 from gptme_voice.realtime import live_delivery
 from gptme_voice.realtime import server as server_mod
+from gptme_voice.realtime.call_record import utc_now_iso
 from gptme_voice.realtime.live_delivery import (
     deliver_into_live_call,
     sign_body,
@@ -43,10 +45,11 @@ class _Client:
     async def disconnect(self, **_kwargs):
         pass
 
-    async def inject_message(self, text, *, label, wait_until_idle):
+    async def inject_message(self, text, *, label, wait_until_idle, on_send):
         assert wait_until_idle
         if self.fail:
             raise RuntimeError("socket closed")
+        on_send()
         self.injected.append((label, text))
 
 
@@ -294,6 +297,37 @@ def test_injection_waits_for_a_reply_that_starts_while_it_is_sent():
     asyncio.run(main())
 
 
+def test_a_reply_that_starts_right_after_the_handover_counts_as_delivery():
+    from gptme_voice.realtime.live_calls import LiveCall, LiveCalls, LiveRequest
+
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+        turns: list[TranscriptTurn] = []
+
+        async def caller_speaks(event):
+            if event["type"] == "conversation.item.create":
+                await client._handle_event({"type": "response.created"})
+                at = utc_now_iso()
+                turns.append(TranscriptTurn(role="assistant", text=BRIEF, at=at))
+
+        socket.on_send = caller_speaks
+        calls = LiveCalls(None)
+        call = LiveCall("CA1", PHONE, turns, lambda: False, ())
+        call.inject = functools.partial(
+            client.inject_message, label="Scheduled request", wait_until_idle=True
+        )
+        calls.open(call)
+        request = LiveRequest("r", PHONE, "daily standup", BRIEF)
+        assert await calls.deliver(request) == "injected"
+        await asyncio.sleep(0.01)
+        # That reply is still being spoken; the call ends with it.
+        assert _types(socket) == ["conversation.item.create"]
+        assert calls.close(call) == {"r": "delivered"}
+
+    asyncio.run(main())
+
+
 def test_a_waiting_injection_asks_for_nothing_once_the_call_is_closing():
     async def main():
         client, socket = _realtime_client()
@@ -450,6 +484,10 @@ def test_scheduler_outcomes():
     assert _outcome(["injected", down, down, "delivered"]) == "delivered"
     assert _outcome(["injected"] + [down] * 12) == "no_live_call"
     assert _outcome(["injected"] * 10, wait_seconds=20) == "unconfirmed"
+    # Running out of time while the call is ending must not drop the request.
+    ended = ["no_live_call"] * 2
+    assert _outcome(["injected"] * 4 + ended, wait_seconds=20) == "no_live_call"
+    assert _outcome(["injected"] * 4 + [down] * 12, wait_seconds=20) == "no_live_call"
 
 
 def test_unrelated_talk_after_injection_is_not_delivery():

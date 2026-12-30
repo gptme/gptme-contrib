@@ -125,6 +125,8 @@ def deliver_into_live_call(
         elif status != "error":
             seen_live = True
             absent = 0
-        if clock() >= deadline:
-            return "unconfirmed"
+            # Only a call seen live just now can use up the wait. An absence or
+            # an outage is settled by its own limit above.
+            if clock() >= deadline:
+                return "unconfirmed"
         sleep(POLL_SECONDS)

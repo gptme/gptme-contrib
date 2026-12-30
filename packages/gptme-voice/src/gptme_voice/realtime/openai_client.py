@@ -1075,6 +1075,7 @@ class OpenAIRealtimeClient:
         *,
         label: str = "Subagent result",
         wait_until_idle: bool = False,
+        on_send: Callable[[], None] | None = None,
     ) -> None:
         """Inject a message into the conversation and trigger a response.
 
@@ -1082,10 +1083,11 @@ class OpenAIRealtimeClient:
         caller, into the voice conversation. ``label`` names the source.
         With ``wait_until_idle`` the session is configured and greeted, and a
         reply under way is finished first: the provider would reject a second
-        ``response.create`` and leave the message unanswered.
+        ``response.create`` and leave the message unanswered. ``on_send`` is
+        called when the message is handed to the session.
         """
         if not wait_until_idle:
-            await self._send_injected(text, label)
+            await self._send_injected(text, label, on_send=on_send)
             return
         await self.wait_until_ready()
         async with self._tool_response_lock:
@@ -1093,7 +1095,7 @@ class OpenAIRealtimeClient:
             if self._closing:  # The call ended while this waited its turn.
                 return
             await self._send_injected(
-                text, label, before_reply=self._wait_response_idle
+                text, label, on_send=on_send, before_reply=self._wait_response_idle
             )
 
     async def _wait_response_idle(self) -> None:
@@ -1104,6 +1106,7 @@ class OpenAIRealtimeClient:
         self,
         text: str,
         label: str,
+        on_send: Callable[[], None] | None = None,
         before_reply: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         logger.info(f"Injecting message: {text[:100]}...")
@@ -1112,6 +1115,8 @@ class OpenAIRealtimeClient:
         # connection, not output for the old call, so it is not stale.
         token = _TOOL_TASK_SOCKET.set(None)
         try:
+            if on_send is not None:
+                on_send()
             await self._send_event(
                 "conversation.item.create",
                 {
