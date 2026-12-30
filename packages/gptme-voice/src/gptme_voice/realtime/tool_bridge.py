@@ -34,6 +34,7 @@ from .call_record import (
     bounded_json,
     utc_now_iso,
 )
+from .hangup_guard import HANGUP_NOT_REQUESTED, UnrequestedHangupGuard
 from .planned_calls import DeferOnce
 from .receipt_redaction import REDACTED_TOOL_NAMES, archived_result
 from .session_operator import SessionOperator
@@ -446,6 +447,7 @@ class GptmeToolBridge:
         self.on_fulfill_planned_call = on_fulfill_planned_call
         self._owed_hangup_question = DeferOnce(pending_hangup_question)
         self.transcript_provider = transcript_provider
+        self._unrequested_hangup = UnrequestedHangupGuard()
         self.body_adapter = body_adapter
         self.vision_bridge = vision_bridge
         self.rag = rag
@@ -1624,6 +1626,13 @@ class GptmeToolBridge:
                         "call stays scheduled."
                     ),
                 }
+            raw_turns = self.transcript_provider() if self.transcript_provider else []
+            turns = map(self._extract_transcript_turn, raw_turns or [])
+            if self._unrequested_hangup.should_defer(
+                [turn[1] for turn in turns if turn and turn[0] == "user"]
+            ):
+                logger.info("Hangup deferred once: the caller has not ended the call")
+                return dict(HANGUP_NOT_REQUESTED)
             # Register the background teardown before returning. Deferring this
             # callback races with caller speech cancelling a pending hangup.
             await self.on_hangup(reason)

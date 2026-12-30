@@ -209,6 +209,11 @@ Options: `--from-number`, `--public-base-url`, `--workspace`, `--context-file`,
 
 ### Farewell playback
 
+A `hangup` tool call is held back once per caller turn when neither of the
+caller's last two turns says goodbye or asks to end the call
+(`realtime/hangup_guard.py`). The model is told why; repeating the call ends it,
+so an unrecognised goodbye never traps the caller.
+
 A successful `hangup` tool call and the transcript fallback share the same
 termination path. The server lets the current response finish, then waits for
 Twilio to echo a playback `mark` before completing the call through REST and
