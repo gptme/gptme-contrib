@@ -21,6 +21,11 @@ dependencies = [
 cost = [
     "gptme-usage>=0.1.0",
 ]
+# Parses shell commands for the ephemeral_launches counter; without it that
+# counter is unknown (None) and is counted again once the parser is installed.
+shell-parse = [
+    "gptme-sessions[shell-parse]",
+]
 
 [project.urls]
 Homepage = "https://github.com/gptme/gptme-contrib"

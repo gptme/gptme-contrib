@@ -83,6 +83,10 @@ class BehaviorRow:
         """A row whose every counter value names its own version."""
         body = counts.to_dict()
         versions = body.pop("versions")
+        if body["ephemeral_launches"] is None:
+            # No parser, so the count is unknown, not final: a row that names the
+            # version would be skipped by every later backfill, parser or not.
+            versions.pop("ephemeral_launches", None)
         counters = {
             name: None if body[name] is None else {**body[name], "version": versions[name]}
             for name in _COUNTERS

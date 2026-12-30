@@ -639,6 +639,22 @@ def test_shell_structure(cmd: str, launches: int, confirmed: int) -> None:
     assert (got["count"], got["confirmed"]) == (launches, confirmed)
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # Separators and flags quoted inside the inner command stay prose (f8be4092ef4b).
+        "bash -c 'echo \"done; codex exec --ephemeral x\"'",
+        "ssh host 'git commit -m \"x && claude --no-session-persistence\"'",
+        'bash -c "echo \\"done; codex exec --ephemeral x\\""',
+        'bash -c \'bash -c "echo \\"a; codex exec --ephemeral\\""\'',
+    ],
+)
+def test_quoted_separators_in_an_inner_command_are_not_launches(cmd: str) -> None:
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["observable_launches"], got["count"]) == (0, 0)
+
+
 def test_unknown_without_the_bash_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("gptme_session_records.ephemeral_launches._PARSER", None)
     assert ephemeral_launches(_shell_call("codex exec a", call_id="c"), "codex") is None
