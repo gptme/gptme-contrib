@@ -20,6 +20,7 @@ from gptme_sessions.launch import (
     LAUNCH_CHILD_HARNESS_ENV,
     LAUNCH_ID_ENV,
     LAUNCH_LEDGER_ENV,
+    _unwrap_nested_launch,
     detect_caller,
     inspect_command,
     read_launch_events,
@@ -556,3 +557,106 @@ def test_nested_wrappers_kill_sigterm_ignoring_child(tmp_path: Path) -> None:
     except ProcessLookupError:
         alive = False
     assert not alive
+
+
+def test_unwrap_uses_click_parse_for_positional_before_terminator() -> None:
+    # `launch codex exec -- prompt` runs (codex, exec, prompt): Click keeps the
+    # positionals before the first `--` and everything after it.
+    cmd = (
+        "gptme-sessions",
+        "launch",
+        "--",
+        "gptme-sessions",
+        "launch",
+        "codex",
+        "exec",
+        "--",
+        "prompt",
+    )
+    assert _unwrap_nested_launch(cmd) == ("codex", "exec", "prompt")
+    opts = (
+        "gptme-sessions",
+        "launch",
+        "--ledger",
+        "x.jsonl",
+        "--no-persistence",
+        "--",
+        "codex",
+        "exec",
+    )
+    assert _unwrap_nested_launch(opts) == ("codex", "exec")
+
+
+def test_nested_wrapper_with_positional_before_terminator_records_one_launch(
+    tmp_path: Path,
+) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    shim = _make_stub_bin(
+        tmp_path, "gptme-sessions", f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n'
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    _make_stub_bin(bindir, "codex")
+    proc = subprocess.run(
+        [str(shim), "launch", "--", str(shim), "launch", "codex", "exec", "--", "prompt"],
+        env={
+            **os.environ,
+            LAUNCH_LEDGER_ENV: str(ledger),
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    events = read_launch_events(ledger)
+    assert [e["event"] for e in events] == ["start", "end"]
+
+
+def test_second_sigterm_during_cleanup_still_kills_child(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    child_pid = tmp_path / "child.pid"
+    child_code = (
+        "import os, pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"pathlib.Path({str(child_pid)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(120)\n"
+    )
+    outer = (
+        "import sys\n"
+        "from gptme_sessions.launch import run_launch\n"
+        f"sys.exit(run_launch([sys.executable, '-c', {child_code!r}]))\n"
+    )
+    wrapper = subprocess.Popen(
+        [sys.executable, "-c", outer],
+        env={**os.environ, LAUNCH_LEDGER_ENV: str(ledger), "GPTME_SESSIONS_LAUNCH_GRACE_S": "4"},
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not child_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid.exists()
+        wrapper.send_signal(signal.SIGTERM)
+        time.sleep(0.5)
+        wrapper.send_signal(signal.SIGTERM)
+        assert wrapper.wait(timeout=30) == 143
+    finally:
+        if wrapper.poll() is None:
+            wrapper.kill()
+    child = int(child_pid.read_text())
+    time.sleep(0.3)
+    try:
+        os.kill(child, 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+    assert not alive
+
+
+def test_end_row_write_failure_keeps_child_exit_code(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    # The child swaps the ledger file for a directory, so the end-row append fails.
+    child_code = (
+        f"import os, sys\nos.remove({str(ledger)!r}); os.mkdir({str(ledger)!r})\nsys.exit(42)\n"
+    )
+    assert run_launch([sys.executable, "-c", child_code], ledger_path=ledger) == 42

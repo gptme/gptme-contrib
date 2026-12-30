@@ -14,6 +14,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import uuid
 from collections.abc import Mapping, Sequence
@@ -151,18 +152,55 @@ def detect_caller(
     return None, None
 
 
+_LAUNCH_VALUE_OPTIONS = frozenset(
+    {
+        "--ledger",
+        "--host",
+        "--caller-harness",
+        "--caller-session-id",
+        "--child-harness",
+        "--child-session-id",
+    }
+)
+_LAUNCH_FLAG_OPTIONS = frozenset({"--no-persistence"})
+
+
+def _launch_wrapper_command(args: Sequence[str]) -> tuple[str, ...]:
+    """Return the command a ``gptme-sessions launch`` invocation would run.
+
+    *args* are the tokens after ``launch``. Mirrors Click's parse of
+    :func:`launch_cli.launch_command`: its own options are consumed, the first
+    ``--`` is consumed, and every other token (before or after ``--``) is part
+    of the command.
+    """
+    positional: list[str] = []
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            positional.extend(args[idx + 1 :])
+            break
+        if arg in _LAUNCH_VALUE_OPTIONS:
+            idx += 2
+            continue
+        if arg in _LAUNCH_FLAG_OPTIONS or arg.split("=", 1)[0] in _LAUNCH_VALUE_OPTIONS:
+            idx += 1
+            continue
+        positional.append(arg)
+        idx += 1
+    return tuple(positional)
+
+
 def _unwrap_nested_launch(cmd: Sequence[str]) -> tuple[str, ...]:
-    """Strip leading ``gptme-sessions launch ... --`` wrappers to find the inner command."""
+    """Strip leading ``gptme-sessions launch ...`` wrappers to find the inner command."""
     items = tuple(cmd)
     while len(items) >= 3:
         exe = Path(items[0]).name
         if exe == "gptme-sessions" and items[1] == "launch":
-            if "--" in items[2:]:
-                sep_idx = items.index("--", 2)
-                inner = items[sep_idx + 1 :]
-                if inner:
-                    items = inner
-                    continue
+            inner = _launch_wrapper_command(items[2:])
+            if inner:
+                items = inner
+                continue
         break
     return items
 
@@ -301,7 +339,9 @@ def _exec_child(
         proc.terminate()
         try:
             proc.wait(timeout=grace_s)
-        except subprocess.TimeoutExpired:
+        except BaseException:
+            # Grace expired, or a second signal arrived mid-cleanup: either way
+            # the child must not outlive us.
             proc.kill()
             proc.wait()
         raise
@@ -338,8 +378,14 @@ def _exec_child_recording(
     """
     previous = None
     if threading.current_thread() is threading.main_thread():
+        fired = False
 
         def _on_term(signum: int, frame: Any) -> None:
+            # One-shot: a repeat SIGTERM during child cleanup must not unwind it.
+            nonlocal fired
+            if fired:
+                return
+            fired = True
             raise _Terminated
 
         previous = signal.signal(signal.SIGTERM, _on_term)
@@ -448,15 +494,22 @@ def run_launch(
 
     exit_code, status, error_name = _exec_child_recording(cmd, child_env, grace)
 
-    append_launch_event(
-        target_ledger,
-        {
-            **common,
-            "event": "end",
-            "ts": _utc_now_iso(),
-            "exit_code": None if status == "failed" else exit_code,
-            "status": status,
-            "error": error_name,
-        },
-    )
+    try:
+        append_launch_event(
+            target_ledger,
+            {
+                **common,
+                "event": "end",
+                "ts": _utc_now_iso(),
+                "exit_code": None if status == "failed" else exit_code,
+                "status": status,
+                "error": error_name,
+            },
+        )
+    except OSError as exc:
+        # Bookkeeping must not replace the child's real exit status.
+        print(
+            f"gptme-sessions launch: could not write end row to {target_ledger}: {exc}",
+            file=sys.stderr,
+        )
     return exit_code
