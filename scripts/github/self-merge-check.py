@@ -1295,7 +1295,10 @@ def _ai_review_thread_disposed_fp(
     if not allowed_author:
         return False
     for node in nodes[1:]:
-        if (node.get("author") or {}).get("login") != allowed_author:
+        author = node.get("author") or {}
+        if not _login_matches(
+            author.get("login"), allowed_author, author_type=author.get("__typename")
+        ):
             continue
         for raw in _AI_REVIEW_DISPOSITION_FP_RE.findall(str(node.get("body") or "")):
             try:
@@ -1324,7 +1327,10 @@ def _ai_review_disposition_evidence(
     evidence = _load_review_module("disposition_evidence")
     replies = _load_review_module("disposition_reply")
     for node in nodes[1:]:
-        if (node.get("author") or {}).get("login") != allowed:
+        author = node.get("author") or {}
+        if not allowed or not _login_matches(
+            author.get("login"), allowed, author_type=author.get("__typename")
+        ):
             continue
         stamp = replies._closing_stamp(
             str(node.get("body") or ""), _AI_REVIEW_DISPOSITION_FP_RE, fp

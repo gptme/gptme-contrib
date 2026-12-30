@@ -1366,7 +1366,11 @@ def disposed_fingerprints(comments: Sequence[Mapping[str, object]]) -> set[str]:
     from a different session. Only *replies* count (`in_reply_to_id` set), so a
     finding root can never be mistaken for its own disposition.
     """
-    return {str(stamp["fp"]) for _, stamp in iter_disposition_stamps(comments)}
+    return {
+        str(stamp["fp"])
+        for _, stamp in iter_disposition_stamps(comments)
+        if stamp.get("reason") != "other"
+    }
 
 
 def all_dispositions(comments: Sequence[Mapping[str, object]]) -> dict[str, dict]:

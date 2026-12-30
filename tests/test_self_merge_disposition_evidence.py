@@ -139,6 +139,45 @@ def test_only_terminal_stamps_authorize_a_resolved_finding(
     assert (result is None) is is_decision
 
 
+@pytest.mark.parametrize(
+    "stamp", [{"fp": FP, "reason": "fixed"}, {"fp": FP, "reason": "fixed", "sha": FIX}]
+)
+def test_superseded_finding_does_not_require_legacy_fix_verification(stamp):
+    retired = thread(stamp)
+    retired["isOutdated"] = True
+    assert (
+        gate._ai_review_disposition_shortfall(
+            ([], [retired]),
+            marker={"sha": HEAD, "score": 5, "findings": [], "auto_resolved": [FP]},
+            score=5,
+            head_sha=HEAD,
+            expected_author="TimeToBuildBob",
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("actor", [None, "TimeToBuildBob", "timetobuildbob"])
+@pytest.mark.parametrize("retired", [False, True])
+def test_disposition_author_identity_is_case_insensitive(actor, retired):
+    stamped = thread({"fp": FP, "reason": "accepted-tradeoff"})
+    stamped["comments"]["nodes"][1]["author"]["login"] = "timetobuildbob"
+    marker = {"sha": HEAD, "score": 3, "findings": [{"fp": FP, "severity": "P1"}]}
+    if retired:
+        marker["auto_resolved"] = [FP]
+    assert (
+        gate._ai_review_disposition_shortfall(
+            ([], [stamped]),
+            marker=marker,
+            score=3,
+            head_sha=HEAD,
+            expected_author="TimeToBuildBob",
+            actor_login=actor,
+        )
+        is None
+    )
+
+
 def test_carried_retirement_cannot_bless_an_invalid_fix_for_a_current_finding():
     stamp = {"fp": FP, "reason": "fixed", "sha": FIX}
     carried = thread(stamp)

@@ -86,6 +86,23 @@ def test_hosts_narrowed_trusted_set_governs_stamps_and_dismissals(alice_io):
     ] == ["a1"]
 
 
+@pytest.mark.parametrize("prior_decision", [False, True])
+def test_other_reply_does_not_count_as_a_disposition(alice_io, prior_decision):
+    w = writer.bind_io(alice_io)
+    other = _reply(2, 10, "alice-ai-review", "a1", author_association="OWNER")
+    other["body"] = '<!-- alice-ai-review-disposition {"fp":"a1","reason":"other"} -->'
+    comments = []
+    if prior_decision:
+        prior = _reply(1, 10, "alice-ai-review", "a1", author_association="OWNER")
+        prior["body"] = (
+            '<!-- alice-ai-review-disposition {"fp":"a1","reason":"accepted-tradeoff"} -->'
+        )
+        comments.append(prior)
+    comments.append(other)
+    assert w.disposed_fingerprints(comments) == ({"a1"} if prior_decision else set())
+    assert set(w.all_dispositions(comments)) == w.disposed_fingerprints(comments)
+
+
 def test_default_io_takes_the_hosts_trusted_set():
     """A peer that narrows SweepConfig.trusted_associations passes it to default_io."""
     identity = sweep_identity("alice-agent", "alice-ai-review")
