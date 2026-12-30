@@ -383,7 +383,7 @@ class GptmeToolBridge:
         gptme_path: str = "gptme",
         timeout: int = 300,
         workspace: str | None = None,
-        on_result: Callable[[str], Awaitable[None]] | None = None,
+        on_result: Callable[[str], Awaitable[object]] | None = None,
         on_dispatch: Callable[[], Awaitable[None]] | None = None,
         on_timeout: Callable[[], Awaitable[None]] | None = None,
         on_hangup: Callable[[str | None], Awaitable[None]] | None = None,

@@ -75,6 +75,7 @@ class _Client:
             raise RuntimeError("socket closed")
         on_send()
         self.injected.append((label, text))
+        return True
 
 
 class _Harness:
@@ -564,8 +565,11 @@ def test_a_hangup_while_the_item_is_sent_asks_for_no_reply():
             ending = True
 
         socket.on_send = hang_up
-        await client.inject_message("x", wait_until_idle=True, abandon=lambda: ending)
+        requested = await client.inject_message(
+            "x", wait_until_idle=True, abandon=lambda: ending
+        )
         assert _types(socket) == ["conversation.item.create"]
+        assert requested is False
 
     asyncio.run(main())
 
@@ -709,6 +713,7 @@ def test_delivery_waits_for_the_playback_the_caller_may_still_cut():
         async def inject(text, *, on_send, abandon):
             on_send()
             turns.append(TranscriptTurn(role="assistant", text=BRIEF, at=utc_now_iso()))
+            return True
 
         calls = LiveCalls(None)
         call = LiveCall(
@@ -744,9 +749,10 @@ def test_a_request_dropped_for_a_farewell_is_injected_again_if_the_call_goes_on(
         async def inject(text, *, on_send, abandon):
             await release.wait()  # Waiting for the current reply to end.
             if abandon():
-                return  # The farewell's hangup is pending.
+                return False  # The farewell's hangup is pending.
             on_send()
             sent.append(text)
+            return True
 
         calls = LiveCalls(None)
         call = LiveCall("CA1", PHONE, [], lambda: ending, ())
@@ -765,6 +771,60 @@ def test_a_request_dropped_for_a_farewell_is_injected_again_if_the_call_goes_on(
         release.set()
         await asyncio.sleep(0.01)
         assert len(sent) == 1
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("said_before_hangup", [False, True])
+def test_a_hangup_after_the_handover_leaves_the_request_owed(said_before_hangup):
+    """The real client, with a hangup that starts while the item is sent."""
+    from gptme_voice.realtime.live_calls import LiveCall, LiveCalls, LiveRequest
+
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+        ending = False
+        turns: list[TranscriptTurn] = []
+
+        async def hang_up(event):
+            nonlocal ending
+            ending = True
+            if said_before_hangup:
+                turns.append(
+                    TranscriptTurn(role="assistant", text=BRIEF, at=utc_now_iso())
+                )
+
+        socket.on_send = hang_up
+        calls = LiveCalls(None)
+        call = LiveCall("CA1", PHONE, turns, lambda: ending, ())
+        call.inject = functools.partial(client.inject_message, wait_until_idle=True)
+        calls.open(call)
+        request = LiveRequest("r", PHONE, "daily standup", BRIEF)
+        assert await calls.deliver(request) == "injected"
+        await asyncio.sleep(0.01)
+        assert _types(socket) == ["conversation.item.create"]
+        if said_before_hangup:
+            # The reply that hangs up covered it: no second call is owed.
+            assert await calls.deliver(request) == "delivered"
+            return
+        # Nothing is said after the farewell.
+        assert await calls.deliver(request) == "injected"
+        await asyncio.sleep(0.01)
+        assert _types(socket) == ["conversation.item.create"]
+        # The caller spoke over it and the call goes on.
+        socket.on_send = None
+        ending = False
+        assert await calls.deliver(request) == "injected"
+        await asyncio.sleep(0.01)
+        assert _types(socket) == [
+            "conversation.item.create",
+            "conversation.item.create",
+            "response.create",
+        ]
+        # A reply is now requested: later polls wait for it.
+        assert await calls.deliver(request) == "injected"
+        await asyncio.sleep(0.01)
+        assert len(_types(socket)) == 3
 
     asyncio.run(main())
 

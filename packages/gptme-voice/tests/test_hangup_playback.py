@@ -496,10 +496,27 @@ def test_a_tool_sound_cue_is_no_reply_in_the_run():
     async def run():
         playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
         playback.response_started()  # A reply that only calls a tool.
-        playback.audio_sent()  # The action cue: no size, no transcript turn.
+        playback.audio_sent(80, reply=False)  # The action cue: no transcript turn.
         playback.response_finished()
         playback.response_started()  # B: the brief.
         playback.audio_sent(8000 * 60)
+        playback.cancel_hangup()
+        assert playback.cuts[0].heard == 0
+
+    asyncio.run(run())
+
+
+def test_a_tool_sound_cue_delays_the_audio_queued_after_it():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.audio_sent(4000, reply=False)  # A cue of 0.5 s.
+        playback.response_started()
+        playback.audio_sent(80)  # 10 ms of speech, queued behind the cue.
+        playback.response_finished()
+        await asyncio.sleep(0.05)
+        assert playback.is_playing()
         playback.cancel_hangup()
         assert playback.cuts[0].heard == 0
 

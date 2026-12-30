@@ -3406,11 +3406,10 @@ class VoiceServer:
                             async with stream.send_lock:
                                 if stream.stopped:
                                     return
-                                stream.audio_sent()
+                                payload = sounds.MULAW_CUES[cue]
+                                stream.audio_sent(len(payload), reply=False)
                                 await self._send_to_twilio(
-                                    stream.websocket,
-                                    stream.stream_sid,
-                                    sounds.MULAW_CUES[cue],
+                                    stream.websocket, stream.stream_sid, payload
                                 )
 
                         return _cb

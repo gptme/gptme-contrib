@@ -134,6 +134,8 @@ class _Injected:
     turns_before: int
     at: str | None = None  # When the session received it; None until then.
     task: asyncio.Task[None] | None = None
+    # A hangup was pending once the session had it, so no reply was requested.
+    unanswered: bool = False
 
     def was_spoken(
         self,
@@ -221,8 +223,9 @@ class LiveCall:
     # None until the realtime client is connected. It waits for the session to be
     # configured itself.
     # Called with the message, ``on_send`` (to be called as it is handed over)
-    # and ``abandon`` (true once the call is ending).
-    inject: Callable[..., Awaitable[None]] | None = None
+    # and ``abandon`` (true once the call is ending). Returns whether a reply was
+    # requested.
+    inject: Callable[..., Awaitable[bool]] | None = None
     injected: dict[str, _Injected] = field(default_factory=dict)
 
 
@@ -322,7 +325,13 @@ class LiveCalls:
                 # A caller may still speak over what has been generated.
                 if call.is_playing():
                     return "injected"
-                return "delivered" if self._settle(call, injected) else "injected"
+                if self._settle(call, injected):
+                    return "delivered"
+                if not injected.unanswered or call.is_ending():
+                    return "injected"
+                # The caller spoke over the farewell and the call goes on, but
+                # nobody asked for a reply to the request: inject it again.
+                del call.injected[request.request_id]
         for call in calls:
             if call.inject is None or call.is_ending():
                 continue
@@ -340,7 +349,7 @@ class LiveCalls:
     async def _inject(
         self,
         call: LiveCall,
-        inject: Callable[..., Awaitable[None]],
+        inject: Callable[..., Awaitable[bool]],
         injected: _Injected,
     ) -> None:
         request_id = injected.request.request_id
@@ -351,7 +360,7 @@ class LiveCalls:
             injected.at = utc_now_iso()
 
         try:
-            await inject(
+            replying = await inject(
                 injected.request.message(call.resumed),
                 on_send=on_send,
                 abandon=call.is_ending,
@@ -366,6 +375,9 @@ class LiveCalls:
             # farewell keeps the call, and the next poll must inject again.
             call.injected.pop(request_id, None)
             return
+        # Kept while the call is ending: the reply that hangs up may have started
+        # after the handover and delivered the request.
+        injected.unanswered = not replying
         logger.info(
             "Scheduled request %s injected into live call %s", request_id, call.call_sid
         )

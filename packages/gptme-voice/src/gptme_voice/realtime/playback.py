@@ -101,10 +101,14 @@ class TwilioPlayback:
             self._playing_since = max(self._generated_at, self._played_out_at)
             self._run_playouts = []
 
-    def audio_sent(self, size: int = 0) -> None:
+    def audio_sent(self, size: int = 0, *, reply: bool = True) -> None:
+        """Count ``size`` bytes of audio queued for playing.
+
+        A tool sound cue is no ``reply``: it has no transcript turn, but what is
+        queued after it plays later.
+        """
         self._mark_playing_since()
-        # Tool sound cues pass no size: they are no reply, and have no transcript turn.
-        if size:
+        if size and reply:
             self._reply_sent_audio = True
         self._revision += 1
         now = time.monotonic()

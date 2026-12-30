@@ -1077,7 +1077,7 @@ class OpenAIRealtimeClient:
         wait_until_idle: bool = False,
         on_send: Callable[[], None] | None = None,
         abandon: Callable[[], bool] | None = None,
-    ) -> None:
+    ) -> bool:
         """Inject a message into the conversation and trigger a response.
 
         Used to deliver async subagent results, and scheduled requests for the
@@ -1088,17 +1088,19 @@ class OpenAIRealtimeClient:
         called when the message is handed to the session. ``abandon`` is asked
         after each wait: a farewell that ends in a hangup finishes without a
         follow-up reply, and nothing may be said after it.
+
+        Returns whether a reply was requested. Without one the message may
+        still be in the conversation (``on_send`` was called).
         """
         if not wait_until_idle:
-            await self._send_injected(text, label, on_send=on_send)
-            return
+            return await self._send_injected(text, label, on_send=on_send)
         await self.wait_until_ready()
         async with self._tool_response_lock:
             await self._wait_response_idle()
             # The call ended, or is about to, while this waited its turn.
             if self._closing or (abandon is not None and abandon()):
-                return
-            await self._send_injected(
+                return False
+            return await self._send_injected(
                 text,
                 label,
                 on_send=on_send,
@@ -1117,7 +1119,7 @@ class OpenAIRealtimeClient:
         on_send: Callable[[], None] | None = None,
         before_reply: Callable[[], Awaitable[None]] | None = None,
         abandon: Callable[[], bool] | None = None,
-    ) -> None:
+    ) -> bool:
         logger.info(f"Injecting message: {text[:100]}...")
         # A subagent task spawned from a tool callback inherits that tool's
         # socket binding. Its result is a new user message for the current
@@ -1145,8 +1147,9 @@ class OpenAIRealtimeClient:
             if before_reply is not None:
                 await before_reply()
                 if self._closing or (abandon is not None and abandon()):
-                    return
+                    return False
             await self._send_event("response.create", {})
+            return True
         finally:
             _TOOL_TASK_SOCKET.reset(token)
 
