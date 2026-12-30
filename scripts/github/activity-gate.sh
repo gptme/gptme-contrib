@@ -2134,7 +2134,8 @@ has_maintainer_waiting_comment() {
     local author="${AUTHOR:-$bot}"
 
     local comments_json bot_comments
-    comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 1
+    # This decision can arm a 12-hour cooldown: require a live snapshot.
+    comments_json=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$number") || return 1
     bot_comments=$(printf '%s' "$comments_json" | jq -r \
         --arg bot "$bot" --arg author "$author" '
         [.[] | select(

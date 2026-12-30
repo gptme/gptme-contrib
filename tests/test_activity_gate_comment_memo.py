@@ -126,8 +126,10 @@ def _run_with_cache(
     script = f"""set -euo pipefail
 source "{GATE.parent / "activity-gate-comments-cache.sh"}"
 GH_CACHE_DIR="{cache_dir}"
-GH_CACHE_TTL_COMMENTS="${{GH_CACHE_TTL_COMMENTS:-180}}"
-GH_CACHE_TTL_REVIEWS="${{GH_CACHE_TTL_REVIEWS:-180}}"
+GH_CACHE_TTL_COMMENTS=180
+GH_CACHE_TTL_REVIEWS=180
+ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=0
+PARALLEL_TMPDIR=""
 gh() {{
     echo x >> "{calls}"
     [ ! -e "{tmp_path}/down" ] || return 1
@@ -255,3 +257,16 @@ def test_fresh_comments_do_not_reuse_disk_backed_memo(tmp_path):
     assert lines[0] == lines[1]
     assert lines[2] == lines[3]
     assert lines[1] != lines[2]
+
+
+def test_persistent_cache_harness_ignores_host_cache_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_CACHE_TTL_COMMENTS", "0")
+    monkeypatch.setenv("GH_CACHE_TTL_REVIEWS", "0")
+    monkeypatch.setenv("ACTIVITY_GATE_BYPASS_COMMENTS_CACHE", "1")
+    _, reads = _run_with_cache(
+        tmp_path,
+        "fetch_issue_comments_json o/r 7; fetch_issue_comments_json o/r 7;"
+        "fetch_pr_reviews_json o/r 7; fetch_pr_reviews_json o/r 7",
+        include_reviews=True,
+    )
+    assert reads == 2

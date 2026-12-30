@@ -17,6 +17,7 @@ from tests.test_activity_gate_greptile_dark import (
     _run_gate,
     _state_file,
 )
+from tests.test_activity_gate_merge_permission import _run_gate as _run_merge_gate
 
 
 def _greptile_comment(score: int) -> dict:
@@ -73,3 +74,44 @@ def test_review_refresh_ignores_warm_comments_cache(
     else:
         assert fields[3] == "clean", second.stdout
         assert items == []
+
+
+@pytest.mark.parametrize("comments_ttl", ["0", "180"])
+def test_deleted_handoff_after_preview_does_not_arm_merge_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, comments_ttl: str
+) -> None:
+    """Markdown preview must not lend a deleted handoff to JSONL dispatch."""
+    monkeypatch.setenv("GH_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("GH_CACHE_TTL_COMMENTS", comments_ttl)
+    monkeypatch.setenv("ACTIVITY_GATE_BYPASS_COMMENTS_CACHE", "0")
+    state_dir = tmp_path / "state"
+    marker = tmp_path / "comment-marker"
+    comments = [
+        {
+            "id": 9001,
+            "user": {"login": "test-author", "type": "User"},
+            "body": "CI-green and mergeable — waiting only on a maintainer click.",
+        }
+    ]
+    preview = _run_merge_gate(
+        tmp_path,
+        state_dir,
+        can_merge="true",
+        marker=marker,
+        comments=comments,
+        fmt="markdown",
+    )
+    assert preview.returncode in (0, 1), preview.stderr
+    assert not list(state_dir.glob("*-merge-ready.state"))
+    dispatch = _run_merge_gate(
+        tmp_path,
+        state_dir,
+        can_merge="true",
+        marker=marker,
+        comments=[],
+        fmt="jsonl",
+    )
+    assert dispatch.returncode in (0, 1), dispatch.stderr
+    items = [json.loads(line) for line in dispatch.stdout.splitlines()]
+    assert any(item["type"] == "merge_ready" for item in items), dispatch.stdout
+    assert not marker.exists()
