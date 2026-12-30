@@ -316,6 +316,19 @@ def _single_line_header(value: object) -> str:
     return _HEADER_LINE_BREAK_RE.sub(" ", str(value)).strip()
 
 
+def _outgoing_header(name: str, value: str) -> str:
+    """Return ``value`` without outer line breaks; refuse one with a break inside.
+
+    A draft is text with one header per line, and the last ``To:`` or ``From:``
+    wins when it is read back for sending. Joining the lines instead would hide
+    a wrong recipient, so the caller gets an error.
+    """
+    value = value.strip("\r\n")
+    if _HEADER_LINE_BREAK_RE.search(value):
+        raise ValueError(f"{name} must not contain a line break")
+    return value
+
+
 def _header_values_ci(headers: dict[str, str], names: tuple[str, ...]) -> list[str]:
     """Return header values matching ``names``, case-insensitively."""
     lookup = {key.lower(): value for key, value in headers.items()}
@@ -1301,7 +1314,8 @@ class AgentEmail:
             Message ID of the created draft
 
         Raises:
-            ValueError: If content is empty or invalid
+            ValueError: If content is empty or invalid, or a header value
+                contains a line break
         """
         if not content or not content.strip():
             raise ValueError("Message content cannot be empty")
@@ -1322,10 +1336,10 @@ class AgentEmail:
         # Build headers
         headers = [
             "MIME-Version: 1.0",
-            f"From: {sender}",
-            f"To: {to}",
+            f"From: {_outgoing_header('From', sender)}",
+            f"To: {_outgoing_header('To', to)}",
             f"Date: {format_datetime(now)}",
-            f"Subject: {subject}",
+            f"Subject: {_outgoing_header('Subject', subject)}",
             f"Message-ID: {message_id}",
             "Content-Type: text/html; charset=utf-8",
         ]
@@ -1334,11 +1348,13 @@ class AgentEmail:
         if reply_to:
             # One ID in one pair of brackets, or the draft would answer every
             # message that the original's sender named in its Message-ID.
-            headers.append(f"In-Reply-To: <{bare_message_id(reply_to)}>")
+            original_id = _outgoing_header("In-Reply-To", bare_message_id(reply_to))
+            headers.append(f"In-Reply-To: <{original_id}>")
         if references:
             # Ensure each reference has angle brackets
             formatted_refs = []
             for ref in references:
+                ref = _outgoing_header("References", ref)
                 ref_formatted = ref if ref.startswith("<") else f"<{ref}>"
                 formatted_refs.append(ref_formatted)
             headers.append(f"References: {' '.join(formatted_refs)}")

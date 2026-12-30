@@ -291,7 +291,9 @@ def compose(
     elif content is None:
         content = edit_content()
 
-    message_id = email.compose(to, subject, content, from_address=from_address)
+    message_id = _value_errors_as_cli_errors(
+        email.compose, to, subject, content, from_address=from_address
+    )
     click.echo(f"Created draft: {message_id}")
     if from_address:
         click.echo(f"Using sender address: {from_address}")
