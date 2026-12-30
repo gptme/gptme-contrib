@@ -289,6 +289,7 @@ def test_agent_id_harness_prefers_neutral_env(monkeypatch) -> None:
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("AGENT_SESSION_ID", "s1")
+    monkeypatch.setenv("AGENT_NAME", "Bob")
 
     monkeypatch.setenv("BOB_AMBIENT_HARNESS", "gptme:legacy")
     assert _get_agent_id() == "bob-autonomous-gptme:legacy-s1"
@@ -300,6 +301,93 @@ def test_agent_id_harness_prefers_neutral_env(monkeypatch) -> None:
     monkeypatch.delenv("AGENT_AMBIENT_HARNESS", raising=False)
     monkeypatch.delenv("BOB_AMBIENT_HARNESS", raising=False)
     assert _get_agent_id() == "bob-autonomous-agent-s1"
+
+
+def _only_session_id(monkeypatch: pytest.MonkeyPatch, session_id: str) -> None:
+    """Leave the guard nothing but a session id to build its name from."""
+    for var in (
+        "AGENT_ID",
+        "BOB_AUTONOMOUS_AGENT_ID",
+        "CASCADE_SUPPLEMENTAL_AGENT",
+        "AGENT_AMBIENT_HARNESS",
+        "BOB_AMBIENT_HARNESS",
+        "GIT_COMMITTER_SESSION_ID",
+        "BOB_SESSION_ID",
+        "CC_SESSION_ID",
+        "AGENT_NAME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AGENT_SESSION_ID", session_id)
+
+
+@pytest.mark.parametrize(
+    ("config", "env_name", "expected"),
+    [
+        ('[agent]\nname = "Alice"\n', None, "alice"),
+        ('[agent]\nname = "Alice"\n', "Gordon", "gordon"),
+        ('[agent]\nname = "Alice"\n', " ", "alice"),
+        ('[agent]\nname = "Agent Smith"\n', None, "agent-smith"),
+        ('[agent]\nname = ""\n', None, "agent"),
+        ('agent = "Alice"\n', None, "agent"),
+        ("not toml", None, "agent"),
+        (None, None, "agent"),
+    ],
+)
+def test_synthesized_id_names_the_agent_of_the_workspace(
+    monkeypatch, tmp_path: Path, config: str | None, env_name: str | None, expected: str
+) -> None:
+    from gptme_coordination.worktree_guard import _get_agent_id
+
+    if sys.version_info < (3, 11) and env_name != "Gordon":
+        expected = "agent"  # no tomllib: neutral, never somebody else's name
+    _only_session_id(monkeypatch, "s1")
+    if env_name is not None:
+        monkeypatch.setenv("AGENT_NAME", env_name)
+    if config is not None:
+        (tmp_path / "gptme.toml").write_text(config)
+    assert _get_agent_id(tmp_path) == f"{expected}-autonomous-agent-s1"
+
+
+def test_push_claims_under_own_name_and_sees_claims_under_the_old_one(
+    monkeypatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every agent's claims used to say ``bob-autonomous-``; those stay live."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    brain = tmp_path / "brain"
+    brain.mkdir()
+    (brain / "gptme.toml").write_text('[agent]\nname = "Alice"\n')
+    # Python 3.10 has no tomllib, so name the agent there in the environment.
+    _only_session_id(monkeypatch, "s1")
+    if sys.version_info < (3, 11):
+        monkeypatch.setenv("AGENT_NAME", "Alice")
+    db_path = tmp_path / "coordination.db"
+    old_holder = "bob-autonomous-agent-s0"
+    with CoordinationDB(db_path) as db:
+        WorkClaimManager(db).claim(old_holder, "pr-branch:org/repo#taken")
+
+    def push(branch: str) -> int:
+        ref = f"refs/heads/{branch}"
+        return run_push_guard(
+            [f"{ref} {'a' * 40} {ref} {'0' * 40}"],
+            worktree_root=tmp_path / "wt",
+            brain_root=brain,
+            remote_url="git@github.com:org/repo.git",
+            deny=True,
+            db_path=db_path,
+        )
+
+    assert push("free") == 0
+    assert push("taken") == 1
+    assert f"held by {old_holder}" in capsys.readouterr().err
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        free = work.get("pr-branch:org/repo#free")
+        taken = work.get("pr-branch:org/repo#taken")
+    assert free is not None and free.claimer == "alice-autonomous-agent-s1"
+    assert taken is not None and taken.claimer == old_holder
 
 
 def test_push_identity_uses_claim_owner_but_marker_does_not(monkeypatch) -> None:
@@ -729,6 +817,7 @@ def test_agent_id_reads_agent_neutral_spelling(monkeypatch) -> None:
     # No env-provided id: synthesized from a session id, but the marker records
     # only env-provided ids so a dead holder can never look permanently alive.
     monkeypatch.setenv("GIT_COMMITTER_SESSION_ID", "sess-1")
+    monkeypatch.setenv("AGENT_NAME", "Bob")
     assert _get_agent_id() == "bob-autonomous-agent-sess-1"
     assert _get_marker_agent_id() == ""
 
