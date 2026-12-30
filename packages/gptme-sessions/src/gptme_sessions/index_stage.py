@@ -16,6 +16,15 @@ from . import archived_rows, index_upgrade, session_index
 
 COMMIT_EVERY = 1000  # files per transaction; an interrupted build loses at most these
 FTS_BUFFER_BYTES = 64 * 1024 * 1024
+LIVE_FTS_BUFFER_BYTES = 1024 * 1024  # SQLite's default
+
+
+def _set_fts_buffer(conn: sqlite3.Connection, size: int) -> None:
+    """Set how much full-text data is held in memory; the index file stores it."""
+    # Only a speed-up: a SQLite that does not know the option keeps its default.
+    with suppress(sqlite3.DatabaseError):
+        conn.execute("INSERT INTO turns_fts(turns_fts, rank) VALUES ('hashsize', ?)", (size,))
+    conn.commit()
 
 
 def write_once(conn: sqlite3.Connection) -> None:
@@ -31,12 +40,7 @@ def write_once(conn: sqlite3.Connection) -> None:
     """
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA synchronous=FULL")
-    # Only a speed-up: a SQLite that does not know the option builds with its default.
-    with suppress(sqlite3.DatabaseError):
-        conn.execute(
-            "INSERT INTO turns_fts(turns_fts, rank) VALUES ('hashsize', ?)", (FTS_BUFFER_BYTES,)
-        )
-    conn.commit()
+    _set_fts_buffer(conn, FTS_BUFFER_BYTES)
 
 
 def _roll_back(stage: Path) -> None:
@@ -175,6 +179,7 @@ def publish(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
                 f"{path} is being read, so the rebuilt index was not swapped in; "
                 "run 'gptme-sessions index' again to finish"
             )
+    _set_fts_buffer(conn, LIVE_FTS_BUFFER_BYTES)
     conn.execute("PRAGMA journal_mode=WAL")  # as the live index is: readers beside a writer
     busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
     conn.close()

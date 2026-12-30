@@ -491,16 +491,24 @@ def test_rebuild_killed_while_writing_a_page_is_rolled_back_and_continued(
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
-def test_discarded_build_takes_its_journal_along(corpus: list[Path]) -> None:
+def test_discarded_build_takes_its_journal_along(corpus: list[Path], tmp_path: Path) -> None:
     """SQLite would apply it to the next file of that name."""
     build_index(paths=corpus)
-    path = default_index_path()
-    stage = path.with_name(path.name + ".new")
-    shutil.copyfile(path, stage)
-    journal = stage.with_name(stage.name + "-journal")
+    stage = tmp_path / "index.db.new"
+    journal = tmp_path / "index.db.new-journal"
+    shutil.copyfile(default_index_path(), stage)
     journal.write_bytes(b"left by a killed build")
-    build_index(paths=corpus, rebuild=True)
+    index_stage.discard(stage)
+    assert not stage.exists()
     assert not journal.exists()
+
+
+def test_rebuilt_index_does_not_keep_the_large_buffer_of_the_build(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    build_index(paths=corpus, rebuild=True)
+    with closing(sqlite3.connect(default_index_path())) as conn:
+        stored = conn.execute("SELECT v FROM turns_fts_config WHERE k = 'hashsize'").fetchall()
+    assert stored in ([], [(1024 * 1024,)])
 
 
 def test_finished_rebuild_that_could_not_be_swapped_in_is_kept(
