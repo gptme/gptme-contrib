@@ -655,6 +655,35 @@ def test_quoted_separators_in_an_inner_command_are_not_launches(cmd: str) -> Non
     assert (got["observable_launches"], got["count"]) == (0, 0)
 
 
+def test_nested_and_chain_does_not_confirm_when_the_outer_status_is_another_command() -> None:
+    cmd = "bash -c 'false && codex exec --ephemeral task'; echo ok"
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["observable_launches"], got["confirmed_launches"]) == (1, 0)
+    assert (got["count"], got["confirmed"]) == (1, 0)
+    # The wrapper decides the status, so the inner chain still confirms.
+    cmd = "bash -c 'true && codex exec --ephemeral task'"
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["count"], got["confirmed"]) == (1, 1)
+
+
+def test_concatenated_bash_c_argument_counts_its_substitution_once() -> None:
+    cmd = "bash -c 'echo '\"$(codex exec --ephemeral task)\""
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["observable_launches"], got["count"]) == (1, 1)
+
+
+@pytest.mark.parametrize("opt", ["-C", "--cd", "-m", "-c", "--model"])
+def test_codex_option_operands_are_not_subcommands(opt: str) -> None:
+    got = ephemeral_launches(
+        _shell_call(f"codex {opt} help exec --ephemeral task", call_id="c"), "claude-code"
+    )
+    assert got is not None
+    assert (got["observable_launches"], got["count"]) == (1, 1)
+
+
 def test_unknown_without_the_bash_parser(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("gptme_session_records.ephemeral_launches._PARSER", None)
     assert ephemeral_launches(_shell_call("codex exec a", call_id="c"), "codex") is None

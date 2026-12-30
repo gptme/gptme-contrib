@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -77,6 +78,21 @@ _NON_LAUNCH_SUBCOMMANDS: dict[str, frozenset[str]] = {
         }
     ),
     "gptme": frozenset({"help", "search", "snapshot", "sessions", "tools", "models"}),
+}
+
+# Options that take the next token as their value, so it is not a subcommand
+# (`codex -C help exec ...` runs `exec` in a directory named `help`).
+_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "codex": frozenset(
+        {"-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd", "-s", "--sandbox"}
+        | {"-a", "--ask-for-approval", "-i", "--image", "--add-dir", "--color", "--local-provider"}
+    ),
+    "claude": frozenset(
+        {"--model", "--add-dir", "--allowedTools", "--disallowedTools", "--permission-mode"}
+        | {"--mcp-config", "--settings", "--system-prompt", "--append-system-prompt"}
+        | {"--output-format", "--input-format", "--max-turns", "--session-id", "--fallback-model"}
+        | {"-r", "--resume"}
+    ),
 }
 
 _HELP_OR_VERSION = frozenset({"-h", "--help", "-V", "--version", "-v"})
@@ -375,19 +391,34 @@ def _basename(token: str) -> str:
 def _word(node: Any) -> str:
     """One argument as the command receives it.
 
-    A substitution in double quotes becomes ``_``: this shell runs it, so a
+    A substitution outside single quotes becomes ``_``: this shell runs it, so a
     ``bash -c`` that gets the argument only sees the output.
     """
     text = _text(node)
-    if node.type == "string":
+    for sub in _substitutions(node):
+        text = text.replace(_text(sub), "_", 1)
+    return " ".join(_tokenize(text))
+
+
+def _substitutions(node: Any) -> list[Any]:
+    """The outermost command substitutions that the shell expands in ``node``."""
+    found: list[Any] = []
+    if node.type in ("string", "concatenation"):
         for child in node.named_children:
             if child.type == "command_substitution":
-                text = text.replace(_text(child), "_", 1)
-    return " ".join(_tokenize(text))
+                found.append(child)
+            elif child.type in ("string", "concatenation"):
+                found.extend(_substitutions(child))
+    return found
 
 
 def _text(node: Any) -> str:
     return str(node.text.decode(errors="replace"))
+
+
+# Whether the command being unwrapped decides the call's exit status. A nested
+# `bash -c 'false && codex'; echo ok` must not read a skipped launch as run.
+_OUTER_DECIDES: ContextVar[bool] = ContextVar("_OUTER_DECIDES", default=True)
 
 
 class _Walk:
@@ -404,7 +435,8 @@ class _Walk:
         self.depth = depth
         self.found: list[_ParsedLaunch] = []
         source, self.heredocs = _cut_heredocs(cmd)
-        self.visit(_PARSER.parse(source.encode(errors="replace")).root_node, False, True)
+        root = _PARSER.parse(source.encode(errors="replace")).root_node
+        self.visit(root, False, _OUTER_DECIDES.get())
 
     def add(self, launches: list[_ParsedLaunch], conditional: bool) -> None:
         for launch in launches:
@@ -418,7 +450,7 @@ class _Walk:
         if kind == "program":
             commands = [c for c in node.named_children if c.type != "comment"]
             for child in commands:
-                last = child == commands[-1] and _text(node)[-1:] != "&"
+                last = decides and child == commands[-1] and _text(node)[-1:] != "&"
                 self.visit(child, conditional, last)
         elif kind == "list":
             left, operator, right = children[0], children[1].type, children[-1]
@@ -434,7 +466,7 @@ class _Walk:
                 self.visit(body, conditional, decides)
             command, skipped = _last_command(body, conditional, decides)
             for redirect in redirects:
-                self.redirect(redirect, command, skipped)
+                self.redirect(redirect, command, skipped, decides)
         else:
             if kind == "command":
                 words = [
@@ -443,15 +475,22 @@ class _Walk:
                     if c.type != "variable_assignment" and not c.type.endswith("_redirect")
                 ]
                 tokens = [_word(c) for c in words]
-                self.add(_extract_from_tokens(tokens, self.via, self.depth), conditional)
+                self.add(self.unwrap(tokens, decides), conditional)
             inner = conditional or kind in _BRANCHES
             for child in children:
                 if child.type.endswith("_redirect"):
-                    self.redirect(child, node, conditional)
+                    self.redirect(child, node, conditional, decides and kind == "command")
                 else:
                     self.visit(child, inner, False)
 
-    def redirect(self, node: Any, command: Any, conditional: bool) -> None:
+    def unwrap(self, tokens: list[str], decides: bool) -> list[_ParsedLaunch]:
+        reset = _OUTER_DECIDES.set(_OUTER_DECIDES.get() and decides)
+        try:
+            return _extract_from_tokens(tokens, self.via, self.depth)
+        finally:
+            _OUTER_DECIDES.reset(reset)
+
+    def redirect(self, node: Any, command: Any, conditional: bool, decides: bool) -> None:
         heredoc = next(
             (self.heredocs[t] for c in node.named_children if (t := _text(c)) in self.heredocs),
             None,
@@ -470,7 +509,12 @@ class _Walk:
                 return
             # The shell expands substitutions in the body as in double quotes.
             text = ': "' + re.sub(r'(?<!\\)"', r"\"", text) + '"'
-        self.add(_extract_from_command(text, self.via, self.depth + 1), conditional)
+        reset = _OUTER_DECIDES.set(_OUTER_DECIDES.get() and decides)
+        try:
+            found = _extract_from_command(text, self.via, self.depth + 1)
+        finally:
+            _OUTER_DECIDES.reset(reset)
+        self.add(found, conditional)
 
 
 def _last_command(node: Any, conditional: bool, decides: bool) -> tuple[Any, bool]:
@@ -728,11 +772,18 @@ def _classify_target(target: str, args: list[str], via: tuple[str, ...]) -> list
     subcommand: str | None = None
     # `claude -p help`: after -p/--print the positional is the prompt.
     prompt_mode = False
+    value_options = _VALUE_OPTIONS.get(target, frozenset())
+    skip_operand = False
     for tok in args:
         if tok == "--":
             break
+        if skip_operand:
+            skip_operand = False
+            continue
         if target == "claude" and tok in ("-p", "--print"):
             prompt_mode = True
+        if tok in value_options:
+            skip_operand = True
         if not tok.startswith("-"):
             subcommand = None if prompt_mode else tok
             break
