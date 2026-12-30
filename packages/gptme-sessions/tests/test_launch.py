@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from gptme_sessions.launch import (
+    LAUNCH_CHILD_HARNESS_ENV,
     LAUNCH_ID_ENV,
     LAUNCH_LEDGER_ENV,
     detect_caller,
@@ -298,3 +301,178 @@ def test_inspect_command_handles_equals_flags() -> None:
     assert meta.child_harness == "claude-code"
     assert meta.child_session_id == "abc-456"
     assert meta.persistence_off is True
+
+
+_NESTED_ENV = {
+    "CLAUDE_CODE_SESSION_ID": "root-cc",
+    "GPTME_SESSION_ID": "mid-gptme",
+}
+
+
+def test_detect_caller_prefers_innermost_harness_over_ancestors() -> None:
+    # Fixed priority alone would blame the root claude session.
+    assert detect_caller(_NESTED_ENV) == ("claude-code", "root-cc")
+    # A parent wrapper recorded that it launched gptme.
+    hinted = {**_NESTED_ENV, LAUNCH_CHILD_HARNESS_ENV: "gptme"}
+    assert detect_caller(hinted) == ("gptme", "mid-gptme")
+    # Process ancestry (nearest first) when no wrapper was in the chain.
+    assert detect_caller(_NESTED_ENV, ancestry=["gptme", "claude-code"]) == ("gptme", "mid-gptme")
+    # Ancestors without a session variable are skipped, not trusted blindly.
+    assert detect_caller(
+        {"CLAUDE_CODE_SESSION_ID": "root-cc"}, ancestry=["gptme", "claude-code"]
+    ) == (
+        "claude-code",
+        "root-cc",
+    )
+
+
+def test_wrapper_hands_child_harness_to_nested_launch(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    # Stub "gptme" runs a second wrapped launch of a different command.
+    inner = (
+        "import sys\n"
+        "from gptme_sessions.launch import run_launch\n"
+        "sys.exit(run_launch([sys.executable, '-c', 'pass']))\n"
+    )
+    stub = _make_stub_bin(
+        stub_dir, "gptme", f'#!/bin/sh\n{sys.executable} -c "$GPTME_TEST_INNER"\n'
+    )
+    rc = run_launch(
+        [str(stub)],
+        ledger_path=ledger,
+        env={
+            **os.environ,
+            **_NESTED_ENV,
+            "GPTME_TEST_INNER": inner,
+            LAUNCH_LEDGER_ENV: str(ledger),
+        },
+    )
+    assert rc == 0
+    starts = [e for e in read_launch_events(ledger) if e["event"] == "start"]
+    assert [(e["caller_harness"], e["caller_session_id"]) for e in starts] == [
+        ("claude-code", "root-cc"),
+        ("gptme", "mid-gptme"),
+    ]
+
+
+def test_child_killed_by_signal_reports_shell_exit_code(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    code = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
+    rc = run_launch([sys.executable, "-c", code], ledger_path=ledger)
+    assert rc == 128 + signal.SIGTERM
+    end = read_launch_events(ledger)[-1]
+    assert (end["status"], end["exit_code"], end["error"]) == ("signaled", rc, "SIGTERM")
+
+
+def test_wrapper_sigterm_records_end_and_kills_child(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    child_pid = tmp_path / "child.pid"
+    child_code = (
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(child_pid)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    wrapper_code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from gptme_sessions.launch import run_launch\n"
+        f"sys.exit(run_launch([sys.executable, '-c', {child_code!r}], ledger_path=Path({str(ledger)!r})))\n"
+    )
+    wrapper = subprocess.Popen([sys.executable, "-c", wrapper_code])
+    try:
+        deadline = time.monotonic() + 20
+        while not child_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid.exists()
+        wrapper.send_signal(signal.SIGTERM)
+        assert wrapper.wait(timeout=20) == 143
+    finally:
+        if wrapper.poll() is None:
+            wrapper.kill()
+    end = read_launch_events(ledger)[-1]
+    assert (end["event"], end["status"], end["error"]) == ("end", "interrupted", "SIGTERM")
+    child = int(child_pid.read_text())
+    time.sleep(0.2)
+    try:
+        os.kill(child, 0)
+        child_alive = True
+    except ProcessLookupError:
+        child_alive = False
+    assert not child_alive
+
+
+def test_inspect_command_ignores_flags_after_option_terminator() -> None:
+    assert not inspect_command(["codex", "exec", "--", "--ephemeral"]).persistence_off
+    assert not inspect_command(["claude", "-p", "--", "--no-session-persistence"]).persistence_off
+    assert inspect_command(["codex", "exec", "--ephemeral", "--", "hi"]).persistence_off
+
+
+def test_ancestry_outranks_stale_launch_hint() -> None:
+    env = {**_NESTED_ENV, LAUNCH_CHILD_HARNESS_ENV: "claude-code"}
+    assert detect_caller(env, ancestry=["gptme", "claude-code"]) == ("gptme", "mid-gptme")
+
+
+def test_same_argv_descendant_of_plain_launch_is_recorded(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    script = tmp_path / "relaunch.py"
+    # The launched command re-launches its own exact argv once.
+    script.write_text(
+        "import os, sys\n"
+        "from gptme_sessions.launch import run_launch\n"
+        "if not os.environ.get('GPTME_TEST_REENTERED'):\n"
+        "    os.environ['GPTME_TEST_REENTERED'] = '1'\n"
+        "    sys.exit(run_launch([sys.executable, __file__]))\n",
+        encoding="utf-8",
+    )
+    rc = run_launch(
+        [sys.executable, str(script)],
+        ledger_path=ledger,
+        env={**os.environ, LAUNCH_LEDGER_ENV: str(ledger)},
+    )
+    assert rc == 0
+    starts = [e for e in read_launch_events(ledger) if e["event"] == "start"]
+    assert len(starts) == 2
+
+
+def test_nested_wrapper_sigterm_leaves_no_orphan(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    child_pid = tmp_path / "child.pid"
+    child_code = (
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(child_pid)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    inner_wrapper = (
+        "import sys\n"
+        "from gptme_sessions.launch import run_launch\n"
+        f"sys.exit(run_launch([sys.executable, '-c', {child_code!r}]))\n"
+    )
+    outer = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from gptme_sessions.launch import run_launch\n"
+        f"sys.exit(run_launch([sys.executable, '-c', {inner_wrapper!r}], ledger_path=Path({str(ledger)!r})))\n"
+    )
+    wrapper = subprocess.Popen(
+        [sys.executable, "-c", outer], env={**os.environ, LAUNCH_LEDGER_ENV: str(ledger)}
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not child_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid.exists()
+        wrapper.send_signal(signal.SIGTERM)
+        assert wrapper.wait(timeout=30) == 143
+    finally:
+        if wrapper.poll() is None:
+            wrapper.kill()
+    child = int(child_pid.read_text())
+    time.sleep(0.3)
+    try:
+        os.kill(child, 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+    assert not alive

@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import subprocess
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -30,8 +32,11 @@ LAUNCH_SCHEMA_VERSION = 1
 LAUNCH_LEDGER_ENV = "GPTME_SESSIONS_LAUNCH_LEDGER"
 LAUNCH_ID_ENV = "GPTME_SESSIONS_LAUNCH_ID"
 LAUNCH_FINGERPRINT_ENV = "GPTME_SESSIONS_LAUNCH_FINGERPRINT"
+LAUNCH_CHILD_HARNESS_ENV = "GPTME_SESSIONS_LAUNCH_CHILD_HARNESS"
 CALLER_HARNESS_ENV = "GPTME_SESSIONS_CALLER_HARNESS"
 CALLER_SESSION_ID_ENV = "GPTME_SESSIONS_CALLER_SESSION_ID"
+
+_TERMINATE_GRACE_S = 10.0
 
 _HARNESS_BINARIES: dict[str, str] = {
     "claude": "claude-code",
@@ -74,13 +79,64 @@ def default_ledger_path() -> Path:
     return Path(base).expanduser() / "gptme-sessions" / "launches.jsonl"
 
 
-def detect_caller(env: Mapping[str, str] | None = None) -> tuple[str | None, str | None]:
-    """Detect ``(caller_harness, caller_session_id)`` from the environment."""
+def process_ancestry_harnesses() -> tuple[str, ...]:
+    """Return harnesses of this process's ancestors, nearest first (Linux ``/proc`` only).
+
+    Only the executable basename (and, for interpreter-run harnesses, the script
+    basename) is inspected; nothing from argv is retained.
+    """
+    harnesses: list[str] = []
+    pid = os.getppid()
+    for _ in range(64):
+        if pid <= 1:
+            break
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            stat_fields = (
+                Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+            )
+        except (OSError, IndexError):
+            break
+        argv = [a.decode("utf-8", errors="replace") for a in raw.split(b"\0") if a]
+        for arg in argv[:2]:
+            harness = _HARNESS_BINARIES.get(Path(arg).name)
+            if harness:
+                harnesses.append(harness)
+                break
+        try:
+            pid = int(stat_fields[1])  # field 4 overall: ppid
+        except (ValueError, IndexError):
+            break
+    return tuple(harnesses)
+
+
+def detect_caller(
+    env: Mapping[str, str] | None = None,
+    *,
+    ancestry: Sequence[str] = (),
+) -> tuple[str | None, str | None]:
+    """Detect ``(caller_harness, caller_session_id)`` from the environment.
+
+    Session variables are inherited down the whole process tree, so several
+    harnesses' variables can be set at once. The innermost harness wins:
+    an explicit override, then *ancestry* (nearest ancestor harness first, the
+    direct evidence), then the harness a parent ``gptme-sessions launch``
+    recorded for its child (the fallback where ``/proc`` is unavailable), and
+    only then the fixed ``_CALLER_ENV_VARS`` priority order.
+    """
     source = os.environ if env is None else env
     explicit_harness = source.get(CALLER_HARNESS_ENV, "").strip() or None
     explicit_sid = source.get(CALLER_SESSION_ID_ENV, "").strip() or None
     if explicit_harness or explicit_sid:
         return explicit_harness, explicit_sid
+    preferred = [h for h in (*ancestry, source.get(LAUNCH_CHILD_HARNESS_ENV, "").strip()) if h]
+    for wanted in preferred:
+        for var_name, harness in _CALLER_ENV_VARS:
+            if harness != wanted:
+                continue
+            val = source.get(var_name, "").strip()
+            if val:
+                return harness, val
     for var_name, harness in _CALLER_ENV_VARS:
         val = source.get(var_name, "").strip()
         if val:
@@ -139,6 +195,8 @@ def inspect_command(cmd: Sequence[str]) -> CommandMetadata:
     exe = Path(unwrapped[0]).name
     harness = _HARNESS_BINARIES.get(exe)
     rest = unwrapped[1:]
+    if "--" in rest:  # after the terminator, args are positional (e.g. the prompt)
+        rest = rest[: rest.index("--")]
 
     child_sid: str | None = None
     persistence_off = False
@@ -200,18 +258,71 @@ def _utc_now_iso() -> str:
 def _exec_child(cmd: Sequence[str], env: Mapping[str, str]) -> tuple[int, str, str | None]:
     """Run *cmd* as a real child process.
 
-    Returns ``(exit_code_for_caller, status, error_name)``.
+    Returns ``(exit_code_for_caller, status, error_name)``. A child killed by
+    signal N yields shell-convention exit code ``128 + N`` and status
+    ``"signaled"`` (``error`` names the signal); a negative ``returncode``
+    is never passed through.
+
+    On Ctrl-C or SIGTERM to the wrapper the child gets SIGTERM and a grace
+    period before SIGKILL, so a nested wrapper can clean up its own child.
     """
     try:
-        proc = subprocess.run(list(cmd), env=dict(env), check=False)
+        proc = subprocess.Popen(list(cmd), env=dict(env))
     except FileNotFoundError:
         return 127, "failed", "FileNotFoundError"
     except PermissionError:
         return 126, "failed", "PermissionError"
     except OSError as exc:
         return 1, "failed", type(exc).__name__
-    status = "ok" if proc.returncode == 0 else "nonzero"
-    return proc.returncode, status, None
+    try:
+        returncode = proc.wait()
+    except BaseException:
+        proc.terminate()
+        try:
+            proc.wait(timeout=_TERMINATE_GRACE_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
+    if returncode < 0:
+        try:
+            name = signal.Signals(-returncode).name
+        except ValueError:
+            name = f"SIG{-returncode}"
+        return 128 - returncode, "signaled", name
+    status = "ok" if returncode == 0 else "nonzero"
+    return returncode, status, None
+
+
+class _Terminated(BaseException):
+    """Raised from the SIGTERM handler so ``subprocess.run`` kills the child and unwinds."""
+
+
+def _exec_child_recording(
+    cmd: Sequence[str], env: Mapping[str, str]
+) -> tuple[int, str, str | None]:
+    """Like :func:`_exec_child`, but SIGTERM/Ctrl-C yield an ``"interrupted"`` result.
+
+    Turning SIGTERM into an exception (main thread only) lets ``_exec_child``
+    terminate the child instead of orphaning it, and lets the caller still
+    write an ``end`` row.
+    """
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+
+        def _on_term(signum: int, frame: Any) -> None:
+            raise _Terminated
+
+        previous = signal.signal(signal.SIGTERM, _on_term)
+    try:
+        return _exec_child(cmd, env)
+    except KeyboardInterrupt:
+        return 130, "interrupted", "KeyboardInterrupt"
+    except _Terminated:
+        return 143, "interrupted", "SIGTERM"
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def run_launch(
@@ -240,11 +351,17 @@ def run_launch(
 
     # Nested wrapper around the same command: pass through without double-counting.
     if base_env.get(LAUNCH_ID_ENV) and base_env.get(LAUNCH_FINGERPRINT_ENV) == fp:
-        exit_code, _, _ = _exec_child(cmd, base_env)
+        # Drop the marker so the child's own descendants launch as new launches.
+        passthrough_env = {
+            k: v for k, v in base_env.items() if k not in (LAUNCH_ID_ENV, LAUNCH_FINGERPRINT_ENV)
+        }
+        exit_code, _, _ = _exec_child_recording(cmd, passthrough_env)
         return exit_code
 
     target_ledger = ledger_path if ledger_path is not None else default_ledger_path()
-    detected_caller_harness, detected_caller_sid = detect_caller(base_env)
+    detected_caller_harness, detected_caller_sid = detect_caller(
+        base_env, ancestry=process_ancestry_harnesses() if env is None else ()
+    )
     meta = inspect_command(cmd)
 
     launch_id = uuid.uuid4().hex
@@ -283,9 +400,19 @@ def run_launch(
 
     child_env = dict(base_env)
     child_env[LAUNCH_ID_ENV] = launch_id
-    child_env[LAUNCH_FINGERPRINT_ENV] = fp
+    # Arm dedup only when this command is itself a wrapper around ``fp``'s command:
+    # then the nested wrapper is the same launch. Otherwise a later descendant
+    # running an identical argv is a separate launch and must be recorded.
+    if _unwrap_nested_launch(cmd) != tuple(cmd):
+        child_env[LAUNCH_FINGERPRINT_ENV] = fp
+    else:
+        child_env.pop(LAUNCH_FINGERPRINT_ENV, None)
+    if resolved_child_harness:
+        child_env[LAUNCH_CHILD_HARNESS_ENV] = resolved_child_harness
+    else:
+        child_env.pop(LAUNCH_CHILD_HARNESS_ENV, None)
 
-    exit_code, status, error_name = _exec_child(cmd, child_env)
+    exit_code, status, error_name = _exec_child_recording(cmd, child_env)
 
     append_launch_event(
         target_ledger,
