@@ -48,6 +48,18 @@ def test_save_tokens_to_env_preserves_other_lines(tmp_path: Path) -> None:
     assert "TOKEN_A=new" in content
 
 
+def test_append_to_file_without_final_newline(tmp_path: Path) -> None:
+    """An appended token must not join the last variable of a hand-edited file."""
+    env_path = tmp_path / ".env"
+    env_path.write_text("KEEP=me")
+    assert save_token_to_env("TOKEN_A", "a", env_path=env_path) is True
+    assert env_path.read_text() == "KEEP=me\nTOKEN_A=a\n"
+
+    env_path.write_text("KEEP=me")
+    assert save_tokens_to_env({"TOKEN_A": "a", "TOKEN_B": "b"}, env_path=env_path) is True
+    assert env_path.read_text() == "KEEP=me\nTOKEN_A=a\nTOKEN_B=b\n"
+
+
 def test_save_tokens_to_env_mixed_update_and_append(tmp_path: Path) -> None:
     """Some tokens exist (updated), some are new (appended)."""
     env_path = tmp_path / ".env"
