@@ -283,10 +283,35 @@ def test_native_watch_run_launches_are_counted() -> None:
     ]
     got = ephemeral_launches(msgs, "gptme")
     assert got["count"] == 3
-    assert got["confirmed"] == 3
+    assert got["confirmed"] == 0
     assert got["targets"] == {"codex": 3}
     assert all(e["tool"] == "watch" for e in got["evidence"])
     assert "example" not in str(got["evidence"]) and "worker.log" not in str(got["evidence"])
+
+
+def test_native_watch_armed_only_is_not_confirmed() -> None:
+    """Armed watch w1 (run) is a schedule receipt, not execution evidence."""
+    msgs = [
+        *_watch_call(_WATCH_CMD, "w1", result="Armed watch w1 (run)"),
+    ]
+    got = ephemeral_launches(msgs, "gptme")
+    assert got["count"] == 1
+    assert got["confirmed"] == 0
+    assert got["observable_launches"] == 1
+    assert got["confirmed_launches"] == 0
+    assert got["evidence"][0]["confirmed"] is False
+
+
+def test_native_watch_fired_event_confirms_execution() -> None:
+    msgs = [
+        *_watch_call(_WATCH_CMD, "w1", result="Armed watch w1 (run)"),
+        NormalizedMessage(role="system", content="Watch w1 (run) fired: condition met"),
+    ]
+    got = ephemeral_launches(msgs, "gptme")
+    assert got["count"] == 1
+    assert got["confirmed"] == 1
+    assert got["confirmed_launches"] == 1
+    assert got["evidence"][0]["confirmed"] is True
 
 
 def test_native_watch_without_result_is_an_attempt_only() -> None:
@@ -343,5 +368,5 @@ def test_native_watch_through_read_transcript(tmp_path: Path) -> None:
     msgs = read_transcript(tmp_path).messages
     got = ephemeral_launches(msgs, "gptme")
     assert got["count"] == 3
-    assert got["confirmed"] == 3
+    assert got["confirmed"] == 0
     assert got["targets"] == {"codex": 3}

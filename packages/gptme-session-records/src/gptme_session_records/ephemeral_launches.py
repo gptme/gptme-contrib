@@ -107,6 +107,11 @@ _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n\s*\2\b|\Z)", re.DOTALL)
 _BAD_EXIT = re.compile(r"(?i)(?:(?:command |process )?exit(?:ed with)? code:? )[1-9]\d*\.?")
 _BAD_JOB = re.compile(r"(?m)^\*\*Job #\d+\*\* - Finished \(exit code: [1-9]\d*\)")
+# gptme's watch tool returns "Armed watch wN (kind): ..." when the probe is
+# scheduled. That is not execution. Execution evidence is a later
+# "Watch wN fired:" / "Watch wN (kind) fired:" system message.
+_ARMED_WATCH = re.compile(r"(?i)^Armed watch (\S+)")
+_FIRED_WATCH = re.compile(r"(?i)^Watch (\S+)(?:\s+\([^)]+\))? fired:")
 _MAX_EVIDENCE = 50
 _MAX_UNWRAP_DEPTH = 6
 
@@ -173,6 +178,34 @@ def _reports_failure(body: str) -> bool:
             or _BAD_JOB.search(body[:1500])
         )
     )
+
+
+def _armed_watch_id(body: str) -> str | None:
+    m = _ARMED_WATCH.match(body.strip())
+    return m.group(1) if m else None
+
+
+def _fired_watch_ids(messages: list[NormalizedMessage]) -> set[str]:
+    ids: set[str] = set()
+    for m in messages:
+        if m.role not in ("system", "tool_result"):
+            continue
+        body = str(m.tool_result or m.content or "")
+        fm = _FIRED_WATCH.match(body.strip())
+        if fm:
+            ids.add(fm.group(1))
+    return ids
+
+
+def _result_confirms_execution(body: str, is_error: bool) -> bool:
+    """True when a paired result is evidence the launch actually ran.
+
+    An Armed watch result only means the probe was scheduled. Missing,
+    errored, or failure-exit results are attempts.
+    """
+    if is_error or _reports_failure(body) or _armed_watch_id(body) is not None:
+        return False
+    return True
 
 
 def _split_segments(cmd: str) -> list[str]:
@@ -530,18 +563,23 @@ def _classify_target(target: str, args: list[str], via: tuple[str, ...]) -> list
 def ephemeral_launches(messages: list[NormalizedMessage], harness: str) -> dict[str, Any]:
     """Count observable and persistence-disabled agent launches from parent tool calls.
 
-    Separates attempts from confirmed execution (paired non-error ``tool_result``),
+    Separates attempts from confirmed execution (paired non-error ``tool_result``
+    that is not an Armed-watch receipt; a later ``Watch … fired`` event counts),
     distinguishes the launching ``harness`` from the launched ``target``,
     deduplicates repeated observations of a single launch, and returns redacted
     audit evidence without raw argv or private prompts.
     """
+    fired_ids = _fired_watch_ids(messages)
     # Map tool_call_id -> confirmed execution bool from paired tool_result.
     results: dict[str, bool] = {}
+    armed_by_call: dict[str, str] = {}
     for m in messages:
         if m.role == "tool_result" and m.tool_call_id:
             body = str(m.tool_result or m.content or "")
-            ok = not m.is_error and not _reports_failure(body)
-            results[m.tool_call_id] = ok
+            armed_id = _armed_watch_id(body)
+            if armed_id:
+                armed_by_call[m.tool_call_id] = armed_id
+            results[m.tool_call_id] = _result_confirms_execution(body, m.is_error)
 
     seen_call_ids: set[str] = set()
     call_index = 0
@@ -573,6 +611,10 @@ def ephemeral_launches(messages: list[NormalizedMessage], harness: str) -> dict[
             continue
 
         confirmed = results.get(m.tool_call_id or "", False)
+        if not confirmed and m.tool_call_id:
+            watch_id = armed_by_call.get(m.tool_call_id)
+            if watch_id and watch_id in fired_ids:
+                confirmed = True
         for launch in launches:
             observable_launches += 1
             observable_targets[launch.target] = observable_targets.get(launch.target, 0) + 1
