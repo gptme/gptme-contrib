@@ -1,6 +1,7 @@
 """The phone is answered once the greeting is ready, not before."""
 
 import asyncio
+import inspect
 import json
 import time
 
@@ -46,7 +47,9 @@ class _Client(_FakeRealtimeClient):
             return
         await asyncio.sleep(self.delay)
         self.on_response_start()
-        self.on_audio(b"\x01\x02" * 240)
+        # After pickup the server's callback is a coroutine function: run it.
+        if inspect.isawaitable(sent := self.on_audio(b"\x01\x02" * 240)):
+            await sent
 
     async def disconnect(self, **kwargs) -> None:
         self.disconnect_kwargs = kwargs
@@ -92,6 +95,25 @@ def test_held_events_play_in_order_with_ones_arriving_during_playback() -> None:
         await prepared.release(callbacks)
         assert heard == ["start", b"1", b"2", b"3"]
         assert client.on_audio is on_audio
+
+    asyncio.run(exercise())
+
+
+def test_greeting_generated_after_pickup_reaches_the_call() -> None:
+    async def exercise() -> None:
+        client = _Client(delay=0.05)
+        prepared = _prepare(client)
+        heard: list = []
+
+        async def on_audio(chunk: bytes) -> None:
+            heard.append(chunk)
+
+        await prepared.release(
+            {"on_audio": on_audio, "on_response_start": lambda: None}
+        )
+        await client.connect()
+        await client.spoken
+        assert heard == [b"\x01\x02" * 240]
 
     asyncio.run(exercise())
 
