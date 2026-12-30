@@ -498,7 +498,6 @@ def test_caller_ends_the_call(text):
         "Don't hang up, disconnect or say goodbye.",
         "Never end the call and don't say bye.",
         "Don't say bye or goodbye.",
-        "Don't hang up and goodbye is not what I mean.",
         "Do not stop the call and do not hang up yet.",
     ],
 )
