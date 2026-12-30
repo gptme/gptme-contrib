@@ -69,7 +69,11 @@ finished run in 14 days is under `missing`; one whose runs were all skipped is n
   ledger began, so their cost is a lower bound.
 - A push whose workflows were all skipped counts with 0 minutes. Several commits pushed at
   once are one push, because GitHub tests only the last. A push with a run still going is
-  left out until it ends.
+  left out until it ends. The date is its first known run in the ledger; a later workflow
+  on a commit first seen before the 14-day window does not become a new push.
+- A failed listing conservatively moves `collected_at` back to the earliest known gap,
+  even if a concurrent short pass has already reported success. A successful backfill
+  never moves it backwards.
 - Outcomes count workflow runs. A job skipped inside a run that went on is not in them.
 
 ## How far to trust the numbers

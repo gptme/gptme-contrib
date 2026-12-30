@@ -394,9 +394,10 @@ def collect(
         # A gap would read as cheap CI, so it must not pass for a good run.
         done = [day for day, _ in listed]
         missing = [day for day in slices if day not in done]
-        # Without this a first pass that failed would leave no trace of the gap.
+        # Keep the gap even if a shorter concurrent pass already recorded success.
         db.execute(
-            "INSERT OR IGNORE INTO collected VALUES (?, ?)",
+            "INSERT INTO collected VALUES (?, ?) ON CONFLICT (repo) "
+            "DO UPDATE SET at = min(at, excluded.at)",
             (repo.name, github.iso(missing[0][0])),
         )
         db.commit()

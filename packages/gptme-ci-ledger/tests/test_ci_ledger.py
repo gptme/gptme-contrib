@@ -475,6 +475,36 @@ def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
     assert db.execute("SELECT at FROM collected").fetchone()[0] == gap
 
 
+def test_a_failed_backfill_records_gap_after_an_overlapping_short_pass(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "overlapping.sqlite"
+    db = connect(path)
+
+    def runs(repo: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
+        if start == NOW - timedelta(days=1):
+            # A short pass completes while the older backfill is listing runs.
+            with connect(path) as other:
+                collect.collect(other, Repo("o/r"), NOW, timedelta(hours=12), 0)
+            raise github.ApiError("server error")
+        return []
+
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "default_branch", lambda *_: "master")
+    monkeypatch.setattr(github, "runs", runs)
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    with pytest.raises(github.ApiError, match="1 of 2 days"):
+        collect.collect(db, Repo("o/r"), NOW, timedelta(days=2), 0)
+    gap = ago(days=1)
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == gap
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=12), 0)
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == gap
+    db.close()
+
+
 def test_reading_stops_when_the_quota_is_used_up(monkeypatch) -> None:
     monkeypatch.setattr(collect, "THREADS", 1)
     asked = []
@@ -1194,6 +1224,55 @@ def test_workflows_keep_every_minute_and_run(db) -> None:
     assert sum(row["minutes"] for row in found.values()) == sum(range(13))
     assert found["(other)"]["runs"]["ok"] == 2
     assert found["w11.yml"]["per_pr"]["p50"] == 12
+
+
+@pytest.mark.parametrize(
+    ("old_stage", "new_stage", "expected"),
+    [
+        ("draft", "pr", 1),
+        ("pr", "draft", 1),
+        ("master", "master", 1),
+        ("queue", "pr", 2),
+        ("pr", "master", 2),
+    ],
+)
+def test_an_old_commit_is_not_a_new_push_at_the_report_boundary(
+    db, old_stage, new_stage, expected
+) -> None:
+    add_run(
+        db,
+        1,
+        ago(days=15),
+        stage=old_stage,
+        pr=None if old_stage == "master" else 1,
+        head_sha="same",
+        minutes=30,
+    )
+    add_run(
+        db,
+        2,
+        ago(days=1),
+        stage=new_stage,
+        pr=None if new_stage == "master" else 1,
+        head_sha="same",
+        minutes=20,
+    )
+    # The same SHA on a different PR remains its own push.
+    add_run(
+        db,
+        3,
+        ago(days=1),
+        stage=new_stage,
+        pr=None if new_stage == "master" else 2,
+        head_sha="other" if new_stage == "master" else "same",
+        minutes=5,
+    )
+    kind = "master" if new_stage == "master" else "pr"
+    push = numbers(db)["per_push"][kind]
+    assert push["count"] == expected
+    assert push["mean"] == (5 if expected == 1 else 12.5)
+    assert push["previous_week"]["count"] == 0
+    assert push["days"][ago(days=1)[:10]]["count"] == expected
 
 
 def test_a_repository_without_runs_is_named_as_missing(db) -> None:

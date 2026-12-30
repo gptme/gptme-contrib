@@ -220,7 +220,11 @@ def _still_running(db: sqlite3.Connection, repo: str, now: datetime) -> set[str]
 
 
 def per_push(
-    all_runs: list[dict[str, Any]], now: datetime, running: set[str]
+    db: sqlite3.Connection,
+    repo: str,
+    all_runs: list[dict[str, Any]],
+    now: datetime,
+    running: set[str],
 ) -> dict[str, Any]:
     """Runner minutes per commit pushed to a pull request and to the default branch.
 
@@ -230,10 +234,24 @@ def per_push(
     deployment runs are in neither. A push that is still ``running`` waits for the next
     report: with a part of its minutes it would look cheap.
     """
+    # A later workflow on the same commit is not a new push just because its
+    # first run has fallen outside the report window. Queue runs aren't pushes.
+    earlier = {
+        (kind, row["pr"], row["head_sha"])
+        for row in db.execute(
+            "SELECT DISTINCT stage, pr, head_sha FROM runs WHERE repo = ? AND created < ?",
+            (repo, iso(now - FORTNIGHT)),
+        )
+        if (kind := _is_push(dict(row)))
+    }
     pushes: dict[str, dict[Any, dict[str, Any]]] = {"pr": {}, "master": {}}
     for run in all_runs:  # oldest first
         kind = _is_push(run)
-        if kind and run["head_sha"] not in running:
+        if (
+            kind
+            and run["head_sha"] not in running
+            and (kind, run["pr"], run["head_sha"]) not in earlier
+        ):
             key = (run["pr"], run["head_sha"])
             push = pushes[kind].setdefault(key, {"at": run["created"], "minutes": 0.0})
             push["minutes"] += run["minutes"]
@@ -619,7 +637,9 @@ def report(db: sqlite3.Connection, config: Config, now: datetime) -> dict[str, A
             "collected_at": collected.get(repo.name),
             "cost": cost(db, repo, runs, now),
             "per_pr": prs,
-            "per_push": per_push(finished, now, _still_running(db, repo.name, now)),
+            "per_push": per_push(
+                db, repo.name, finished, now, _still_running(db, repo.name, now)
+            ),
             "outcomes": outcomes(finished, now),
             "workflows": workflows(
                 [run for run in finished if run["created"] >= iso(now - WEEK)],
