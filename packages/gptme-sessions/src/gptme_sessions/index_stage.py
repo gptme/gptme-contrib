@@ -31,9 +31,11 @@ def write_once(conn: sqlite3.Connection) -> None:
     """
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA synchronous=FULL")
-    conn.execute(
-        "INSERT INTO turns_fts(turns_fts, rank) VALUES ('hashsize', ?)", (FTS_BUFFER_BYTES,)
-    )
+    # Only a speed-up: a SQLite that does not know the option builds with its default.
+    with suppress(sqlite3.DatabaseError):
+        conn.execute(
+            "INSERT INTO turns_fts(turns_fts, rank) VALUES ('hashsize', ?)", (FTS_BUFFER_BYTES,)
+        )
     conn.commit()
 
 
