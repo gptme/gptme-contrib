@@ -1321,3 +1321,13 @@ def test_a_waiting_run_holds_back_only_its_own_push(db) -> None:
     found = numbers(db)["per_push"]
     assert (found["master"]["count"], found["master"]["mean"]) == (1, 4)
     assert (found["pr"]["count"], found["pr"]["mean"]) == (1, 6)
+
+
+def test_a_push_is_dated_by_its_first_run_even_one_that_never_finished(db) -> None:
+    # The first run of the commit was lost eight days ago; a workflow finished later.
+    lost = {"status": "in_progress", "conclusion": "", "minutes": None}
+    add_run(db, 1, ago(days=8), stage="pr", pr=1, head_sha="a", **lost)
+    add_run(db, 2, ago(days=1), stage="pr", pr=1, head_sha="a", minutes=5)
+    push = numbers(db)["per_push"]["pr"]
+    assert (push["count"], push["previous_week"]["count"]) == (0, 1)
+    assert push["days"][ago(days=8)[:10]]["count"] == 1

@@ -205,7 +205,7 @@ def _is_push(run: dict[str, Any]) -> str | None:
 
 def _still_running(
     db: sqlite3.Connection, repo: str, now: datetime
-) -> set[tuple[str, Any, str]]:
+) -> set[tuple[str | None, Any, str]]:
     """Pushes (kind, pull request, commit) with a run that has not ended or waits for approval.
 
     Only the push of that run is held back: the same commit on another pull request,
@@ -229,7 +229,7 @@ def per_push(
     repo: str,
     all_runs: list[dict[str, Any]],
     now: datetime,
-    running: set[tuple[str, Any, str]],
+    running: set[tuple[str | None, Any, str]],
 ) -> dict[str, Any]:
     """Runner minutes per commit pushed to a pull request and to the default branch.
 
@@ -239,26 +239,27 @@ def per_push(
     deployment runs are in neither. A push that is still ``running`` waits for the next
     report: with a part of its minutes it would look cheap.
     """
-    # A later workflow on the same commit is not a new push just because its
-    # first run has fallen outside the report window. Queue runs aren't pushes.
-    earlier = {
-        (kind, row["pr"], row["head_sha"])
-        for row in db.execute(
-            "SELECT DISTINCT stage, pr, head_sha FROM runs WHERE repo = ? AND created < ?",
-            (repo, iso(now - FORTNIGHT)),
-        )
-        if (kind := _is_push(dict(row)))
-    }
+    # A push counts on the day of its first run in the ledger, even one that never
+    # finished. A later workflow on the same commit is not a new push just because
+    # that run has fallen outside the report window. Queue runs aren't pushes.
+    first: dict[tuple[str | None, Any, str], str] = {}
+    for row in db.execute(
+        "SELECT stage, pr, head_sha, MIN(created) AS first FROM runs "
+        "WHERE repo = ? GROUP BY stage, pr, head_sha",
+        (repo,),
+    ):
+        if kind := _is_push(dict(row)):
+            key = (kind, row["pr"], row["head_sha"])
+            first[key] = min(first.get(key, row["first"]), row["first"])
+    fortnight = iso(now - FORTNIGHT)
     pushes: dict[str, dict[Any, dict[str, Any]]] = {"pr": {}, "master": {}}
     for run in all_runs:  # oldest first
         kind = _is_push(run)
-        if (
-            kind
-            and (kind, run["pr"], run["head_sha"]) not in running
-            and (kind, run["pr"], run["head_sha"]) not in earlier
-        ):
-            key = (run["pr"], run["head_sha"])
-            push = pushes[kind].setdefault(key, {"at": run["created"], "minutes": 0.0})
+        identity = (kind, run["pr"], run["head_sha"])
+        if kind and identity not in running and first[identity] >= fortnight:
+            push = pushes[kind].setdefault(
+                (run["pr"], run["head_sha"]), {"at": first[identity], "minutes": 0.0}
+            )
             push["minutes"] += run["minutes"]
     week = iso(now - WEEK)
     result = {}
