@@ -2352,8 +2352,10 @@ class VoiceServer:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
-                    # Defensive: reap anything stored despite the paths above.
-                    self._reap_prewarm_entry(from_number)
+                    # Defensive: reap anything stored despite the paths above,
+                    # unless a redial stored its own while the cancel unwound.
+                    if self._prewarm_call_sids.get(from_number) == prepared_for:
+                        self._reap_prewarm_entry(from_number)
                     return None
                 except asyncio.CancelledError:
                     if not task.cancelled():

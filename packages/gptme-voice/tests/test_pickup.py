@@ -516,3 +516,37 @@ def test_stream_waiting_for_its_preparation_does_not_take_a_redials_session(
         assert await server._claim_prewarm(PHONE, call_sid="CA2") is stored[1]
 
     asyncio.run(exercise())
+
+
+def test_stream_timing_out_does_not_reap_a_redials_session(phone, monkeypatch) -> None:
+    """Call 1 gives up on its preparation while call 2 rings in and finishes."""
+    server, *_ = phone
+    stored: list[_Client] = []
+
+    async def prepare(number, *_args) -> None:
+        client = _Client()
+        stored.append(client)
+        if len(stored) == 1:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # The cancellation unwinds while the redial's preparation lands.
+                server._register_prewarm_task(PHONE, call_sid="CA2")
+                await asyncio.sleep(0.01)
+            return
+        server._prewarm_sessions[number] = (client, time.monotonic())
+
+    monkeypatch.setattr(server, "_prewarm_for_inbound", prepare)
+
+    async def exercise() -> None:
+        server._register_prewarm_task(PHONE, call_sid="CA1")
+        await asyncio.sleep(0)
+        assert (
+            await server._claim_prewarm(PHONE, wait_seconds=0.01, call_sid="CA1")
+            is None
+        )
+        await asyncio.sleep(0.05)
+        assert server._prewarm_sessions[PHONE][0] is stored[1]
+        assert await server._claim_prewarm(PHONE, call_sid="CA2") is stored[1]
+
+    asyncio.run(exercise())
