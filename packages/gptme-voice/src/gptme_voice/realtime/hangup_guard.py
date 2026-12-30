@@ -76,7 +76,9 @@ class UnrequestedHangupGuard:
         self,
         transcript_provider: Callable[[], Sequence[object]] | None,
         extract_turn: Callable[[object], tuple[str, str] | None],
+        caller_speech_generation: Callable[[], int] | None = None,
     ) -> None:
+        self._caller_speech_generation = caller_speech_generation
         self._transcript_provider = transcript_provider
         self._extract_turn = extract_turn
         self._deferred_at_turn = 0
@@ -101,6 +103,9 @@ class UnrequestedHangupGuard:
         self._allowed_until_turn = len(self._caller_turns()) + _RECENT_CALLER_TURNS
 
     async def should_defer(self) -> bool:
+        speech_generation = (
+            self._caller_speech_generation() if self._caller_speech_generation else None
+        )
         caller_turns = self._caller_turns()
         allowed = len(caller_turns) <= self._allowed_until_turn
         self._allowed_until_turn = 0
@@ -109,10 +114,19 @@ class UnrequestedHangupGuard:
         if allowed or not caller_turns or self._deferred_at_turn == len(caller_turns):
             return False
         deadline = asyncio.get_running_loop().time() + _LATE_TRANSCRIPT_SECONDS
-        while not caller_ended_call(caller_turns):
+        while True:
+            # Speech can interrupt this tool, then a new response can clear the
+            # playback interruption flag before our transcript wait finishes.
+            # Do not let that old tool register teardown, or arm its retry.
+            if (
+                self._caller_speech_generation
+                and self._caller_speech_generation() != speech_generation
+            ):
+                return True
+            if caller_ended_call(caller_turns):
+                return False
             if asyncio.get_running_loop().time() >= deadline:
                 self._deferred_at_turn = len(caller_turns)
                 return True
             await asyncio.sleep(_POLL_SECONDS)
             caller_turns = self._caller_turns()
-        return False

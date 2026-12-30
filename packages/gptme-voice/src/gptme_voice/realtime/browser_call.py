@@ -476,6 +476,7 @@ async def _handle_browser_call(
             ),
             on_cue=server._make_sound_cue_callback(websocket),
             on_hangup=_browser_hangup,
+            caller_speech_generation=lambda: realtime_client.caller_speech_generation,
             # A handoff writes this process's handoff state: not for tenants.
             on_handoff=(
                 None

@@ -402,6 +402,7 @@ class GptmeToolBridge:
         call_group_id: str | None = None,
         on_tool_calls_changed: Callable[[], None] | None = None,
         on_cue: Callable[[str], Awaitable[None]] | None = None,
+        caller_speech_generation: Callable[[], int] | None = None,
     ):
         self.operator: SessionOperator | None = None
         self.on_tool_calls_changed = on_tool_calls_changed
@@ -448,7 +449,7 @@ class GptmeToolBridge:
         self._owed_hangup_question = DeferOnce(pending_hangup_question)
         self.transcript_provider = transcript_provider
         self._unrequested_hangup = UnrequestedHangupGuard(
-            transcript_provider, self._extract_transcript_turn
+            transcript_provider, self._extract_transcript_turn, caller_speech_generation
         )
         self.body_adapter = body_adapter
         self.vision_bridge = vision_bridge

@@ -121,8 +121,10 @@ async def test_goodbye_transcribed_after_the_tool_call_still_counts():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("next_response_during_poll", [False, True])
+@pytest.mark.parametrize("late_words", ["Thanks, bye!", "Wait, one more question."])
 async def test_speech_during_transcript_poll_cannot_rearm_interrupted_hangup(
-    monkeypatch,
+    monkeypatch, next_response_during_poll, late_words
 ):
     from unittest.mock import AsyncMock, Mock
 
@@ -155,31 +157,104 @@ async def test_speech_during_transcript_poll_cannot_rearm_interrupted_hangup(
         poll_started.set()
         return turns
 
-    bridge = GptmeToolBridge(on_hangup=on_hangup, transcript_provider=transcript)
+    bridge = GptmeToolBridge(
+        on_hangup=on_hangup,
+        transcript_provider=transcript,
+        caller_speech_generation=lambda: client.caller_speech_generation,
+    )
     pending = asyncio.create_task(bridge.handle_function_call("hangup", {}))
     await asyncio.wait_for(poll_started.wait(), timeout=1)
     assert not pending.done()
     assert playback.hangup_task is None
     await client._handle_event({"type": "input_audio_buffer.speech_started"})
+    if next_response_during_poll:
+        await client._handle_event(
+            {"type": "response.created", "response": {"id": "r2"}}
+        )
     await client._handle_event(
         {
             "type": "conversation.item.input_audio_transcription.completed",
-            "item_id": "caller-bye",
-            "transcript": "Thanks, bye!",
+            "item_id": "caller-late",
+            "transcript": late_words,
         }
     )
-    assert (await asyncio.wait_for(pending, timeout=1))["status"] == "hanging_up"
-    # cancel_hangup remembers speech even when no task has been registered yet.
-    assert playback.interrupted
+    assert (await asyncio.wait_for(pending, timeout=1))[
+        "status"
+    ] == "goodbye_not_recognised"
+    # The speech generation survives the next response clearing interrupted.
+    assert playback.interrupted is (not next_response_during_poll)
     assert playback.hangup_task is None
     schedule.assert_not_awaited()
 
     # Only the next model response can register a genuine farewell again.
     await client._handle_event({"type": "response.created", "response": {"id": "r2"}})
-    assert (await bridge.handle_function_call("hangup", {}))["status"] == "hanging_up"
+    result = await bridge.handle_function_call("hangup", {})
+    if late_words == "Wait, one more question.":
+        # The interrupted attempt did not arm a retry for this new caller turn.
+        assert result["status"] == "goodbye_not_recognised"
+        assert playback.hangup_task is None
+        result = await bridge.handle_function_call("hangup", {})
+    assert result["status"] == "hanging_up"
     assert playback.hangup_task is not None
     await playback.hangup_task
     schedule.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["twilio", "local", "browser"])
+async def test_transport_wires_live_caller_speech_generation(monkeypatch, transport):
+    from unittest.mock import AsyncMock
+
+    from gptme_voice.realtime import server as server_module
+    from gptme_voice.realtime.server import SessionBootstrap, VoiceServer
+
+    from .voice_fakes import _DummyBrowserWebSocket, _FakeRealtimeClient, _PeerWebSocket
+
+    client = _FakeRealtimeClient()
+    client.caller_speech_generation = 3
+    captured = []
+
+    class RecordingBridge(GptmeToolBridge):
+        def __init__(self, *args, **kwargs):
+            captured.append(kwargs["caller_speech_generation"])
+            super().__init__(*args, **kwargs)
+
+    server = VoiceServer(openai_api_key="test", enable_browser_transport=True)
+    monkeypatch.setattr(server_module, "_get_config_env", lambda _key: None)
+    monkeypatch.setattr(server_module, "GptmeToolBridge", RecordingBridge)
+    monkeypatch.setattr(server, "_make_client", lambda *_args, **_kwargs: client)
+    monkeypatch.setattr(
+        server, "_build_session_instructions", AsyncMock(return_value="You are Bob.")
+    )
+    monkeypatch.setattr(
+        server,
+        "_build_session_bootstrap",
+        AsyncMock(return_value=SessionBootstrap("You are Bob.")),
+    )
+    monkeypatch.setattr(server, "_on_call_end", AsyncMock())
+    if transport == "twilio":
+        websocket = _PeerWebSocket(
+            "127.0.0.1",
+            incoming=[
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ-test",
+                        "callSid": "CA-test",
+                        "customParameters": {},
+                    },
+                }
+            ],
+        )
+        await server.handle_twilio_websocket(websocket)
+    elif transport == "local":
+        await server.handle_local_websocket(_PeerWebSocket("127.0.0.1"))
+    else:
+        await server.handle_browser_websocket(_DummyBrowserWebSocket([]))
+    assert len(captured) == 1
+    assert captured[0]() == 3
+    client.caller_speech_generation += 1
+    assert captured[0]() == 4
 
 
 @pytest.mark.asyncio
