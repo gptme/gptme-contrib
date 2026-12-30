@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from gptme_session_records.behavior_counters import VERSIONS, count_messages
 from gptme_session_records.ephemeral_launches import ephemeral_launches
 from gptme_sessions.transcript import NormalizedMessage, read_transcript
@@ -615,3 +616,29 @@ def test_unquoted_heredoc_expands_substitutions_but_not_literal_commands() -> No
         "claude-code",
     )
     assert got["count"] == got["observable_launches"] == 0
+
+
+@pytest.mark.parametrize(
+    ("cmd", "launches", "confirmed"),
+    [
+        # The rest of a heredoc's own line still runs.
+        ("cat <<EOF; codex exec --ephemeral a\ntext\nEOF", 1, 1),
+        ('echo "$(cat <<EOF; codex exec --ephemeral a\ntext\nEOF\necho b)"', 1, 1),
+        # A script on stdin is skipped together with its shell.
+        ("true || bash <<'EOF'\ncodex exec --ephemeral a\nEOF", 1, 0),
+        # A skipped group is skipped as a whole.
+        ("true || { echo b; codex exec --ephemeral a; }", 1, 0),
+        ("! { echo b; codex exec --ephemeral a; }", 1, 1),
+        # The outer shell runs the substitution once, before bash starts.
+        ('bash -c "echo $(codex exec --ephemeral a)"', 1, 1),
+    ],
+)
+def test_shell_structure(cmd: str, launches: int, confirmed: int) -> None:
+    got = ephemeral_launches(_shell_call(cmd, call_id="c"), "claude-code")
+    assert got is not None
+    assert (got["count"], got["confirmed"]) == (launches, confirmed)
+
+
+def test_unknown_without_the_bash_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("gptme_session_records.ephemeral_launches._PARSER", None)
+    assert ephemeral_launches(_shell_call("codex exec a", call_id="c"), "codex") is None

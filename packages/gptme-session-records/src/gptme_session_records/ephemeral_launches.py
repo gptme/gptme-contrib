@@ -17,6 +17,14 @@ from typing import Any
 
 from gptme_sessions.transcript import NormalizedMessage
 
+try:
+    import tree_sitter_bash
+    from tree_sitter import Language, Parser
+
+    _PARSER: Any = Parser(Language(tree_sitter_bash.language()))
+except Exception:  # not installed, or a wheel that does not load
+    _PARSER = None
+
 # Shell / command execution tool names across harnesses (lowercased).
 _SHELL_TOOLS = frozenset(
     {
@@ -109,10 +117,8 @@ _SSH_ARG_OPTS = frozenset(
 )
 
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_HEREDOC = re.compile(
-    r"<<(-)?[ \t]*(['\"]?)(\w+)\2[^\n]*\n(.*?)(?:^(?(1)\t*)\3(?=\n|\Z)|\Z)",
-    re.DOTALL | re.MULTILINE,
-)
+_HEREDOC_OPERATOR = re.compile(r"<<(-?)[ \t]*((?:'[^'\n]*'|\"[^\"\n]*\"|\\.|[^\s;&|<>()'\"\\])+)")
+_HEREDOC_FILE = "__heredoc_{}__"
 _BAD_EXIT = re.compile(r"(?i)(?:(?:command |process )?exit(?:ed with)? code:? )[1-9]\d*\.?")
 _BAD_JOB = re.compile(r"(?m)^\*\*Job #\d+\*\* - Finished \(exit code: [1-9]\d*\)")
 # gptme's watch tool returns "Armed watch wN (kind): ..." when the probe is
@@ -121,8 +127,19 @@ _BAD_JOB = re.compile(r"(?m)^\*\*Job #\d+\*\* - Finished \(exit code: [1-9]\d*\)
 _ARMED_WATCH = re.compile(r"(?i)^Armed watch (\S+)")
 _FIRED_WATCH = re.compile(r"(?i)^Watch (\S+)(?:\s+\([^)]+\))? fired:")
 _MAX_EVIDENCE = 50
-_CONDITIONAL_KEYWORDS = ("then", "else", "elif", "do")
 _MAX_UNWRAP_DEPTH = 6
+
+
+# The shell runs what is inside these only sometimes, or not once.
+_BRANCHES = frozenset(
+    {"if_statement", "while_statement", "for_statement", "c_style_for_statement", "case_statement"}
+)
+
+
+@dataclass(frozen=True)
+class _Heredoc:
+    body: str
+    literal: bool  # quoted delimiter: nothing in the body is expanded
 
 
 @dataclass(frozen=True)
@@ -220,29 +237,88 @@ def _reads_shell_stdin(tokens: list[str], depth: int = 0) -> bool:
     return True
 
 
-def _without_heredocs(s: str) -> str:
-    """Drop heredoc bodies (examples, issue text) but keep those fed to a shell.
+_NEGATED_COMPOUND = re.compile(r"(?<![^\s;&|(])!\s+(?=(?:\{|\(|if|for|while|until|case)(?:\s|\())")
 
-    ``ssh host 'bash -s' <<EOF`` and ``bash <<EOF`` run their body as commands.
+
+def _cut_heredocs(cmd: str) -> tuple[str, dict[str, _Heredoc]]:
+    """Replace each heredoc by a plain ``< name`` and return the bodies by name.
+
+    The grammar misreads some heredocs (``cat <<EOF; codex ...``), while the
+    shell's own rule is short: bodies follow the line with the operators, in
+    order, each up to a line that is its delimiter.
     """
-
-    def repl(m: re.Match[str]) -> str:
-        line = s[s.rfind("\n", 0, m.start()) + 1 : m.start()]
-        segments = _split_segments(line)
-        body = m.group(4)
-        if m.group(1):  # <<- strips tabs, never arbitrary leading spaces.
-            body = re.sub(r"(?m)^\t+", "", body)
-        if segments and _reads_shell_stdin(_tokenize(segments[-1][0])):
-            return "\n" + body + "\n"
-        if not m.group(2):
-            # Unquoted delimiters expand substitutions even for cat/tee. Keep
-            # those in the header's segment so its conditional status survives;
-            # literal commands and quotes in the heredoc body remain data.
-            substitutions = _double_quoted_substitutions(body, heredoc=True)
-            return " " + " ".join(f'"$({inner})"' for inner in substitutions) + "\n"
-        return "\n"
-
-    return _HEREDOC.sub(repl, s)
+    out: list[str] = []
+    bodies: dict[str, _Heredoc] = {}
+    pending: list[tuple[str, str, bool, bool]] = []
+    quote = ""
+    outer: list[str] = []  # the quote around each open parenthesis
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                out.append(cmd[i : i + 2])
+                i += 2
+                continue
+            if quote == '"' and cmd.startswith("$(", i):
+                outer.append(quote)
+                quote = ""
+                out.append("$(")
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch == "\\":
+            out.append(cmd[i : i + 2])
+            i += 2
+            continue
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            outer.append("")
+        elif ch == ")":
+            quote = outer.pop() if outer else ""
+        elif m := _NEGATED_COMPOUND.match(cmd, i):
+            # The grammar reads ``! { a; }`` as a command named ``{``.
+            i = m.end()
+            continue
+        elif ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()"):
+            end = cmd.find("\n", i)
+            i = len(cmd) if end < 0 else end
+            continue
+        elif cmd.startswith("<<<", i):
+            out.append("<<<")
+            i += 3
+            continue
+        elif m := _HEREDOC_OPERATOR.match(cmd, i):
+            word = m.group(2)
+            delimiter = re.sub(r"['\"\\]", "", word)
+            tabs = r"\t*" if m.group(1) else ""
+            # Without its closing line it is no heredoc (``$((1<<2))``).
+            if re.search(rf"\n{tabs}{re.escape(delimiter)}(?:\n|\Z)", cmd[m.end() :]):
+                name = _HEREDOC_FILE.format(len(bodies) + len(pending))
+                pending.append((name, delimiter, bool(m.group(1)), delimiter != word))
+                out.append(f"< {name} ")
+                i = m.end()
+                continue
+        out.append(ch)
+        i += 1
+        if ch == "\n" and not quote:
+            for name, delimiter, strip_tabs, literal in pending:
+                body: list[str] = []
+                while i < len(cmd):
+                    end = cmd.find("\n", i)
+                    end = len(cmd) if end < 0 else end
+                    line = cmd[i:end]
+                    i = end + 1
+                    if strip_tabs:
+                        line = line.lstrip("\t")
+                    if line == delimiter:
+                        break
+                    body.append(line)
+                bodies[name] = _Heredoc("\n".join(body), literal)
+            pending.clear()
+    return "".join(out), bodies
 
 
 def _reports_failure(body: str) -> bool:
@@ -284,190 +360,8 @@ def _result_confirms_execution(body: str, is_error: bool) -> bool:
     return True
 
 
-def _function_body_end(cmd: str, start: int, opening: str) -> int:
-    """Skip a function body, respecting quotes, comments and literal braces."""
-    closing = "}" if opening == "{" else ")"
-    level = 1
-    single = double = escaped = False
-    i = start
-    while i < len(cmd):
-        ch = cmd[i]
-        if escaped:
-            escaped = False
-        elif ch == "\\" and not single:
-            escaped = True
-        elif ch == "'" and not double:
-            single = not single
-        elif ch == '"' and not single:
-            double = not double
-        elif not single and not double:
-            if ch == "#" and (i == 0 or cmd[i - 1].isspace()):
-                while i < len(cmd) and cmd[i] != "\n":
-                    i += 1
-                continue
-            # Braces are shell reserved words only as complete words. A literal
-            # ``echo foo}`` or ``${name}`` must not end the function body.
-            boundary = opening == "(" or (
-                (i == 0 or cmd[i - 1].isspace() or cmd[i - 1] in ";&|()")
-                and (i + 1 == len(cmd) or cmd[i + 1].isspace() or cmd[i + 1] in ";&|()")
-            )
-            if boundary and ch == opening:
-                level += 1
-            elif boundary and ch == closing:
-                level -= 1
-                if level == 0:
-                    return i + 1
-        i += 1
-    return len(cmd)
-
-
-def _split_segments(cmd: str) -> list[tuple[str, bool]]:
-    """Split a shell command on unquoted separators (; && || | & \\n ( ) `).
-
-    Each segment carries whether the shell may have skipped it, which the call's
-    exit status cannot reveal (``true || codex exec``). That holds for a segment
-    after ``||``, and for one after ``&&`` unless the whole command is a plain
-    ``a && b`` chain: there a successful exit means every operand ran
-    (``cd repo && codex exec ...``). ``;``, newline, ``&`` and parentheses start
-    a new list.
-    """
-    # (text, after_or, after_and, list_id, in_group)
-    raw: list[tuple[str, bool, bool, int, bool]] = []
-    or_lists: set[int] = set()
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
-    hard = False  # inherited from an enclosing || group, or an earlier || here
-    soft = False  # the previous operator was &&
-    base = False  # `hard` value a new list inside the current ( ) starts from
-    list_id = 0
-    stack: list[tuple[bool, bool]] = []
-    compound: list[str] = []
-    i = 0
-    n = len(cmd)
-
-    def flush() -> None:
-        seg = "".join(buf).strip()
-        if seg:
-            words = _tokenize(seg)
-            # Compound bodies can span many list segments. A successful shell
-            # exit does not establish that any particular branch/iteration ran.
-            while words and words[0] in ("then", "else", "do", "{", "}"):
-                words = words[1:]
-            first = words[0] if words else ""
-            if compound and first == compound[-1]:
-                compound.pop()
-            elif first in ("if", "for", "while", "until", "select"):
-                compound.append("fi" if first == "if" else "done")
-            raw.append((seg, hard or bool(compound), soft, list_id, bool(stack)))
-        buf.clear()
-
-    while i < n:
-        # A definition stores its body; no command within it runs here. Leave
-        # function invocation tracing to the same opaque-script blind spot as
-        # external wrapper scripts.
-        if not in_single and not in_double and not escaped and all(c.isspace() for c in buf):
-            definition = re.match(
-                r"(?:(?:function\s+)?[A-Za-z_]\w*\s*\(\s*\)|function\s+[A-Za-z_]\w*)\s*([({])",
-                cmd[i:],
-            )
-            if definition:
-                i = _function_body_end(cmd, i + definition.end(), definition.group(1))
-                continue
-        ch = cmd[i]
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\" and not in_single:
-            buf.append(ch)
-            escaped = True
-            i += 1
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            buf.append(ch)
-            i += 1
-            continue
-        if not in_single and not in_double:
-            if ch == "#" and (not buf or buf[-1].isspace()):
-                # A shell comment runs to end of line; separators inside it
-                # (`cd repo  # usage: cd repo && codex exec --ephemeral x`)
-                # must not start new segments.
-                while i < n and cmd[i] != "\n":
-                    i += 1
-                continue
-            if ch in (";", "\n"):
-                flush()
-                hard, soft = base, False
-                list_id += 1
-                i += 1
-                continue
-            if ch == "`":
-                flush()
-                i += 1
-                continue
-            if ch == "(":
-                flush()
-                stack.append((base, hard))
-                base = hard
-                soft = False
-                list_id += 1
-                i += 1
-                continue
-            if ch == ")":
-                flush()
-                if stack:
-                    base, hard = stack.pop()
-                soft = False
-                list_id += 1
-                i += 1
-                continue
-            if ch in ("&", "|"):
-                # Keep redirections like 2>&1 or >&2 intact.
-                if ch == "&" and buf and buf[-1] in (">", "<"):
-                    buf.append(ch)
-                    i += 1
-                    continue
-                flush()
-                if i + 1 < n and cmd[i + 1] == ch:
-                    if ch == "|":
-                        hard, soft = True, False
-                        or_lists.add(list_id)
-                    else:
-                        soft = True
-                    i += 2
-                else:
-                    if ch == "&":  # background: next command is a new list
-                        hard, soft = base, False
-                        list_id += 1
-                    i += 1
-                continue
-        buf.append(ch)
-        i += 1
-    flush()
-
-    last_list = raw[-1][3] if raw else 0
-    return [
-        (
-            text,
-            after_or or (after_and and (lid in or_lists or lid != last_list or in_group)),
-        )
-        for text, after_or, after_and, lid, in_group in raw
-    ]
-
-
 def _tokenize(segment: str) -> list[str]:
     try:
-        # _split_segments already removes comments at shell word boundaries.
-        # shlex's comments=True would also discard literal hashes in arguments.
         return shlex.split(segment, comments=False)
     except ValueError:
         # Unbalanced quotes: fall back to whitespace split so we don't crash.
@@ -478,62 +372,122 @@ def _basename(token: str) -> str:
     return os.path.basename(token)
 
 
-def _double_quoted_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
-    """Substitutions executed inside double quotes or an unquoted heredoc body."""
-    out: list[str] = []
-    in_single = escaped = False
-    in_double = heredoc
-    i = 0
-    while i < len(cmd):
-        ch = cmd[i]
-        if escaped:
-            escaped = False
-        elif ch == "\\" and not in_single:
-            escaped = True
-        elif ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single and not heredoc:
-            in_double = not in_double
-        elif in_double and ch == "`":
-            j = i + 1
-            while j < len(cmd):
-                if cmd[j] == "\\":
-                    j += 2
-                    continue
-                if cmd[j] == "`":
-                    out.append(cmd[i + 1 : j])
-                    i = j
-                    break
-                j += 1
-        elif in_double and cmd.startswith("$(", i):
-            depth, j = 1, i + 2
-            while j < len(cmd) and depth:
-                depth += {"(": 1, ")": -1}.get(cmd[j], 0)
-                j += 1
-            if depth == 0:
-                out.append(cmd[i + 2 : j - 1])
-                i = j - 1
-        i += 1
-    return out
+def _word(node: Any) -> str:
+    """One argument as the command receives it.
+
+    A substitution in double quotes becomes ``_``: this shell runs it, so a
+    ``bash -c`` that gets the argument only sees the output.
+    """
+    text = _text(node)
+    if node.type == "string":
+        for child in node.named_children:
+            if child.type == "command_substitution":
+                text = text.replace(_text(child), "_", 1)
+    return " ".join(_tokenize(text))
+
+
+def _text(node: Any) -> str:
+    return str(node.text.decode(errors="replace"))
+
+
+class _Walk:
+    """Collect the launches in one command string from its syntax tree.
+
+    ``conditional`` says that the shell may have skipped a node, which the call's
+    exit status cannot reveal (``true || codex exec``). ``decides`` says that the
+    node's exit status is the call's: in a plain ``a && b`` chain at the end, a
+    successful exit means that every operand ran.
+    """
+
+    def __init__(self, cmd: str, via: tuple[str, ...], depth: int) -> None:
+        self.via = via
+        self.depth = depth
+        self.found: list[_ParsedLaunch] = []
+        source, self.heredocs = _cut_heredocs(cmd)
+        self.visit(_PARSER.parse(source.encode(errors="replace")).root_node, False, True)
+
+    def add(self, launches: list[_ParsedLaunch], conditional: bool) -> None:
+        for launch in launches:
+            self.found.append(replace(launch, conditional=True) if conditional else launch)
+
+    def visit(self, node: Any, conditional: bool, decides: bool) -> None:
+        kind = node.type
+        if kind in ("comment", "function_definition"):
+            return  # a definition only stores its body
+        children = node.children
+        if kind == "program":
+            commands = [c for c in node.named_children if c.type != "comment"]
+            for child in commands:
+                last = child == commands[-1] and _text(node)[-1:] != "&"
+                self.visit(child, conditional, last)
+        elif kind == "list":
+            left, operator, right = children[0], children[1].type, children[-1]
+            either = operator == "||"
+            self.visit(left, conditional, decides and not either)
+            self.visit(right, conditional or either or not decides, decides and not either)
+        elif kind == "redirected_statement":
+            # The parser hangs a redirect on the whole list; the shell gives it
+            # to the last command only.
+            body = node.child_by_field_name("body")
+            redirects = [c for c in node.named_children if c != body]
+            if body is not None:
+                self.visit(body, conditional, decides)
+            command, skipped = _last_command(body, conditional, decides)
+            for redirect in redirects:
+                self.redirect(redirect, command, skipped)
+        else:
+            if kind == "command":
+                words = [
+                    c
+                    for c in node.named_children
+                    if c.type != "variable_assignment" and not c.type.endswith("_redirect")
+                ]
+                tokens = [_word(c) for c in words]
+                self.add(_extract_from_tokens(tokens, self.via, self.depth), conditional)
+            inner = conditional or kind in _BRANCHES
+            for child in children:
+                if child.type.endswith("_redirect"):
+                    self.redirect(child, node, conditional)
+                else:
+                    self.visit(child, inner, False)
+
+    def redirect(self, node: Any, command: Any, conditional: bool) -> None:
+        heredoc = next(
+            (self.heredocs[t] for c in node.named_children if (t := _text(c)) in self.heredocs),
+            None,
+        )
+        if heredoc is None:
+            self.visit(node, conditional, False)
+            return
+        tokens = [
+            _word(c)
+            for c in (command.named_children if command is not None else ())
+            if not c.type.endswith("_redirect")
+        ]
+        text = heredoc.body
+        if not _reads_shell_stdin(tokens):
+            if heredoc.literal:
+                return
+            # The shell expands substitutions in the body as in double quotes.
+            text = ': "' + re.sub(r'(?<!\\)"', r"\"", text) + '"'
+        self.add(_extract_from_command(text, self.via, self.depth + 1), conditional)
+
+
+def _last_command(node: Any, conditional: bool, decides: bool) -> tuple[Any, bool]:
+    """The command that gets a trailing redirect, and whether it may be skipped."""
+    while node is not None and node.type in ("list", "pipeline"):
+        if node.type == "list":
+            either = node.children[1].type == "||"
+            conditional = conditional or either or not decides
+            decides = decides and not either
+        node = node.children[-1]
+    return node, conditional
 
 
 def _extract_from_command(cmd: str, via: tuple[str, ...], depth: int = 0) -> list[_ParsedLaunch]:
     if depth > _MAX_UNWRAP_DEPTH or not cmd.strip():
         return []
-    found: list[_ParsedLaunch] = []
-    cmd = _without_heredocs(cmd)
-    for segment, conditional in _split_segments(cmd):
-        tokens = _tokenize(segment)
-        if not tokens:
-            continue
-        conditional = conditional or tokens[0] in _CONDITIONAL_KEYWORDS
-        launches = []
-        for inner in _double_quoted_substitutions(segment):
-            launches.extend(_extract_from_command(inner, via, depth + 1))
-        launches.extend(_extract_from_tokens(tokens, via, depth))
-        for launch in launches:
-            found.append(replace(launch, conditional=True) if conditional else launch)
-    return found
+    return _Walk(cmd, via, depth).found
 
 
 def _extract_from_tokens(
@@ -546,8 +500,7 @@ def _extract_from_tokens(
     cur_via = list(via)
     while i < len(tokens):
         tok = tokens[i]
-        # Skip leading shell keywords or env assignments.
-        if tok in ("if", "then", "else", "elif", "do", "!", "{", "}") or _ENV_ASSIGN.match(tok):
+        if _ENV_ASSIGN.match(tok):
             i += 1
             continue
 
@@ -810,7 +763,7 @@ def _classify_target(target: str, args: list[str], via: tuple[str, ...]) -> list
     ]
 
 
-def ephemeral_launches(messages: list[NormalizedMessage], harness: str) -> dict[str, Any]:
+def ephemeral_launches(messages: list[NormalizedMessage], harness: str) -> dict[str, Any] | None:
     """Count observable and persistence-disabled agent launches from parent tool calls.
 
     Separates attempts from confirmed execution (paired non-error ``tool_result``
@@ -818,7 +771,11 @@ def ephemeral_launches(messages: list[NormalizedMessage], harness: str) -> dict[
     distinguishes the launching ``harness`` from the launched ``target``,
     deduplicates repeated observations of a single launch, and returns redacted
     audit evidence without raw argv or private prompts.
+
+    Returns None (unknown, not zero) when tree-sitter-bash is not installed.
     """
+    if _PARSER is None:
+        return None
     fired_ids = _fired_watch_ids(messages)
     # Map tool_call_id -> confirmed execution bool from paired tool_result.
     results: dict[str, bool] = {}

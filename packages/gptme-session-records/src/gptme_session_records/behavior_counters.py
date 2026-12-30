@@ -485,7 +485,7 @@ class BehaviorCounts:
     blocked_waiting: dict[str, Any]
     failed_calls: dict[str, Any]
     auto_compaction: dict[str, Any]
-    ephemeral_launches: dict[str, Any]
+    ephemeral_launches: dict[str, Any] | None
     versions: dict[str, str] = field(default_factory=lambda: dict(VERSIONS))
 
     def to_dict(self) -> dict[str, Any]:
