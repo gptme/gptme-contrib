@@ -370,3 +370,54 @@ def test_native_watch_through_read_transcript(tmp_path: Path) -> None:
     assert got["count"] == 3
     assert got["confirmed"] == 0
     assert got["targets"] == {"codex": 3}
+
+
+def test_gptme_verbose_flag_is_a_launch_not_a_version_probe() -> None:
+    msgs = [
+        *_shell_call("gptme -v 'fix the tests'", call_id="a"),
+        *_shell_call("python3 -m gptme -v --non-interactive 'task'", call_id="b"),
+        *_shell_call("gptme --version", call_id="c"),
+        *_shell_call("claude -v", call_id="d"),
+    ]
+    got = ephemeral_launches(msgs, "claude-code")
+    assert got["observable_launches"] == 2
+    assert got["observable_targets"] == {"gptme": 2}
+
+
+def test_subshell_group_and_substitution_launches_are_counted() -> None:
+    msgs = [
+        *_shell_call("(codex exec --ephemeral 'task') &", call_id="a"),
+        *_shell_call("out=$(claude --no-session-persistence -p hi)", call_id="b"),
+        *_shell_call("{ codex exec --ephemeral x; }", call_id="c"),
+        *_shell_call("run() { codex exec --ephemeral x; }", call_id="d"),
+    ]
+    got = ephemeral_launches(msgs, "claude-code")
+    assert got["count"] == 4
+    assert got["targets"] == {"codex": 3, "claude": 1}
+
+
+def test_npx_package_specs_resolve_to_their_target() -> None:
+    msgs = [
+        *_shell_call("npx @anthropic-ai/claude-code --no-session-persistence -p x", call_id="a"),
+        *_shell_call(
+            "npx -y @anthropic-ai/claude-code@latest --no-session-persistence", call_id="b"
+        ),
+        *_shell_call("npx @openai/codex exec --ephemeral 'x'", call_id="c"),
+    ]
+    got = ephemeral_launches(msgs, "claude-code")
+    assert got["count"] == 3
+    assert got["targets"] == {"claude": 2, "codex": 1}
+
+
+def test_heredoc_fed_to_a_shell_is_a_launch_but_an_example_is_not() -> None:
+    msgs = [
+        *_shell_call(
+            "ssh worker 'bash -s' <<'EOF'\ncodex exec --ephemeral \"task\"\nEOF", call_id="a"
+        ),
+        *_shell_call("bash <<EOF\nclaude --no-session-persistence -p x\nEOF", call_id="b"),
+        *_shell_call("cat > notes.sh <<EOF\ncodex exec --ephemeral x\nEOF", call_id="c"),
+        *_shell_call("cat <<EOF\ncodex exec --ephemeral x\nEOF", call_id="d"),
+    ]
+    got = ephemeral_launches(msgs, "claude-code")
+    assert got["count"] == 2
+    assert got["targets"] == {"codex": 1, "claude": 1}

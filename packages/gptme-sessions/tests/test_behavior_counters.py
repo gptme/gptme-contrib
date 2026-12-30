@@ -134,6 +134,25 @@ def test_backfill_recounts_rows_of_an_older_version(
     assert backfill([record], history) == (0, 0)
 
 
+def test_backfill_does_not_report_pruned_transcripts_for_a_newly_added_counter(
+    tmp_path: Path,
+) -> None:
+    """A row that only lacks a counter added later cannot be recounted without its
+    transcript; that is not a failure to report on every later run."""
+    history = BehaviorHistory(tmp_path)
+    record = _record("a", CASES / "search-slow.jsonl")
+    backfill([record], history)
+    old = history.current()["a"]
+    old.versions = {k: v for k, v in old.versions.items() if k != "ephemeral_launches"}
+    old.at = "2026-01-01T00:00:00+00:00"
+    history.path.write_text(json.dumps(old.to_row()) + "\n")
+    gone = _record("a", tmp_path / "missing.jsonl")
+    assert backfill([gone], history) == (0, 0)
+    old.versions["slow_searches"] = "slow-searches-v0"
+    history.path.write_text(json.dumps(old.to_row()) + "\n")
+    assert backfill([gone], history) == (0, 1)
+
+
 @pytest.mark.parametrize(
     ("command", "in_loop"),
     [

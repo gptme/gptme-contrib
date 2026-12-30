@@ -72,6 +72,11 @@ _NON_LAUNCH_SUBCOMMANDS: dict[str, frozenset[str]] = {
 }
 
 _HELP_OR_VERSION = frozenset({"-h", "--help", "-V", "--version", "-v"})
+# gptme's -v is --verbose, a real launch; only the others use it for --version.
+_HELP_OR_VERSION_BY_TARGET = {"gptme": _HELP_OR_VERSION - {"-v"}}
+
+# npm package names whose basename differs from the CLI target.
+_PACKAGE_ALIASES = {"claude-code": "claude"}
 
 # Simple prefix wrappers that take no positional command-string argument.
 _SIMPLE_WRAPPERS = frozenset({"time", "command", "exec", "nohup", "setsid"})
@@ -165,8 +170,24 @@ def _watch_command(m: NormalizedMessage) -> str:
     return rest[0] if len(rest) == 1 else shlex.join(rest)
 
 
+_SHELL_WORD = re.compile(r"(?:^|[\s;&|'\"(/])(?:bash|sh|zsh|dash)(?=[\s'\")]|$)")
+
+
 def _without_heredocs(s: str) -> str:
-    return _HEREDOC.sub("\n", s)
+    """Drop heredoc bodies (examples, issue text) but keep those fed to a shell.
+
+    ``ssh host 'bash -s' <<EOF`` and ``bash <<EOF`` run their body as commands.
+    """
+
+    def repl(m: re.Match[str]) -> str:
+        line = s[s.rfind("\n", 0, m.start()) + 1 : m.start()]
+        if _SHELL_WORD.search(line):
+            body = re.sub(r"^[^\n]*\n", "", m.group(0), count=1)
+            body = re.sub(r"\n\s*" + re.escape(m.group(2)) + r"\b\s*$", "", body)
+            return "\n" + body + "\n"
+        return "\n"
+
+    return _HEREDOC.sub(repl, s)
 
 
 def _reports_failure(body: str) -> bool:
@@ -209,7 +230,7 @@ def _result_confirms_execution(body: str, is_error: bool) -> bool:
 
 
 def _split_segments(cmd: str) -> list[str]:
-    """Split a shell command on unquoted separators (; && || | & \\n)."""
+    """Split a shell command on unquoted separators (; && || | & \\n ( ) `)."""
     segments: list[str] = []
     buf: list[str] = []
     in_single = False
@@ -240,7 +261,7 @@ def _split_segments(cmd: str) -> list[str]:
             i += 1
             continue
         if not in_single and not in_double:
-            if ch in (";", "\n"):
+            if ch in (";", "\n", "(", ")", "`"):
                 seg = "".join(buf).strip()
                 if seg:
                     segments.append(seg)
@@ -305,7 +326,7 @@ def _extract_from_tokens(
     while i < len(tokens):
         tok = tokens[i]
         # Skip leading shell keywords or env assignments.
-        if tok in ("if", "then", "else", "elif", "do", "!") or _ENV_ASSIGN.match(tok):
+        if tok in ("if", "then", "else", "elif", "do", "!", "{", "}") or _ENV_ASSIGN.match(tok):
             i += 1
             continue
 
@@ -507,9 +528,12 @@ def _extract_from_tokens(
                 return _classify_target("gptme", tokens[j + 2 :], (*cur_via, "python-m"))
             return []
 
-        # Direct target agent CLI.
-        if base in _PERSISTENCE_DISABLED_FLAGS:
-            return _classify_target(base, tokens[i + 1 :], tuple(cur_via))
+        # Direct target agent CLI (also an npx package spec such as
+        # @anthropic-ai/claude-code@latest).
+        pkg = re.sub(r"(?<=.)@[^/@]+$", "", base)
+        target = _PACKAGE_ALIASES.get(pkg, pkg)
+        if target in _PERSISTENCE_DISABLED_FLAGS:
+            return _classify_target(target, tokens[i + 1 :], tuple(cur_via))
 
         # Any other executable (grep, rg, echo, gh, git, pytest, etc.): not an agent launch.
         return []
@@ -519,10 +543,11 @@ def _extract_from_tokens(
 
 def _classify_target(target: str, args: list[str], via: tuple[str, ...]) -> list[_ParsedLaunch]:
     # Help or version invocations are never agent launches.
+    help_tokens = _HELP_OR_VERSION_BY_TARGET.get(target, _HELP_OR_VERSION)
     for tok in args:
         if tok == "--":
             break
-        if tok in _HELP_OR_VERSION:
+        if tok in help_tokens:
             return []
 
     # Find first positional subcommand (if any) before '--'.
