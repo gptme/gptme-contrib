@@ -456,11 +456,15 @@ When a transcript has left the disk but a sealed bundle holds the exact file the
 size, mtime and inode, and the member's sha256 still verifies), `index --archive` keeps the
 session's turns, refs and citations and sets `sessions.archived_at`. `search`, `read` and `sql`
 work on it as before. A session with no such bundle is dropped, as it always was. A transcript that
-reappears on disk is re-read and is no longer archived; when an unchanged copy restored from
-the bundle is deleted again, the next `index --archive` marks it archived again. The same goes for a sealed Codex rollout
-that Codex later compresses to `.jsonl.zst`, or back when it is resumed: it stays one session. An unreadable manifest is an error rather
-than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
-damaged file) the rows stay and the next run checks again. For a restored copy whose identity
+reappears on disk is re-read and is no longer archived. When a copy restored from the bundle is
+deleted again, the next `index --archive` marks it archived again and re-reads its text from the
+bundle. That goes for any copy of the session with the sealed size, edited or not: an edit that kept
+the size is replaced by the sealed text. A copy of another size, such as a session that was restored
+and then resumed, is dropped from the index; the bundle still holds the sealed file. A sealed Codex
+rollout that Codex later compresses to `.jsonl.zst`, or back when it is resumed, stays one session.
+An unreadable manifest is an error rather than a silent drop, and when the bundle itself cannot be
+read or verified (an unmounted drive, a damaged file) the rows stay and the next run checks again.
+For a restored copy whose identity
 cannot yet be checked, its indexed fingerprint stays unchanged until the bundle is readable.
 The next `index --archive` checks identity before accepting the sealed member: a restored session
 is archived, and an unrelated session at the same path is dropped without mixing their rows.
