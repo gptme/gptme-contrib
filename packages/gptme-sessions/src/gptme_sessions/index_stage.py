@@ -211,8 +211,7 @@ def open_build_writer(
             archived_rows.drop_stale_carry(path, parked)
         conn, carried = session_index._connect_writer(path, False, parked)
         index_upgrade.begin(conn)
-        owed = [Path(p) for p in index_upgrade.due(conn) if os.path.lexists(p)]
-        return conn, carried, owed, lambda: None
+        return conn, carried, [], lambda: None
     # An index parked by an older release and never restored duplicates this one.
     archived_rows.drop_stale_carry(path, parked)
     if not resume:

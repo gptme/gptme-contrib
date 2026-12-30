@@ -542,8 +542,30 @@ def test_archived_session_restored_before_its_bundle_was_read_is_upgraded(
     _assert_scoped_readers(env, victim, "zebra", served=False)
 
     env.build(paths=env.gptme)  # still without bundles, and the file is not named
-    env.build(paths=env.gptme)
 
     assert f"v{V + 1} find the zebra" in env.texts()
     assert index_upgrade.due_share(env.index) == 0
     _assert_scoped_readers(env, victim, "zebra", served=True)
+
+
+def test_upgrade_killed_while_reading_a_bundle_forgets_no_archived_session(env: Env) -> None:
+    archive.seal(env.cc, env.bundles, older_than_days=7)
+    env.build(archives=[env.bundles])
+    gone = {str(p) for p in env.cc}
+    for path in env.cc:
+        path.unlink()
+    env.build(archives=[env.bundles])
+    env.deploy(V + 1, "claude-code")
+
+    def killed(path: Path) -> None:
+        raise KeyboardInterrupt
+
+    env.on_read = killed
+    with pytest.raises(KeyboardInterrupt):
+        env.build(archives=[env.bundles])
+    with closing(open_reader(env.index, allow_older=True)) as conn:
+        assert index_upgrade.outdated(conn) == gone
+
+    env.on_read = lambda _: None
+    assert env.build(archives=[env.bundles]).reparsed == 2
+    assert index_upgrade.due_share(env.index) == 0

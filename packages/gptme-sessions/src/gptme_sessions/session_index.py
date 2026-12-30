@@ -986,8 +986,6 @@ def build_index(
             path, rebuild, sealed, sealing=bool(archives), empty_dirs=unmounted
         )
         stack.callback(conn.close)
-        found += sorted(set(owed).difference(found))
-        stats.discovered = len(found)
         known = {
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
@@ -1010,6 +1008,8 @@ def build_index(
             stats.removed += 1
         stats.archived, stats.unverified = len(kept.newly), len(kept.unverified)
         due = index_upgrade.hand_to_reparse(conn, index_upgrade.due(conn))
+        found += sorted({*owed, *map(Path, due)}.difference(found))
+        stats.discovered = len(found)
         # A version bump on a plain ``index`` run carries the archived rows
         # without a bundle to re-read them from, and the next ``--archive`` run
         # no longer sees a carry. Remember it, so the parser change still
