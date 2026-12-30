@@ -228,6 +228,35 @@ async def test_new_speech_without_its_transcript_invalidates_the_old_retry():
 
 
 @pytest.mark.asyncio
+async def test_noise_that_never_gets_a_transcript_cannot_trap_the_call():
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    client = OpenAIRealtimeClient(api_key="test")
+
+    async def on_hangup(reason):
+        pass
+
+    bridge = GptmeToolBridge(
+        on_hangup=on_hangup,
+        transcript_provider=lambda: [_user("I already had a standup with you.")],
+        caller_speech_generation=lambda: client.caller_speech_generation,
+    )
+    statuses = []
+    for _ in range(3):
+        statuses.append((await bridge.handle_function_call("hangup", {}))["status"])
+        # A cough or line noise: speech detected, no transcript ever follows.
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        await client._handle_event(
+            {"type": "response.created", "response": {"id": "r"}}
+        )
+    assert statuses == [
+        "goodbye_not_recognised",
+        "goodbye_not_recognised",
+        "hanging_up",
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["typed", "local_text"])
 async def test_typed_message_during_the_poll_invalidates_the_old_attempt(
     monkeypatch, entry
@@ -472,6 +501,10 @@ async def test_unreadable_transcript_does_not_block_the_hangup():
         "Good night.",
         "I don't need anything else, bye.",
         "Okay, hej då!",
+        "I don't mind, I have to go.",
+        "I won't keep you, gotta go.",
+        "I can't stay, have to go.",
+        "Not now, bye.",
     ],
 )
 def test_caller_ends_the_call(text):
@@ -500,6 +533,7 @@ def test_caller_ends_the_call(text):
         "Don't say bye or goodbye.",
         "I'm not saying goodbye; I still need help.",
         "Do not stop the call and do not hang up yet.",
+        "Don't hang up, disconnect, or say goodbye.",
     ],
 )
 def test_caller_does_not_end_the_call(text):

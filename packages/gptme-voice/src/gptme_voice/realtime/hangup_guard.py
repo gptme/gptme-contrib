@@ -16,12 +16,19 @@ logger = logging.getLogger(__name__)
 
 # A goodbye is often followed by a short extra turn ("yeah, thanks").
 _RECENT_CALLER_TURNS = 2
+# Holds at one transcript count before a repeat goes through even if speech
+# detection fired meanwhile (noise or a voicemail beep never gets a transcript).
+_MAX_HOLDS_PER_TURN = 2
 # Some providers transcribe the caller after the model already acted on the audio.
 _LATE_TRANSCRIPT_SECONDS = 1.5
 _POLL_SECONDS = 0.05
 
 # Transcripts keep fillers and stray punctuation: "done with this uh, call".
-_NOISE_RE = re.compile(r"(?:[^\w']|\b(?:uh|uhm|um|er|erm|eh|ehm)\b)+", re.IGNORECASE)
+_FILLER_RE = re.compile(r"\b(?:uh|uhm|um|er|erm|eh|ehm)\b[\s,.…]*", re.IGNORECASE)
+# Sentence and clause boundaries stay as a "," token: a negation must not reach
+# across them ("I don't mind, I have to go" ends the call).
+_BOUNDARY_RE = re.compile(r"[.,;:!?…]+")
+_NOISE_RE = re.compile(r"[^\w',]+")
 _ENDING_PHRASE = (
     r"(?:hang(?:ing)?\s*up|disconnect|say(?:ing)?\s+(?:good)?bye"
     r"|(?:done|finished)\s+(?:here|with\s+(?:(?:the|this|our)\s+)?call|for\s+(?:now|today))"
@@ -32,9 +39,9 @@ _ENDING_PHRASE = (
 _NOT_AN_END_RE = re.compile(
     r"\b(?:\w+n't|not|never)\s+(?:\w+\s+){0,2}?"
     + _ENDING_PHRASE
-    + r"(?:\s+(?:(?:or|and|nor)\s+)?"
+    + r"(?:(?:\s*,)?\s+(?:(?:or|and|nor)\s+)?"
     + _ENDING_PHRASE
-    + r"|\s+(?:or|and|nor)\s+(?:good)?bye)*\b",
+    + r"|(?:\s*,)?\s+(?:or|and|nor)\s+(?:good)?bye)*\b",
     re.IGNORECASE,
 )
 _CALLER_ENDS_CALL_RE = re.compile(
@@ -68,7 +75,8 @@ HANGUP_NOT_REQUESTED = {
 
 
 def _says_the_call_is_over(text: str) -> bool:
-    words = _NOISE_RE.sub(" ", text.replace("’", "'"))
+    words = _FILLER_RE.sub(" ", text.replace("’", "'"))
+    words = _NOISE_RE.sub(" ", _BOUNDARY_RE.sub(" , ", words))
     return bool(_CALLER_ENDS_CALL_RE.search(_NOT_AN_END_RE.sub(" ", words)))
 
 
@@ -91,6 +99,8 @@ class UnrequestedHangupGuard:
         self._extract_turn = extract_turn
         self._deferred_at_turn = 0
         self._deferred_at_speech_generation: int | None = None
+        self._holds_at_turn = 0
+        self._holds = 0
         self._allowed_until_turn = 0
 
     def _caller_turns(self) -> list[str]:
@@ -111,6 +121,11 @@ class UnrequestedHangupGuard:
         """
         self._allowed_until_turn = len(self._caller_turns()) + _RECENT_CALLER_TURNS
 
+    def _count_hold(self, turn_count: int) -> None:
+        if self._holds_at_turn != turn_count:
+            self._holds_at_turn, self._holds = turn_count, 0
+        self._holds += 1
+
     async def should_defer(self) -> bool:
         speech_generation = (
             self._caller_speech_generation() if self._caller_speech_generation else None
@@ -124,7 +139,11 @@ class UnrequestedHangupGuard:
             self._deferred_at_turn == len(caller_turns)
             and self._deferred_at_speech_generation == speech_generation
         )
-        if allowed or not caller_turns or repeated:
+        exhausted = (
+            self._holds_at_turn == len(caller_turns)
+            and self._holds >= _MAX_HOLDS_PER_TURN
+        )
+        if allowed or not caller_turns or repeated or exhausted:
             return False
         deadline = asyncio.get_running_loop().time() + _LATE_TRANSCRIPT_SECONDS
         while True:
@@ -135,12 +154,14 @@ class UnrequestedHangupGuard:
                 self._caller_speech_generation
                 and self._caller_speech_generation() != speech_generation
             ):
+                self._count_hold(len(caller_turns))
                 return True
             if caller_ended_call(caller_turns):
                 return False
             if asyncio.get_running_loop().time() >= deadline:
                 self._deferred_at_turn = len(caller_turns)
                 self._deferred_at_speech_generation = speech_generation
+                self._count_hold(len(caller_turns))
                 return True
             await asyncio.sleep(_POLL_SECONDS)
             caller_turns = self._caller_turns()
