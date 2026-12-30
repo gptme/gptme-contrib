@@ -392,8 +392,15 @@ def collect(
     db.commit()
     if len(listed) < len(slices):
         # A gap would read as cheap CI, so it must not pass for a good run.
-        missing = len(slices) - len(listed)
-        raise github.ApiError(f"{missing} of {len(slices)} days not listed")
+        done = [day for day, _ in listed]
+        missing = [day for day in slices if day not in done]
+        # Without this a first pass that failed would leave no trace of the gap.
+        db.execute(
+            "INSERT OR IGNORE INTO collected VALUES (?, ?)",
+            (repo.name, github.iso(missing[0][0])),
+        )
+        db.commit()
+        raise github.ApiError(f"{len(missing)} of {len(slices)} days not listed")
     # After a gap this pass doesn't reach back to, the time stays where it was: only a
     # pass that closes the gap (``--hours``) moves it on. A long backfill can end after
     # a pass that began later, and must not turn it back.
@@ -406,10 +413,11 @@ def collect(
     late = [
         row["id"]
         for row in db.execute(
-            # A failed run may have been started again after it left the window.
+            # A failed run may have been started again after it left the window, and one
+            # that waited for a maintainer may have been approved.
             # Random, so that over many failures each one is looked at in turn.
             "SELECT id FROM runs WHERE repo = ? AND (status != 'completed' "
-            "OR conclusion IN ('failure', 'timed_out', 'cancelled')) "
+            "OR conclusion IN ('failure', 'timed_out', 'cancelled', 'action_required')) "
             "AND created < ? AND created >= ? ORDER BY RANDOM() LIMIT 50",
             (repo.name, github.iso(since), github.iso(now - GIVE_UP)),
         )

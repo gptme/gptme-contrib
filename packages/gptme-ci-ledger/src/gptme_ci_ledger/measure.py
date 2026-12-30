@@ -203,12 +203,16 @@ def _is_push(run: dict[str, Any]) -> str | None:
 
 
 def _still_running(db: sqlite3.Connection, repo: str, now: datetime) -> set[str]:
-    """Commits with a run that has not ended, unless that run is lost."""
+    """Commits with a run that has not ended or waits for approval.
+
+    After two days such a run is taken for lost, and its commit counts without it.
+    """
     return {
         row["head_sha"]
         for row in db.execute(
             "SELECT DISTINCT head_sha FROM runs "
-            "WHERE repo = ? AND created >= ? AND status != 'completed'",
+            "WHERE repo = ? AND created >= ? "
+            "AND (status != 'completed' OR conclusion = 'action_required')",
             (repo, iso(now - GIVE_UP)),
         )
     }

@@ -466,7 +466,13 @@ def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
         collect.collect(db, REPO, NOW, timedelta(days=2), 10)
     # What was listed is kept for the next pass, but it is no complete pass.
     assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
-    assert db.execute("SELECT count(*) FROM collected").fetchone()[0] == 0
+    gap = github.iso(NOW - timedelta(days=1))
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == gap
+    # Nor does a later short pass hide the gap, also when it was the first pass ever.
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=12), 0)
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == gap
 
 
 def test_reading_stops_when_the_quota_is_used_up(monkeypatch) -> None:
@@ -717,7 +723,16 @@ def test_default_branch_is_read_from_repository_metadata(monkeypatch):
     assert calls == [("repos/o/r", "--jq", ".default_branch")]
 
 
-def test_collect_classifies_listed_and_late_pushes_with_default_branch(db, monkeypatch):
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"status": "in_progress"},
+        {"status": "completed", "conclusion": "action_required"},  # approved later
+    ],
+)
+def test_collect_classifies_listed_and_late_pushes_with_default_branch(
+    db, monkeypatch, state
+):
     collect.store_runs(
         db,
         "o/r",
@@ -726,7 +741,7 @@ def test_collect_classifies_listed_and_late_pushes_with_default_branch(db, monke
                 id=10,
                 event="push",
                 head_branch="main",
-                status="in_progress",
+                **state,
                 created_at=ago(hours=2),
             )
         ],
@@ -1172,8 +1187,15 @@ def test_a_repository_that_skipped_everything_is_cheap_not_missing(db) -> None:
     assert found["cost"]["read_share"] is None
 
 
-def test_a_push_that_is_still_running_is_not_a_cheap_one(db) -> None:
-    waits = {"status": "in_progress", "conclusion": "", "minutes": None}
+@pytest.mark.parametrize(
+    "waits",
+    [
+        {"status": "in_progress", "conclusion": "", "minutes": None},
+        # Waits for a maintainer's approval, and costs something after it.
+        {"conclusion": "action_required", "minutes": None},
+    ],
+)
+def test_a_push_that_is_still_running_is_not_a_cheap_one(db, waits) -> None:
     for sha, hours in (("now", 1), ("lost", 72)):
         add_run(db, hours, ago(hours=hours), stage="pr", pr=1, head_sha=sha, minutes=4)
         add_run(
