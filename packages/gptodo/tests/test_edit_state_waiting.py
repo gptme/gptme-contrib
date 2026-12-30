@@ -16,6 +16,7 @@ from click.testing import CliRunner
 
 from gptodo.cli import cli
 from gptodo.utils import load_tasks
+from gptodo.validate_frontmatter import validate_schema
 
 
 ACTIVE_TASK = """\
@@ -582,3 +583,22 @@ def test_add_refuses_a_probe_on_a_task_that_is_not_waiting(tmp_path: Path, monke
 
     assert result.exit_code == 2
     assert not list((tmp_path / "tasks").iterdir())
+
+
+def test_a_gate_only_wait_has_a_history(tmp_path: Path, monkeypatch) -> None:
+    """A gate: says what the task waits on, so its age and re-parks are recorded too."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    path = tasks_dir / "my-task.md"
+    gated = ACTIVE_TASK.replace("state: active", "state: active\ngate: {kind: pr, ref: 'o/r#1'}")
+    path.write_text(gated)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "my-task", "--set", "state", "waiting"])
+
+    assert result.exit_code == 0, result.output
+    metadata = load_tasks(tasks_dir)[0].metadata
+    assert metadata["waiting_since"] == metadata["first_waiting_since"]
+    assert metadata["waiting_spell_count"] == 1
+    # What gptodo wrote must pass its own schema.
+    assert validate_schema(path) == []
