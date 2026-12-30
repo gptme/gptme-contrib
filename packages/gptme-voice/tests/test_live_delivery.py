@@ -24,6 +24,7 @@ from gptme_voice.realtime.live_delivery import (
     sign_body,
     verify_body,
 )
+from gptme_voice.realtime.openai_client import SessionConfig
 from gptme_voice.realtime.planned_calls import is_planned_call_fulfilled
 from gptme_voice.realtime.server import SessionBootstrap, TranscriptTurn, VoiceServer
 from gptme_voice.realtime.twilio_integration import sign_stream_params
@@ -378,6 +379,36 @@ def test_a_dropped_stream_is_not_the_end_of_the_call(run):
             await _until(lambda: client.injected)
             await client.speak(BRIEF)
             assert await scheduled == "delivered"
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("prewarmed", [False, True])
+def test_the_reconnected_leg_is_told_to_cover_the_brief_again(run, prewarmed):
+    async def scenario(h):
+        async def bootstrap(**_kwargs):
+            return SessionBootstrap("Test", context_sources=["prior_leg"])
+
+        async def claim(*_args, **_kwargs):
+            return ready
+
+        async def activate():
+            pass
+
+        if prewarmed:
+            ready = _Client(None)
+            ready.activate_session = activate
+            ready.session_config = SessionConfig(context_sources=["prior_leg"])
+            h.clients.append(ready)
+            h.server._claim_prewarm = claim
+        else:
+            h.server._build_session_bootstrap = bootstrap
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            assert "cover all of it again" in client.injected[0][1]
+            assert len(h.clients) == 1
+        assert await scheduled == "no_live_call"
 
     run(scenario)
 
