@@ -750,7 +750,38 @@ fi
 printf '%s\n' "${STDIN_LINES[@]}" | "$SCRIPT_DIR/validate-worktree-tracking.sh" "$@"
 
 # --- Git LFS support (don't fail hook if LFS has issues) ---
-command -v git-lfs >/dev/null 2>&1 && printf '%s\n' "${STDIN_LINES[@]}" | git lfs pre-push "$@" 2>/dev/null || true
+# `git lfs pre-push` asks the server for its refs before it looks for files to
+# upload, 4 to 7 s on every push. Look for new pointer files here first. Any doubt
+# (unknown remote, long range, failing git command) counts as "may add one".
+_may_add_lfs_pointer() {
+    local remote="$1" line local_sha remote_sha count found
+    local new=() known=()
+    [ -n "$remote" ] || return 0
+    known=("--remotes=$remote")
+    for line in "${STDIN_LINES[@]}"; do
+        read -r _ local_sha _ remote_sha <<< "$line"
+        case "${local_sha:-}" in *[!0]*) new+=("$local_sha") ;; *) continue ;; esac  # deletion
+        if git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+            known+=("$remote_sha")
+        fi
+    done
+    [ "${#new[@]}" -gt 0 ] || return 1
+    count="$(git rev-list --count --max-count=2001 "${new[@]}" --not "${known[@]}" 2>/dev/null)" || return 0
+    [ "$count" -le 2000 ] || return 0
+    # A pointer is a blob under 1024 bytes that starts with a version line.
+    found="$(
+        git rev-list --objects --no-object-names "${new[@]}" --not "${known[@]}" 2>/dev/null |
+            git cat-file --batch-check='%(objecttype) %(objectsize) %(objectname)' |
+            awk '$1 != "blob" && $1 != "tree" && $1 != "commit" && $1 != "tag" { exit 1 }
+                 $1 == "blob" && $2 < 1024 { print $3 }' |
+            git cat-file --batch |
+            { LC_ALL=C grep -acE '^version (https://(git-lfs|hawser)\.github\.com|http://git-media\.io)/' || [ $? -eq 1 ]; }
+    )" || return 0
+    [ "$found" != 0 ]
+}
+if command -v git-lfs >/dev/null 2>&1 && _may_add_lfs_pointer "$PUSH_REMOTE_NAME"; then
+    printf '%s\n' "${STDIN_LINES[@]}" | git lfs pre-push "$@" 2>/dev/null || true
+fi
 
 # --- Chain the repository's own .git/hooks/pre-push ---
 # A global core.hooksPath replaces <git-dir>/hooks wholesale, so a repo-local
