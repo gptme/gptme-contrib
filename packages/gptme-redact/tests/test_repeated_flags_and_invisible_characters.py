@@ -41,6 +41,13 @@ def test_every_repeat_of_a_flag_is_masked(command: str, in_json: bool) -> None:
         assert secret not in result.redacted
 
 
+def test_a_command_between_two_repeats_is_masked_too() -> None:
+    text = f"""docker login -p {A} -u "$(mysql -p{B} -N -e 'select u')" -p {C} reg"""
+    result = redact(text)
+    for secret in (A, B, C):
+        assert secret not in result.redacted
+
+
 @pytest.mark.parametrize(
     "tail",
     [
@@ -63,6 +70,8 @@ def test_the_next_command_is_left_alone(tail: str) -> None:
         "curl -u a:Passw0rd1 " + "x 'y' " * 50_000,
         "mysql" + " -pPassw0rd1" * 20_000,
         "sshpass" + " -p Passw0rd1" * 20_000,
+        "curl" + " --next -u a:Passw0rd1" * 20_000,
+        "docker login" + ' -p Passw0rd1 -u "$(mysql -pPassw0rd2)"' * 5_000,
     ],
 )
 def test_repeats_scan_in_linear_time(text: str) -> None:

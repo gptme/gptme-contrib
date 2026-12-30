@@ -345,26 +345,32 @@ CLI_FLAG_REGEXES = [
 
 
 def find_cli_flags(regex: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
-    """``regex.finditer(text)``, plus repeats of the flag in the same command."""
-    pos = 0
-    while match := regex.search(text, pos):
+    """``regex.finditer(text)``, plus repeats of the flag in the same command.
+
+    A repeat may stand behind another command (``-p a -u "$(mysql -pb)" -p c``),
+    so the search goes on after the first match, not after the last repeat.
+    """
+    seen: set[int] = set()
+    for match in regex.finditer(text):
+        if match.start("value") in seen:
+            continue
         yield match
-        pos = match.end()
         for name, continued in _CONTINUED.get(regex, ()):
             if not name.match(text, match.start()):
                 continue
             while True:
+                pos = match.end()
                 # curl's pattern stops before the closing quote, which must not
                 # be read as the start of the next quoted word.
                 quote = match.groupdict().get("quote")
                 if quote and pos == match.end("value") and text.startswith(quote, pos):
                     pos += len(quote)
                 repeat = continued.match(text, pos)
-                if repeat is None:
+                if repeat is None or repeat.start("value") in seen:
                     break
                 match = repeat
+                seen.add(match.start("value"))
                 yield match
-                pos = match.end()
             break
 
 
