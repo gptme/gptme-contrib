@@ -281,6 +281,8 @@ def test_a_real_environment_read_still_counts(lines: list[str]) -> None:
         [SUBPROCESS, "exec('subprocess = leak')", CHILD],
         [SUBPROCESS, "import sys", "sys.modules['subprocess'] = leak", CHILD],
         [SUBPROCESS, "from sys import modules", "modules.update(x)", CHILD],
+        [SUBPROCESS, "from sys import modules as m", "m.update(x)", CHILD],
+        [SUBPROCESS, "getattr(sys, 'modules').update(x)", CHILD],
     ],
 )
 def test_a_child_call_under_a_rebound_name_counts(lines: list[str]) -> None:
@@ -294,6 +296,7 @@ def test_a_child_call_under_a_rebound_name_counts(lines: list[str]) -> None:
         ["run_text('from os import environ')"],
         ["import os", "globals().update(vars(os))"],
         ["import os", "globals().update(os.__dict__)"],
+        ["import os", "scope.update(getattr(os, '__dict__'))"],
         ["import builtins", "builtins.exec(text)"],
         ["from builtins import exec as e", "e(text)"],
         ["eval(text)"],

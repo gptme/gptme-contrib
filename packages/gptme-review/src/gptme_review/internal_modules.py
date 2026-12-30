@@ -89,6 +89,8 @@ def _is_dynamic(node: ast.AST) -> bool:
         return node.id in _DYNAMIC_NAMES
     if isinstance(node, ast.Attribute):
         return node.attr == "__dict__"
+    if isinstance(node, ast.Constant):  # `getattr(os, "__dict__")`
+        return bool(node.value == "__dict__")
     if isinstance(node, ast.Import):
         return any(a.name.split(".")[0] in _DYNAMIC_MODULES for a in node.names)
     if isinstance(node, ast.ImportFrom):
@@ -107,7 +109,8 @@ def _bound_names(node: ast.AST) -> list[str]:
     if isinstance(node, ast.Import):
         return [alias.asname for alias in node.names if alias.asname]
     if isinstance(node, ast.ImportFrom):
-        return [alias.asname or alias.name for alias in node.names]
+        # Under another name `modules` is still `sys.modules`.
+        return [n for a in node.names for n in (a.name, a.asname) if n]
     if isinstance(node, ast.Global | ast.Nonlocal):
         return node.names
     if isinstance(node, ast.alias):
@@ -121,7 +124,8 @@ def _trusted_child_calls(tree: ast.Module, nodes: list[ast.AST]) -> set[str]:
     """The calls in ``_CHILD_CALLS`` that surely mean the standard library here."""
     bound = {name for node in nodes for name in _bound_names(node)}
     replaced = any(
-        isinstance(node, ast.Attribute)
+        (isinstance(node, ast.Constant) and node.value == "modules")
+        or isinstance(node, ast.Attribute)
         and (
             node.attr == "modules"
             or (not isinstance(node.ctx, ast.Load) and node.attr in _CHILD_FUNCTIONS)
