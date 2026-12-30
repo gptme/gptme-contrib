@@ -411,8 +411,9 @@ def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
     monkeypatch.setattr(github, "runs", runs)
     with pytest.raises(github.ApiError, match="1 of 2 days"):
         collect.collect(db, REPO, NOW, timedelta(days=2), 10)
-    # What was listed is kept for the next pass.
+    # What was listed is kept for the next pass, but it is no complete pass.
     assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+    assert db.execute("SELECT count(*) FROM collected").fetchone()[0] == 0
 
 
 def test_reading_stops_when_the_quota_is_used_up(monkeypatch) -> None:
@@ -705,6 +706,7 @@ def test_collect_classifies_listed_and_late_pushes_with_default_branch(db, monke
         (11, "master"),
         (12, "other"),
     ]
+    assert numbers(db)["collected_at"] == github.iso(NOW)
 
 
 def test_failed_log_download_keeps_run_retryable(db, monkeypatch):
@@ -994,3 +996,113 @@ def test_a_junit_report_may_have_any_xml_name(monkeypatch):
 
     monkeypatch.setattr(github, "_gh", gh)
     assert github.run_test_times("o/r", 1, ("junit-*",)) == {"tests.test_a::test_x": 2}
+
+
+# --- distributions, pushes and outcomes ----------------------------------------
+
+
+def numbers(db: sqlite3.Connection) -> dict[str, Any]:
+    result = measure.report(db, Config((REPO,), DEFAULT_LIMITS), NOW)
+    found: dict[str, Any] = result["repos"]["o/r"]
+    return found
+
+
+def test_an_unread_run_is_estimated_from_its_own_time(db) -> None:
+    for i in range(10):
+        add_run(db, i, ago(days=12, minutes=-i), minutes=30)
+        add_run(db, 100 + i, ago(days=2, minutes=-i), minutes=10)
+    add_run(db, 200, ago(days=12, minutes=-20), minutes=None)
+    add_run(db, 201, ago(days=2, minutes=-20), minutes=None)
+    runs = measure.run_minutes(db, "o/r", ago(days=14), ago(days=0))
+    found = {run["id"]: run["minutes"] for run in runs if run["estimated"]}
+    # 200 has 10 reads of its own time before it and 5 cheaper ones after it.
+    assert found == {200: 20, 201: 10}
+
+
+def test_per_pr_is_a_distribution_over_merged_pull_requests(db) -> None:
+    for pr in range(1, 6):
+        add_pr(db, pr, merged=ago(days=1))
+        # The draft run is older than the week and still part of the cost.
+        add_run(db, pr, ago(days=9), stage="draft", pr=pr, minutes=pr * 10)
+        add_run(db, 10 + pr, ago(days=2), stage="queue", pr=pr, minutes=pr * 10)
+    add_pr(db, 6)  # open
+    add_run(db, 6, ago(days=2), stage="pr", pr=6, minutes=999)
+    add_run(db, 7, ago(days=2), stage="master", minutes=999)
+    found = numbers(db)["per_pr"]
+    assert (found["count"], found["mean"], found["p50"]) == (5, 60, 60)
+    assert (found["p25"], found["p90"], found["p99"]) == pytest.approx((40, 92, 99.2))
+
+
+def test_a_pull_request_without_known_runs_is_not_a_free_one(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), stage="master")
+    found = numbers(db)["per_pr"]
+    assert (found["count"], found["mean"], found["without_runs"]) == (0, None, 1)
+
+
+def test_a_pull_request_older_than_the_ledger_is_marked(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))  # created 13 days ago
+    add_run(db, 1, ago(days=3), stage="pr", pr=1)
+    assert numbers(db)["per_pr"]["older_than_ledger"] == 1
+    add_run(db, 2, ago(days=14), stage="master")
+    assert numbers(db)["per_pr"]["older_than_ledger"] == 0
+
+
+def test_per_push_adds_the_workflows_of_one_commit(db) -> None:
+    add_run(db, 1, ago(days=2), stage="draft", pr=1, head_sha="a", minutes=10)
+    add_run(db, 2, ago(days=2), stage="pr", pr=1, head_sha="a", minutes=20)
+    # All skipped: a push that cost nothing.
+    skipped = {"conclusion": "skipped", "minutes": None}
+    add_run(db, 3, ago(days=2), stage="pr", pr=1, head_sha="b", **skipped)
+    add_run(db, 4, ago(days=9), stage="pr", pr=1, head_sha="c", minutes=50)
+    add_run(db, 5, ago(days=2), stage="master", head_sha="m", minutes=7)
+    add_run(db, 6, ago(days=2), stage="queue", pr=1, head_sha="q", minutes=999)
+    waits = {"conclusion": "action_required", "minutes": None}
+    add_run(db, 7, ago(days=2), stage="pr", pr=2, head_sha="d", **waits)
+    found = numbers(db)["per_push"]
+    assert (found["pr"]["count"], found["pr"]["mean"]) == (2, 15)
+    assert found["pr"]["previous_week"]["mean"] == 50
+    assert found["pr"]["days"] == {
+        ago(days=9)[:10]: {"count": 1, "mean": 50},
+        ago(days=2)[:10]: {"count": 2, "mean": 15},
+    }
+    assert (found["master"]["count"], found["master"]["mean"]) == (1, 7)
+
+
+def test_outcomes_count_cancelled_and_skipped_runs(db) -> None:
+    ends = [
+        "success",
+        "failure",
+        "timed_out",
+        "cancelled",
+        "skipped",
+        "action_required",
+    ]
+    for i, conclusion in enumerate(ends):
+        minutes = None if conclusion == "skipped" else 3
+        add_run(db, i, ago(days=1), conclusion=conclusion, minutes=minutes)
+    add_run(db, 9, ago(days=9), conclusion="cancelled", minutes=8)
+    add_run(db, 10, ago(days=1), status="in_progress", conclusion="", minutes=None)
+    found = numbers(db)["outcomes"]
+    assert found["runs"] == {"ok": 1, "failed": 2, "cancelled": 1, "skipped": 1}
+    assert found["days"][ago(days=9)[:10]]["cancelled"] == 1
+    assert found["cancelled_minutes"] == 3
+
+
+def test_workflows_keep_every_minute_and_run(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    for i in range(12):
+        add_run(db, i, ago(days=2), workflow=f"w{i}.yml", pr=1, minutes=i + 1)
+    add_run(db, 20, ago(days=9), workflow="old.yml", minutes=999)
+    found = numbers(db)["workflows"]
+    assert len(found) == measure.TOP_WORKFLOWS + 1
+    assert sum(row["minutes"] for row in found.values()) == sum(range(13))
+    assert found["(other)"]["runs"]["ok"] == 2
+    assert found["w11.yml"]["per_pr"]["p50"] == 12
+
+
+def test_a_repository_without_runs_is_named_as_missing(db) -> None:
+    add_run(db, 1, ago(days=2))
+    config = Config((REPO, Repo("o/quiet")), DEFAULT_LIMITS)
+    found = measure.report(db, config, NOW)
+    assert (found["missing"], list(found["repos"])) == (["o/quiet"], ["o/r"])

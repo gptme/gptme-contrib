@@ -393,6 +393,10 @@ def collect(
         # A gap would read as cheap CI, so it must not pass for a good run.
         missing = len(slices) - len(listed)
         raise github.ApiError(f"{missing} of {len(slices)} days not listed")
+    db.execute(
+        "INSERT OR REPLACE INTO collected VALUES (?, ?)", (repo.name, github.iso(now))
+    )
+    db.commit()
     late = [
         row["id"]
         for row in db.execute(
