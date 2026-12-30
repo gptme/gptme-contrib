@@ -27,7 +27,7 @@ BRIEF = "PRIVATE STANDUP BRIEF"
 class _Placed:
     """What Twilio and the voice server were sent for one outbound call."""
 
-    def __init__(self, monkeypatch, custom_params=None) -> None:
+    def __init__(self, monkeypatch, custom_params=None, unreachable=False) -> None:
         self.prepare: dict = {}
         self.twilio: dict = {}
 
@@ -37,6 +37,8 @@ class _Placed:
 
         def urlopen(request, timeout):
             self.url, self.prepare = request.full_url, json.loads(request.data)
+            if unreachable:
+                raise OSError("connection refused")
             return contextlib.nullcontext()
 
         monkeypatch.setattr(twilio_integration.urllib.request, "urlopen", urlopen)
@@ -94,12 +96,14 @@ async def _post(server, path: str, **kwargs) -> int:
         return (await http.post(path, **kwargs)).status_code
 
 
-async def _status(server, call_sid="CA1", signed=True) -> int:
+async def _status(
+    server, call_sid="CA1", signed=True, base="https://voice.example"
+) -> int:
     from twilio.request_validator import RequestValidator
 
     form = {"CallSid": call_sid, "CallStatus": "no-answer"}
     signature = RequestValidator("test-token").compute_signature(
-        "https://voice.example/outbound/status", form
+        f"{base}/outbound/status", form
     )
     headers = {"X-Twilio-Signature": signature if signed else "wrong"}
     return await _post(server, "/outbound/status", data=form, headers=headers)
@@ -168,6 +172,23 @@ def test_unanswered_call_closes_its_session(server, monkeypatch) -> None:
         await asyncio.sleep(0)
         assert _closed(server.made[0])
         assert server._prewarm_sessions == server._prewarm_call_sids == {}
+
+    asyncio.run(exercise())
+
+
+def test_status_is_accepted_for_a_public_url_with_a_path(server, monkeypatch) -> None:
+    base = "https://proxy.example/voice"
+    assert (
+        twilio_integration.server_url("wss://proxy.example/voice/twilio", "/x")
+        == f"{base}/x"
+    )
+
+    async def exercise() -> None:
+        assert await _status(server, base=base) == 403
+        env = {"TWILIO_AUTH_TOKEN": "test-token", "GPTME_VOICE_PUBLIC_BASE_URL": base}
+        monkeypatch.setattr(outbound_pickup, "_get_config_env", env.get)
+        assert await _status(server, base=base) == 200
+        assert await _status(server) == 200
 
     asyncio.run(exercise())
 
@@ -259,15 +280,8 @@ def test_only_a_signed_request_for_a_new_call_opens_a_session(
 
 
 def test_call_is_placed_when_the_voice_server_is_unreachable(monkeypatch) -> None:
-    def refuse(*_args, **_kwargs):
-        raise OSError("connection refused")
-
-    placed = _Placed(monkeypatch)
-    monkeypatch.setattr(twilio_integration.urllib.request, "urlopen", refuse)
-    twilio_integration._request_preparation(
-        OutboundCallSettings("AC1", "t", "+1", "wss://voice.example/twilio"), PHONE, "x"
-    )
-    assert placed.sid == "CA1"
+    placed = _Placed(monkeypatch, unreachable=True)
+    assert placed.prepare["call_sid"] == placed.sid == "CA1"
 
 
 def test_silence_stops_once_the_greeting_is_said(monkeypatch) -> None:

@@ -216,7 +216,7 @@ def build_connect_stream_twiml(
 </Response>"""
 
 
-def _server_url(stream_url: str, path: str) -> str:
+def server_url(stream_url: str, path: str) -> str:
     """The HTTP URL of *path* on the voice server that serves *stream_url*."""
     parsed = urlsplit(stream_url)
     scheme = {"ws": "http", "wss": "https"}[parsed.scheme]
@@ -237,7 +237,7 @@ def _request_preparation(
     )
     try:
         request = urllib.request.Request(
-            _server_url(settings.stream_url, PREPARE_PATH),
+            server_url(settings.stream_url, PREPARE_PATH),
             data=json.dumps(sign_stream_params(params, settings.auth_token)).encode(),
             headers={"Content-Type": "application/json"},
         )
@@ -316,7 +316,7 @@ def create_outbound_call(
         from_=settings.from_number,
         twiml=build_connect_stream_twiml(settings.stream_url, custom_params),
         # Sent once, when the call is over or was never answered.
-        status_callback=_server_url(settings.stream_url, STATUS_PATH),
+        status_callback=server_url(settings.stream_url, STATUS_PATH),
     )
     _request_preparation(settings, to_number, str(call.sid))
     if workspace is not None and (

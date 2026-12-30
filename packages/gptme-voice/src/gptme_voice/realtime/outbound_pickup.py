@@ -16,6 +16,8 @@ from .twilio_integration import (
     PREPARE_PATH,
     STATUS_PATH,
     _get_config_env,
+    build_stream_url,
+    server_url,
     verify_stream_params,
 )
 
@@ -74,11 +76,21 @@ async def _call_ended(server: "VoiceServer", request: Request) -> PlainTextRespo
         return PlainTextResponse("Forbidden", status_code=403)
     from twilio.request_validator import RequestValidator
 
-    host = request.headers.get("host", f"{server.host}:{server.port}")
-    if not RequestValidator(auth_token).validate(
-        f"https://{host}{STATUS_PATH}",
-        form,
-        request.headers.get("X-Twilio-Signature", ""),
+    # Twilio signs the URL it was given: the public one, which can have a path
+    # prefix that a proxy removes. The caller may have used another base URL.
+    bases = [
+        request.headers.get("host"),
+        _get_config_env("GPTME_VOICE_PUBLIC_BASE_URL"),
+        _get_config_env("TWILIO_PUBLIC_BASE_URL"),
+    ]
+    validator = RequestValidator(auth_token)
+    signature = request.headers.get("X-Twilio-Signature", "")
+    if not any(
+        validator.validate(
+            server_url(build_stream_url(base), STATUS_PATH), form, signature
+        )
+        for base in bases
+        if base
     ):
         logger.warning("Rejected call status with invalid Twilio signature")
         return PlainTextResponse("Forbidden", status_code=403)
