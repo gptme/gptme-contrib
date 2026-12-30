@@ -1070,13 +1070,21 @@ class OpenAIRealtimeClient:
             )
 
     async def inject_message(
-        self, text: str, *, label: str = "Subagent result"
+        self,
+        text: str,
+        *,
+        label: str = "Subagent result",
+        wait_until_idle: bool = False,
     ) -> None:
         """Inject a message into the conversation and trigger a response.
 
         Used to deliver async subagent results, and scheduled requests for the
         caller, into the voice conversation. ``label`` names the source.
+        With ``wait_until_idle`` a reply under way is finished first: the provider
+        would reject a second ``response.create`` and leave the message unanswered.
         """
+        while wait_until_idle and not self._response_idle.is_set():
+            await self._response_idle.wait()
         logger.info(f"Injecting message: {text[:100]}...")
         # A subagent task spawned from a tool callback inherits that tool's
         # socket binding. Its result is a new user message for the current

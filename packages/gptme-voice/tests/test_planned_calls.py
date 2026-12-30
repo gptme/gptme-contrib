@@ -10,6 +10,7 @@ from gptme_voice.realtime.planned_calls import (
     is_planned_call_fulfilled,
     load_pending_planned_calls,
     planned_call_guidance,
+    reconfirm_question,
     register_planned_call,
     skip_question,
     unasked_skip_question,
@@ -522,7 +523,7 @@ def test_a_rejected_fulfillment_attempt_owes_the_skip_question(tmp_path):
 
     # Too little of the prepared text was spoken to count as delivered.
     assert owed() is None
-    assert owed(attempted={plan["plan_id"]: 3}) == skip_question(plan)
+    assert owed(attempted={plan["plan_id"]: 3}) == reconfirm_question(plan)
     assert owed(attempted={"another-plan": 3}) is None
     # A reflexive attempt on an unrelated call owes nothing.
     unrelated = [say("assistant", "Hi Erik."), say("user", "Yeah, hi")]
@@ -691,10 +692,22 @@ def test_a_rejected_answer_to_the_skip_question_owes_it_once_more(tmp_path):
     assert "ask the same question once more" in rejected["error"]
     assert owed({}) is None
     attempt = {plan["plan_id"]: len(transcript)}
-    assert owed(attempt) == skip_question(plan)
-    transcript += [say("assistant", skip_question(plan)), say("user", "Yes.")]
+    assert owed(attempt) == reconfirm_question(plan)
+    transcript += [say("assistant", reconfirm_question(plan)), say("user", "Yes.")]
     assert owed(attempt) is None
     confirmed = fulfill(
         tmp_path, plan, transcript=transcript, caller_confirmation="Yes."
     )
     assert confirmed.get("status") == "fulfilled", confirmed
+
+
+def test_hangup_waits_for_the_reconfirmation_but_never_more_than_twice():
+    from gptme_voice.realtime.planned_calls import DeferOnce
+
+    question = ["first"]
+    defer = DeferOnce(lambda: question[0])
+    assert [defer(), defer()] == ["first", None]
+    question[0] = "again"  # The answer to the first question was rejected.
+    assert [defer(), defer()] == ["again", None]
+    question[0] = "third"
+    assert defer() is None

@@ -3436,7 +3436,9 @@ class VoiceServer:
                     self._connections[call_sid] = (websocket, realtime_client)
                     if live_call is not None:
                         live_call.inject = functools.partial(
-                            realtime_client.inject_message, label="Scheduled request"
+                            realtime_client.inject_message,
+                            label="Scheduled request",
+                            wait_until_idle=True,
                         )
                     # A reconnect arrived inside the idle window — keep grants and auth.
                     self._cancel_twilio_body_grant_idle_revoke(call_sid)
@@ -3521,7 +3523,17 @@ class VoiceServer:
             if not stop_received:
                 self._schedule_stream_auth_idle_discard(call_sid)
             # After the disconnect drained the last transcript turns.
-            metadata.update(outcomes_metadata(self._live_calls.close(live_call)))
+            # A drop without ``stop`` that we did not cause may still reconnect.
+            may_reconnect = not stop_received and not (
+                playback is not None and playback.terminating
+            )
+            outcomes = self._live_calls.close(
+                live_call,
+                reconnect_seconds=self._twilio_body_grant_idle_s
+                if may_reconnect
+                else 0.0,
+            )
+            metadata.update(outcomes_metadata(outcomes))
             await self._on_call_end(
                 caller_id,
                 "twilio",

@@ -43,7 +43,8 @@ class _Client:
     async def disconnect(self, **_kwargs):
         pass
 
-    async def inject_message(self, text, *, label="Subagent result"):
+    async def inject_message(self, text, *, label, wait_until_idle):
+        assert wait_until_idle
         if self.fail:
             raise RuntimeError("socket closed")
         self.injected.append((label, text))
@@ -54,7 +55,7 @@ class _Harness:
         self.server, self.url, self.clients, self.ended = server, url, clients, ended
 
     @contextlib.asynccontextmanager
-    async def call(self, sid="CAlive", caller=PHONE):
+    async def call(self, sid="CAlive", caller=PHONE, stop=True):
         custom = {
             "from_number": caller,
             "body_grant": self.server._mint_twilio_body_grant(caller, sid),
@@ -71,8 +72,10 @@ class _Harness:
             await stream.send(json.dumps({"event": "start", "start": start}))
             await _until(lambda: sid in self.server._connections)
             yield self.clients[-1]
-            await stream.send(json.dumps({"event": "stop"}))
-            await _until(lambda: len(self.ended) > before)
+            if stop:
+                await stream.send(json.dumps({"event": "stop"}))
+                await _until(lambda: len(self.ended) > before)
+        await _until(lambda: len(self.ended) > before)
 
     def schedule(self, **changes):
         values = {
@@ -189,6 +192,53 @@ def test_call_ending_before_delivery_falls_back_to_dialing(run, tmp_path):
 
     run(scenario)
     assert not (tmp_path / "state/voice-calls/delivered").exists()
+
+
+def test_a_dropped_stream_is_not_the_end_of_the_call(run):
+    async def scenario(h):
+        async with h.call(stop=False) as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+        await asyncio.sleep(0.3)
+        assert not scheduled.done(), "the stream may reconnect"
+        async with h.call() as client:
+            await _until(lambda: client.injected)
+            await client.speak(BRIEF)
+            assert await scheduled == "delivered"
+
+    run(scenario)
+
+
+def test_a_dropped_stream_that_never_returns_falls_back_to_dialing(run):
+    async def scenario(h):
+        h.server._twilio_body_grant_idle_s = 0.3
+        async with h.call(stop=False):
+            pass
+        assert await h.schedule() == "no_live_call"
+
+    run(scenario)
+
+
+def test_injection_waits_for_the_reply_under_way():
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    class Client(OpenAIRealtimeClient):
+        sent: list[str] = []
+
+        async def _send_event(self, event_type, data):
+            self.sent.append(event_type)
+
+    async def main():
+        client = Client(api_key="test")
+        client._response_idle.clear()
+        task = asyncio.create_task(client.inject_message("x", wait_until_idle=True))
+        await asyncio.sleep(0.01)
+        assert client.sent == []
+        client._response_idle.set()
+        await task
+        assert client.sent == ["conversation.item.create", "response.create"]
+
+    asyncio.run(main())
 
 
 def test_another_persons_call_does_not_receive_the_request(run):

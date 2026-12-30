@@ -179,6 +179,11 @@ def skip_question(plan: dict) -> str:
     return f"Does that cover the {plan['purpose']}, so I can skip the later call?"
 
 
+def reconfirm_question(plan: dict) -> str:
+    """The skip question again, after an answer that could not be accepted."""
+    return f"Just to confirm: does that cover the {plan['purpose']}, so I can skip the later call?"
+
+
 def _turns(transcript: Sequence[object], role: str) -> list[str]:
     return [
         getattr(turn, "text", "") or ""
@@ -264,12 +269,19 @@ def unasked_skip_question(
             and not is_planned_call_fulfilled(workspace, plan["plan_id"])
             and not asked
         ):
-            return skip_question(plan)
+            return (
+                reconfirm_question(plan)
+                if plan["plan_id"] in attempted
+                else skip_question(plan)
+            )
     return None
 
 
 class DeferOnce:
     """Yield an owed question once, so it can delay a hangup but never trap a caller.
+
+    A different question, such as a reconfirmation after a rejected answer, may
+    delay it once more. Two is the limit for a call.
 
     Only a question actually returned spends it, so a goodbye before the brief
     does not use it up. A failing check yields nothing and the hangup proceeds.
@@ -277,17 +289,19 @@ class DeferOnce:
 
     def __init__(self, check: Callable[[], str | None] | None):
         self._check = check
+        self._yielded: set[str] = set()
 
     def __call__(self) -> str | None:
-        if self._check is None:
+        if self._check is None or len(self._yielded) >= 2:
             return None
         try:
             question = self._check()
         except Exception:
             logger.exception("Pre-hangup question check failed")
             return None
-        if question:
-            self._check = None
+        if not question or question in self._yielded:
+            return None
+        self._yielded.add(question)
         return question
 
 

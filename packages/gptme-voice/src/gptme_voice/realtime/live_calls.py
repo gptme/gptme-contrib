@@ -6,8 +6,10 @@ once the assistant has spoken it; injecting it into the session is not enough,
 because the caller may hang up first and then the outbound call is still owed.
 """
 
+import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,7 +78,8 @@ def _spoken(transcript: Sequence[object]) -> set[str]:
 class _Injected:
     request: LiveRequest
     turns_before: int
-    at: str = field(default_factory=utc_now_iso)
+    at: str | None = None  # When the session received it; None until then.
+    task: asyncio.Task[None] | None = None
 
     def was_spoken(
         self, transcript: Sequence[object], attempted: Collection[str]
@@ -84,10 +87,13 @@ class _Injected:
         """Whether the assistant conveyed the request after receiving it."""
         # A reply already under way when the request arrived is not a reaction to
         # it: turns are stamped with the time their speech started.
+        at = self.at
+        if at is None:
+            return False
         after = [
             turn
             for turn in transcript[self.turns_before :]
-            if (getattr(turn, "at", None) or self.at) >= self.at
+            if (getattr(turn, "at", None) or at) >= at
         ]
         if not any(turn.strip() for turn in _turns(after, "assistant")):
             return False
@@ -133,19 +139,30 @@ class LiveCalls:
         # Also kept here: without a workspace, or when the write fails, there is
         # no receipt, and the scheduler may ask only after the call has ended.
         self._delivered: set[str] = set()
+        # Parties whose stream dropped and may reconnect, with the time limit.
+        self._dropped: dict[str, float] = {}
 
     def open(self, call: LiveCall) -> None:
+        self._dropped.pop(call.party, None)
         self._calls.append(call)
 
-    def close(self, call: LiveCall | None) -> dict[str, str]:
+    def close(
+        self, call: LiveCall | None, *, reconnect_seconds: float = 0.0
+    ) -> dict[str, str]:
         """Forget the call and return each injected request's outcome.
 
         An unspoken request is forgotten with it, so its scheduler sees no live
-        call and dials, or delivers it into the next call.
+        call and dials, or delivers it into the next call. During
+        ``reconnect_seconds`` the person still counts as on the phone.
         """
         if call is None or call not in self._calls:
             return {}
         self._calls = [other for other in self._calls if other is not call]
+        if reconnect_seconds > 0:
+            self._dropped[call.party] = time.monotonic() + reconnect_seconds
+        for injected in call.injected.values():
+            if injected.task is not None:
+                injected.task.cancel()
         return {
             request_id: "delivered" if self._settle(call, injected) else "not delivered"
             for request_id, injected in call.injected.items()
@@ -186,7 +203,10 @@ class LiveCalls:
         return True
 
     async def deliver(self, request: LiveRequest) -> str:
-        """Return ``delivered``, ``injected``, ``busy`` or ``no_live_call``."""
+        """Return ``delivered``, ``injected``, ``busy`` or ``no_live_call``.
+
+        ``injected`` means handed over or waiting for the current reply to end.
+        """
         path = self._receipt(request.request_id)
         if (
             request.request_id in self._delivered
@@ -205,22 +225,35 @@ class LiveCalls:
         for call in calls:
             if call.inject is None or call.is_ending():
                 continue
-            # Recorded before the await, so a concurrent retry cannot inject twice.
-            call.injected[request.request_id] = _Injected(request, len(call.transcript))
-            try:
-                await call.inject(request.message())
-            except Exception:
-                logger.exception("Could not inject request %s", request.request_id)
-                call.injected.pop(request.request_id, None)
-                continue
-            logger.info(
-                "Scheduled request %s injected into live call %s",
-                request.request_id,
-                call.call_sid,
+            # In the background: a reply under way can outlast the HTTP request.
+            injected = _Injected(request, len(call.transcript))
+            call.injected[request.request_id] = injected
+            injected.task = asyncio.create_task(
+                self._inject(call, call.inject, injected)
             )
             return "injected"
         # A call is starting or ending: ask again rather than ring over it.
-        return "busy" if calls else "no_live_call"
+        dropped = time.monotonic() < self._dropped.get(request.caller, 0.0)
+        return "busy" if calls or dropped else "no_live_call"
+
+    async def _inject(
+        self,
+        call: LiveCall,
+        inject: Callable[[str], Awaitable[None]],
+        injected: _Injected,
+    ) -> None:
+        request_id = injected.request.request_id
+        try:
+            await inject(injected.request.message())
+        except Exception:
+            # Forgotten, so the scheduler's next poll tries again.
+            logger.exception("Could not inject request %s", request_id)
+            call.injected.pop(request_id, None)
+            return
+        injected.at = utc_now_iso()
+        logger.info(
+            "Scheduled request %s injected into live call %s", request_id, call.call_sid
+        )
 
 
 def outcomes_metadata(outcomes: dict[str, str]) -> dict[str, str]:
