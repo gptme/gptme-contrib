@@ -3,13 +3,14 @@
 import asyncio
 import json
 import time
-from unittest.mock import AsyncMock
 
 import pytest
 from gptme_voice.realtime import server as server_mod
+from gptme_voice.realtime.live_client import GPTLiveClient
 from gptme_voice.realtime.openai_client import OpenAIRealtimeClient, SessionConfig
 from gptme_voice.realtime.pickup import CallContext, PreparedGreeting
 
+from .test_live_client import _call, _delegate, _QueueWebSocket, _settle
 from .test_server import _DummyToolBridge, _DummyTwilioWebSocket
 from .voice_fakes import _FakeRealtimeClient
 
@@ -100,32 +101,67 @@ def test_silence_is_fed_only_to_a_session_that_needs_it(needs_input) -> None:
     asyncio.run(exercise())
 
 
-def test_tool_call_before_pickup_waits_for_the_calls_handler(monkeypatch) -> None:
+_OPENAI_TOOL_TURN = [
+    {"type": "session.updated", "session": {}},
+    {"type": "response.created", "response": {}},
+    {
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_1",
+        "name": "get_time",
+        "arguments": "{}",
+    },
+    {"type": "response.done", "response": {"status": "completed"}},
+]
+_LIVE_TOOL_TURN = [
+    {"type": "session.started", "session": {}},
+    _delegate("response.created"),
+    _call("call_1", "get_time"),
+    _delegate("response.completed"),
+]
+
+
+@pytest.mark.parametrize(
+    "client_class,turn,output_event",
+    [
+        (OpenAIRealtimeClient, _OPENAI_TOOL_TURN, "conversation.item.create"),
+        (GPTLiveClient, _LIVE_TOOL_TURN, "response.item.create"),
+    ],
+    ids=["openai", "gpt-live"],
+)
+def test_tool_call_before_pickup_is_answered_by_the_calls_handler(
+    monkeypatch, client_class, turn, output_event
+) -> None:
+    """Through the real receive loop, which has to keep reading meanwhile."""
+
     async def exercise() -> None:
-        client = OpenAIRealtimeClient(api_key="test")
-        sent = AsyncMock()
-        monkeypatch.setattr(client, "_send_event", sent)
+        ws = _QueueWebSocket()
+
+        async def connect(*_args, **_kwargs):
+            return ws
+
+        monkeypatch.setattr(
+            "gptme_voice.realtime.openai_client.websockets.connect", connect
+        )
+        client = client_class(api_key="test")
         prepared = _prepare(client)
-        event = {
-            "type": "response.function_call_arguments.done",
-            "call_id": "call_1",
-            "name": "subagent",
-            "arguments": "{}",
-        }
-        tool = asyncio.create_task(client._handle_event(event))
+        await client.connect()
+        for event in turn:
+            ws.push(event)
         # Answer now: the greeting may depend on this tool's result.
         await asyncio.wait_for(prepared.ready.wait(), 1)
-        assert not sent.called
+        await _settle()
+        assert ws.inbox.empty(), "the receive loop is blocked"
+        assert output_event not in ws.types()
 
         client.on_function_call = lambda name, arguments: {"ran": name}
-        client._tool_response_lock = asyncio.Lock()
-        client._response_idle = asyncio.Event()
-        client._response_idle.set()
         await prepared.release({})
-        await asyncio.wait_for(tool, 1)
-        item = sent.call_args_list[0].args[1]["item"]
-        assert item["call_id"] == "call_1"
-        assert json.loads(item["output"]) == {"ran": "subagent"}
+        await _settle()
+        output = next(e for e in ws.sent if e["type"] == output_event)
+        assert output["item"]["call_id"] == "call_1"
+        assert json.loads(output["item"]["output"]) == {"ran": "get_time"}
+        # The provider is asked to go on, or the caller would hear nothing.
+        assert ws.types()[-1] == "response.create"
+        await client.disconnect()
 
     asyncio.run(exercise())
 

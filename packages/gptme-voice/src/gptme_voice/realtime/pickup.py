@@ -55,6 +55,10 @@ def _silent_frame(session_config: Any) -> bytes:
     return bytes(2 * int(session_config.input_sample_rate * _FRAME_SECONDS))
 
 
+def _no_handler(_name: str, _arguments: dict) -> dict:
+    return {"error": "This tool is not available."}
+
+
 class PreparedGreeting:
     """Holds what a session says until a call is there to hear it.
 
@@ -73,6 +77,10 @@ class PreparedGreeting:
         for name in _HELD_CALLBACKS:
             setattr(client, name, self._recorder(name))
         client.before_function_call = self._wait_for_call
+        # The client runs a tool off its receive loop, and keeps track of the
+        # call, only if a handler is set. The wait above ends after the call's
+        # own handler has replaced this one.
+        client.on_function_call = _no_handler
 
     def _recorder(self, name: str) -> Callable[..., None]:
         # Not a coroutine: recording must not yield, or release() could swap
