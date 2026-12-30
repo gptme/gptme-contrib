@@ -122,7 +122,7 @@ def validate_transition(
         return str(new)
     if force or intent == "operator_reopen":
         return str(new)
-    if intent == "sync_reopen" and old == "done" and new == "active":
+    if intent == "sync_reopen" and old == "done" and new == "todo":
         return str(new)
     # "requeue" needs no rule here: active -> todo/backlog is on the table. The name
     # stays accepted for callers that pass it.

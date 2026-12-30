@@ -3,6 +3,7 @@
 from pathlib import Path
 
 
+import json
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
@@ -101,10 +102,9 @@ def test_same_state_terminal_is_not_import_backfill(tmp_path, state):
 @pytest.mark.parametrize("intent", ["operator_reopen", "sync_reopen", "alert_refire"])
 def test_exceptional_reopen_clears_completed(tmp_path, intent):
     path = write_task(tmp_path, state="done", completed="2026-01-01")
-    target = "active" if intent == "sync_reopen" else "todo"
-    result = mutate_task(path, patch={"state": target}, intent=intent)
+    result = mutate_task(path, patch={"state": "todo"}, intent=intent)
     assert result.old_state == "done"
-    assert result.effective_state == target
+    assert result.effective_state == "todo"
     assert "completed" not in result.post.metadata
     assert result.post.metadata["tracking_issue"] == "org/repo#1"
 
@@ -743,7 +743,7 @@ def test_unblock_missing_completion_preserves_blocker(tmp_path, missing_from_sna
 
 
 @pytest.mark.parametrize(
-    "initial,remote,target", [("waiting", "CLOSED", "done"), ("done", "OPEN", "active")]
+    "initial,remote,target", [("waiting", "CLOSED", "done"), ("done", "OPEN", "todo")]
 )
 def test_sync_uses_completion_and_reopen_lifecycle(tmp_path, monkeypatch, initial, remote, target):
     from unittest.mock import patch
@@ -762,7 +762,9 @@ def test_sync_uses_completion_and_reopen_lifecycle(tmp_path, monkeypatch, initia
         patch("gptodo.cli.fetch_github_issue_details", return_value={}),
     ):
         result = CliRunner().invoke(cli, ["sync", "--update", "--json"])
+        rerun = CliRunner().invoke(cli, ["sync", "--json"])
     assert result.exit_code == 0, result.output
+    assert json.loads(rerun.output)["out_of_sync"] == 0, rerun.output
     post = frontmatter.load(path)
     assert post.metadata["state"] == target
     if target == "done":

@@ -5148,7 +5148,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         # Determine expected task state based on issue state
         expected_state = "done" if issue_state == "CLOSED" else (task.state or "active")
         if issue_state == "OPEN" and task.state == "done":
-            expected_state = "active"  # Reopened issue
+            expected_state = "todo"  # Reopened issue: work again, but nobody is on it yet
         if task.state == "cancelled":
             expected_state = "cancelled"  # External sync never revives cancellation.
 
@@ -5215,7 +5215,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
                 target = (
                     "done"
                     if issue_state == "CLOSED"
-                    else ("active" if fresh_state == "done" else fresh_state)
+                    else ("todo" if fresh_state == "done" else fresh_state)
                 )
                 return [("set", "state", target)]
 
