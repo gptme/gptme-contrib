@@ -431,7 +431,10 @@ gh_cache_fetch_and_store() {
 gh_cache_get_or_fetch() {
     local key="$1" ttl="$2" producer="$3" fallback="${4-}"
     if [ "$ttl" -le 0 ]; then
-        if eval "$producer"; then
+        # `gh api` prints the body of a refused call: only a success is an answer.
+        local fetched
+        if fetched=$(eval "$producer"); then
+            printf '%s\n' "$fetched"
             return 0
         fi
         if [ $# -ge 4 ]; then
@@ -1274,13 +1277,15 @@ _master_ci_created_since() {
     printf '%s\n' "$since"
 }
 
+# `gh api` instead of `gh run list`: a gh wrapper that sends the last ETag gets a
+# free 304 while nothing changed, which is nearly always so in a quiet repository.
 _list_default_branch_runs() {
     local repo=$1 branch=$2 extra=$3 cache_key=$4 since=$5
-    local created=""
-    [ -n "$since" ] && created="--created \">=${since}\""
+    local url="repos/$repo/actions/runs?branch=$branch&$extra&per_page=15&exclude_pull_requests=true"
+    [ -n "$since" ] && url="$url&created=%3E%3D$since"
     gh_cache_get_or_fetch "$cache_key" "$GH_CACHE_TTL_RUN" \
-        "gh run list --repo '$repo' --branch $branch $extra $created --limit 15 \
-            --json databaseId,name,conclusion,createdAt,event 2>/dev/null" \
+        "gh api '$url' --jq '[.workflow_runs[]
+            | {databaseId: .id, name, conclusion, createdAt: .created_at, event}]' 2>/dev/null" \
         "[]"
 }
 
@@ -1293,11 +1298,11 @@ check_master_ci() {
     local repo=$1
     local since fail_runs pass_runs push_runs runs
     since=$(_master_ci_created_since)
-    fail_runs=$(_list_default_branch_runs "$repo" master "--status failure" "run-master-failure-${repo}" "$since")
-    pass_runs=$(_list_default_branch_runs "$repo" master "--status success" "run-master-success-${repo}" "$since")
+    fail_runs=$(_list_default_branch_runs "$repo" master "status=failure" "run-master-failure-${repo}" "$since")
+    pass_runs=$(_list_default_branch_runs "$repo" master "status=success" "run-master-success-${repo}" "$since")
     # Fetch push runs separately so detached/manual runs cannot consume the
     # mixed-event result window and hide a real branch regression.
-    push_runs=$(_list_default_branch_runs "$repo" master "--event push" "run-master-push-created-${repo}" "$since")
+    push_runs=$(_list_default_branch_runs "$repo" master "event=push" "run-master-push-created-${repo}" "$since")
     [ -n "$fail_runs" ] || fail_runs='[]'
     [ -n "$pass_runs" ] || pass_runs='[]'
     [ -n "$push_runs" ] || push_runs='[]'
@@ -1306,9 +1311,9 @@ check_master_ci() {
 
     # Also try 'main' if master returned nothing.
     if [ "$runs" = "[]" ]; then
-        fail_runs=$(_list_default_branch_runs "$repo" main "--status failure" "run-main-failure-${repo}" "$since")
-        pass_runs=$(_list_default_branch_runs "$repo" main "--status success" "run-main-success-${repo}" "$since")
-        push_runs=$(_list_default_branch_runs "$repo" main "--event push" "run-main-push-created-${repo}" "$since")
+        fail_runs=$(_list_default_branch_runs "$repo" main "status=failure" "run-main-failure-${repo}" "$since")
+        pass_runs=$(_list_default_branch_runs "$repo" main "status=success" "run-main-success-${repo}" "$since")
+        push_runs=$(_list_default_branch_runs "$repo" main "event=push" "run-main-push-created-${repo}" "$since")
         [ -n "$fail_runs" ] || fail_runs='[]'
         [ -n "$pass_runs" ] || pass_runs='[]'
         [ -n "$push_runs" ] || push_runs='[]'
