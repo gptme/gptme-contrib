@@ -189,9 +189,47 @@ def test_archived_session_waits_for_a_run_that_can_read_its_bundle(env: Env) -> 
     assert f"v{V + 1} find the zebra" in env.texts()
 
 
-def test_step_that_names_no_harness_rebuilds(env: Env) -> None:
+@pytest.mark.parametrize("failure", ["missing-bundle", "parse-error"])
+def test_archived_upgrade_survives_repeated_unsuccessful_bundle_reads(
+    env: Env, tmp_path: Path, failure: str
+) -> None:
+    other = tmp_path / "other-bundles"
+    archive.seal(env.cc, env.bundles, older_than_days=7)
+    archive.seal(env.gptme, other, older_than_days=7)
+    env.build(archives=[env.bundles, other])
+    victim = env.cc[0]
+    victim.unlink()
+    env.build(archives=[env.bundles, other])
+    env.deploy(V + 1, "claude-code")
+
+    def broken(path: Path) -> None:
+        if failure == "parse-error" and path == victim:
+            raise ValueError("sealed transcript cannot be parsed yet")
+
+    env.on_read = broken
+    available = [other] if failure == "missing-bundle" else [env.bundles, other]
+    for _ in range(3):
+        env.build(archives=available)
+        with closing(open_reader(env.index)) as conn:
+            pending = conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (session_index.archived_rows.REPARSE_PENDING,),
+            ).fetchone()
+            assert pending is not None and str(victim) in pending[0]
+        assert "find the zebra" in env.texts()
+
+    env.on_read = lambda _: None
+    assert env.build(archives=[env.bundles, other]).reparsed == 1
+    assert f"v{V + 1} find the zebra" in env.texts()
+    assert env.build(archives=[env.bundles, other]).reparsed == 0
+
+
+@pytest.mark.parametrize("missing_descriptor", [False, True])
+def test_step_that_names_no_harness_rebuilds(env: Env, missing_descriptor: bool) -> None:
     env.build()
     env.deploy(V + 1)  # changes a table
+    if missing_descriptor:
+        env.monkeypatch.delitem(index_upgrade.UPGRADES, V + 1)
     env.deploy(V + 2, "gptme")
     assert index_upgrade.needs_rebuild(env.index)
     assert env.build().indexed == 4
@@ -247,11 +285,109 @@ def test_a_file_that_failed_is_tried_again_whatever_the_harness(env: Env) -> Non
     assert env.build().indexed == 3
 
 
+@pytest.mark.parametrize("error", [ValueError, OSError])
+def test_failed_upgrade_read_stays_due_until_it_succeeds(env: Env, error: type[Exception]) -> None:
+    env.build()
+    victim = env.cc[0]
+    before = victim.stat()
+    env.deploy(V + 1, "claude-code")
+
+    def broken(path: Path) -> None:
+        if path == victim:
+            raise error("cannot read this yet")
+
+    env.on_read = broken
+    assert env.build(paths=env.gptme).failed == 1
+    with closing(open_reader(env.index)) as conn:
+        assert index_upgrade.due(conn) == {str(victim)}
+    assert "find the zebra" in env.texts()
+    assert index_upgrade.due_share(env.index) == 0.25
+    assert env.build(paths=env.gptme).failed == 1
+
+    env.on_read = lambda _: None
+    assert victim.stat() == before  # retry must not depend on a changed fingerprint
+    assert env.build(paths=env.gptme).indexed == 1
+    assert env.reads == [victim]
+    assert f"v{V + 1} find the zebra" in env.texts()
+    assert index_upgrade.due_share(env.index) == 0
+    assert env.build(paths=env.gptme).indexed == 0
+
+
+def test_failed_continued_suffix_upgrade_stays_due(env: Env) -> None:
+    archive.seal(env.cc, env.bundles, older_than_days=7)
+    env.build(archives=[env.bundles])
+    victim = env.cc[0]
+    victim.unlink()
+    env.build(archives=[env.bundles])
+    _write(
+        victim,
+        [
+            {
+                "type": "user",
+                "sessionId": CC_ID.format(1),
+                "timestamp": "2026-04-01T10:00:00.000Z",
+                "message": {"role": "user", "content": "live suffix"},
+            }
+        ],
+    )
+    env.build(archives=[env.bundles])
+    with closing(open_reader(env.index)) as conn:
+        assert conn.execute(
+            "SELECT archived_prefix FROM sessions WHERE path = ?", (str(victim),)
+        ).fetchone() == (1,)
+    env.deploy(V + 1, "claude-code")
+
+    def broken(path: Path) -> None:
+        if path == victim:
+            raise ValueError("live suffix cannot be parsed yet")
+
+    env.on_read = broken
+    assert env.build(archives=[env.bundles]).failed == 1
+    with closing(open_reader(env.index)) as conn:
+        assert str(victim) in index_upgrade.due(conn)
+    assert "find the zebra" in env.texts()
+    assert "live suffix" in env.texts()
+
+    env.on_read = lambda _: None
+    assert env.build(paths=env.gptme, archives=[env.bundles]).indexed == 1
+    assert "find the zebra" in env.texts()  # sealed prefix is intentionally last-good
+    assert f"v{V + 1} live suffix" in env.texts()
+    assert index_upgrade.due_share(env.index) == 0
+
+
+def test_archived_row_without_a_file_record_keeps_its_upgrade_pending(env: Env) -> None:
+    archive.seal(env.cc, env.bundles, older_than_days=7)
+    env.build(archives=[env.bundles])
+    victim = env.cc[0]
+    victim.unlink()
+    env.build(archives=[env.bundles])
+    with closing(sqlite3.connect(env.index)) as conn:
+        conn.execute("DELETE FROM files WHERE path = ?", (str(victim),))
+        conn.commit()
+    env.deploy(V + 1, "claude-code")
+
+    env.build(archives=[env.bundles])
+    with closing(sqlite3.connect(env.index)) as conn:
+        pending, only = session_index.archived_rows.take_reparse_pending(conn)
+        assert pending and str(victim) in (only or ())
+    assert "find the zebra" in env.texts()  # no fingerprint: cannot identify a sealed member
+
+
+def test_fresh_index_needs_no_upgrade_descriptor(env: Env) -> None:
+    env.monkeypatch.delitem(index_upgrade.UPGRADES, V)
+    assert env.build().indexed == 4
+    with closing(open_reader(env.index)):
+        pass
+
+
 def test_every_version_says_how_older_indexes_reach_it() -> None:
     assert session_index.INDEX_VERSION in index_upgrade.UPGRADES
 
 
-def test_unrelated_file_that_failed_at_an_archived_path_does_not_take_its_rows(env: Env) -> None:
+@pytest.mark.parametrize("recorded_error", [False, True])
+def test_unrelated_file_that_failed_at_an_archived_path_does_not_take_its_rows(
+    env: Env, recorded_error: bool
+) -> None:
     """After a failed read the stored fingerprint is the new file's, the rows are not."""
     archive.seal(env.gptme, env.bundles, older_than_days=7)
     env.build(archives=[env.bundles])
@@ -267,6 +403,12 @@ def test_unrelated_file_that_failed_at_an_archived_path_does_not_take_its_rows(e
 
     env.on_read = broken
     assert env.build(archives=[env.bundles]).failed == 1
+    if recorded_error:
+        with closing(sqlite3.connect(env.index)) as conn:
+            conn.execute(
+                "UPDATE files SET error = 'old parser failure' WHERE path = ?", (str(victim),)
+            )
+            conn.commit()
     env.on_read = lambda _: None
     env.deploy(V + 1, "gptme")
     env.build(archives=[env.bundles])
@@ -331,3 +473,4 @@ def test_archived_collision_does_not_consume_the_bundle_upgrade(
     assert f"v{V + 1} find the gnu" in env.texts()
     assert "unrelated replacement" not in env.texts()
     assert env.build(archives=[env.bundles]).reparsed == 0
+    assert index_upgrade.due_share(env.index) == 0  # work moved to the bundle queue, then finished

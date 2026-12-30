@@ -6,7 +6,7 @@ between the two versions says which harnesses it touches (:data:`UPGRADES`),
 only those sessions are read again, in the live index. A run that stops part-way,
 or a further version deployed meanwhile, keeps the sessions already done.
 
-The stored version stays the old one until the run finishes. Unopenable sources
+The stored version stays the old one until the run finishes. Failed upgrade reads
 keep their old turns and remain due for later runs, without holding the version
 back; archived sessions wait for a run that can read their bundles.
 """
@@ -121,6 +121,13 @@ def begin(conn: sqlite3.Connection) -> None:
         f" LEFT JOIN sessions s ON s.path = f.path WHERE {where}",
         params,
     )
+    # Keep archived work visible even if its fingerprint record was lost. Without
+    # that record reparse cannot identify its bundle, so it remains pending.
+    conn.execute(
+        "INSERT OR IGNORE INTO upgrade_due SELECT s.path FROM sessions s"  # noqa: S608
+        f" LEFT JOIN files f ON f.path = s.path WHERE f.path IS NULL AND {where}",
+        params,
+    )
     conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (_TARGET, str(current)))
     conn.commit()
 
@@ -145,23 +152,30 @@ def hand_to_reparse(conn: sqlite3.Connection, paths: Collection[str]) -> set[str
     if not paths:
         return set()
     archived = {
-        path
-        for (path,) in conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL")
+        path: prefix
+        for path, prefix in conn.execute(
+            "SELECT path, archived_prefix FROM sessions WHERE archived_at IS NOT NULL"
+        )
         if path in paths
     }
     if archived:
         pending, only = archived_rows.take_reparse_pending(conn)
         everything = pending and only is None
-        archived_rows.mark_reparse_pending(conn, None if everything else archived.union(only or ()))
+        archived_rows.mark_reparse_pending(
+            conn, None if everything else set(archived).union(only or ())
+        )
     gone = {p for p in paths if not os.path.lexists(p)}
-    conn.executemany("DELETE FROM upgrade_due WHERE path = ?", [(p,) for p in gone])
+    # Ordinary archived sessions now belong to the persistent bundle queue. A
+    # continued session still owes its live suffix, even if that read fails.
+    handed = {p for p, prefix in archived.items() if not prefix}
+    conn.executemany("DELETE FROM upgrade_due WHERE path = ?", [(p,) for p in gone | handed])
     return set(paths) - gone
 
 
 def finish(conn: sqlite3.Connection) -> None:
     """Record that the index is of the current version. The caller commits.
 
-    A source that could not be opened stays in ``upgrade_due`` for later runs. It
+    A source that could not be read or parsed stays in ``upgrade_due`` for later runs. It
     does not hold the version back: one broken link would do that for good.
     """
     conn.execute(

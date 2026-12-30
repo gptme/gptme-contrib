@@ -1057,10 +1057,10 @@ def build_index(
                     same_file=same_file and str(source) not in errors,
                 ):
                     stats.indexed += 1
+                    if str(source) in due:
+                        index_upgrade.done(conn, str(source))
                 else:
                     stats.failed += 1
-                if str(source) in due:
-                    index_upgrade.done(conn, str(source))
                 pending += 1
                 if pending >= COMMIT_EVERY:
                     conn.commit()
