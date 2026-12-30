@@ -137,6 +137,12 @@ _SSH_ARG_OPTS = frozenset(
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _HEREDOC_OPERATOR = re.compile(r"<<(-?)[ \t]*((?:'[^'\n]*'|\"[^\"\n]*\"|\\.|[^\s;&|<>()'\"\\])+)")
 _HEREDOC_FILE = "__heredoc_{}__"
+_SHELL_WORD = r"(?:'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\.|[^\s;&|<>()'\"\\])+"
+_REDIRECT_OR_WORD = re.compile(
+    rf"(\d*)(&>>?|<<<|<>|<&|>&|>>|>\||<|>)[ \t]*({_SHELL_WORD})|{_SHELL_WORD}", re.DOTALL
+)
+# Commands that leave the stdin they share with a later command alone.
+_IGNORES_STDIN = frozenset({"cd", "set", "export", "true", ":", "echo", "umask", "mkdir"})
 _BAD_EXIT = re.compile(r"(?i)(?:(?:command |process )?exit(?:ed with)? code:? )[1-9]\d*\.?")
 _BAD_JOB = re.compile(r"(?m)^\*\*Job #\d+\*\* - Finished \(exit code: [1-9]\d*\)")
 # gptme's watch tool returns "Armed watch wN (kind): ..." when the probe is
@@ -214,45 +220,69 @@ def _watch_command(m: NormalizedMessage) -> str:
     return rest[0] if len(rest) == 1 else shlex.join(rest)
 
 
-def _reads_shell_stdin(tokens: list[str], depth: int = 0) -> bool:
-    """Recognize a shell executable reading stdin, not a shell-named argument.
+def _shell_script(args: list[str], stdin: str | None) -> tuple[str | None, bool]:
+    """The script a shell runs with ``args``, and whether it is a ``-c`` string.
 
-    Conservatively support direct shells, simple prefixes and SSH. Script files
-    and ``-c`` commands consume stdin as data, not as the script itself.
+    Without ``-c`` or a script file the shell reads ``stdin``. None means that it
+    runs nothing we can see.
     """
-    if not tokens or depth > _MAX_UNWRAP_DEPTH:
-        return False
-    if _ENV_ASSIGN.match(tokens[0]) or _basename(tokens[0]) in _SIMPLE_WRAPPERS:
-        return _reads_shell_stdin(tokens[1:], depth + 1)
-    base = _basename(tokens[0])
-    if base == "env":
-        i = 1
-        while i < len(tokens) and (tokens[i].startswith("-") or _ENV_ASSIGN.match(tokens[i])):
-            i += 2 if tokens[i] in ("-u", "--unset", "-C", "--chdir") else 1
-        return _reads_shell_stdin(tokens[i:], depth + 1)
-    if base == "ssh":
-        i = 1
-        while i < len(tokens) and tokens[i].startswith("-"):
-            i += 2 if tokens[i] in _SSH_ARG_OPTS else 1
-        # ssh joins its command arguments for the remote shell.
-        remote = " ".join(tokens[i + 1 :])
-        return _reads_shell_stdin(_tokenize(remote), depth + 1)
-    if base not in ("bash", "sh", "zsh", "dash"):
-        return False
-    stdin_mode = False
-    for i, token in enumerate(tokens[1:], 1):
-        if token == "--":
-            return stdin_mode or i == len(tokens) - 1
-        if not token.startswith("-"):
-            return stdin_mode
-        if not token.startswith("--"):
-            if "c" in token[1:]:
-                return False
-            stdin_mode = stdin_mode or "s" in token[1:]
-        else:
-            # Unknown long options may consume an operand: do not guess.
-            return False
-    return True
+    command = from_stdin = False
+    i = 0
+    while i < len(args) and args[i][:1] in ("-", "+") and args[i]:
+        option = args[i]
+        i += 1
+        if option in ("-", "--"):
+            break
+        if option.startswith("--"):
+            if option in ("--help", "--version"):
+                return None, False
+            i += option in ("--rcfile", "--init-file")
+            continue
+        i += option.count("o") + option.count("O")  # each takes an option name
+        if option[0] == "-":
+            if "n" in option or "D" in option:
+                return None, False  # only checks or prints the script
+            command = command or "c" in option
+            from_stdin = from_stdin or "s" in option
+    operands = args[i:]
+    if command:
+        return (operands[0] if operands else None), True
+    if from_stdin or not operands or operands[0] in ("/dev/stdin", "/dev/fd/0"):
+        return stdin, False
+    return None, False
+
+
+def _ssh_command(args: list[str]) -> tuple[list[str], bool]:
+    """The remote command of ``ssh args``, and whether it gets our stdin."""
+    reads_stdin = runs = True
+    host = False
+    i = 0
+    while i < len(args):
+        option = args[i]
+        if not option.startswith("-") or option == "-":
+            if host:
+                break
+            host = True  # ssh also accepts options after the destination
+            i += 1
+            continue
+        i += 1
+        if option == "--":
+            i += not host
+            break
+        for k, flag in enumerate(option[1:], 2):
+            if flag in "nf":
+                reads_stdin = False
+            if flag in "NVGQOW":
+                runs = False
+            if f"-{flag}" in _SSH_ARG_OPTS:
+                value = option[k:]
+                if not value:
+                    value = args[i] if i < len(args) else ""
+                    i += 1
+                if flag == "o" and re.fullmatch(r"(?i)StdinNull[ =]+yes", value.strip()):
+                    reads_stdin = False
+                break
+    return (args[i:] if runs else []), reads_stdin
 
 
 _NEGATED_COMPOUND = re.compile(r"(?<![^\s;&|(])!\s+(?=(?:\{|\(|if|for|while|until|case)(?:\s|\())")
@@ -438,12 +468,15 @@ class _Walk:
     successful exit means that every operand ran.
     """
 
-    def __init__(self, cmd: str, via: tuple[str, ...], depth: int) -> None:
+    def __init__(self, cmd: str, via: tuple[str, ...], depth: int, stdin: str | None) -> None:
         self.via = via
         self.depth = depth
         self.found: list[_ParsedLaunch] = []
+        self.stdin = stdin  # what the next command reads, None when not known
+        self.redirected: dict[int, int] = {}  # node id -> end of its redirects
         source, self.heredocs, self.negated = _cut_heredocs(cmd)
-        root = _PARSER.parse(source.encode(errors="replace")).root_node
+        self.source = source.encode(errors="replace")
+        root = _PARSER.parse(self.source).root_node
         self.visit(root, False, _OUTER_DECIDES.get())
 
     def add(self, launches: list[_ParsedLaunch], conditional: bool) -> None:
@@ -465,8 +498,12 @@ class _Walk:
             # means that this command failed.
             decides = decides and node.start_byte not in self.negated
             commands = [c for c in node.named_children if c.type != "comment"]
+            inherited = self.stdin
+            self.stdin, own = self.stdin_of(node)
             for child in commands:
                 self.visit(child, conditional, decides and child == commands[-1])
+            if own:
+                self.stdin = inherited
         elif kind == "list":
             left, operator, right = children[0], children[1].type, children[-1]
             either = operator == "||"
@@ -477,75 +514,85 @@ class _Walk:
             # to the last command only.
             body = node.child_by_field_name("body")
             redirects = [c for c in node.named_children if c != body]
-            if body is not None:
-                self.visit(body, conditional, decides)
             command, skipped = _last_command(body, conditional, decides)
+            if body is not None:
+                self.redirected[command.id] = node.end_byte
+                self.visit(body, conditional, decides)
             for redirect in redirects:
-                self.redirect(redirect, command, skipped, decides)
+                self.redirect(redirect, skipped)
         else:
             if kind == "command":
                 words = [
                     c
                     for c in node.named_children
-                    if c.type != "variable_assignment" and not c.type.endswith("_redirect")
+                    if c.type != "variable_assignment"
+                    and not c.type.endswith("_redirect")
+                    and not self.is_descriptor(c)
                 ]
                 tokens = [_word(c) for c in words]
-                self.add(self.unwrap(tokens, decides), conditional)
+                stdin, own = self.stdin_of(node)
+                self.add(self.unwrap(tokens, decides, stdin), conditional)
+                if not own and tokens and _basename(tokens[0]) not in _IGNORES_STDIN:
+                    self.stdin = None
             inner = conditional or kind in _BRANCHES
             for child in children:
                 if child.type.endswith("_redirect"):
-                    self.redirect(child, node, conditional, decides and kind == "command")
+                    self.redirect(child, conditional)
                 else:
                     self.visit(child, inner, False)
+                if kind == "pipeline":
+                    self.stdin = None  # the next command reads the pipe
 
-    def unwrap(self, tokens: list[str], decides: bool) -> list[_ParsedLaunch]:
+    def unwrap(self, tokens: list[str], decides: bool, stdin: str | None) -> list[_ParsedLaunch]:
         reset = _OUTER_DECIDES.set(_OUTER_DECIDES.get() and decides)
         try:
-            return _extract_from_tokens(tokens, self.via, self.depth)
+            return _extract_from_tokens(tokens, self.via, self.depth, stdin)
         finally:
             _OUTER_DECIDES.reset(reset)
 
-    def redirect(self, node: Any, command: Any, conditional: bool, decides: bool) -> None:
-        heredoc_name = next(
-            (t for c in node.named_children if (t := _text(c)) in self.heredocs), None
-        )
-        heredoc = self.heredocs[heredoc_name] if heredoc_name else None
-        if heredoc is None or heredoc_name is None:
+    def redirect(self, node: Any, conditional: bool) -> None:
+        """Count the substitutions that this shell runs to build a redirect."""
+        name = next((t for c in node.named_children if (t := _text(c)) in self.heredocs), None)
+        if name is None:
             self.visit(node, conditional, False)
-            return
-        tokens = [
-            _word(c)
-            for c in (command.named_children if command is not None else ())
-            if not c.type.endswith("_redirect")
-        ]
-        body = heredoc.body
-        if not heredoc.literal:
-            # This shell runs the substitutions first; the command gets the output.
-            body, commands = _expand_heredoc(body)
-            for command_text in commands:
+        elif not self.heredocs[name].literal:
+            for command_text in _expand_heredoc(self.heredocs[name].body)[1]:
                 self.nested(command_text, conditional, False)
-        if self._is_stdin(node.parent, heredoc_name) and _reads_shell_stdin(tokens):
-            self.nested(body, conditional, decides)
 
-    def _is_stdin(self, owner: Any, name: str) -> bool:
-        """True when the heredoc ``name`` is what the command reads as stdin.
+    def is_descriptor(self, node: Any) -> bool:
+        """The grammar reads the ``0`` of ``bash 0<<EOF`` as an argument."""
+        return _text(node).isdecimal() and self.source[node.end_byte :][:1] in (b"<", b">")
 
-        ``bash 3<<EOF`` fills descriptor 3, and a later ``< file`` or ``<<< x``
-        replaces an earlier heredoc: the last stdin redirect is the one read.
+    def stdin_of(self, node: Any) -> tuple[str | None, bool]:
+        """The text ``node`` reads on descriptor 0 (None: unknown), and if a redirect set it.
+
+        Applies the redirects in order, as the shell does. They are read from the
+        source because the grammar misplaces descriptors (``< a 0<&-``).
         """
-        last: str | None = None
-        for c in owner.named_children:
-            if c.type == "herestring_redirect":
-                last = ""
-            elif c.type == "file_redirect":
-                text = _text(c)
-                fd = c.child_by_field_name("descriptor")
-                operator = text[len(_text(fd)) :].lstrip() if fd is not None else text
-                if operator.startswith("<") and not operator.startswith(("<&", "<>")):
-                    if fd is None or _text(fd) == "0":
-                        dest = c.child_by_field_name("destination")
-                        last = _text(dest) if dest is not None else ""
-        return last == name
+        start = node.start_byte if node.type == "command" else node.end_byte
+        end = self.redirected.get(node.id, node.end_byte)
+        source = _mask_substitutions(self.source, node, start, end)
+        fds: dict[int, str | None] = {0: self.stdin}
+        own = False
+        for m in _REDIRECT_OR_WORD.finditer(source):
+            operator, word = m[2], m[3]
+            if not operator:
+                continue
+            fd = int(m[1] or (0 if operator[0] == "<" else 1))
+            own = own or fd == 0
+            if operator == "<" and word in self.heredocs:
+                heredoc = self.heredocs[word]
+                fds[fd] = heredoc.body if heredoc.literal else _expand_heredoc(heredoc.body)[0]
+            elif operator == "<<<":
+                fds[fd] = " ".join(_tokenize(word))
+            elif operator in ("<&", ">&") and (copied := re.fullmatch(r"(\d+)(-?)", word)):
+                other = int(copied[1])
+                fds[fd] = fds.get(other)
+                if copied[2] and other != fd:
+                    fds[other] = None
+            else:
+                fds[fd] = None  # closed, or a file we cannot see
+        return fds[0], own
 
     def nested(self, text: str, conditional: bool, decides: bool) -> None:
         reset = _OUTER_DECIDES.set(_OUTER_DECIDES.get() and decides)
@@ -554,6 +601,27 @@ class _Walk:
         finally:
             _OUTER_DECIDES.reset(reset)
         self.add(found, conditional)
+
+
+def _mask_substitutions(source: bytes, node: Any, start: int, end: int) -> str:
+    """``source[start:end]`` with each substitution in it replaced by ``_``."""
+    root = node.parent if node.end_byte < end and node.parent is not None else node
+    while root.end_byte < end and root.parent is not None:
+        root = root.parent
+    kept: list[bytes] = []
+    at = start
+    stack = [root]
+    while stack:
+        child = stack.pop()
+        if child.end_byte <= at or child.start_byte >= end:
+            continue
+        if child.type in ("command_substitution", "process_substitution"):
+            kept += [source[at : child.start_byte], b"_"]
+            at = child.end_byte
+        else:
+            stack.extend(reversed(child.children))
+    kept.append(source[at:end])
+    return b"".join(kept).decode(errors="replace")
 
 
 def _expand_heredoc(body: str) -> tuple[str, list[str]]:
@@ -590,7 +658,7 @@ def _unescape_heredoc(text: bytes) -> bytes:
 
 def _last_command(node: Any, conditional: bool, decides: bool) -> tuple[Any, bool]:
     """The command that gets a trailing redirect, and whether it may be skipped."""
-    while node is not None and node.type in ("list", "pipeline"):
+    while node is not None and node.type in ("list", "pipeline", "negated_command"):
         if node.type == "list":
             either = node.children[1].type == "||"
             conditional = conditional or either or not decides
@@ -599,15 +667,18 @@ def _last_command(node: Any, conditional: bool, decides: bool) -> tuple[Any, boo
     return node, conditional
 
 
-def _extract_from_command(cmd: str, via: tuple[str, ...], depth: int = 0) -> list[_ParsedLaunch]:
+def _extract_from_command(
+    cmd: str, via: tuple[str, ...], depth: int = 0, stdin: str | None = None
+) -> list[_ParsedLaunch]:
     if depth > _MAX_UNWRAP_DEPTH or not cmd.strip():
         return []
-    return _Walk(cmd, via, depth).found
+    return _Walk(cmd, via, depth, stdin).found
 
 
 def _extract_from_tokens(
-    tokens: list[str], via: tuple[str, ...], depth: int
+    tokens: list[str], via: tuple[str, ...], depth: int, stdin: str | None = None
 ) -> list[_ParsedLaunch]:
+    """The launches of one command; ``stdin`` is the text it reads, if known."""
     if depth > _MAX_UNWRAP_DEPTH or not tokens:
         return []
 
@@ -737,40 +808,19 @@ def _extract_from_tokens(
             return _extract_from_tokens(rem, next_via, depth + 1)
 
         if base == "ssh":
-            i += 1
-            while i < len(tokens) and tokens[i].startswith("-"):
-                if tokens[i] in _SSH_ARG_OPTS and i + 1 < len(tokens):
-                    i += 2
-                else:
-                    i += 1
-            if i < len(tokens):
-                i += 1  # destination [user@]host
-            rem = tokens[i:]
-            if not rem:
-                return []
-            next_via = (*cur_via, "ssh")
-            if len(rem) == 1:
-                return _extract_from_command(rem[0], next_via, depth + 1)
-            return _extract_from_command(" ".join(rem), next_via, depth + 1)
+            remote, reads_stdin = _ssh_command(tokens[i + 1 :])
+            # ssh joins its arguments for the remote shell.
+            return _extract_from_command(
+                " ".join(remote), (*cur_via, "ssh"), depth + 1, stdin if reads_stdin else None
+            )
 
         if base in ("bash", "sh", "zsh", "dash"):
-            j = i + 1
-            cmd_arg: str | None = None
-            while j < len(tokens):
-                t = tokens[j]
-                if t == "--":
-                    break
-                if t.startswith("-") and "c" in t[1:] and not t.startswith("--"):
-                    if j + 1 < len(tokens):
-                        cmd_arg = tokens[j + 1]
-                    break
-                if t.startswith("-"):
-                    j += 1
-                    continue
-                break
-            if cmd_arg is not None:
-                return _extract_from_command(cmd_arg, (*cur_via, f"{base}-c"), depth + 1)
-            return []
+            script, is_command = _shell_script(tokens[i + 1 :], stdin)
+            if script is None:
+                return []
+            if is_command:
+                return _extract_from_command(script, (*cur_via, f"{base}-c"), depth + 1, stdin)
+            return _extract_from_command(script, tuple(cur_via), depth + 1)
 
         if base == "systemd-run":
             i += 1

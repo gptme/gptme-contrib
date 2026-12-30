@@ -821,3 +821,52 @@ def test_list_valued_command_keeps_its_argument_boundaries() -> None:
 def test_heredoc_feeds_a_shell_only_when_it_is_the_stdin_read(cmd: str, count: int) -> None:
     got = ephemeral_launches(_shell_call(cmd), "claude-code")
     assert got["count"] == count
+
+
+_TASK = "codex exec --ephemeral task"
+
+
+@pytest.mark.parametrize(
+    ("command", "count"),
+    [
+        # Redirects apply in order; closing or copying descriptor 0 counts too.
+        (f"bash <<'EOF' 0<&-\n{_TASK}\nEOF", 0),
+        (f"bash <<'EOF' <&-\n{_TASK}\nEOF", 0),
+        (f"bash <<'EOF' <&3 3</dev/null\n{_TASK}\nEOF", 0),
+        (f"bash 3<<'EOF' <&3\n{_TASK}\nEOF", 1),
+        (f"bash <<'EOF' 0<&0 2>&1\n{_TASK}\nEOF", 1),
+        (f"bash <<'EOF' < <(true)\n{_TASK}\nEOF", 0),
+        (f"bash <<< '{_TASK}'", 1),
+        (f"cat <<< '{_TASK}'", 0),
+        # ssh can keep the heredoc from the remote command.
+        (f"ssh -n worker 'bash -s' <<'EOF'\n{_TASK}\nEOF", 0),
+        (f"ssh -Tn worker bash <<'EOF'\n{_TASK}\nEOF", 0),
+        (f"ssh -f worker bash <<'EOF'\n{_TASK}\nEOF", 0),
+        (f"ssh -o StdinNull=yes worker bash <<'EOF'\n{_TASK}\nEOF", 0),
+        (f"ssh worker -n bash <<'EOF'\n{_TASK}\nEOF", 0),
+        (f"ssh -lnobody worker bash <<'EOF'\n{_TASK}\nEOF", 1),
+        (f"ssh -N worker '{_TASK}'", 0),
+        (f"ssh worker 'cd work && bash -s' <<'EOF'\n{_TASK}\nEOF", 1),
+        (f"ssh worker 'cat > script; bash' <<'EOF'\n{_TASK}\nEOF", 0),
+        # Shell options with a value.
+        (f"bash -o pipefail -c '{_TASK}'", 1),
+        (f"bash -euo pipefail -c '{_TASK}'", 1),
+        (f"bash -O extglob +o posix -c '{_TASK}'", 1),
+        (f"bash -c -e '{_TASK}'", 1),
+        (f"bash --rcfile file -c '{_TASK}'", 1),
+        (f"bash -n -c '{_TASK}'", 0),
+        (f"bash script.sh -c '{_TASK}'", 0),
+        (f"bash -o pipefail <<'EOF'\n{_TASK}\nEOF", 1),
+        (f"bash -s -- argument <<'EOF'\n{_TASK}\nEOF", 1),
+        (f"bash -o pipefail script.sh <<'EOF'\n{_TASK}\nEOF", 0),
+        # The same wrappers are understood for a script on stdin.
+        (f"timeout 60 bash <<'EOF'\n{_TASK}\nEOF", 1),
+        (f"{{ cd /; bash; }} <<'EOF'\n{_TASK}\nEOF", 1),
+        (f"{{ bash; bash; }} <<'EOF'\n{_TASK}\nEOF", 1),
+        (f"true | bash <<'EOF'\n{_TASK}\nEOF", 1),
+    ],
+)
+def test_one_reading_of_shell_options_and_stdin(command: str, count: int) -> None:
+    got = ephemeral_launches(_shell_call(command), "claude-code")
+    assert got is not None
+    assert (got["count"], got["observable_launches"]) == (count, count)
