@@ -49,7 +49,9 @@ from .launch import run_launch
     help="Mark the launched child as running with transcript persistence disabled.",
 )
 @click.argument("cmd", nargs=-1, required=True, type=click.UNPROCESSED)
+@click.pass_context
 def launch_command(
+    ctx: click.Context,
     ledger: Path | None,
     host: str | None,
     caller_harness: str | None,
@@ -58,7 +60,7 @@ def launch_command(
     child_session_id: str | None,
     persistence_off: bool | None,
     cmd: tuple[str, ...],
-) -> int:
+) -> None:
     """Run CMD as a child process and record start/end launch events.
 
     Pass ``--`` before CMD so flags meant for the child are not parsed by
@@ -66,13 +68,15 @@ def launch_command(
 
         gptme-sessions launch -- claude -p "hello" --session-id <uuid>
     """
-    return run_launch(
-        cmd,
-        ledger_path=ledger,
-        host=host,
-        caller_harness=caller_harness,
-        caller_session_id=caller_session_id,
-        child_harness=child_harness,
-        child_session_id=child_session_id,
-        persistence_off=persistence_off,
+    ctx.exit(
+        run_launch(
+            cmd,
+            ledger_path=ledger,
+            host=host,
+            caller_harness=caller_harness,
+            caller_session_id=caller_session_id,
+            child_harness=child_harness,
+            child_session_id=child_session_id,
+            persistence_off=persistence_off,
+        )
     )

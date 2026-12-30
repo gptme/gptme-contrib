@@ -16,6 +16,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from gptme_sessions.launch import (
     LAUNCH_CHILD_HARNESS_ENV,
     LAUNCH_ID_ENV,
@@ -302,6 +304,32 @@ def test_cli_launch_overrides_and_exit_code(tmp_path: Path) -> None:
     assert events[0]["persistence_off"] is True
     assert events[1]["exit_code"] == 7
     assert events[1]["status"] == "nonzero"
+
+
+@pytest.mark.parametrize("exit_code", [0, 42])
+def test_standalone_click_launch_preserves_child_exit_code(tmp_path: Path, exit_code: int) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from gptme_sessions.reader_cli import cli; cli()",
+            "launch",
+            "--ledger",
+            str(ledger),
+            "--",
+            sys.executable,
+            "-c",
+            f"raise SystemExit({exit_code})",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == exit_code, proc.stderr
+    events = read_launch_events(ledger)
+    assert [event["event"] for event in events] == ["start", "end"]
+    assert events[1]["exit_code"] == exit_code
 
 
 def test_inspect_command_handles_equals_flags() -> None:
