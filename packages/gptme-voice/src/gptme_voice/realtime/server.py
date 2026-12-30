@@ -2213,8 +2213,6 @@ class VoiceServer:
             client.resume_as_of = prepared_at  # type: ignore[attr-defined]
             await client.connect()
             prepared.start()
-            # A caller who hung up while it rang and redialed left one behind.
-            self._reap_prewarm_entry(from_number)
             self._prewarm_sessions[from_number] = (client, time.monotonic())
             # Guarantee eviction even if no further call ever arrives
             # (_evict_stale_prewarms otherwise only runs on the next inbound).
@@ -2223,7 +2221,7 @@ class VoiceServer:
             )
             logger.info("Pre-warm ready for %s", from_number)
         except asyncio.CancelledError:
-            # Claim timed out and cancelled us (or the server is shutting
+            # Claim timed out or a redial replaced us (or the server is shutting
             # down): close the half-open provider session instead of leaking it.
             logger.info("Pre-warm cancelled for %s", from_number)
             if client is not None:
@@ -2243,7 +2241,16 @@ class VoiceServer:
         include_web_search: bool = False,
         load_context: bool = False,
     ) -> None:
-        """Start a pre-warm task for from_number and track it for claiming."""
+        """Start a pre-warm task for from_number and track it for claiming.
+
+        A caller who hung up while it rang and redialed left an earlier one
+        behind, stored or still running. Drop it, so it can't be claimed in
+        place of this one or overwrite it by finishing last.
+        """
+        earlier = self._prewarm_tasks.get(from_number)
+        if earlier is not None:
+            earlier.cancel()
+        self._reap_prewarm_entry(from_number)
         task = asyncio.create_task(
             self._prewarm_for_inbound(from_number, include_web_search, load_context)
         )
@@ -2323,6 +2330,11 @@ class VoiceServer:
                         await task
                     # Defensive: reap anything stored despite the paths above.
                     self._reap_prewarm_entry(from_number)
+                    return None
+                except asyncio.CancelledError:
+                    if not task.cancelled():
+                        raise
+                    # A redial replaced it; what is stored now is that call's.
                     return None
                 except Exception:
                     pass  # failure already logged by _prewarm_for_inbound

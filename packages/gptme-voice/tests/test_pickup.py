@@ -344,3 +344,62 @@ def test_redial_while_ringing_closes_the_first_prepared_session(
         assert server._prewarm_sessions[PHONE][0] is made[1]
 
     asyncio.run(exercise())
+
+
+def test_redial_drops_a_first_preparation_that_is_still_running(
+    phone, monkeypatch
+) -> None:
+    """The first call's session must not replace the second's by finishing last."""
+    server, ring, *_ = phone
+    first_may_connect = asyncio.Event()
+    made: list[_Client] = []
+
+    class _SlowFirst(_Client):
+        async def connect(self) -> None:
+            if self is made[0]:
+                await first_may_connect.wait()
+            await super().connect()
+
+    monkeypatch.setattr(
+        server,
+        "_make_client",
+        lambda cfg, **kw: made.append(_SlowFirst(cfg)) or made[-1],
+    )
+
+    async def exercise() -> None:
+        first = asyncio.create_task(ring())
+        while not made:
+            await asyncio.sleep(0)
+        await ring()
+        first_may_connect.set()
+        await first
+        await asyncio.sleep(0.01)
+        assert len(made) == 2
+        assert made[0].disconnect_kwargs is not None
+        assert made[1].disconnect_kwargs is None
+        assert server._prewarm_sessions[PHONE][0] is made[1]
+
+    asyncio.run(exercise())
+
+
+def test_call_whose_preparation_a_redial_dropped_starts_cold(
+    phone, monkeypatch
+) -> None:
+    server, *_ = phone
+
+    async def never(*_args) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "_prewarm_for_inbound", never)
+
+    async def exercise() -> None:
+        server._register_prewarm_task(PHONE)
+        claim = asyncio.create_task(server._claim_prewarm(PHONE))
+        await asyncio.sleep(0)
+        server._register_prewarm_task(PHONE)
+        newer = server._prewarm_tasks[PHONE]
+        assert await asyncio.wait_for(claim, 1) is None
+        assert not newer.done()
+        newer.cancel()
+
+    asyncio.run(exercise())
