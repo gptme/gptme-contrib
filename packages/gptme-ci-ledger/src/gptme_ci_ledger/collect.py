@@ -191,36 +191,42 @@ def runner_minutes(jobs: Iterable[dict[str, Any]]) -> float:
 def pick_sample(
     db: sqlite3.Connection, repo: str, since: str, budget: int, rng: random.Random
 ) -> list[int]:
-    """Unread runs to read next, first where a reading says most about the total."""
+    """Unread runs to read next, first where a reading says most about the total.
+
+    Each day of a kind counts by itself. Otherwise a kind with many readings from last
+    week gets no new ones, and a change in what it costs stays unseen.
+    """
     unread: dict[tuple, list[int]] = defaultdict(list)
     seen: dict[tuple, list[float]] = defaultdict(list)
+    taken: dict[tuple, int] = defaultdict(int)
     for row in db.execute(
-        f"SELECT id, minutes, {KIND} AS outcome FROM runs "
+        f"SELECT id, created, minutes, {KIND} AS outcome FROM runs "
         f"WHERE repo = ? AND created >= ? AND {COSTS}",
         (repo, since),
     ):
         kind = (row["workflow"], row["stage"], row["outcome"])
+        group = (*kind, row["created"][:10])
         if row["minutes"] is None:
-            unread[kind].append(row["id"])
+            unread[group].append(row["id"])
         else:
             seen[kind].append(row["minutes"])
+            taken[group] += 1
     for ids in unread.values():
         rng.shuffle(ids)
     picked: list[int] = []
-    taken: dict[tuple, int] = {kind: len(minutes) for kind, minutes in seen.items()}
-    size = {kind: len(ids) for kind, ids in unread.items()}
+    size = {group: len(ids) for group, ids in unread.items()}
+    usual = {kind: sum(minutes) / len(minutes) for kind, minutes in seen.items()}
     while unread and len(picked) < budget:
 
-        def worth(kind: tuple) -> float:
-            minutes = seen.get(kind)
-            mean = sum(minutes) / len(minutes) if minutes else UNKNOWN_MINUTES
-            return size[kind] * mean / (taken.get(kind, 0) + 1) ** 2
+        def worth(group: tuple) -> float:
+            mean = usual.get(group[:3], UNKNOWN_MINUTES)
+            return size[group] * mean / (taken[group] + 1) ** 2
 
-        kind = max(unread, key=worth)
-        picked.append(unread[kind].pop())
-        taken[kind] = taken.get(kind, 0) + 1
-        if not unread[kind]:
-            del unread[kind]
+        group = max(unread, key=worth)
+        picked.append(unread[group].pop())
+        taken[group] += 1
+        if not unread[group]:
+            del unread[group]
     return picked
 
 
