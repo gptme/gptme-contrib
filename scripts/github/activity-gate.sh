@@ -219,6 +219,9 @@ portable_hash() {
 # in a measured run were repeats. The memo lives in the run's own temp dir and
 # goes with it, and is dropped before the notification checks; a failed read is
 # not kept.
+# shellcheck source=activity-gate-comments-cache.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-comments-cache.sh"
+
 fetch_issue_comments_json() {
     local repo=$1 number=$2 raw memo=""
     if [ -n "${PARALLEL_TMPDIR:-}" ]; then
@@ -230,9 +233,16 @@ fetch_issue_comments_json() {
             return 0
         fi
     fi
+    if declare -F _activity_gate_cache_read >/dev/null 2>&1 \
+            && _activity_gate_cache_read comments "$repo" "$number" "${GH_CACHE_TTL_COMMENTS:-0}" "$memo"; then
+        return 0
+    fi
     raw=$(gh api "repos/${repo}/issues/${number}/comments?per_page=100" --paginate 2>/dev/null) \
         || return 1
     raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
+    if declare -F _activity_gate_cache_write >/dev/null 2>&1; then
+        _activity_gate_cache_write comments "$repo" "$number" "${GH_CACHE_TTL_COMMENTS:-0}" "$raw"
+    fi
     if [ -n "$memo" ]; then
         # BASHPID, not $$: parallel repo subshells share $$.
         { printf '%s\n' "$raw" > "$memo.$BASHPID" && mv "$memo.$BASHPID" "$memo"; } 2>/dev/null \
@@ -245,7 +255,18 @@ fetch_issue_comments_json() {
 # (per_page=100) is a plain conditional GET the wrapper can answer with a 304;
 # only a full first page pays for the paginated walk.
 fetch_pr_reviews_json() {
-    local repo=$1 number=$2 raw count
+    local repo=$1 number=$2 raw count memo=""
+    if [ -n "${PARALLEL_TMPDIR:-}" ]; then
+        memo="$PARALLEL_TMPDIR/.reviews-${repo//\//__}-${number}"
+        if [ -s "$memo" ]; then
+            cat "$memo"
+            return 0
+        fi
+    fi
+    if declare -F _activity_gate_cache_read >/dev/null 2>&1 \
+            && _activity_gate_cache_read reviews "$repo" "$number" "${GH_CACHE_TTL_REVIEWS:-0}" "$memo"; then
+        return 0
+    fi
     raw=$(gh api "repos/${repo}/pulls/${number}/reviews?per_page=100" 2>/dev/null) || return 1
     raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
     count=$(printf '%s' "$raw" | jq 'length' 2>/dev/null) || return 1
@@ -253,6 +274,13 @@ fetch_pr_reviews_json() {
         raw=$(gh api "repos/${repo}/pulls/${number}/reviews?per_page=100" --paginate 2>/dev/null) \
             || return 1
         raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
+    fi
+    if declare -F _activity_gate_cache_write >/dev/null 2>&1; then
+        _activity_gate_cache_write reviews "$repo" "$number" "${GH_CACHE_TTL_REVIEWS:-0}" "$raw"
+    fi
+    if [ -n "$memo" ]; then
+        { printf '%s\n' "$raw" > "$memo.$BASHPID" && mv "$memo.$BASHPID" "$memo"; } 2>/dev/null \
+            || rm -f "$memo.$BASHPID" 2>/dev/null || true
     fi
     printf '%s' "$raw"
 }
@@ -346,6 +374,11 @@ GH_CACHE_TTL_PR="${GH_CACHE_TTL_PR:-480}"
 GH_CACHE_TTL_ISSUE="${GH_CACHE_TTL_ISSUE:-600}"
 GH_CACHE_TTL_RUN="${GH_CACHE_TTL_RUN:-600}"
 GH_CACHE_TTL_LIVE_PR="${GH_CACHE_TTL_LIVE_PR:-180}"
+# Per-PR/issue comments and reviews cache in GH_CACHE_DIR across runs.
+# Defaults to GH_CACHE_TTL_LIVE_PR so freshness stays aligned and setting
+# GH_CACHE_TTL_LIVE_PR=0 bypasses both. Set either to 0 to disable individually.
+GH_CACHE_TTL_COMMENTS="${GH_CACHE_TTL_COMMENTS:-$GH_CACHE_TTL_LIVE_PR}"
+GH_CACHE_TTL_REVIEWS="${GH_CACHE_TTL_REVIEWS:-$GH_CACHE_TTL_LIVE_PR}"
 # Review-thread probe for merge_ready (see pr_has_unresolved_human_thread).
 GH_CACHE_TTL_REVIEW_THREADS="${GH_CACHE_TTL_REVIEW_THREADS:-1800}"
 # Non-comment-bump actor probe (see fetch_pr_noncomment_actor).
@@ -3153,6 +3186,8 @@ shopt -u nullglob
 # A notification is consumed on what its thread says, so a comment newer than
 # the repo checks' copy must be seen: read those threads again.
 rm -f "$PARALLEL_TMPDIR"/.comments-*
+rm -f "$PARALLEL_TMPDIR"/.reviews-*
+export ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1
 
 if [ "$FORMAT" = "jsonl" ]; then
     notif_items=$(check_notifications)
