@@ -19,6 +19,15 @@ except ImportError:  # pragma: no cover - non-Windows
     _msvcrt = None  # type: ignore[assignment]
 
 
+def check_slot_name(sub: str) -> None:
+    """Raise ``ValueError`` if ``sub`` as a file name could leave its directory.
+
+    ``:`` counts because ``C:x`` names another drive's directory on Windows.
+    """
+    if sub in ("", ".", "..") or any(char in sub for char in "/\\:\0"):
+        raise ValueError(f"invalid subscription name: {sub!r}")
+
+
 @contextmanager
 def locked_state_file(path: Path) -> Iterator[None]:
     """Serialize a complete read-modify-write transaction for *path*."""
