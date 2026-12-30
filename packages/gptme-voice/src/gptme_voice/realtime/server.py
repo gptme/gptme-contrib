@@ -3309,7 +3309,7 @@ class VoiceServer:
                         return _on_speech_started
 
                     pending_plans: list[dict] = []
-                    fulfill_attempts: set[str] = set()
+                    fulfill_attempts: dict[str, int] = {}
 
                     def _owed_skip_question() -> str | None:
                         return unasked_skip_question(
@@ -3321,7 +3321,7 @@ class VoiceServer:
 
                     def _fulfill(arguments: dict) -> dict:
                         plan_id = arguments.get("plan_id", "")
-                        fulfill_attempts.add(plan_id)
+                        fulfill_attempts[plan_id] = len(transcript)
                         return fulfill_planned_call(
                             self.workspace or "",
                             offered_plans=pending_plans,
