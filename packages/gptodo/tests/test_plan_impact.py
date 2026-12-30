@@ -25,7 +25,7 @@ def _plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **dependents: str) ->
 
 def test_every_open_state_has_a_weight() -> None:
     """A new state needs a decision here, not a silent zero."""
-    finished = {"done", "cancelled", "expired"}
+    finished = {"done", "cancelled", "expired", "ready_for_review"}
     assert set(PLAN_STATE_WEIGHTS) == set(get_canonical_states()) - finished
 
 
@@ -35,7 +35,7 @@ def test_scheduled_work_counts_more_than_the_backlog(tmp_path, monkeypatch) -> N
     assert score["a"] > score["t"] > score["b"] > score["s"]
 
 
-@pytest.mark.parametrize("state", ["done", "cancelled", "expired"])
+@pytest.mark.parametrize("state", ["done", "cancelled", "expired", "ready_for_review"])
 def test_a_finished_task_is_not_unblocked(tmp_path, monkeypatch, state) -> None:
     impact = _plan(tmp_path, monkeypatch, over=state, open="todo")
     assert impact["would_unblock"] == 1

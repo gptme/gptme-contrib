@@ -5299,10 +5299,10 @@ def sync(update, output_json, use_cache, light, full, changes_only):
 
 #: How much finishing a task helps an open task that depends on it, by that task's
 #: state: work under way first, then scheduled work, then the backlog. The states with 0
-#: don't start just because a dependency is finished. Finished tasks are not counted.
+#: don't start just because a dependency is finished. Tasks whose work is done, also
+#: those in review, are not counted: nothing is waiting for the dependency any more.
 PLAN_STATE_WEIGHTS = {
     "active": 2.0,
-    "ready_for_review": 2.0,
     "todo": 1.5,
     "backlog": 1.0,
     "waiting": 0.0,
@@ -5379,7 +5379,12 @@ def plan(task_id: str, output_json: bool):
     # Find all tasks that depend on this task (reverse dependency lookup)
     dependent_tasks = []
     for t in all_tasks:
-        if task.name in t.requires and t.state not in ("done", "cancelled", "expired"):
+        if task.name in t.requires and t.state not in (
+            "ready_for_review",
+            "done",
+            "cancelled",
+            "expired",
+        ):
             dependent_tasks.append(t)
 
     # Calculate impact score
