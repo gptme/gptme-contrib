@@ -188,6 +188,30 @@ def runner_minutes(jobs: Iterable[dict[str, Any]]) -> float:
     return seconds / 60
 
 
+#: How a finished run or job ended. "failed" also holds timed out and broken ones.
+OUTCOMES = ("ok", "failed", "cancelled", "skipped")
+_ENDS = {
+    "success": "ok",
+    "neutral": "ok",
+    "cancelled": "cancelled",
+    "stale": "cancelled",  # GitHub gave up on it: it never came to a verdict
+    "skipped": "skipped",
+}
+
+
+def ended(conclusion: str) -> str:
+    return _ENDS.get(conclusion, "failed")
+
+
+def job_ends(jobs: Iterable[dict[str, Any]]) -> dict[str, int]:
+    """How GitHub's latest jobs ended. Names need not identify distinct jobs."""
+    count = dict.fromkeys(OUTCOMES, 0)
+    for job in jobs:
+        if job["conclusion"]:
+            count[ended(job["conclusion"])] += 1
+    return count
+
+
 def pick_sample(
     db: sqlite3.Connection, repo: str, since: str, budget: int, rng: random.Random
 ) -> list[int]:
@@ -247,7 +271,7 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
     # sample an overflow required run without its logs and mark its minutes read.
     sample = pick_sample(db, repo.name, since, budget - len(needed), random.Random())
 
-    def read(run_id: int) -> tuple[float, list[tuple[int, str]]]:
+    def read(run_id: int) -> tuple[float, dict[str, int], list[tuple[int, str]]]:
         jobs = github.jobs(repo.name, run_id)
         failures = []
         if run_id in needed_ids:
@@ -256,13 +280,26 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
                     # Keep required evidence retryable when a log download fails.
                     tests = github.job_failures(repo.name, job["id"])
                     failures += [(job["run_attempt"], test) for test in tests]
-        return runner_minutes(jobs), failures
+        # Only GitHub can match distinct, same-named jobs across partial reruns.
+        # Minutes and failure evidence still need every execution above.
+        latest = (
+            github.jobs(repo.name, run_id, latest=True)
+            if any(job["run_attempt"] > 1 for job in jobs)
+            else jobs
+        )
+        return runner_minutes(jobs), job_ends(latest), failures
 
     needed_ids = set(needed)
-    for run_id, (minutes, failures) in _each(dict.fromkeys([*needed, *sample]), read):
+    for run_id, (minutes, ends, failures) in _each(
+        dict.fromkeys([*needed, *sample]), read
+    ):
         db.execute(
             "UPDATE runs SET minutes = ? WHERE repo = ? AND id = ?",
             (minutes, repo.name, run_id),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO job_ends VALUES (?, ?, ?, ?, ?, ?)",
+            (repo.name, run_id, *(ends[end] for end in OUTCOMES)),
         )
         db.executemany(
             "INSERT OR IGNORE INTO failures VALUES (?, ?, ?, ?, NULL)",

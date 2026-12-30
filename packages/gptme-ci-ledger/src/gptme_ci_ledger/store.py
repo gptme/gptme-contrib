@@ -45,6 +45,16 @@ CREATE TABLE IF NOT EXISTS failures (
     left_out INTEGER,
     PRIMARY KEY (repo, run, attempt, test)
 );
+-- How the jobs of a read run ended. Runs read before this table existed have no row.
+CREATE TABLE IF NOT EXISTS job_ends (
+    repo TEXT NOT NULL,
+    run INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    failed INTEGER NOT NULL,
+    cancelled INTEGER NOT NULL,
+    skipped INTEGER NOT NULL,
+    PRIMARY KEY (repo, run)
+);
 -- Whole test modules, and single tests of a second or more (name has "::").
 CREATE TABLE IF NOT EXISTS test_times (
     repo TEXT NOT NULL,

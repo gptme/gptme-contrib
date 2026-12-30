@@ -120,14 +120,15 @@ def run(repo: str, run_id: int) -> dict[str, Any]:
     return data
 
 
-def jobs(repo: str, run_id: int) -> list[dict[str, Any]]:
-    """The jobs of every attempt of a run."""
+def jobs(repo: str, run_id: int, *, latest: bool = False) -> list[dict[str, Any]]:
+    """Every attempt, or GitHub's latest execution of each distinct job."""
     found: list[dict[str, Any]] = []
+    filter_ = "latest" if latest else "all"
     page = 1
     while True:
         batch = json.loads(
             _gh(
-                f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100&page={page}",
+                f"repos/{repo}/actions/runs/{run_id}/jobs?filter={filter_}&per_page=100&page={page}",
                 "--jq",
                 "[.jobs[] | {id, name, conclusion, started_at, completed_at, "
                 "runner_name, run_attempt}]",

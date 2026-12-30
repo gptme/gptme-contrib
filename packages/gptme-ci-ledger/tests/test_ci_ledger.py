@@ -576,6 +576,7 @@ def test_failures_the_guards_need_are_always_read(db, monkeypatch) -> None:
     def jobs(repo: str, run_id: int) -> list[dict[str, Any]]:
         job = {
             "id": run_id * 10,
+            "name": "test",
             "conclusion": "failure",
             "runner_name": "r",
             "run_attempt": 1,
@@ -700,6 +701,7 @@ def test_job_budget_never_loses_required_failure_logs(db, monkeypatch, stage, at
         return [
             {
                 "id": run_id * 10,
+                "name": "test",
                 "conclusion": "failure",
                 "runner_name": "r",
                 "run_attempt": 1,
@@ -832,6 +834,7 @@ def test_failed_log_download_keeps_run_retryable(db, monkeypatch):
         lambda *_: [
             {
                 "id": 10,
+                "name": "test",
                 "conclusion": "failure",
                 "run_attempt": 1,
                 "runner_name": "r",
@@ -1363,3 +1366,163 @@ def test_a_run_whose_pr_was_found_between_the_reads_still_counts(
 
     monkeypatch.setattr(measure, "_still_running", found_late)
     assert numbers(db)["per_push"]["pr"]["count"] == 1
+
+
+# --- jobs inside the runs -----------------------------------------------------
+
+
+@pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled", "skipped"])
+def test_partial_rerun_preserves_distinct_same_named_jobs(
+    db, monkeypatch, conclusion
+) -> None:
+    add_run(db, 1, ago(days=1), minutes=None, attempt=2)
+    all_jobs = [
+        {**job("test", "success"), "id": 10},
+        {**job("test", "failure"), "id": 11},
+        {**job("test", conclusion, attempt=2), "id": 12},
+    ]
+    for value in all_jobs:
+        value.update(
+            runner_name="runner",
+            started_at="2026-03-19T10:00:00Z",
+            completed_at="2026-03-19T10:01:00Z",
+        )
+    latest_jobs = [all_jobs[0], all_jobs[2]]
+    asked = []
+
+    def gh(url, *args):
+        asked.append(url)
+        if url == "repos/o/r/actions/runs/1/jobs?filter=all&per_page=100&page=1":
+            return json.dumps(all_jobs).encode()
+        if url == "repos/o/r/actions/runs/1/jobs?filter=latest&per_page=100&page=1":
+            return json.dumps(latest_jobs).encode()
+        pytest.fail(f"Unexpected API request: {url}")
+
+    monkeypatch.setattr(github, "_gh", gh)
+    monkeypatch.setattr(github, "job_failures", lambda *_: {"tests/test_a.py::x"})
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    expected = dict.fromkeys(collect.OUTCOMES, 0)
+    expected["ok"] = 1
+    expected[collect.ended(conclusion)] += 1
+    found = db.execute("SELECT ok, failed, cancelled, skipped FROM job_ends").fetchone()
+    assert tuple(found) == tuple(expected.values())
+    # Billing and failed-test evidence still include the earlier failed execution.
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] == 3
+    assert (
+        db.execute("SELECT attempt FROM failures ORDER BY attempt").fetchone()[0] == 1
+    )
+    assert len(asked) == 2
+
+
+@pytest.mark.parametrize("latest", [False, True])
+def test_job_listings_read_every_page(monkeypatch, latest) -> None:
+    asked = []
+    first = [{**job("same name", "success"), "id": i} for i in range(100)]
+    last = [{**job("same name", "skipped"), "id": 100}]
+    filter_ = "latest" if latest else "all"
+    urls = [
+        f"repos/o/r/actions/runs/1/jobs?filter={filter_}&per_page=100&page={page}"
+        for page in (1, 2)
+    ]
+
+    def gh(url, *args):
+        asked.append(url)
+        return json.dumps({urls[0]: first, urls[1]: last}[url]).encode()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.jobs("o/r", 1, latest=latest) == first + last
+    assert asked == urls
+
+
+def test_unavailable_latest_jobs_leave_rerun_retryable(db, monkeypatch) -> None:
+    add_run(db, 1, ago(days=1), minutes=None, attempt=2)
+    available = False
+
+    def gh(url, *args):
+        if "filter=latest" in url and not available:
+            raise github.ApiError("HTTP 503")
+        return json.dumps([job("test", "success", attempt=2)]).encode()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] is None
+    assert db.execute("SELECT count(*) FROM job_ends").fetchone()[0] == 0
+    available = True
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] == 0
+    assert db.execute("SELECT ok FROM job_ends").fetchone()[0] == 1
+
+
+def job(name: str, conclusion: str | None, attempt: int = 1) -> dict[str, Any]:
+    return {
+        "id": 1,
+        "name": name,
+        "conclusion": conclusion,
+        "started_at": None,
+        "completed_at": None,
+        "runner_name": None,
+        "run_attempt": attempt,
+    }
+
+
+def test_latest_jobs_count_distinct_jobs_even_with_the_same_name() -> None:
+    jobs = [
+        job("lint", "success"),
+        job("test", "success"),
+        job("test", "success", attempt=2),
+        job("same name", "skipped"),
+        job("same name", "skipped"),
+        job("slow", "cancelled"),
+        job("lost", "stale"),
+        job("late", "timed_out"),
+        job("unfinished", None),
+    ]
+    assert collect.job_ends(jobs) == {
+        "ok": 3,
+        "failed": 1,
+        "cancelled": 2,
+        "skipped": 2,
+    }
+
+
+def add_jobs(db: sqlite3.Connection, run: int, *ends: int) -> None:
+    db.execute("INSERT INTO job_ends VALUES ('o/r', ?, ?, ?, ?, ?)", (run, *ends))
+
+
+def test_jobs_are_estimated_by_kind_of_run(db) -> None:
+    add_run(db, 1, ago(days=1))
+    add_jobs(db, 1, 4, 0, 0, 2)
+    add_run(db, 2, ago(days=2))
+    add_jobs(db, 2, 2, 0, 0, 4)
+    add_run(db, 3, ago(days=3), minutes=None)  # as runs 1 and 2: 3 ok, 3 skipped
+    add_run(db, 4, ago(days=1), conclusion="cancelled")
+    add_jobs(db, 4, 1, 0, 5, 0)
+    add_run(db, 5, ago(days=1), workflow="unread.yml")
+    add_run(db, 6, ago(days=1), conclusion="skipped", minutes=None)
+    add_run(db, 7, ago(days=9))
+    add_jobs(db, 7, 100, 0, 0, 0)
+    jobs = numbers(db)["jobs"]
+    assert jobs["ended"] == {"ok": 10, "failed": 0, "cancelled": 5, "skipped": 9}
+    assert jobs["read_runs"] == 3
+    assert jobs["covered"] == pytest.approx(4 / 5)
+
+
+def test_jobs_are_unknown_not_zero_until_a_run_is_read(db) -> None:
+    add_run(db, 1, ago(days=1))
+    # Started again since: what was read is out of date, like its minutes.
+    add_run(db, 2, ago(days=1), minutes=None, attempt=2)
+    add_jobs(db, 2, 9, 0, 0, 0)
+    jobs = numbers(db)["jobs"]
+    assert set(jobs["ended"].values()) == {None}
+    assert (jobs["read_runs"], jobs["covered"]) == (0, 0)
+
+
+def test_reading_a_run_keeps_how_its_jobs_ended(db, monkeypatch) -> None:
+    add_run(db, 1, ago(days=1), minutes=None)
+    add_jobs(db, 1, 9, 9, 9, 9)  # from an earlier attempt
+    monkeypatch.setattr(
+        github, "jobs", lambda repo, run: [job("a", "success"), job("b", "skipped")]
+    )
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    row = db.execute("SELECT ok, failed, cancelled, skipped FROM job_ends").fetchall()
+    assert [tuple(r) for r in row] == [(1, 0, 0, 1)]
