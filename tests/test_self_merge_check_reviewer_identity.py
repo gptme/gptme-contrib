@@ -92,11 +92,16 @@ def test_app_root_with_actor_disposition_reply_clears_shortfall() -> None:
         "🔴 **P1** — real bug"
     )
     actor_reply = (
-        f'<!-- bob-ai-review-disposition {{"fp": "{fp}", "disposition": "fixed"}} -->\n'
-        "Fixed in next commit."
+        f"Fixed in {'b' * 40}.\n"
+        f'<!-- bob-ai-review-disposition {{"fp": "{fp}", '
+        f'"reason": "fixed", "sha": "{"b" * 40}"}} -->'
     )
     nodes: list[dict[str, Any]] = [
-        {"author": {"login": "bob-reviewer", "__typename": "Bot"}, "body": root_body},
+        {
+            "author": {"login": "bob-reviewer", "__typename": "Bot"},
+            "body": root_body,
+            "originalCommit": {"oid": "a" * 40},
+        },
         {"author": {"login": "TimeToBuildBob"}, "body": actor_reply},
     ]
     thread: dict[str, Any] = {
@@ -120,6 +125,7 @@ def test_app_root_with_actor_disposition_reply_clears_shortfall() -> None:
             actor_login="TimeToBuildBob",
             head_sha="abc123456789",
             marker_current=True,
+            verify_fix=lambda sha, reviewed: (sha, reviewed) == ("b" * 40, "a" * 40),
         )
         is None
     )
@@ -132,6 +138,7 @@ def test_app_root_with_actor_disposition_reply_clears_shortfall() -> None:
                 {
                     "author": {"login": "bob-reviewer", "__typename": "Bot"},
                     "body": root_body,
+                    "originalCommit": {"oid": "a" * 40},
                 },
                 {"author": {"login": "random-outsider"}, "body": actor_reply},
             ],
@@ -146,6 +153,7 @@ def test_app_root_with_actor_disposition_reply_clears_shortfall() -> None:
             actor_login="TimeToBuildBob",
             head_sha="abc123456789",
             marker_current=True,
+            verify_fix=lambda sha, reviewed: (sha, reviewed) == ("b" * 40, "a" * 40),
         )
         is not None
     )
