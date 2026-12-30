@@ -3340,6 +3340,21 @@ class VoiceServer:
                         )
                         prewarm_client = None
 
+                    # A session whose preparation failed would answer the call
+                    # with a failed provider session. Start a fresh one.
+                    prepared = getattr(prewarm_client, "prepared_greeting", None)
+                    if prewarm_client is not None and (
+                        prepared is not None and prepared.failed
+                    ):
+                        logger.warning(
+                            "Pre-warm for %s failed while preparing; starting cold",
+                            from_number,
+                        )
+                        asyncio.create_task(
+                            self._disconnect_realtime_client(prewarm_client)
+                        )
+                        prewarm_client = prepared = None
+
                     # The operator's plans and missed-call brief belong to the
                     # signed, CallSid-bound grant, not to a phone number.
                     prepared = getattr(prewarm_client, "prepared_greeting", None)

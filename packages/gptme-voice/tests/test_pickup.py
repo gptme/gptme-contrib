@@ -423,3 +423,28 @@ def test_call_whose_preparation_a_redial_dropped_starts_cold(
         newer.cancel()
 
     asyncio.run(exercise())
+
+
+def test_session_whose_preparation_failed_is_not_handed_to_the_call(
+    phone, monkeypatch
+) -> None:
+    server, ring, stream, _ = phone
+    made: list[_Client] = []
+
+    def make(cfg, **kw):
+        # Only the first session fails to get ready; the cold one is fine.
+        made.append(_Client(cfg, delay=0.0, error=None if made else "rejected"))
+        return made[-1]
+
+    monkeypatch.setattr(server, "_make_client", make)
+
+    async def exercise() -> None:
+        _, params = await ring()
+        await stream(params)
+        await asyncio.sleep(0)
+        assert len(made) == 2
+        assert made[0].disconnect_kwargs is not None
+        assert made[0].activate_session_count == 0
+        assert made[1].activate_session_count == 0  # cold: connect(), no activation
+
+    asyncio.run(exercise())

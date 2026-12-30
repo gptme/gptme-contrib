@@ -73,6 +73,8 @@ class PreparedGreeting:
         self.greets = greets
         self.context = context
         self.ready = asyncio.Event()
+        # Set when preparing failed: the session is not fit to answer a call.
+        self.failed = False
         self._held: deque[tuple[str, tuple, str]] = deque()
         self._task: asyncio.Task[None] | None = None
         self._released = asyncio.Event()
@@ -115,6 +117,7 @@ class PreparedGreeting:
                 await self._feed_silence()
         except Exception as exc:
             logger.warning("Preparing the greeting failed: %s", exc)
+            self.failed = True
             self.ready.set()
 
     async def _feed_silence(self) -> None:
