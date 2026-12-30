@@ -451,3 +451,45 @@ def test_line_chart_dumbbell_waterfall_handle_non_finite(bad: float) -> None:
     wf_html = c.waterfall("T", [("step1", 5.0), ("step2", bad)])
     assert "Known:" in wf_html
     assert 'stroke-dasharray="4 3"' in wf_html
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_remaining_forms_handle_non_finite(bad: float) -> None:
+    ranked = c.ranked_bars("T", [("bad", bad), ("a", 4.0), ("b", 2.0)])
+    # The finite bars are drawn as if the bad row were absent, and rank first.
+    for bar in re.findall(
+        r'<path d="[^"]+"', c.ranked_bars("T", [("a", 4.0), ("b", 2.0)])
+    ):
+        assert bar in ranked
+    assert ranked.index(">b</text>") < ranked.index(">bad</text>")
+    folded = c.ranked_bars("T", [("a", 4.0), ("b", 2.0), ("bad", bad)], limit=2)
+    assert "Other (2)" in folded and "<td>2</td>" in folded
+
+    diverging = c.diverging_bars("T", [("a", 4.0), ("bad", bad)])
+    assert re.findall(r'<path d="[^"]+"', diverging)[0] in c.diverging_bars(
+        "T", [("a", 4.0)]
+    )
+    assert "+—" not in diverging
+
+    good_parts = [("a", 3.0), ("b", 1.0)]
+    assert c.segmented_bar("T", [*good_parts, ("bad", bad)]) == c.segmented_bar(
+        "T", good_parts
+    )
+    assert c.ridgeline("T", [("g", [1.0, 2.0, bad])]) == c.ridgeline(
+        "T", [("g", [1.0, 2.0])]
+    )
+    assert c.ridgeline("T", [("g", [1.0, 2.0])], lo=bad, hi=bad) == c.ridgeline(
+        "T", [("g", [1.0, 2.0])]
+    )
+
+    assert "—" in ranked and "—" in diverging
+    for html in (ranked, folded, diverging):
+        assert not re.search(r"\b(nan|inf)\b", html)
+
+
+def test_meter_list_nan_ratio_has_no_fill() -> None:
+    html = c.meter_list("T", [{"name": "a", "ratio": float("nan"), "figure": "?"}])
+    assert 'class="fill"' not in html
+    # An infinite ratio (a zero limit in use) is over its limit, so stays full.
+    full = c.meter_list("T", [{"name": "a", "ratio": float("inf"), "figure": "?"}])
+    assert "width:100.0%;background:var(--viz-crit)" in full

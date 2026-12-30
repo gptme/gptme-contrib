@@ -801,19 +801,23 @@ def ranked_bars(
     emphasize: str | None = None,
 ) -> str:
     """Horizontal bars, largest first, one hue; the tail folds into 'Other'."""
-    items = sorted(((n, float(v or 0)) for n, v in items), key=lambda kv: -kv[1])
+    # A non-finite value ranks last and keeps its row: no bar, labelled "—".
+    items = sorted(
+        ((n, float(v or 0)) for n, v in items),
+        key=lambda kv: (not _finite(kv[1]), -_num(kv[1])),
+    )
     if len(items) > limit:
-        rest = sum(v for _, v in items[limit - 1 :])
+        rest = sum(_num(v) for _, v in items[limit - 1 :])
         items = items[: limit - 1] + [(f"Other ({len(items) - limit + 1})", rest)]
     W, L, R, rowh, bh = 880, 150, 70, 26, 14
     H = rowh * len(items) + 6
     # A magnitude chart: scale by the largest absolute value and clamp
     # negatives to a hairline rather than inverting the bar widths.
-    vmax = max((abs(v) for _, v in items), default=1) or 1
+    vmax = max((abs(_num(v)) for _, v in items), default=1) or 1
     parts = []
     for i, (name, v) in enumerate(items):
         y = 4 + i * rowh
-        w = (W - L - R) * max(v, 0.0) / vmax
+        w = (W - L - R) * max(_num(v), 0.0) / vmax
         color = "var(--s1)" if emphasize in (None, name) else "var(--viz-deemph)"
         label = name if len(name) <= 22 else name[:21] + "…"
         parts.append(
@@ -841,7 +845,7 @@ def segmented_bar(
     note: str = "",
 ) -> str:
     """Tall segmented bar: one whole split into <= 6 parts, share printed where it fits."""
-    parts_in = [(n, float(v or 0)) for n, v in parts_in if v and v > 0]
+    parts_in = [(n, float(v or 0)) for n, v in parts_in if _num(v) > 0]
     if len(parts_in) > MAX_SERIES:
         rest = sum(v for _, v in parts_in[MAX_SERIES - 1 :])
         parts_in = parts_in[: MAX_SERIES - 1] + [("Other", rest)]
@@ -896,7 +900,7 @@ def meter_list(
     for r in rows:
         ratio = r.get("ratio")
         fig = escape(str(r.get("figure", "")))
-        if ratio is None:
+        if ratio is None or math.isnan(ratio):
             fill = ""
         else:
             good_high = bool(r.get("good_high"))
@@ -1027,7 +1031,7 @@ def diverging_bars(
     items = [(n, float(v or 0)) for n, v in items]
     W, L, rowh, bh = 880, 150, 24, 14
     H = rowh * len(items) + 22
-    vmax = max((abs(v) for _, v in items), default=1) or 1
+    vmax = max((abs(_num(v)) for _, v in items), default=1) or 1
     mid = L + (W - L) / 2
     half = (W - L) / 2 - 50
     pos = "var(--viz-div-pos)" if positive_is_good else "var(--viz-div-neg)"
@@ -1035,8 +1039,10 @@ def diverging_bars(
     out = []
     for i, (name, v) in enumerate(items):
         y = 4 + i * rowh
-        w = half * abs(v) / vmax
-        if v >= 0:
+        # A non-finite value gets no bar and the label "—".
+        size = _num(v)
+        w = half * abs(size) / vmax
+        if size >= 0:
             d = _hbar_path(mid, y, max(w, 0.5), bh)
             tx, anchor = mid + w + 5, "start"
         else:
@@ -1047,10 +1053,10 @@ def diverging_bars(
                 else f"M{mid:.1f},{y}h{-max(w, 0.5):.1f}v{bh}h{max(w, 0.5):.1f}Z"
             )
             tx, anchor = mid - w - 5, "end"
-        sign = "+" if v > 0 else ""
+        sign = "+" if size > 0 else ""
         out.append(
             f'<text x="{L - 8}" y="{y + bh - 2}" text-anchor="end">{escape(name[:24])}</text>'
-            f'<path d="{d}" fill="{pos if v >= 0 else neg}" data-tip="{_tip(name, sign + fmt_num(v, unit))}" tabindex="0"/>'
+            f'<path d="{d}" fill="{pos if size >= 0 else neg}" data-tip="{_tip(name, sign + fmt_num(v, unit))}" tabindex="0"/>'
             f'<text class="viz-val" x="{tx:.1f}" y="{y + bh - 2}" text-anchor="{anchor}">{escape(sign + fmt_num(v, unit))}</text>'
         )
     out.append(f'<line class="viz-axis" x1="{mid}" x2="{mid}" y1="0" y2="{H - 18}"/>')
@@ -1585,7 +1591,7 @@ def ridgeline(
     """Distributions compared across groups: one smoothed histogram per row on
     a shared x scale, overlapping slightly; a tick marks each row's median."""
     clean: list[tuple[str, list[float]]] = [
-        (n, [float(v) for v in vs if v is not None]) for n, vs in groups
+        (n, [float(v) for v in vs if _finite(v)]) for n, vs in groups
     ]
     groups = [(n, vs) for n, vs in clean if vs]
     if not groups:
@@ -1599,8 +1605,8 @@ def ridgeline(
     if sort_by_median:
         groups.sort(key=lambda g: median(g[1]))
     all_v = [v for _, vs in groups for v in vs]
-    lo = min(all_v) if lo is None else lo
-    hi = max(all_v) if hi is None else hi
+    lo = min(all_v) if lo is None or not _finite(lo) else lo
+    hi = max(all_v) if hi is None or not _finite(hi) else hi
     span = (hi - lo) or 1.0
     W, L, R, rowh, peak_h = 880, 140, 16, 26, 40
     H = rowh * len(groups) + peak_h + 20
