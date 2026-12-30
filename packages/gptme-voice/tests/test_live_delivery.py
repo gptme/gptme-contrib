@@ -991,7 +991,9 @@ def test_another_persons_call_does_not_receive_the_request(run):
     run(scenario)
 
 
-def test_delivery_is_remembered_when_no_receipt_can_be_written(run, monkeypatch):
+def test_delivery_is_remembered_when_no_receipt_can_be_written(
+    run, monkeypatch, tmp_path
+):
     def full_disk(*_args):
         raise OSError("no space")
 
@@ -999,10 +1001,16 @@ def test_delivery_is_remembered_when_no_receipt_can_be_written(run, monkeypatch)
 
     async def scenario(h):
         async with h.call() as client:
-            scheduled = h.schedule()
-            await _until(lambda: client.injected)
+            # One poll only (no wait): the request is handed over, and no later
+            # poll can settle it from the entry the call still holds. Only
+            # the lookup of remembered IDs can answer the scheduler after the call.
+            assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            assert len(client.injected) == 1
             await client.speak(BRIEF)
-        assert await scheduled == "delivered"
+        assert h.ended[0]["live_requests"] == json.dumps({"standup-1": "delivered"})
+        assert h.server._live_calls._calls == []
+        assert not list(tmp_path.rglob("standup-1.json"))
+        assert await h.schedule() == "delivered"
 
     run(scenario)
 
