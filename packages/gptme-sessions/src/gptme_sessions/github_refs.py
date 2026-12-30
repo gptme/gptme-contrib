@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -888,6 +889,9 @@ def _extract_from_shell(
                         repos=repos,
                     )
                 )
+            # ``(a) cmd`` is a later ``case`` branch; a subshell only takes redirects.
+            if command_words[1:] and not re.match(r"\d*([<>&]|$)", command_words[1]):
+                repos.clear()
             continue
 
         # Substitutions execute in a child shell. Neither the outer command's
@@ -917,11 +921,17 @@ def _extract_from_shell(
         # Unknown commands may be shell functions; source/eval can also change
         # variables without a visible assignment. Keep inference only across
         # standard builtins whose parent-shell variable effects are known here.
+        # ``case x in a) cmd`` is one segment, so look at the branch's command.
+        # A ``(a)`` pattern was lifted like a subshell.
+        runs = command_words
+        while runs[:1] == ["case"]:
+            end = next((i for i, w in enumerate(runs, 1) if w == ")" or w in subshells), len(runs))
+            runs = _command_words(shlex.join(runs[end:]), keep_interpreter=True)
         forgets_repos = (
-            bool(command_words)
+            bool(runs)
             and not assigned
-            and Path(command_words[0]).name != "gh"
-            and command_words[0]
+            and Path(runs[0]).name != "gh"
+            and runs[0]
             not in _COMPOUND_WORDS
             | {
                 "fi",

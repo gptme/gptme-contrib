@@ -801,3 +801,34 @@ def test_a_shell_script_argument_gets_the_repo_of_its_parent(runner: str) -> Non
     assert [r[:2] for r in refs(f"R=o/r; {runner} '{script}'")] == [(None, 12)]
     # What ran in between may still have changed the variable.
     assert [r[:2] for r in refs(f'R=o/r; {runner} "true"; gh pr view 12 -R $R')] == [(None, 12)]
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "prod) source prod.sh",
+        "(prod) source prod.sh",
+        "prod|dev) . ./prod.sh",
+        "prod) if source prod.sh; then :; fi",
+        "prod) case y in y) source prod.sh;; esac",
+        "prod) set_repo",
+        "dev) echo ready ;; prod) source prod.sh",
+        "(dev) echo ready ;; (prod) source prod.sh",
+    ],
+)
+def test_an_opaque_command_in_a_case_branch_forgets_the_repo(branch: str) -> None:
+    command = f'R=o/r; case "$M" in {branch} ;; esac; gh pr view 12 -R "$R"'
+    assert [r[:2] for r in refs(command)] == [(None, 12)]
+
+
+@pytest.mark.parametrize("branch", ["prod) echo ready ;;", "prod) ;;"])
+def test_a_harmless_first_case_branch_keeps_the_repo(branch: str) -> None:
+    command = f'R=o/r; case "$M" in {branch} esac; gh pr view 12 -R "$R"'
+    assert [r[:2] for r in refs(command)] == [("o/r", 12)]
+
+
+@pytest.mark.parametrize("redirect", ["", " >/dev/null", " 2>&1", " &>log"])
+def test_a_subshell_keeps_the_repo_of_its_parent(redirect: str) -> None:
+    assert [r[:2] for r in refs(f'R=o/r; (echo x){redirect}; gh pr view 12 -R "$R"')] == [
+        ("o/r", 12)
+    ]
