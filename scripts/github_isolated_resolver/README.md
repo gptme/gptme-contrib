@@ -32,6 +32,10 @@ issue_comment (/gptme-resolve, OWNER/MEMBER/COLLABORATOR)
 
 ## Deploying to a repository
 
+Two ways: call `.github/workflows/issue-resolver.yml` in this repository as a
+reusable workflow (its header shows how; it takes the `gptme-resolve` label or a
+`/gptme-resolve` comment), or copy the template:
+
 1. Copy `resolve-workflow.template.yml` to `.github/workflows/`. Set
    `PIN-TOOLS-SHA` to a gptme-contrib commit that contains this directory.
 2. Add the `ISOLATED_RESOLVER_SCOPED_INFERENCE_KEY` secret: a dedicated key with

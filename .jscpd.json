@@ -25,8 +25,7 @@
     "packages/lib/src/lib/**",
     "packages/gptodo/src/gptodo/**",
     "scripts/communication_utils/**",
-    "packages/gptme-codegraph/**",
-    "scripts/github_resolver/test_*.py"
+    "packages/gptme-codegraph/**"
   ],
   "minTokens": 50,
   "minLines": 5,

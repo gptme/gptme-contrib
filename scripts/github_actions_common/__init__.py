@@ -1,19 +1,7 @@
 """Shared helpers for gptme GitHub Actions orchestrators.
 
-Used by `scripts/github_hygiene/` (warning-only triage) and
-`scripts/github_resolver/` (opt-in resolver). Both invoke `gh` to read an
-issue, render a prompt, run `gptme` against it, and post a marker-tagged
-comment back. This module owns the parts that are genuinely identical so
-the two action scripts don't drift.
-
-Intentionally **not** shared:
-
-- `render_prompt(...)` — each Action injects different fields.
-- `run_gptme(...)` — Actions pass different gptme flags (e.g. resolver runs
-  inside a working directory and needs `--no-confirm`; hygiene runs
-  read-only with `--tools read`).
-- The marker constants (e.g. `<!-- gptme-issue-hygiene: v1 -->`) — each
-  Action versions its marker independently.
+Used by `scripts/github_hygiene/` (warning-only triage): invoke `gh` to read an
+issue and post a marker-tagged comment back.
 """
 
 from __future__ import annotations
