@@ -25,7 +25,7 @@ EVERY_HARNESS = "*"
 # Which harnesses' sessions each index version reads again: ``("copilot",)`` names
 # them, ``("*",)`` is all of them. None is a rebuild, for a version that changes a
 # table, or what is stored for harnesses you cannot name.
-UPGRADES: dict[int, tuple[str, ...] | None] = {19: None}
+UPGRADES: dict[int, tuple[str, ...] | None] = {19: None, 20: None}
 _TARGET = "upgrading_to"  # meta key: sessions due for this version are listed in upgrade_due
 
 
