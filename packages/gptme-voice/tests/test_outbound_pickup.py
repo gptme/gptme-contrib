@@ -285,6 +285,54 @@ def test_inbound_call_does_not_get_the_brief(server, monkeypatch) -> None:
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("inbound_first", [True, False])
+def test_call_placed_while_the_same_person_calls_us_keeps_both_greetings(
+    server, monkeypatch, inbound_first
+) -> None:
+    placed = _Placed(monkeypatch, {"standup_brief": BRIEF})
+    inbound = sign_stream_params(
+        {"from_number": PHONE, "remote_party": PHONE}, "test-token"
+    )
+
+    async def exercise() -> None:
+        if inbound_first:
+            server._register_prewarm_task(PHONE, call_sid="CA2")
+            await asyncio.sleep(0.05)
+        await _post(server, "/outbound/prepare", json=placed.prepare)
+        await asyncio.sleep(0.05)
+        if not inbound_first:
+            server._register_prewarm_task(PHONE, call_sid="CA2")
+            await asyncio.sleep(0.05)
+        assert len(server.made) == 2
+        assert not any(_closed(client) for client in server.made)
+        await _answer(server, inbound, call_sid="CA2")
+        ours = server.made[1 if inbound_first else 0]
+        assert not _closed(ours)
+        await _answer(server, placed.stream_params)
+        assert _closed(ours)
+        assert len(server.made) == 2
+
+    monkeypatch.setattr(
+        server, "_prewarm_advertises_privileged_tools", lambda **kwargs: False
+    )
+    asyncio.run(exercise())
+
+
+def test_placed_call_is_forgotten_once_its_request_has_expired(
+    server, monkeypatch
+) -> None:
+    placed = _Placed(monkeypatch)
+    monkeypatch.setattr(server_mod, "STREAM_TOKEN_TTL_SECONDS", -0.9)
+
+    async def exercise() -> None:
+        await _post(server, "/outbound/prepare", json=placed.prepare)
+        assert server._outbound_call_sids == {"CA1"}
+        await asyncio.sleep(0.2)
+        assert server._outbound_call_sids == set()
+
+    asyncio.run(exercise())
+
+
 def test_only_a_signed_request_for_a_new_call_opens_a_session(
     server, monkeypatch
 ) -> None:

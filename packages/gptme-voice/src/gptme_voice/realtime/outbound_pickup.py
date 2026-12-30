@@ -57,7 +57,7 @@ async def _prepare(server: "VoiceServer", request: Request) -> PlainTextResponse
         or call_sid in server._connections
     ):
         return PlainTextResponse("Not prepared")
-    server._outbound_call_sids.add(call_sid)
+    server._remember_outbound_call(call_sid)
     server._register_prewarm_task(
         number,
         include_web_search=server._web_search_for_caller(number),
@@ -95,16 +95,15 @@ async def _call_ended(server: "VoiceServer", request: Request) -> PlainTextRespo
         logger.warning("Rejected call status with invalid Twilio signature")
         return PlainTextResponse("Forbidden", status_code=403)
     call_sid = str(form.get("CallSid", ""))
-    for number, prepared_for in list(server._prewarm_call_sids.items()):
-        if call_sid and prepared_for == call_sid:
-            logger.info(
-                "Call %s ended (%s); closing its prepared session",
-                call_sid,
-                form.get("CallStatus"),
-            )
-            if (task := server._prewarm_tasks.get(number)) is not None:
-                task.cancel()
-            server._reap_prewarm_entry(number)
+    if call_sid in server._prewarm_call_sids:
+        logger.info(
+            "Call %s ended (%s); closing its prepared session",
+            call_sid,
+            form.get("CallStatus"),
+        )
+        if (task := server._prewarm_tasks.get(call_sid)) is not None:
+            task.cancel()
+        server._reap_prewarm_entry(call_sid)
     return PlainTextResponse("OK")
 
 

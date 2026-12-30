@@ -1144,6 +1144,8 @@ class VoiceServer:
         self._prewarm_tasks: dict[str, asyncio.Task] = {}
         # The CallSid each from_number's preparation was made for. Two calls
         # from one number can overlap; a stream may only take its own.
+        # A call we place is prepared under its CallSid instead of a number, so
+        # it and a call from the same person don't replace each other.
         self._prewarm_call_sids: dict[str, str] = {}
         # CallSids of calls we placed that are prepared or already answered.
         # A late or replayed request to prepare one opens no second session.
@@ -2089,11 +2091,18 @@ class VoiceServer:
             ),
         )
 
-    def _prewarm_ttl(self, from_number: str) -> float:
-        """How long the session prepared for *from_number* is kept."""
-        if self._prewarm_call_sids.get(from_number) in self._outbound_call_sids:
+    def _prewarm_ttl(self, key: str) -> float:
+        """How long the session prepared under *key* is kept."""
+        if key in self._outbound_call_sids:
             return OUTBOUND_TTL_SECONDS
         return self._prewarm_ttl_seconds
+
+    def _remember_outbound_call(self, call_sid: str) -> None:
+        """Refuse to prepare *call_sid* again while a signed request is valid."""
+        self._outbound_call_sids.add(call_sid)
+        asyncio.get_running_loop().call_later(
+            STREAM_TOKEN_TTL_SECONDS + 1, self._outbound_call_sids.discard, call_sid
+        )
 
     def _evict_stale_prewarms(self) -> None:
         """Discard pre-warm entries that exceeded TTL without being claimed."""
@@ -2250,11 +2259,12 @@ class VoiceServer:
             client.resume_as_of = prepared_at  # type: ignore[attr-defined]
             await client.connect()
             prepared.start()
-            self._prewarm_sessions[from_number] = (client, time.monotonic())
+            key = outbound["call_sid"] if outbound else from_number
+            self._prewarm_sessions[key] = (client, time.monotonic())
             # Guarantee eviction even if no further call ever arrives
             # (_evict_stale_prewarms otherwise only runs on the next inbound).
             asyncio.get_running_loop().call_later(
-                self._prewarm_ttl(from_number) + 1, self._evict_stale_prewarms
+                self._prewarm_ttl(key) + 1, self._evict_stale_prewarms
             )
             logger.info("Pre-warm ready for %s", from_number)
         except asyncio.CancelledError:
@@ -2286,10 +2296,11 @@ class VoiceServer:
         behind, stored or still running. Drop it, so it can't be claimed in
         place of this one or overwrite it by finishing last.
         """
-        earlier = self._prewarm_tasks.get(from_number)
+        key = call_sid if outbound else from_number
+        earlier = self._prewarm_tasks.get(key)
         if earlier is not None:
             earlier.cancel()
-        self._reap_prewarm_entry(from_number)
+        self._reap_prewarm_entry(key)
         task = asyncio.create_task(
             self._prewarm_for_inbound(from_number, include_web_search, load_context)
             if outbound is None
@@ -2297,13 +2308,13 @@ class VoiceServer:
                 from_number, include_web_search, load_context, outbound
             )
         )
-        self._prewarm_tasks[from_number] = task
+        self._prewarm_tasks[key] = task
         if call_sid:
-            self._prewarm_call_sids[from_number] = call_sid
+            self._prewarm_call_sids[key] = call_sid
         else:
-            self._prewarm_call_sids.pop(from_number, None)
+            self._prewarm_call_sids.pop(key, None)
 
-        def _cleanup(done: asyncio.Task, num: str = from_number) -> None:
+        def _cleanup(done: asyncio.Task, num: str = key) -> None:
             if self._prewarm_tasks.get(num) is done:
                 self._prewarm_tasks.pop(num, None)
                 self._forget_prewarm_call_sid(num)
@@ -3372,18 +3383,13 @@ class VoiceServer:
                     )
 
                     # Try to claim a pre-warmed session (no handoff/standup for inbound fresh calls)
-                    # A brief is only in the session prepared for this very call.
+                    # A call we placed was prepared under its CallSid, with its brief.
+                    outbound_call = call_direction == "outbound"
+                    prewarm_key = call_sid if outbound_call else from_number
                     prewarm_eligible = (
                         from_number
                         and not handoff_id
-                        and (
-                            not standup_brief
-                            or (
-                                granted_from == from_number
-                                and call_sid in self._outbound_call_sids
-                                and self._prewarm_call_sids.get(from_number) == call_sid
-                            )
-                        )
+                        and (outbound_call or not standup_brief)
                     )
                     # A spoofed start event must not steal a tool-capable
                     # prewarm: the prewarmed session's tool schema was built from
@@ -3399,18 +3405,18 @@ class VoiceServer:
                         and granted_from is None
                         and self._prewarm_advertises_privileged_tools(
                             include_web_search=_stored_prewarm_web_search(
-                                self._prewarm_sessions.get(from_number)
+                                self._prewarm_sessions.get(prewarm_key)
                             )
                         )
                     ):
                         prewarm_eligible = False
-                    if call_direction == "outbound":
+                    if outbound_call:
                         # Too late to prepare this call now: nothing would
                         # claim the session.
-                        self._outbound_call_sids.add(call_sid)
+                        self._remember_outbound_call(call_sid)
                     prewarm_client = (
                         await self._claim_prewarm(
-                            from_number,
+                            prewarm_key,
                             # call_sid is the streamSid when Twilio sent none.
                             call_sid=(
                                 call_sid if call_sid and call_sid != stream_sid else ""
