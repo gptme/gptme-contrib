@@ -2,11 +2,12 @@
 
 Bob's portal grew to 2,282 lines because each page invented its own summary
 shape and so needed its own ``_extract_<page>_preview`` function. Every page now
-emits the same :class:`PageEnvelope`, so a card is three envelope fields
-(status, headline, lines) and nothing page-specific.
+emits the same :class:`PageEnvelope`, so a card is a badge
+(``shown_status``: the worse of ``status`` and ``page_status``), the headline and
+the lines, and nothing page-specific.
 
-Only ``PUBLIC`` routes get a card, and only ``status``/``headline``/``lines`` are
-read, so ``detail`` and ``core`` cannot reach the page even if a caller passes
+Only ``PUBLIC`` routes get a card, and only those four fields are read, so
+``detail`` and ``core`` cannot reach the page even if a caller passes
 unfiltered envelopes. Every envelope string is HTML-escaped: headlines and lines
 come from collectors that read tickets, branch names and error messages.
 """

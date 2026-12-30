@@ -568,9 +568,11 @@ doubled), not `shlex`'s.
 
 `render_portal(registry, envelopes, title=…)` (import it from
 `gptme_vitals.portal`; the package root does not re-export it) is the one renderer: every card is
-the page's `status` badge, `headline` and up to four `lines`, so no page needs a
-bespoke preview function. Only `PUBLIC` routes get a card, and only those three
-fields are read, so `detail` and `core` cannot reach the page even if a caller
+a status badge, the page's `headline` and up to four `lines`, so no page needs a
+bespoke preview function. The badge is `shown_status`: the worse of `status` and
+`page_status`, so it can differ from the page's dimension in `core.json`. Only
+`PUBLIC` routes get a card, and only those four fields are read, so `detail` and
+`core` cannot reach the page even if a caller
 hands over unfiltered envelopes. Every envelope string is HTML-escaped (headlines
 come from collectors that read ticket titles and error messages). A route with a
 `summary_source` but no envelope shows `no data`, never a healthy-looking card.

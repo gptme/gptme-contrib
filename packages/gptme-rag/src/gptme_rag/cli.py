@@ -48,6 +48,17 @@ class _StoredFingerprint:
 default_persist_dir = Path.home() / ".cache" / "gptme" / "rag"
 EMBEDDING_FUNCTION_CHOICES = ["auto", "modernbert", "minilm", "mpnet", "openrouter", "default"]
 
+# The defaults are set in Indexer.__init__ and embeddings.onnx_chunks.
+CHUNK_SIZE_HELP = (
+    "Size of document chunks in tokens. The default depends on the embedding model: 160 for the "
+    "default ONNX MiniLM, 512 for modernbert and minilm, 1000 for mpnet and openrouter. ONNX MiniLM "
+    "ignores everything after 256 word pieces of a chunk, so larger chunks lose text there."
+)
+CHUNK_OVERLAP_HELP = (
+    "Overlap between chunks in tokens. The default depends on the embedding model: 32 for the "
+    "default ONNX MiniLM, 64 for modernbert and minilm, 200 for mpnet and openrouter."
+)
+
 
 class _JsonWarningCaptureHandler(logging.Handler):
     def __init__(self, messages: list[str]):
@@ -231,13 +242,13 @@ def cli(verbose: bool):
     "--chunk-size",
     type=int,
     default=None,
-    help="Size of document chunks. Defaults based on model: ModernBERT-msmarco=512, ModernBERT-base=1000",
+    help=CHUNK_SIZE_HELP,
 )
 @click.option(
     "--chunk-overlap",
     type=int,
     default=None,
-    help="Overlap between chunks. Defaults based on model: ModernBERT-msmarco=50, ModernBERT-base=200",
+    help=CHUNK_OVERLAP_HELP,
 )
 @click.option(
     "--file-limit",
@@ -981,13 +992,13 @@ def search(
     "--chunk-size",
     type=int,
     default=None,
-    help="Size of document chunks. Defaults based on model: ModernBERT-msmarco=512, ModernBERT-base=1000",
+    help=CHUNK_SIZE_HELP,
 )
 @click.option(
     "--chunk-overlap",
     type=int,
     default=None,
-    help="Overlap between chunks. Defaults based on model: ModernBERT-msmarco=50, ModernBERT-base=200",
+    help=CHUNK_OVERLAP_HELP,
 )
 def watch(
     directory: Path,
