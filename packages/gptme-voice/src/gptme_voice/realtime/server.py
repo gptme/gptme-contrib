@@ -1131,6 +1131,9 @@ class VoiceServer:
         # into a duplicate cold session (observed 2026-08-27: Twilio's "start"
         # arrived before "Pre-warm ready", leaving an orphaned provider session).
         self._prewarm_tasks: dict[str, asyncio.Task] = {}
+        # The CallSid each from_number's preparation was made for. Two calls
+        # from one number can overlap; a stream may only take its own.
+        self._prewarm_call_sids: dict[str, str] = {}
         # Max seconds a pre-warm session is kept before being discarded
         self._prewarm_ttl_seconds = 30
         self._answer_wait_seconds = ANSWER_WAIT_SECONDS
@@ -2240,6 +2243,7 @@ class VoiceServer:
         *,
         include_web_search: bool = False,
         load_context: bool = False,
+        call_sid: str = "",
     ) -> None:
         """Start a pre-warm task for from_number and track it for claiming.
 
@@ -2255,6 +2259,10 @@ class VoiceServer:
             self._prewarm_for_inbound(from_number, include_web_search, load_context)
         )
         self._prewarm_tasks[from_number] = task
+        if call_sid:
+            self._prewarm_call_sids[from_number] = call_sid
+        else:
+            self._prewarm_call_sids.pop(from_number, None)
 
         def _cleanup(done: asyncio.Task, num: str = from_number) -> None:
             if self._prewarm_tasks.get(num) is done:
@@ -2290,8 +2298,13 @@ class VoiceServer:
         from_number: str,
         *,
         wait_seconds: float = 2.0,
+        call_sid: str = "",
     ) -> OpenAIRealtimeClient | None:
         """Claim and remove a pre-warmed session for from_number if still fresh.
+
+        A stream whose *call_sid* is not the call the session was prepared for
+        gets nothing and leaves it for its own call: that is an earlier call of
+        the same number, still connecting when a later one rang in.
 
         If the pre-warm is still connecting, wait up to *wait_seconds* for it —
         a near-ready pre-warm beats starting a cold session from scratch, and
@@ -2299,6 +2312,15 @@ class VoiceServer:
         "Session created" observed on 2026-08-27).  On timeout the in-flight
         task is cancelled so the cold path doesn't end up with a twin.
         """
+        prepared_for = self._prewarm_call_sids.get(from_number)
+        if call_sid and prepared_for and call_sid != prepared_for:
+            logger.info(
+                "Pre-warm for %s belongs to call %s, not %s — using cold path",
+                from_number,
+                prepared_for,
+                call_sid,
+            )
+            return None
         entry = self._prewarm_sessions.pop(from_number, None)
         if entry is None:
             task = self._prewarm_tasks.get(from_number)
@@ -3039,6 +3061,7 @@ class VoiceServer:
                 load_context=(
                     grant_backed and self._twilio_body_caller_allowed(from_number)
                 ),
+                call_sid=incoming_call_sid,
             )
             await self._wait_until_greeting_ready(from_number)
 
@@ -3315,7 +3338,13 @@ class VoiceServer:
                     ):
                         prewarm_eligible = False
                     prewarm_client = (
-                        await self._claim_prewarm(from_number)
+                        await self._claim_prewarm(
+                            from_number,
+                            # call_sid is the streamSid when Twilio sent none.
+                            call_sid=(
+                                call_sid if call_sid and call_sid != stream_sid else ""
+                            ),
+                        )
                         if prewarm_eligible
                         else None
                     )

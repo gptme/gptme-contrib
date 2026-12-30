@@ -448,3 +448,36 @@ def test_session_whose_preparation_failed_is_not_handed_to_the_call(
         assert made[1].activate_session_count == 0  # cold: connect(), no activation
 
     asyncio.run(exercise())
+
+
+def test_stream_of_an_earlier_call_does_not_take_a_later_calls_session(
+    phone, monkeypatch
+) -> None:
+    """Two calls from one number: each stream gets its own preparation only."""
+    server, ring, stream, _ = phone
+    made: list[_Client] = []
+    monkeypatch.setattr(
+        server,
+        "_make_client",
+        lambda cfg, **kw: made.append(_Client(cfg, delay=0.0)) or made[-1],
+    )
+    sids = iter(["CA1", "CA2"])
+
+    class Request:
+        headers = {"host": "voice.example", "X-Twilio-Signature": "ok"}
+
+        async def form(self):
+            return {"From": PHONE, "CallSid": next(sids)}
+
+    async def exercise() -> None:
+        # Call 1 is answered, then call 2 rings in before call 1's stream starts.
+        await server.handle_incoming_call(Request())
+        second = await server.handle_incoming_call(Request())
+        assert server._prewarm_sessions[PHONE][0] is made[1]
+        # Call 1's stream (callSid CA1) must not take call 2's session.
+        assert await server._claim_prewarm(PHONE, call_sid="CA1") is None
+        assert server._prewarm_sessions[PHONE][0] is made[1]
+        assert await server._claim_prewarm(PHONE, call_sid="CA2") is made[1]
+        assert second is not None
+
+    asyncio.run(exercise())
