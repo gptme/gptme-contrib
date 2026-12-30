@@ -34,6 +34,11 @@ _SHELL_TOOLS = frozenset(
     }
 )
 
+# gptme's native `watch` tool takes "<verb> <command> [--opt value]" as its
+# content. Only these verbs run a command; list/cancel/wait/timer/tmux do not.
+_WATCH_COMMAND_VERBS = frozenset({"run", "until", "stream"})
+_WATCH_OPTS = frozenset({"every", "timeout", "pattern", "stable"})
+
 # Verified persistence-disabling flags per target agent CLI.
 # Only flags verified against the target CLI's own help/docs belong here.
 _PERSISTENCE_DISABLED_FLAGS: dict[str, frozenset[str]] = {
@@ -125,6 +130,34 @@ def _command_text(m: NormalizedMessage) -> str:
                 return " ".join(map(str, v))
         return ""
     return i if isinstance(i, str) else ""
+
+
+def _watch_command(m: NormalizedMessage) -> str:
+    """The command a native gptme `watch run|until|stream` call executes, else "".
+
+    `watch cancel/list/wait/timer/tmux` and quoted examples return "".
+    """
+    i = m.tool_input
+    if isinstance(i, dict):
+        raw = next((i[k] for k in ("content", "args", "command") if isinstance(i.get(k), str)), "")
+    else:
+        raw = i if isinstance(i, str) else ""
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        return ""
+    if not tokens or tokens[0] not in _WATCH_COMMAND_VERBS:
+        return ""
+    rest: list[str] = []
+    k = 1
+    while k < len(tokens):
+        t = tokens[k]
+        if t.startswith("--") and t[2:].split("=", 1)[0] in _WATCH_OPTS:
+            k += 1 if "=" in t else 2
+            continue
+        rest.append(t)
+        k += 1
+    return rest[0] if len(rest) == 1 else shlex.join(rest)
 
 
 def _without_heredocs(s: str) -> str:
@@ -351,6 +384,10 @@ def _extract_from_tokens(
                 else:
                     i += 1
             rem = tokens[i:]
+            if rem and rem[0] in _WATCH_COMMAND_VERBS:
+                rem = rem[1:]
+            elif rem and rem[0] in ("cancel", "list", "wait", "timer", "tmux"):
+                return []
             next_via = (*cur_via, "watch")
             if len(rem) == 1:
                 return _extract_from_command(rem[0], next_via, depth + 1)
@@ -520,14 +557,15 @@ def ephemeral_launches(messages: list[NormalizedMessage], harness: str) -> dict[
         if m.role != "assistant" or not m.tool_name:
             continue
         call_index += 1
-        if m.tool_name.lower() not in _SHELL_TOOLS:
+        tool = m.tool_name.lower()
+        if tool != "watch" and tool not in _SHELL_TOOLS:
             continue
         if m.tool_call_id:
             if m.tool_call_id in seen_call_ids:
                 continue
             seen_call_ids.add(m.tool_call_id)
 
-        cmd = _command_text(m)
+        cmd = _watch_command(m) if tool == "watch" else _command_text(m)
         if not cmd:
             continue
         launches = _extract_from_command(cmd, via=())

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from gptme_session_records.behavior_counters import VERSIONS, count_messages
 from gptme_session_records.ephemeral_launches import ephemeral_launches
-from gptme_sessions.transcript import NormalizedMessage
+from gptme_sessions.transcript import NormalizedMessage, read_transcript
 
 
 def _shell_call(
@@ -241,3 +244,104 @@ def test_wired_into_count_messages_and_versions() -> None:
     assert counts.versions["ephemeral_launches"] == VERSIONS["ephemeral_launches"]
     assert counts.ephemeral_launches["count"] == 1
     assert counts.ephemeral_launches["confirmed"] == 1
+
+
+_WATCH_CMD = (
+    "run ssh -n example 'cd work && umask 077; codex exec --ephemeral "
+    "--sandbox workspace-write -o report.txt synthetic > worker.log 2>&1 "
+    "&& tail -c 480 report.txt'"
+)
+
+
+def _watch_call(content: str, call_id: str, result: str | None = "Armed watch w") -> list:
+    msgs = [
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="watch",
+            tool_call_id=call_id,
+            tool_input={"content": content},
+        )
+    ]
+    if result is not None:
+        msgs.append(
+            NormalizedMessage(
+                role="tool_result",
+                content=result,
+                tool_call_id=call_id,
+                tool_result=result,
+            )
+        )
+    return msgs
+
+
+def test_native_watch_run_launches_are_counted() -> None:
+    msgs = [
+        *_watch_call(_WATCH_CMD, "w1"),
+        *_watch_call(_WATCH_CMD.replace("example", "other") + " --timeout 10m", "w2"),
+        *_watch_call("until codex exec --ephemeral hi --every 30s", "w3"),
+    ]
+    got = ephemeral_launches(msgs, "gptme")
+    assert got["count"] == 3
+    assert got["confirmed"] == 3
+    assert got["targets"] == {"codex": 3}
+    assert all(e["tool"] == "watch" for e in got["evidence"])
+    assert "example" not in str(got["evidence"]) and "worker.log" not in str(got["evidence"])
+
+
+def test_native_watch_without_result_is_an_attempt_only() -> None:
+    got = ephemeral_launches(_watch_call(_WATCH_CMD, "w1", result=None), "gptme")
+    assert got["count"] == 1
+    assert got["confirmed"] == 0
+
+
+def test_native_watch_cancel_list_and_quoted_examples_do_not_count() -> None:
+    msgs = [
+        *_watch_call("cancel w1", "w1"),
+        *_watch_call("list", "w2"),
+        *_watch_call("wait", "w3"),
+        *_watch_call("timer 5m", "w4"),
+        *_watch_call("run echo 'codex exec --ephemeral hi'", "w5"),
+        *_watch_call("run rg -- '--ephemeral' packages/", "w6"),
+        *_watch_call("run codex --help", "w7"),
+        *_watch_call("cancel codex exec --ephemeral", "w8"),
+    ]
+    got = ephemeral_launches(msgs, "gptme")
+    assert got["count"] == 0
+    assert got["observable_launches"] == 0
+
+
+def test_shell_watch_run_prefix_is_unwrapped() -> None:
+    bare = ephemeral_launches(_shell_call("ssh -n example 'codex exec --ephemeral hi'"), "gptme")
+    prefixed = ephemeral_launches(
+        _shell_call("watch run ssh -n example 'codex exec --ephemeral hi'"), "gptme"
+    )
+    assert bare["count"] == prefixed["count"] == 1
+    assert ephemeral_launches(_shell_call("watch cancel w1"), "gptme")["count"] == 0
+
+
+def test_native_watch_through_read_transcript(tmp_path: Path) -> None:
+    rows: list[dict] = []
+    for n in (1, 2, 3):
+        rows.append(
+            {
+                "role": "assistant",
+                "content": "@watch(w%d): %s" % (n, json.dumps({"content": _WATCH_CMD})),
+                "timestamp": "2026-12-30T12:00:0%dZ" % n,
+            }
+        )
+        rows.append(
+            {
+                "role": "system",
+                "content": "Armed watch w%d" % n,
+                "call_id": "w%d" % n,
+                "timestamp": "2026-12-30T12:00:0%dZ" % n,
+            }
+        )
+    f = tmp_path / "conversation.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    msgs = read_transcript(tmp_path).messages
+    got = ephemeral_launches(msgs, "gptme")
+    assert got["count"] == 3
+    assert got["confirmed"] == 3
+    assert got["targets"] == {"codex": 3}
