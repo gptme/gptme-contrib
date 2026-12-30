@@ -7,12 +7,16 @@ from typing import List
 
 
 def _read_env_lines(env_path: Path) -> List[str]:
-    """Read lines from .env file."""
+    """Read lines from .env file, each ending in a newline."""
     try:
         with open(env_path, encoding="utf-8") as f:
-            return f.readlines()
+            env_lines = f.readlines()
     except FileNotFoundError:
         return []
+    # Otherwise an appended token would join the last variable's value.
+    if env_lines and not env_lines[-1].endswith("\n"):
+        env_lines[-1] += "\n"
+    return env_lines
 
 
 def _find_token_line_index(env_lines: List[str], token_name: str) -> int | None:
