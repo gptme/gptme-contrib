@@ -314,6 +314,8 @@ def test_the_sample_goes_where_the_minutes_are(db) -> None:
 
 def test_only_time_on_a_runner_counts() -> None:
     job = {
+        "name": "test",
+        "run_attempt": 1,
         "runner_name": "r",
         "started_at": "2026-03-01T10:00:00Z",
         "completed_at": "2026-03-01T10:06:00Z",
@@ -321,6 +323,30 @@ def test_only_time_on_a_runner_counts() -> None:
     waited = {**job, "runner_name": ""}
     skipped = {**job, "completed_at": "2026-03-01T09:59:59Z"}
     assert collect.runner_minutes([job, waited, skipped]) == 6
+
+
+def test_a_partial_rerun_counts_the_jobs_it_did_not_repeat_once() -> None:
+    """GitHub lists them again under the new attempt: new id, same runner and times."""
+
+    def ran(name: str, attempt: int, start: str, end: str, runner: str) -> dict:
+        return {
+            "name": name,
+            "run_attempt": attempt,
+            "runner_name": runner,
+            "started_at": f"2026-03-01T{start}:00Z",
+            "completed_at": f"2026-03-01T{end}:00Z",
+        }
+
+    jobs = [
+        ran("test (1/2)", 1, "10:00", "10:30", "runner 1"),
+        ran("test (2/2)", 1, "10:00", "10:20", "runner 2"),
+        ran("test (1/2)", 2, "10:00", "10:30", "runner 1"),  # not run again
+        ran("test (2/2)", 2, "11:00", "11:05", "runner 3"),
+        ran("test (1/2)", 3, "12:00", "12:30", "runner 4"),  # everything again
+        ran("test (2/2)", 3, "12:00", "12:05", "runner 5"),
+    ]
+    assert collect.runner_minutes(jobs) == 30 + 20 + 5 + 30 + 5
+    assert collect.runner_minutes(jobs[::-1]) == 30 + 20 + 5 + 30 + 5
 
 
 # --- reading GitHub -------------------------------------------------------------
@@ -1405,6 +1431,9 @@ def test_partial_rerun_preserves_distinct_same_named_jobs(
             started_at="2026-03-19T10:00:00Z",
             completed_at="2026-03-19T10:01:00Z",
         )
+    all_jobs[2].update(
+        started_at="2026-03-19T11:00:00Z", completed_at="2026-03-19T11:01:00Z"
+    )
     latest_jobs = [all_jobs[0], all_jobs[2]]
     asked = []
 

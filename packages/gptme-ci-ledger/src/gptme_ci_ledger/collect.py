@@ -177,14 +177,25 @@ def store_runs(
 
 
 def runner_minutes(jobs: Iterable[dict[str, Any]]) -> float:
-    """Minutes on a runner. A job that never got one only waited."""
-    seconds = 0.0
+    """Minutes on a runner, over every attempt. A job that never got one only waited.
+
+    When only some jobs of a run are started again, GitHub lists the others under the
+    new attempt too, with a new id but their old runner and times. Those ran once.
+    """
+    ran: dict[tuple[str, ...], list[int]] = defaultdict(list)
     for job in jobs:
         if job["runner_name"] and job["started_at"] and job["completed_at"]:
-            took = github.parse_time(job["completed_at"]) - github.parse_time(
-                job["started_at"]
+            key = (
+                job["name"],
+                job["runner_name"],
+                job["started_at"],
+                job["completed_at"],
             )
-            seconds += max(0.0, took.total_seconds())
+            ran[key].append(job["run_attempt"])
+    seconds = 0.0
+    for (_, _, started, completed), attempts in ran.items():
+        took = github.parse_time(completed) - github.parse_time(started)
+        seconds += max(0.0, took.total_seconds()) * attempts.count(min(attempts))
     return seconds / 60
 
 
