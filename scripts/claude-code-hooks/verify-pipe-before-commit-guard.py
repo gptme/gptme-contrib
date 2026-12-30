@@ -7,6 +7,11 @@ runs without ``pipefail``. In ``pytest -q | tail -1 && git commit -m x`` the
 piped work claim (``coordination work-claim ... | cat && edit``) can likewise
 hide a DENIED claim from the command that follows it.
 
+gptme's shared ``verify-pipe`` engine judges the command when the installed
+gptme has its ``Policy`` API; this file then supplies only the names gptme does
+not know (``git-safe-commit``, work claims). Without it, or if it fails, the
+retained checker described below decides.
+
 The guard does not try to recognize every way to spell a verification command
 (``python3 -u -m pytest``, ``npx``, wrappers, package runners). Instead it uses
 a small fail-closed grammar over ``shell_tokens.split_pipelines``:
@@ -57,8 +62,10 @@ Wire it in ``~/.claude/settings.json``::
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -69,6 +76,7 @@ _HOOK_DIR = str(Path(__file__).resolve().parent)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
+from installed_gptme import find_gptme_util, gptme_env  # noqa: E402
 from shell_tokens import Pipeline, Word, split_pipelines  # noqa: E402
 
 Stage = tuple[Word, ...]
@@ -135,9 +143,12 @@ UNSUPPORTED_REASON = (
 )
 
 
+def _normalized(command: str) -> str:
+    return command.replace("\\\n", "").translate(str.maketrans("", "", "'\"\\"))
+
+
 def _could_be_relevant(command: str) -> bool:
-    normalized = command.replace("\\\n", "").translate(str.maketrans("", "", "'\"\\"))
-    return _RELEVANT_RE.search(normalized) is not None
+    return _RELEVANT_RE.search(_normalized(command)) is not None
 
 
 def _has_pipe(command: str) -> bool:
@@ -379,6 +390,149 @@ def evaluate(command: str) -> str | None:
     return None
 
 
+# The names above that gptme does not know, for syntax its engine cannot read.
+_POLICY_NAMES_RE = re.compile(
+    r"(?<![\w.\-])(?:work-claim|git-safe-commit|git-safe-push-master"
+    r"|claim-cascade-task\.py|claim-github-issue\.py|seed-idea-backlog\.py)(?![\w\-])"
+)
+_SEGMENT_END_RE = re.compile(r"\|\||&&|[|;\n()]|(?<![<>])&(?!>)")
+# Options that make the exit status the answer (long ones can be abbreviated).
+_GREP_CHECK_RE = re.compile(r"-\w*q|--[qs]")
+_CHECK_OPTIONS = {
+    "sort": re.compile(r"-\w*[cC]|--c"),
+    **dict.fromkeys(("grep", "egrep", "fgrep", "rg"), _GREP_CHECK_RE),
+}
+# Loops and functions can run a later line first.
+_REORDERING_RE = re.compile(
+    r"(?<![\w.\-/])(?:for|while|until|select|function|trap|alias)(?![\w.\-/=])"
+    r"|\w[ \t]*\([ \t]*\)"
+)
+_CLAIM_NAMES_RE = re.compile(
+    r"(?<![\w.\-])(?:work-claim|claim-cascade-task\.py|claim-github-issue\.py"
+    r"|seed-idea-backlog\.py)(?![\w\-])"
+)
+_CLAIM_NOTE = (
+    " If the piped command is a work claim, run the claim in its own Bash call: a "
+    "denied claim must stop every later command."
+)
+_SHARED_FLAG = "--shared-engine"
+_SHARED_TIMEOUT = 3  # seconds
+
+
+def _publishes(segment: str) -> bool:
+    """Whether *segment* may publish; like `_is_gated`, a variable may be git or gh."""
+    words = [word.rsplit("/", 1)[-1] for word in segment.split()]
+    names = set(words)
+    dynamic = "$" in segment
+    if names & _GIT_GATED and (dynamic or "git" in names):
+        return True
+    if "pr" in names and names & _GH_PR_GATED and (dynamic or "gh" in names):
+        return True
+    return any(
+        word in {"git", "gh"} and following.startswith("$")
+        for word, following in zip(words, words[1:])
+    )
+
+
+def _only_prints(segment: str) -> bool:
+    """Whether *segment* is empty or a plain producer, not in a checking mode."""
+    words = segment.split()
+    if not words:
+        return True
+    checks = _CHECK_OPTIONS.get(words[0])
+    return words[0] in _BENIGN_PRODUCERS and not (
+        checks and any("$" in word or checks.match(word) for word in words)
+    )
+
+
+def _names_policy(command: str) -> bool:
+    """Whether to refuse *command* if gptme's engine cannot read its syntax.
+
+    The engine then knows checks only by name and would miss a project's own.
+    Guessing which words run a check went wrong repeatedly, so this does not:
+    anything but a plain producer, then a pipe, then a publication counts.
+    """
+    text = _normalized(command)
+    if _POLICY_NAMES_RE.search(text):
+        return True
+    reordered = _REORDERING_RE.search(text) is not None
+    # Keep `${GIT} push` in one piece, and read backticks as a substitution.
+    text = text.translate({ord("{"): " ", ord("}"): " ", ord("`"): " $("})
+    # Once more with `$(which git) push` in one piece.
+    whole = text
+    for _ in range(3):  # innermost first, for nested substitutions
+        whole = re.sub(r"\$\([^()]*\)", "$", whole)
+    return _pipes_into_publication(text, reordered) or (
+        whole != text and _pipes_into_publication(whole, reordered)
+    )
+
+
+def _pipes_into_publication(text: str, reordered: bool) -> bool:
+    """Whether a pipe after anything but a plain producer precedes a publication."""
+    start = 0
+    checked = piped = published = False
+    for end in [*_SEGMENT_END_RE.finditer(text), None]:
+        segment = text[start : end.start() if end else len(text)]
+        published = published or ((piped or reordered) and _publishes(segment))
+        checked = checked or not _only_prints(segment)
+        if end is None:
+            break
+        piped = piped or (checked and end.group() == "|")
+        start = end.end()
+    return piped and published
+
+
+def _shared_main() -> int:
+    """Judge the command on stdin with gptme's engine; run by gptme's Python.
+
+    Prints ``{"reason": str | null}``. Any failure is a nonzero exit, which the
+    caller answers with the retained checker.
+    """
+    # Any: this runs against whichever gptme is installed, not the pinned one.
+    verify_pipe: Any = importlib.import_module("gptme.guards.verify_pipe")
+    policy = verify_pipe.Policy(
+        publication=lambda stage: any(_basename(w) in _GATED_SCRIPTS for w in stage),
+        claim=_is_claim,
+        relevant=_names_policy,
+    )
+    command = sys.stdin.read()
+    reason = verify_pipe.evaluate(command, policy=policy)
+    if reason is not None and _CLAIM_NAMES_RE.search(_normalized(command)):
+        reason += _CLAIM_NOTE
+    json.dump({"reason": reason}, sys.stdout)
+    return 0
+
+
+def _shared_evaluate(command: str, cwd: object) -> tuple[bool, str | None]:
+    """Return (judged by gptme's engine?, deny reason)."""
+    exe = find_gptme_util(cwd)
+    if exe is None:
+        return False, None
+    # venv, uv tool and pipx installs all keep Python beside the real script.
+    python = Path(exe).resolve().parent / "python"
+    try:
+        proc = subprocess.run(
+            [str(python), str(Path(__file__).resolve()), _SHARED_FLAG],
+            input=command,
+            capture_output=True,
+            text=True,
+            timeout=_SHARED_TIMEOUT,
+            check=False,
+            env=gptme_env(),
+        )
+        if proc.returncode != 0:
+            return False, None
+        result = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False, None
+    if not isinstance(result, dict) or "reason" not in result:
+        return False, None
+    reason = result["reason"]
+    if reason is not None and not (isinstance(reason, str) and reason):
+        return False, None
+    return True, reason
+
+
 def check(payload: Any) -> dict[str, Any] | None:
     """Evaluate one Claude Code PreToolUse payload; return a deny JSON or None."""
     if not isinstance(payload, Mapping) or payload.get("tool_name") != "Bash":
@@ -389,7 +543,12 @@ def check(payload: Any) -> dict[str, Any] | None:
     command = tool_input.get("command")
     if not isinstance(command, str):
         return None
-    reason = evaluate(command)
+    # Both engines need a pipe and a publication or claim; most commands stop here.
+    if not (_has_pipe(command) and _could_be_relevant(command)):
+        return None
+    judged, reason = _shared_evaluate(command, payload.get("cwd"))
+    if not judged:
+        reason = evaluate(command)
     if reason is None:
         return None
     return {
@@ -414,4 +573,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_shared_main() if _SHARED_FLAG in sys.argv[1:] else main())
