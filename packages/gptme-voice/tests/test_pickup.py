@@ -634,7 +634,19 @@ def test_call_sid_is_forgotten_when_the_session_lands_as_the_claim_times_out(
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("preparation_cancelled", [False, True])
+@pytest.mark.parametrize(
+    "preparation_cancelled",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not hasattr(asyncio.Task, "cancelling"),
+                reason="distinguishing simultaneous cancellation needs Task.cancelling (3.11+)",
+            ),
+        ),
+    ],
+)
 def test_cancelling_the_stream_while_it_waits_is_not_swallowed(
     phone, monkeypatch, preparation_cancelled
 ) -> None:
