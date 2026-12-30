@@ -291,3 +291,43 @@ def test_source_that_cannot_be_opened_is_read_by_a_later_run(env: Env, tmp_path:
     away.rename(env.cc[0])
     env.build(paths=env.gptme)
     assert f"v{V + 1} find the zebra" in env.texts()
+
+
+@pytest.mark.parametrize("broken", [False, True])
+@pytest.mark.parametrize("bundles_available", [False, True])
+def test_archived_collision_does_not_consume_the_bundle_upgrade(
+    env: Env, broken: bool, bundles_available: bool
+) -> None:
+    archive.seal(env.gptme, env.bundles, older_than_days=7)
+    env.build(archives=[env.bundles])
+    victim = env.gptme[0]
+    victim.unlink()
+    env.build(archives=[env.bundles])
+    _write(
+        victim,
+        [
+            {
+                "role": "user",
+                "content": "unrelated replacement",
+                "timestamp": "2026-04-01T10:00:00+00:00",
+            }
+        ],
+    )
+    env.deploy(V + 1, "gptme")
+
+    def read(path: Path) -> None:
+        if broken and path == victim:
+            raise ValueError("replacement cannot be parsed")
+
+    env.on_read = read
+    env.build(archives=[env.bundles] if bundles_available else [])
+    open_reader(env.index).close()  # the run completed at the new version
+    assert "unrelated replacement" not in env.texts()
+    if not bundles_available:
+        assert "find the gnu" in env.texts()  # retained until its bundle is supplied
+
+    env.on_read = lambda _: None
+    env.build(archives=[env.bundles])
+    assert f"v{V + 1} find the gnu" in env.texts()
+    assert "unrelated replacement" not in env.texts()
+    assert env.build(archives=[env.bundles]).reparsed == 0
