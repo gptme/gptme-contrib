@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -36,7 +37,13 @@ LAUNCH_CHILD_HARNESS_ENV = "GPTME_SESSIONS_LAUNCH_CHILD_HARNESS"
 CALLER_HARNESS_ENV = "GPTME_SESSIONS_CALLER_HARNESS"
 CALLER_SESSION_ID_ENV = "GPTME_SESSIONS_CALLER_SESSION_ID"
 
-_TERMINATE_GRACE_S = 10.0
+LAUNCH_GRACE_ENV = "GPTME_SESSIONS_LAUNCH_GRACE_S"
+_DEFAULT_TERMINATE_GRACE_S = 10.0
+_MIN_TERMINATE_GRACE_S = 0.5
+# Session IDs are recorded only when they look like an identifier, so a flag
+# value that is really prompt text (e.g. ``--system-prompt '--session-id=...'``) is dropped.
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 _HARNESS_BINARIES: dict[str, str] = {
     "claude": "claude-code",
@@ -167,18 +174,26 @@ def command_fingerprint(cmd: Sequence[str]) -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
-def _extract_flag_value(args: Sequence[str], flag: str) -> str | None:
-    """Extract the value of ``--flag VAL`` or ``--flag=VAL`` without touching other args."""
+def _extract_flag_value(
+    args: Sequence[str], flag: str, valid: re.Pattern[str] | None = None
+) -> str | None:
+    """Extract the value of ``--flag VAL`` or ``--flag=VAL`` without touching other args.
+
+    A value that does not match *valid* is dropped rather than recorded.
+    """
     prefix = f"{flag}="
     for idx, arg in enumerate(args):
         if arg == "--":
             break
+        val = None
         if arg == flag and idx + 1 < len(args):
             val = args[idx + 1].strip()
-            return val or None
-        if arg.startswith(prefix):
+        elif arg.startswith(prefix):
             val = arg[len(prefix) :].strip()
-            return val or None
+        else:
+            continue
+        if val and (valid is None or valid.match(val)):
+            return val
     return None
 
 
@@ -202,12 +217,14 @@ def inspect_command(cmd: Sequence[str]) -> CommandMetadata:
     persistence_off = False
 
     if harness == "claude-code":
-        child_sid = _extract_flag_value(rest, "--session-id")
+        child_sid = _extract_flag_value(rest, "--session-id", _UUID_RE)
         persistence_off = "--no-session-persistence" in rest
     elif harness == "codex":
         persistence_off = "--ephemeral" in rest
     elif harness == "gptme":
-        child_sid = _extract_flag_value(rest, "--name") or _extract_flag_value(rest, "-n")
+        child_sid = _extract_flag_value(rest, "--name", _NAME_RE) or _extract_flag_value(
+            rest, "-n", _NAME_RE
+        )
         persistence_off = "--no-persist" in rest
 
     return CommandMetadata(
@@ -255,7 +272,9 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _exec_child(cmd: Sequence[str], env: Mapping[str, str]) -> tuple[int, str, str | None]:
+def _exec_child(
+    cmd: Sequence[str], env: Mapping[str, str], grace_s: float = _DEFAULT_TERMINATE_GRACE_S
+) -> tuple[int, str, str | None]:
     """Run *cmd* as a real child process.
 
     Returns ``(exit_code_for_caller, status, error_name)``. A child killed by
@@ -265,6 +284,8 @@ def _exec_child(cmd: Sequence[str], env: Mapping[str, str]) -> tuple[int, str, s
 
     On Ctrl-C or SIGTERM to the wrapper the child gets SIGTERM and a grace
     period before SIGKILL, so a nested wrapper can clean up its own child.
+    Each nesting level halves the grace period (see :func:`_grace_for`), so an
+    inner wrapper always finishes its own SIGKILL before its parent's deadline.
     """
     try:
         proc = subprocess.Popen(list(cmd), env=dict(env))
@@ -279,7 +300,7 @@ def _exec_child(cmd: Sequence[str], env: Mapping[str, str]) -> tuple[int, str, s
     except BaseException:
         proc.terminate()
         try:
-            proc.wait(timeout=_TERMINATE_GRACE_S)
+            proc.wait(timeout=grace_s)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
@@ -298,8 +319,16 @@ class _Terminated(BaseException):
     """Raised from the SIGTERM handler so ``subprocess.run`` kills the child and unwinds."""
 
 
+def _grace_for(env: Mapping[str, str]) -> float:
+    """This wrapper's terminate grace, inherited (already halved) from an outer wrapper."""
+    try:
+        return max(float(env[LAUNCH_GRACE_ENV]), _MIN_TERMINATE_GRACE_S)
+    except (KeyError, ValueError):
+        return _DEFAULT_TERMINATE_GRACE_S
+
+
 def _exec_child_recording(
-    cmd: Sequence[str], env: Mapping[str, str]
+    cmd: Sequence[str], env: Mapping[str, str], grace_s: float = _DEFAULT_TERMINATE_GRACE_S
 ) -> tuple[int, str, str | None]:
     """Like :func:`_exec_child`, but SIGTERM/Ctrl-C yield an ``"interrupted"`` result.
 
@@ -315,7 +344,7 @@ def _exec_child_recording(
 
         previous = signal.signal(signal.SIGTERM, _on_term)
     try:
-        return _exec_child(cmd, env)
+        return _exec_child(cmd, env, grace_s)
     except KeyboardInterrupt:
         return 130, "interrupted", "KeyboardInterrupt"
     except _Terminated:
@@ -351,11 +380,13 @@ def run_launch(
 
     # Nested wrapper around the same command: pass through without double-counting.
     if base_env.get(LAUNCH_ID_ENV) and base_env.get(LAUNCH_FINGERPRINT_ENV) == fp:
-        # Drop the marker so the child's own descendants launch as new launches.
-        passthrough_env = {
-            k: v for k, v in base_env.items() if k not in (LAUNCH_ID_ENV, LAUNCH_FINGERPRINT_ENV)
-        }
-        exit_code, _, _ = _exec_child_recording(cmd, passthrough_env)
+        grace = _grace_for(base_env)
+        passthrough_env = dict(base_env)
+        passthrough_env[LAUNCH_GRACE_ENV] = str(max(grace / 2, _MIN_TERMINATE_GRACE_S))
+        if _unwrap_nested_launch(cmd) == tuple(cmd):
+            # Final target: its own descendants launch as new launches.
+            del passthrough_env[LAUNCH_ID_ENV], passthrough_env[LAUNCH_FINGERPRINT_ENV]
+        exit_code, _, _ = _exec_child_recording(cmd, passthrough_env, grace)
         return exit_code
 
     target_ledger = ledger_path if ledger_path is not None else default_ledger_path()
@@ -412,7 +443,10 @@ def run_launch(
     else:
         child_env.pop(LAUNCH_CHILD_HARNESS_ENV, None)
 
-    exit_code, status, error_name = _exec_child_recording(cmd, child_env)
+    grace = _grace_for(base_env)
+    child_env[LAUNCH_GRACE_ENV] = str(max(grace / 2, _MIN_TERMINATE_GRACE_S))
+
+    exit_code, status, error_name = _exec_child_recording(cmd, child_env, grace)
 
     append_launch_event(
         target_ledger,
