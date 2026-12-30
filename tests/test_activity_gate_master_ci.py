@@ -17,33 +17,40 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
+from urllib.parse import parse_qsl, urlsplit
 
 argv = sys.argv[1:]
-if argv[:2] == ["run", "list"]:
+if argv[:1] == ["api"] and "/actions/runs?" in argv[1]:
+    if os.environ.get("TEST_REFUSED", "no-such") in argv[1]:
+        print('{"message": "API rate limit exceeded", "status": "403"}')
+        raise SystemExit(1)
+    query = dict(parse_qsl(urlsplit(argv[1]).query, strict_parsing=True))
     runs = json.loads(os.environ.get("TEST_MASTER_RUNS", "[]"))
-    if "--event" in argv:
-        event = argv[argv.index("--event") + 1]
-        runs = [run for run in runs if run.get("event") == event]
-    if "--status" in argv:
-        status = argv[argv.index("--status") + 1]
-        runs = [run for run in runs if run.get("conclusion") == status]
-    if "--created" in argv:
-        # Mirror the real gh contract: plain ISO date or '>=<date>'. Anything
-        # else is malformed and must fail loudly so a regression in the
-        # --created argument is caught instead of silently ignored.
-        created = argv[argv.index("--created") + 1]
-        if created.startswith(">="):
-            since = created[2:]
-            runs = [run for run in runs if run.get("createdAt", "") >= since]
-        else:
-            since = created
-        if len(since) != 10 or not since[:4].isdigit() or since[4] != "-" or not since[5:7].isdigit() or since[7] != "-" or not since[8:].isdigit():
-            print(f"error: invalid --created value: {created!r}", file=sys.stderr)
-            raise SystemExit(2)
-    limit = int(argv[argv.index("--limit") + 1])
-    print(json.dumps(runs[:limit]))
-    raise SystemExit(0)
+    assert query["branch"] in ("master", "main")
+    if "event" in query:
+        runs = [run for run in runs if run.get("event") == query["event"]]
+    if "status" in query:
+        runs = [run for run in runs if run.get("conclusion") == query["status"]]
+    # Fail loudly on a malformed window, so a regression there is not ignored.
+    since = re.fullmatch(r">=(\d{4}-\d\d-\d\d)", query["created"])[1]
+    runs = [run for run in runs if run.get("createdAt", "") >= since]
+    answer = {
+        "workflow_runs": [
+            {
+                "id": run["databaseId"],
+                "name": run["name"],
+                "conclusion": run["conclusion"],
+                "created_at": run["createdAt"],
+                "event": run["event"],
+            }
+            for run in runs[: int(query["per_page"])]
+        ]
+    }
+    jq = ["jq", "-c", argv[argv.index("--jq") + 1]]
+    raise SystemExit(subprocess.run(jq, input=json.dumps(answer), text=True).returncode)
 if argv[:2] in (["pr", "list"], ["issue", "list"]):
     print("[]")
     raise SystemExit(0)
@@ -633,3 +640,10 @@ def test_empty_jobs_payload_fails_closed(tmp_path: Path) -> None:
     """Jobs API miss must not hide a conclusion=failure run (existing tests rely on this)."""
     result = _run_gate(tmp_path, [_run(941, "push", name="Build")])
     assert _emitted(result) == [941]
+
+
+def test_a_refused_listing_does_not_hide_a_failure(tmp_path: Path, monkeypatch) -> None:
+    """`gh api` prints the body of an HTTP error; it must not spoil the other lists."""
+    monkeypatch.setenv("TEST_REFUSED", "status=success")
+    result = _run_gate(tmp_path, [_run(1, "push")])
+    assert "master_ci_failure" in result.stdout
