@@ -21,7 +21,10 @@ def _patch_is_whole(patch: str, changes: object) -> bool:
     counts; a cut between hunks leaves fewer changed lines than ``changes``.
     """
     old = new = changed = 0
-    for line in patch.split("\n"):
+    lines = patch.split("\n")
+    if lines[-1] == "":  # the end of a final newline is not a line
+        lines.pop()
+    for line in lines:
         if m := _HUNK.match(line):
             if old or new:
                 return False
