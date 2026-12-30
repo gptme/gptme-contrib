@@ -607,3 +607,28 @@ def test_call_sid_of_a_preparation_is_forgotten_once_it_is_over(
         assert server._prewarm_call_sids == {}
 
     asyncio.run(exercise())
+
+
+def test_call_sid_is_forgotten_when_the_session_lands_as_the_claim_times_out(
+    phone,
+) -> None:
+    """The preparation finishes (cleanup already ran) just before the claim gives up."""
+    server, *_ = phone
+
+    async def exercise() -> None:
+        client = _Client()
+        task = asyncio.create_task(asyncio.Event().wait())
+        server._prewarm_tasks[PHONE] = task
+        server._prewarm_call_sids[PHONE] = "CA1"
+
+        def land() -> None:
+            server._prewarm_tasks.pop(PHONE)
+            server._prewarm_sessions[PHONE] = (client, time.monotonic())
+
+        asyncio.get_running_loop().call_later(0.02, land)
+        claimed = await server._claim_prewarm(PHONE, wait_seconds=0.05, call_sid="CA1")
+        assert claimed is client
+        assert server._prewarm_call_sids == {}
+        task.cancel()
+
+    asyncio.run(exercise())

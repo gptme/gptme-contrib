@@ -2340,6 +2340,7 @@ class VoiceServer:
                     # the timeout firing and now. Claim it: it is ready.
                     entry = self._prewarm_sessions.pop(from_number, None)
                     if entry is not None:
+                        self._forget_prewarm_call_sid(from_number)
                         logger.info(
                             "Pre-warm for %s completed at the timeout boundary — claiming it",
                             from_number,
