@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 GATE = Path(__file__).resolve().parents[1] / "scripts" / "github" / "activity-gate.sh"
@@ -167,16 +169,22 @@ def test_reviews_persist_across_runs_in_gh_cache_dir(tmp_path):
     assert len(lines) == 2 and lines[0] == lines[1]
 
 
-def test_comments_cache_expires_after_ttl(tmp_path):
+def test_comments_cache_expires_after_ttl(tmp_path, monkeypatch):
+    # Model a host without GNU touch's relative-date extension.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    touch = bin_dir / "touch"
+    touch.write_text('#!/bin/sh\necho "touch: unsupported date syntax" >&2\nexit 1\n')
+    touch.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     cache_file = tmp_path / "gh-cache" / "comments-o__r-7.json"
-    lines, reads = _run_with_cache(
-        tmp_path,
-        "fetch_issue_comments_json o/r 7;"
-        f'touch -d "10 minutes ago" "{cache_file}";'
-        "fetch_issue_comments_json o/r 7",
-    )
+    first, reads = _run_with_cache(tmp_path, "fetch_issue_comments_json o/r 7")
+    assert reads == 1
+    old = time.time() - 600
+    os.utime(cache_file, (old, old))
+    second, reads = _run_with_cache(tmp_path, "fetch_issue_comments_json o/r 7")
     assert reads == 2
-    assert lines[0] != lines[1]
+    assert first != second
 
 
 def test_comments_cache_bypass_for_notifications(tmp_path):

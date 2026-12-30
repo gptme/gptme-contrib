@@ -1219,7 +1219,8 @@ check_assigned_issues() {
         # surfacing until it's actually answered, instead of going permanently
         # silent the moment the gate first emits (or silently seeding on first
         # sight when someone else already holds the ball). See alice#55.
-        last_actor=$(fetch_issue_comments_json "$repo" "$issue_number" \
+        # Last-actor decisions must see a reply before the persistent cache TTL.
+        last_actor=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$issue_number" \
             | jq -r 'last.user.login // empty' 2>/dev/null || true)
         [ -z "$last_actor" ] && last_actor=$(gh api "repos/$repo/issues/$issue_number" \
             --jq '.user.login' 2>/dev/null || true)
