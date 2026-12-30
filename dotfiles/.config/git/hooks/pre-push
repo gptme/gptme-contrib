@@ -752,12 +752,14 @@ printf '%s\n' "${STDIN_LINES[@]}" | "$SCRIPT_DIR/validate-worktree-tracking.sh" 
 # --- Git LFS support (don't fail hook if LFS has issues) ---
 # `git lfs pre-push` asks the server for its refs before it looks for files to
 # upload, 4 to 7 s on every push. Look for new pointer files here first. Any doubt
-# (unknown remote, long range, failing git command) counts as "may add one".
+# (long range, failing git command) counts as "may add one".
 _may_add_lfs_pointer() {
-    local remote="$1" line local_sha remote_sha count found
-    local new=() known=()
-    [ -n "$remote" ] || return 0
-    known=("--remotes=$remote")
+    local remote="$1" url="$2" line local_sha remote_sha count found
+    local new=() known=(--not)
+    # Tracking refs say what the fetch URL has; a pushurl may lead elsewhere.
+    if [ -n "$url" ] && [ "$(git remote get-url "$remote" 2>/dev/null)" = "$url" ]; then
+        known+=("--remotes=$remote")
+    fi
     for line in "${STDIN_LINES[@]}"; do
         read -r _ local_sha _ remote_sha <<< "$line"
         case "${local_sha:-}" in *[!0]*) new+=("$local_sha") ;; *) continue ;; esac  # deletion
@@ -766,11 +768,11 @@ _may_add_lfs_pointer() {
         fi
     done
     [ "${#new[@]}" -gt 0 ] || return 1
-    count="$(git rev-list --count --max-count=2001 "${new[@]}" --not "${known[@]}" 2>/dev/null)" || return 0
+    count="$(git rev-list --count --max-count=2001 "${new[@]}" "${known[@]}" 2>/dev/null)" || return 0
     [ "$count" -le 2000 ] || return 0
     # A pointer is a blob under 1024 bytes that starts with a version line.
     found="$(
-        git rev-list --objects --no-object-names "${new[@]}" --not "${known[@]}" 2>/dev/null |
+        git rev-list --objects --no-object-names "${new[@]}" "${known[@]}" 2>/dev/null |
             git cat-file --batch-check='%(objecttype) %(objectsize) %(objectname)' |
             awk '$1 != "blob" && $1 != "tree" && $1 != "commit" && $1 != "tag" { exit 1 }
                  $1 == "blob" && $2 < 1024 { print $3 }' |
@@ -779,7 +781,7 @@ _may_add_lfs_pointer() {
     )" || return 0
     [ "$found" != 0 ]
 }
-if command -v git-lfs >/dev/null 2>&1 && _may_add_lfs_pointer "$PUSH_REMOTE_NAME"; then
+if command -v git-lfs >/dev/null 2>&1 && _may_add_lfs_pointer "$PUSH_REMOTE_NAME" "${2:-}"; then
     printf '%s\n' "${STDIN_LINES[@]}" | git lfs pre-push "$@" 2>/dev/null || true
 fi
 

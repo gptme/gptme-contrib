@@ -77,10 +77,19 @@ def test_pointer_the_remote_already_has(
     _push(repo, env, sha, pushed)
     assert log.read_text() == ""
     # A new branch: only the remote-tracking ref says so.
+    url = "git@example.com:o/r.git"  # what _run pushes to
+    _git(repo, "remote", "add", "mirror", url)
     _git(repo, "update-ref", "refs/remotes/mirror/main", pushed)
     _push(repo, env, sha)
     assert log.read_text() == ""
-    # Another remote's ref says nothing about this one.
+    # Fetched from elsewhere, it says nothing about the push target.
+    _git(repo, "remote", "set-url", "mirror", "git@example.com:upstream/r.git")
+    _git(repo, "remote", "set-url", "--push", "mirror", url)
+    _push(repo, env, sha)
+    assert sha in log.read_text()
+    log.write_text("")
+    # Neither does another remote's ref.
+    _git(repo, "remote", "set-url", "mirror", url)
     _git(repo, "update-ref", "-d", "refs/remotes/mirror/main")
     _git(repo, "update-ref", "refs/remotes/other/main", pushed)
     _push(repo, env, sha)
