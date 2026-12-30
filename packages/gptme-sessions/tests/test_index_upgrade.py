@@ -315,7 +315,8 @@ def test_failed_upgrade_read_stays_due_until_it_succeeds(env: Env, error: type[E
     assert env.build(paths=env.gptme).indexed == 0
 
 
-def test_failed_continued_suffix_upgrade_stays_due(env: Env) -> None:
+def _continue_archived_session(env: Env) -> Path:
+    """Seal a session, lose its file, and start a new live segment at its path."""
     archive.seal(env.cc, env.bundles, older_than_days=7)
     env.build(archives=[env.bundles])
     victim = env.cc[0]
@@ -337,6 +338,11 @@ def test_failed_continued_suffix_upgrade_stays_due(env: Env) -> None:
         assert conn.execute(
             "SELECT archived_prefix FROM sessions WHERE path = ?", (str(victim),)
         ).fetchone() == (1,)
+    return victim
+
+
+def test_failed_continued_suffix_upgrade_stays_due(env: Env) -> None:
+    victim = _continue_archived_session(env)
     env.deploy(V + 1, "claude-code")
 
     def broken(path: Path) -> None:
@@ -355,6 +361,20 @@ def test_failed_continued_suffix_upgrade_stays_due(env: Env) -> None:
     assert "find the zebra" in env.texts()  # sealed prefix is intentionally last-good
     assert f"v{V + 1} live suffix" in env.texts()
     assert index_upgrade.due_share(env.index) == 0
+
+
+def test_continued_session_is_not_due_after_a_run_without_archives(env: Env) -> None:
+    """Nothing re-reads its sealed prefix, so only the live suffix can be waited for."""
+    victim = _continue_archived_session(env)
+    env.deploy(V + 1, "claude-code")
+
+    env.build()  # a plain ``index`` run
+    assert f"v{V + 1} live suffix" in env.texts()
+    assert "find the zebra" in env.texts()
+    with closing(open_reader(env.index)) as conn:
+        assert str(victim) not in index_upgrade.outdated(conn)
+    assert index_upgrade.due_share(env.index) == 0
+    assert str(victim) in session_index.indexed_fingerprints(env.index)
 
 
 @pytest.mark.parametrize("harness", ["claude-code", "gptme", index_upgrade.EVERY_HARNESS])

@@ -296,13 +296,20 @@ def take_reparse_pending(conn: sqlite3.Connection) -> tuple[bool, list[str] | No
 
 
 def reparse_pending(conn: sqlite3.Connection) -> set[str]:
-    """Archived sessions that still wait for that re-read."""
+    """Archived sessions that still wait for that re-read.
+
+    Without continued ones: :func:`reparse` never replaces their sealed prefix, so
+    they would wait forever. Their live suffix is read from disk.
+    """
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (REPARSE_PENDING,)).fetchone()
     if row is None:
         return set()
     only = json.loads(row[0])
     archived = {
-        path for (path,) in conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL")
+        path
+        for (path,) in conn.execute(
+            "SELECT path FROM sessions WHERE archived_at IS NOT NULL AND archived_prefix = 0"
+        )
     }
     return archived.intersection(only) if isinstance(only, list) else archived
 
