@@ -44,7 +44,9 @@ from . import Finding, Severity, redact
 # may skip whitespace before its expression; signed Markdown list items stay
 # out, and signed candidates still need the payload check below.
 _FORMULA_TRIGGERS = ("=", "@", "+", "-")
-_FORMULA_TAIL = r"""[A-Za-z0-9($\\'"@+_{-]"""
+# A leading bracket must name a workbook; ordinary Markdown links stay prose.
+_UNQUOTED_WORKBOOK = r"\[[^\[\]|\n]+\][\w.]*![\w$#']"
+_FORMULA_TAIL = r"""(?:[A-Za-z0-9($\\'"@+_{-]|""" + _UNQUOTED_WORKBOOK + ")"
 
 # Build one regex that matches any of the four triggers at line-start OR
 # after a table pipe. re.MULTILINE makes ``^`` match per line; we keep the
@@ -125,7 +127,7 @@ _DDE_ITEM_REGEX = re.compile(r"![^\s|=\[]")
 # A quoted sheet name (``''`` is an apostrophe in it), followed by ``!`` or, in
 # LibreOffice, ``#``. With a path or a ``[book]`` in it, it names another file.
 _QUOTED_SHEET = r"(?<!')'(?:[^'\n]|'')*'[!#]"
-_WORKBOOK_REGEX = re.compile(_QUOTED_SHEET + r"|\[[^\[\]|\n]+\][\w.]*![\w$#']")
+_WORKBOOK_REGEX = re.compile(_QUOTED_SHEET + "|" + _UNQUOTED_WORKBOOK)
 # What decides where a cell ends: pipes, string quotes, and quoted sheet names,
 # whose own ``"`` or ``|`` (``'a"b'!A1``) is not a quote or a separator.
 _CELL_TOKEN_REGEX = re.compile(r"\"|\||" + _QUOTED_SHEET)
