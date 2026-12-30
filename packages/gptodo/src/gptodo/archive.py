@@ -186,6 +186,38 @@ def _last_change(
     return max(stamps)
 
 
+def last_changes(
+    tasks: Iterable[TaskInfo], tasks_dir: Path, cutoff: datetime
+) -> Dict[str, datetime]:
+    """Last change of each task that has not changed since ``cutoff``, by task name.
+
+    Like ``_last_change``, except that the mtime of a committed file without edits
+    is ignored: a checkout, clone or restore resets it, which would hide every old
+    task. It still counts for edited and untracked files, and outside git.
+    """
+    in_git = _git(tasks_dir, "rev-parse", "--is-inside-work-tree") is not None
+    git_times = _git_commit_times(tasks_dir) if in_git else None
+    edited = (
+        _git(tasks_dir, "diff", "--name-only", "--relative", "-z", "HEAD", "--", ".")
+        if git_times
+        else None
+    )
+    clean = set(git_times or ()) - set(edited.split("\0")) if edited is not None else set()
+    found: Dict[str, datetime] = {}
+    for task in tasks:
+        stamp: Optional[datetime]
+        if git_times is not None and task.path.name in clean:
+            stamp = datetime.fromtimestamp(git_times[task.path.name], timezone.utc)
+            modified = _to_utc(task.metadata.get("modified") or "")
+            if modified is not None:
+                stamp = max(stamp, modified)
+        else:
+            stamp = _last_change(task, in_git, git_times)
+        if stamp is not None and stamp < cutoff:
+            found[task.name] = stamp
+    return found
+
+
 def terminal_evidence(
     task: TaskInfo,
     *,
