@@ -40,6 +40,8 @@ class AccountWeek:
     hours_left: float
     projected_stale: float = 0.0
     consumers: tuple[str, ...] = ()
+    #: Who the account belongs to, when they also run sessions on it.
+    owner: str = ""
 
     @property
     def gap(self) -> float:
@@ -173,7 +175,14 @@ def render_mail(row: AccountWeek) -> tuple[str, str]:
         f"Claude account '{row.account}' cannot reach its weekly target "
         f"({_pct(row.used)} used, {_per_hour(row.shortfall_per_hour)} short)"
     )
-    consumers = ", ".join(row.consumers) if row.consumers else "none recorded"
+    names = list(dict.fromkeys(filter(None, (row.owner, *row.consumers))))
+    consumers = ", ".join(names) or "none recorded"
+    options = [
+        f"accept {_pct(row.projected_stale)} going stale this week",
+        "move the account to a host that has work",
+    ]
+    if not row.owner:
+        options.insert(0, "add a consumer to this account")
     body = "\n".join(
         [
             f"Account: {row.account}",
@@ -191,9 +200,7 @@ def render_mail(row: AccountWeek) -> tuple[str, str]:
             "Every consumer is already at full width for this account, so no",
             "routing change closes the gap. One concrete ask, pick one:",
             "",
-            "  1. add a consumer to this account,",
-            f"  2. accept {_pct(row.projected_stale)} going stale this week, or",
-            "  3. move the account to a host that has work.",
+            *(f"  {n}. {option}" for n, option in enumerate(options, 1)),
             "",
             "Sent once per account-week; this mail will not repeat before the reset.",
         ]

@@ -148,3 +148,12 @@ def test_render_mail_carries_the_numbers_and_one_ask():
 def test_render_mail_without_consumers_says_so():
     _, body = render_mail(_row(consumers=()))
     assert "Consumers asked: none recorded" in body
+
+
+def test_render_mail_names_the_owner_and_does_not_ask_for_a_consumer():
+    """The owner of the account runs on it too: there is nobody to add."""
+    _, body = render_mail(_row(owner="alice", consumers=("bob",)))
+    assert "Consumers asked: alice, bob" in body
+    assert "add a consumer" not in body
+    assert "  1. accept 42.0% going stale this week\n  2. move the account" in body
+    assert "  1. add a consumer" in render_mail(_row())[1]
