@@ -201,6 +201,72 @@ async def test_speech_during_transcript_poll_cannot_rearm_interrupted_hangup(
 
 
 @pytest.mark.asyncio
+async def test_new_speech_without_its_transcript_invalidates_the_old_retry():
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    client = OpenAIRealtimeClient(api_key="test")
+    hung_up = []
+
+    async def on_hangup(reason):
+        hung_up.append(reason)
+
+    bridge = GptmeToolBridge(
+        on_hangup=on_hangup,
+        transcript_provider=lambda: [_user("How many minutes did the build use?")],
+        caller_speech_generation=lambda: client.caller_speech_generation,
+    )
+    assert (await bridge.handle_function_call("hangup", {}))[
+        "status"
+    ] == "goodbye_not_recognised"
+    await client._handle_event({"type": "input_audio_buffer.speech_started"})
+    await client._handle_event({"type": "response.created", "response": {"id": "r2"}})
+    # No transcription event yet: the transcript count is unchanged.
+    assert (await bridge.handle_function_call("hangup", {}))[
+        "status"
+    ] == "goodbye_not_recognised"
+    assert hung_up == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_words",
+    [
+        ["Please don't hang up"],
+        ["Bye", "Wait, one more thing", "What is next?"],
+    ],
+)
+async def test_rejected_tool_hangup_cannot_escape_through_assistant_transcript(
+    monkeypatch, caller_words
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from gptme_voice.realtime.playback import TwilioPlayback
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    turns = [TranscriptTurn(role="user", text=text) for text in caller_words]
+    playback = TwilioPlayback(Mock(), "MZ-test")
+    server = VoiceServer(openai_api_key="test")
+    schedule = AsyncMock()
+    monkeypatch.setattr(server, "_schedule_hangup", schedule)
+    on_ai, _, on_hangup = server._make_transcript_callbacks(
+        transcript=turns,
+        websocket=playback.websocket,
+        source="twilio",
+        call_sid="CA-test",
+        playback=playback,
+    )
+    playback.response_started()
+    bridge = GptmeToolBridge(on_hangup=on_hangup, transcript_provider=lambda: turns)
+    assert (await bridge.handle_function_call("hangup", {}))[
+        "status"
+    ] == "goodbye_not_recognised"
+    await on_ai("I'll hang up now")
+    await asyncio.sleep(0)
+    assert playback.hangup_task is None
+    schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["twilio", "local", "browser"])
 async def test_transport_wires_live_caller_speech_generation(monkeypatch, transport):
     from unittest.mock import AsyncMock
@@ -336,6 +402,9 @@ async def test_unreadable_transcript_does_not_block_the_hangup():
         "You can hang up now.",
         "Please end the call.",
         "Talk to you later",
+        "I have to go.",
+        "I gotta go.",
+        "Good night.",
         "I don't need anything else, bye.",
         "Okay, hej då!",
     ],
@@ -357,6 +426,9 @@ def test_caller_ends_the_call(text):
         "Do not just end the call.",
         "Are you done with the report?",
         "What happens when the build ends?",
+        "I don't have to go, tell me more.",
+        "I don't gotta go, tell me more.",
+        "Don't say good night yet.",
     ],
 )
 def test_caller_does_not_end_the_call(text):

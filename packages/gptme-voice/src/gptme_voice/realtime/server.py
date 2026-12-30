@@ -59,6 +59,7 @@ from .conversation_link import (  # noqa: F401
     LiveTranscriptSink,
     fetch_conversation_context,
 )
+from .hangup_guard import caller_ended_call
 from .latency import latency_trace_from_env
 from .live_client import GPTLiveClient
 from .local_caller import build_local_call_instructions, client_context_from
@@ -798,9 +799,13 @@ def _recent_user_requested_hangup(
 def _should_trigger_hangup_transcript_fallback(
     transcript: list[TranscriptTurn], assistant_text: str
 ) -> bool:
-    return _assistant_committed_hangup(
-        assistant_text
-    ) and _recent_user_requested_hangup(transcript)
+    return (
+        _assistant_committed_hangup(assistant_text)
+        and _recent_user_requested_hangup(transcript)
+        # A transcript fallback must not undo the tool guard's decision:
+        # use its negation handling and the same two-caller-turn window too.
+        and caller_ended_call([turn.text for turn in transcript if turn.role == "user"])
+    )
 
 
 def _format_transcript(transcript: list[TranscriptTurn]) -> str:

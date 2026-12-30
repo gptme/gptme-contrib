@@ -26,7 +26,8 @@ _NOT_AN_END_RE = re.compile(
     r"\b(?:\w+n't|not|never)\s+(?:\w+\s+){0,2}?"
     r"(?:hang(?:ing)?\s*up|disconnect|say\s+(?:good)?bye"
     r"|(?:done|finished)\s+(?:here|with\s+(?:the|this|our)\s+call|for\s+(?:now|today))"
-    r"|(?:end|ending|conclude|finish|stop)\s+(?:the|this|our)\s+call)\b",
+    r"|(?:end|ending|conclude|finish|stop)\s+(?:the|this|our)\s+call"
+    r"|(?:have\s+to|got(?:ta|\s+to))\s+go|(?:say\s+)?good\s*night)\b",
     re.IGNORECASE,
 )
 _CALLER_ENDS_CALL_RE = re.compile(
@@ -82,6 +83,7 @@ class UnrequestedHangupGuard:
         self._transcript_provider = transcript_provider
         self._extract_turn = extract_turn
         self._deferred_at_turn = 0
+        self._deferred_at_speech_generation: int | None = None
         self._allowed_until_turn = 0
 
     def _caller_turns(self) -> list[str]:
@@ -111,7 +113,11 @@ class UnrequestedHangupGuard:
         self._allowed_until_turn = 0
         # Silence or no transcript: no caller words to judge. A transcribed
         # voicemail greeting is checked like any other caller turn.
-        if allowed or not caller_turns or self._deferred_at_turn == len(caller_turns):
+        repeated = (
+            self._deferred_at_turn == len(caller_turns)
+            and self._deferred_at_speech_generation == speech_generation
+        )
+        if allowed or not caller_turns or repeated:
             return False
         deadline = asyncio.get_running_loop().time() + _LATE_TRANSCRIPT_SECONDS
         while True:
@@ -127,6 +133,7 @@ class UnrequestedHangupGuard:
                 return False
             if asyncio.get_running_loop().time() >= deadline:
                 self._deferred_at_turn = len(caller_turns)
+                self._deferred_at_speech_generation = speech_generation
                 return True
             await asyncio.sleep(_POLL_SECONDS)
             caller_turns = self._caller_turns()
