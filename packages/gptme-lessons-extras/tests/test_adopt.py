@@ -3,6 +3,7 @@
 import builtins
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -312,3 +313,35 @@ def test_corrupt_ledger_is_set_aside_not_blocking(tmp_path, capsys):
     (backup,) = ledger.parent.glob(f"{ledger.name}.corrupt-*")
     assert backup.read_text() == truncated
     assert str(backup) in capsys.readouterr().err
+
+
+def test_new_ledger_does_not_touch_the_process_umask(tmp_path, monkeypatch):
+    """os.umask() is shared by all threads, so a new file must not set it."""
+    lessons = tmp_path / "ws" / "lessons"
+    lessons.mkdir(parents=True)
+    plain = tmp_path / "plain"
+    plain.touch()
+    calls: list[int] = []
+
+    def record(mask: int) -> int:
+        calls.append(mask)
+        return 0o022
+
+    monkeypatch.setattr(os, "umask", record)
+    adopt.record_adoption("a-tools-l0", "a", "2026-01-01T00:00:00", lessons)
+
+    ledger = _ledger(lessons)
+    assert calls == []
+    assert ledger.stat().st_mode & 0o777 == plain.stat().st_mode & 0o777
+    assert [p.name for p in ledger.parent.iterdir() if p.name.startswith(".")] == []
+
+
+def test_adopt_imports_with_only_the_standard_library():
+    """Run from its own directory, adopt.py must not need other packages."""
+    code = "import sys; sys.path.insert(0, sys.argv[1]); import adopt"
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", code, str(PKG)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
