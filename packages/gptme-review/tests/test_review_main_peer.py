@@ -960,3 +960,71 @@ def test_adjudication_is_not_stamped_on_a_run_without_consensus(
     assert w.review_main(["alice/repo", "7", *flags]) == 0
     assert "review_round_cap" in capsys.readouterr().out
     assert [c for c in calls if c[0] == "cap"] == [("cap", "a" * 12)]
+
+
+@pytest.mark.parametrize("already_retired", [False, True])
+@pytest.mark.parametrize("resolved", [False, True])
+def test_e2e_retirement_records_resolved_threads_without_resolving_again(
+    monkeypatch, capsys, tmp_path, already_retired, resolved
+):
+    """A history-rewrite retirement needs bookkeeping, not a no-op mutation."""
+    from gptme_review.core import suppression_entry
+
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    io = _e2e_io(calls, findings=[])
+    finding = {"file": "app.py", "line": 3, "severity": "P1", "body": "old defect"}
+    entry = suppression_entry(finding)
+    fp = entry["fp"]
+    prior = {
+        "sha": "b" * 12,
+        "score": 5,
+        "findings": [],
+        "auto_resolved": [fp] if already_retired else [],
+    }
+    existing = {"id": 123, "body": f"<!-- alice-ai-review {json.dumps(prior)} -->"}
+    io.find_marker_comment = lambda *a, **kw: existing
+    io.fetch_review_threads = lambda *a, **kw: [
+        {
+            "id": "T_old",
+            "isResolved": resolved,
+            "isOutdated": True,
+            "body": (
+                "<!-- alice-ai-review-finding -->\n"
+                f"<!-- alice-ai-review-fp {json.dumps(entry)} -->\n"
+                "**P1** old defect"
+            ),
+        }
+    ]
+    additions = []
+    resolutions = []
+
+    def accumulate_retirements(previous, added):
+        additions.extend(added)
+        return writer.accumulate_auto_resolved(previous, added)
+
+    def resolve(tid, repo):
+        resolutions.append(tid)
+        return True
+
+    io.accumulate_auto_resolved = accumulate_retirements
+    io.resolve_review_thread = resolve
+    assert (
+        writer.bind_io(io).review_main(["alice/repo", "7"]) == 0
+    ), capsys.readouterr().out
+    published = [
+        arg[len("body=") :]
+        for call in calls
+        if call[0] == "run"
+        for arg in call[1]
+        if isinstance(arg, str)
+        and arg.startswith("body=")
+        and "alice-ai-review {" in arg
+    ]
+    assert published, "the real publisher did not complete"
+    state = writer.bind_io(io).marker_state(published[-1])
+    assert state["auto_resolved"] == [fp]
+    assert additions == ([] if already_retired else [fp])
+    # A deliberately reopened old hold must remain open and reported.
+    assert resolutions == ([] if resolved or already_retired else ["T_old"])
+    assert bool(state["findings"]) is (already_retired and not resolved)

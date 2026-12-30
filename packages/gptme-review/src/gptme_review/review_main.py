@@ -1480,6 +1480,7 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
             findings,
             threads,
             held_fps={identity["fp"] for identity in reopened.values()},
+            retired_fps=auto_resolved,
         )
         kept.update(reopened)
         # The fingerprint each of our live threads carries, so a thread we
@@ -1784,7 +1785,13 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
         previous_state=state,
         inline=inline,
         existing=existing,
-        stale_threads=stale_threads,
+        # Resolved outdated threads still need retirement evidence after a
+        # history rewrite, but no redundant GraphQL resolution/cache flush.
+        stale_threads=[
+            tid
+            for tid in stale_threads
+            if not any(t.get("id") == tid and t.get("isResolved") for t in threads)
+        ],
         dry_run=args.dry_run,
     )
     return 0 if published else 2

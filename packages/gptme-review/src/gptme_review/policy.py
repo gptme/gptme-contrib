@@ -61,6 +61,8 @@ def blocking_shortfall(
             continue
         if row.get("superseded"):
             continue
+        if lower_severity and row.get("isResolved") and bool(row.get("replied")):
+            continue
         if row.get("disposition_error"):
             shortfalls.append(
                 {
@@ -71,8 +73,6 @@ def blocking_shortfall(
             )
             continue
         if row.get("disposition"):
-            continue
-        if lower_severity and row.get("isResolved") and bool(row.get("replied")):
             continue
         label = (
             f"{severity} finding" if severity else "finding with unreadable severity"

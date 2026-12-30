@@ -2242,6 +2242,7 @@ def reconcile_inline_threads(
     threads: Sequence[Mapping[str, object]],
     *,
     held_fps: Collection[str] = (),
+    retired_fps: Collection[str] = (),
 ) -> tuple[dict[int, dict[str, str]], list[str]]:
     """Match current findings against live threads.
 
@@ -2295,7 +2296,8 @@ def reconcile_inline_threads(
     ]
     # Already-resolved fixes need the same retirement ledger after a rebase.
     # Do not keep a resolved thread as the live identity of a new finding, and
-    # never retire it if the current pass still reports the same defect.
+    # never retire it if the current pass still reports the same defect. Skip
+    # fingerprints already recorded in the retirement ledger on earlier passes.
     live_ids = {t["id"] for t in live}
     for t in open_finding_threads(threads, include_resolved_outdated=True):
         entry = t["entry"]
@@ -2303,6 +2305,7 @@ def reconcile_inline_threads(
             t["id"] not in live_ids
             and entry
             and entry["fp"] not in held_fps
+            and entry["fp"] not in retired_fps
             and not any(matches_entry(f, entry) for f in findings)
         ):
             stale.append(t["id"])

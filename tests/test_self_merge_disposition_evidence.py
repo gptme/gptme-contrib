@@ -255,3 +255,33 @@ def test_rereview_can_retire_a_resolved_fix_after_history_rewrite(
         verify_fix=lambda sha, reviewed: False,  # pre-rebase commits diverged
     )
     assert (result is None) is (outdated and not still_reported and not held)
+
+
+@pytest.mark.parametrize("severity", ["P0", "P1", "P2"])
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("reply_present", [False, True])
+def test_invalid_fix_stamp_preserves_the_lower_severity_thread_rule(
+    severity, resolved, reply_present
+):
+    """The consuming gate must treat a stamped P2 like the same plain reply."""
+    stamped = thread({"fp": FP, "reason": "fixed", "sha": FIX})
+    stamped["isResolved"] = resolved
+    stamped["comments"]["nodes"][0]["body"] = stamped["comments"]["nodes"][0][
+        "body"
+    ].replace("**P1**", f"**{severity}**")
+    if not reply_present:
+        stamped["comments"]["nodes"].pop()
+        stamped["comments"]["totalCount"] = 1
+    result = gate._ai_review_disposition_shortfall(
+        ([], [stamped]),
+        marker={
+            "sha": HEAD,
+            "score": 4,
+            "findings": [{"fp": FP, "severity": severity}],
+        },
+        score=4,
+        head_sha=HEAD,
+        expected_author="TimeToBuildBob",
+        verify_fix=lambda sha, reviewed: False,
+    )
+    assert (result is None) is (severity == "P2" and resolved and reply_present)
