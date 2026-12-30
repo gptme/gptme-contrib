@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from html import escape as _html_escape
 from pathlib import Path
@@ -17,6 +18,8 @@ from gptme.config import get_config
 logger = logging.getLogger(__name__)
 
 _DEFAULT_STREAM_PATH = "/twilio"
+PREPARE_PATH = "/outbound/prepare"
+STATUS_PATH = "/outbound/status"
 _PUBLIC_BASE_URL_ENV_NAMES = (
     "GPTME_VOICE_PUBLIC_BASE_URL",
     "TWILIO_PUBLIC_BASE_URL",
@@ -122,15 +125,16 @@ def outbound_identity_params(
 STREAM_TOKEN_PARAM = "stream_token"
 STREAM_TOKEN_TTL_SECONDS = 600
 _STREAM_TOKEN_VERSION = "v1"
+# What a signature is good for. Parameters signed for one can't be used as the other.
+STREAM_PURPOSE = "gptme-voice-stream-token"
+PREPARE_PURPOSE = "gptme-voice-prepare-token"
 
 
 def _stream_token_digest(
-    auth_token: str, issued_at: int, params: dict[str, str]
+    auth_token: str, issued_at: int, params: dict[str, str], purpose: str
 ) -> str:
     # Derive a purpose-bound key so the token is never a raw Twilio-auth HMAC.
-    key = hmac.new(
-        auth_token.encode(), b"gptme-voice-stream-token", hashlib.sha256
-    ).digest()
+    key = hmac.new(auth_token.encode(), purpose.encode(), hashlib.sha256).digest()
     body = {k: v for k, v in params.items() if k != STREAM_TOKEN_PARAM}
     message = (
         f"{_STREAM_TOKEN_VERSION}.{issued_at}.".encode()
@@ -140,7 +144,11 @@ def _stream_token_digest(
 
 
 def sign_stream_params(
-    params: dict[str, str], auth_token: str, *, now: float | None = None
+    params: dict[str, str],
+    auth_token: str,
+    *,
+    now: float | None = None,
+    purpose: str = STREAM_PURPOSE,
 ) -> dict[str, str]:
     """Return ``params`` plus a ``stream_token`` authenticating all of them.
 
@@ -152,7 +160,7 @@ def sign_stream_params(
     """
     issued_at = int(time.time() if now is None else now)
     signed = {k: v for k, v in params.items() if k != STREAM_TOKEN_PARAM}
-    digest = _stream_token_digest(auth_token, issued_at, signed)
+    digest = _stream_token_digest(auth_token, issued_at, signed, purpose)
     signed[STREAM_TOKEN_PARAM] = f"{_STREAM_TOKEN_VERSION}.{issued_at}.{digest}"
     return signed
 
@@ -163,6 +171,7 @@ def verify_stream_params(
     *,
     now: float | None = None,
     ttl_seconds: int | None = STREAM_TOKEN_TTL_SECONDS,
+    purpose: str = STREAM_PURPOSE,
 ) -> bool:
     """Check that ``params`` carry a valid ``stream_token``.
 
@@ -183,7 +192,7 @@ def verify_stream_params(
         return False
     if ttl_seconds is not None and current > issued_at + ttl_seconds:
         return False
-    expected = _stream_token_digest(auth_token, issued_at, params)
+    expected = _stream_token_digest(auth_token, issued_at, params, purpose)
     return hmac.compare_digest(expected, digest)
 
 
@@ -211,6 +220,41 @@ def build_connect_stream_twiml(
         </Stream>
     </Connect>
 </Response>"""
+
+
+def server_url(stream_url: str, path: str) -> str:
+    """The HTTP URL of *path* on the voice server that serves *stream_url*."""
+    parsed = urlsplit(stream_url)
+    scheme = {"ws": "http", "wss": "https"}[parsed.scheme]
+    prefix = parsed.path.removesuffix(_DEFAULT_STREAM_PATH)
+    return urlunsplit((scheme, parsed.netloc, prefix + path, "", ""))
+
+
+def _request_preparation(
+    settings: OutboundCallSettings, to_number: str, call_sid: str
+) -> None:
+    """Have the voice server prepare the greeting while the callee's phone rings.
+
+    Never raises: the call is already placed, and without a prepared session it
+    starts the way it did before.
+    """
+    params = outbound_identity_params(
+        to_number, {**(settings.custom_params or {}), "call_sid": call_sid}
+    )
+    signed = sign_stream_params(params, settings.auth_token, purpose=PREPARE_PURPOSE)
+    try:
+        url = server_url(settings.stream_url, PREPARE_PATH)
+        if not url.startswith("https://"):
+            raise ValueError("the parameters can be private and need https")
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(signed).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=5):
+            pass
+    except Exception as exc:
+        logger.warning("Voice server did not prepare call %s: %s", call_sid, exc)
 
 
 def resolve_outbound_call_settings(
@@ -281,7 +325,10 @@ def create_outbound_call(
         to=to_number,
         from_=settings.from_number,
         twiml=build_connect_stream_twiml(settings.stream_url, custom_params),
+        # Sent once, when the call is over or was never answered.
+        status_callback=server_url(settings.stream_url, STATUS_PATH),
     )
+    _request_preparation(settings, to_number, str(call.sid))
     if workspace is not None and (
         missed_call_context is not None or context_file is not None
     ):

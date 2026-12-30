@@ -213,6 +213,18 @@ def test_pull_from_own_other_machine_checks_its_host(fleet: Fleet, tmp_path: Pat
     assert "from_host" in str(check(message, peer="erbot@laptop", recipient="erbot"))
 
 
+@pytest.mark.parametrize("line", ["", "from_host:\n", 'from_host: ""\n', 'from_host: " "\n'])
+def test_pull_from_a_per_host_peer_needs_its_host(tmp_path: Path, line: str) -> None:
+    message = tmp_path / "m.md"
+    message.write_text(f"---\nfrom: bob\nto: erbot\n{line}subject: s\n---\n\nb\n")
+    check = agent_cli._pulled_binding_error
+    refusal = str(check(message, peer="bob@server", recipient="erbot"))
+    assert "'from_host' is missing" in refusal
+    assert "GPTMAIL_HOST=server" in refusal
+    # A plain entry names no machine, so there is nothing to bind to.
+    assert check(message, peer="bob", recipient="erbot") is None
+
+
 def test_pulled_file_for_another_machine_is_refused(fleet: Fleet, tmp_path: Path) -> None:
     message = tmp_path / "m.md"
     message.write_text("---\nfrom: bob\nto: erbot\nto_host: workstation\nsubject: s\n---\n\nb\n")

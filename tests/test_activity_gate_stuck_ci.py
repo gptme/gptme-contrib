@@ -509,6 +509,77 @@ def test_unexpanded_matrix_job_is_superseded_by_its_shards(
     assert _classify([old, *new]) == expected
 
 
+def _suite(workflow: str = "W1", event: str | None = "pull_request") -> dict:
+    run: dict = {"workflow": {"id": workflow, "name": "Test"}}
+    return {"workflowRun": {**run, "event": event} if event else run}
+
+
+def _run_entry(conclusion: str, run: int | None, at: str = "10:00", **other) -> dict:
+    url = f"https://github.com/o/r/actions/runs/{run}/job/{run}1" if run else ""
+    return {
+        "name": "Test (2/2)",
+        "status": "COMPLETED",
+        "conclusion": conclusion,
+        "completedAt": f"2026-12-30T{at}:00Z",
+        "detailsUrl": url,
+        "checkSuite": _suite(),
+        **other,
+    }
+
+
+@pytest.mark.parametrize("failed", ["FAILURE", "TIMED_OUT"])
+def test_a_failure_is_replaced_by_a_pass_in_a_newer_run(failed: str) -> None:
+    """gptme/gptme#7872: a new run on the same head passed, the PR stayed red."""
+    old, new = _run_entry(failed, 5), _run_entry("SUCCESS", 7, "11:00")
+    assert _classify([old, new]) == "green"
+    assert _classify([new, old]) == "green"
+
+
+@pytest.mark.parametrize(
+    ("label", "old", "new"),
+    [
+        (
+            "older run finished last",
+            _run_entry("SUCCESS", 5, "11:00"),
+            _run_entry("FAILURE", 7),
+        ),
+        ("skipped is no pass", _run_entry("FAILURE", 5), _run_entry("SKIPPED", 7)),
+        (
+            "another job",
+            _run_entry("FAILURE", 5),
+            _run_entry("SUCCESS", 7, name="Test (1/2)"),
+        ),
+        (
+            "another workflow",
+            _run_entry("FAILURE", 5),
+            _run_entry("SUCCESS", 7, checkSuite=_suite("W2")),
+        ),
+        (
+            "a push run tests another tree",
+            _run_entry("FAILURE", 5),
+            _run_entry("SUCCESS", 7, checkSuite=_suite(event="push")),
+        ),
+        (
+            "unknown event",
+            _run_entry("FAILURE", 5, checkSuite=_suite(event=None)),
+            _run_entry("SUCCESS", 7, checkSuite=_suite(event=None)),
+        ),
+        (
+            "unknown workflow",
+            _run_entry("FAILURE", 5, checkSuite=None),
+            _run_entry("SUCCESS", 7, checkSuite=None),
+        ),
+        ("run unknown", _run_entry("FAILURE", None), _run_entry("SUCCESS", 7)),
+        ("newer run unknown", _run_entry("FAILURE", 5), _run_entry("SUCCESS", None)),
+        ("same run", _run_entry("FAILURE", 7), _run_entry("SUCCESS", 7, "11:00")),
+    ],
+)
+def test_a_failure_without_a_newer_pass_stays_red(
+    label: str, old: dict, new: dict
+) -> None:
+    assert _classify([old, new]) == "bad", label
+
+
 def test_pr_3472_shape_is_inflight_not_green() -> None:
     """The real stranded PR: mostly green, one CANCELLED, three QUEUED for hours.
 

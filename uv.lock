@@ -1506,7 +1506,7 @@ wheels = [
 
 [[package]]
 name = "gptmail"
-version = "0.4.1"
+version = "0.5.0"
 source = { editable = "packages/gptmail" }
 dependencies = [
     { name = "click" },
@@ -2538,7 +2538,7 @@ source = { editable = "plugins/gptme-ralph" }
 
 [[package]]
 name = "gptme-redact"
-version = "0.1.5"
+version = "0.1.6"
 source = { editable = "packages/gptme-redact" }
 
 [package.optional-dependencies]

@@ -30,6 +30,8 @@ stateDiagram-v2
     todo --> expired : auto-reap
     active --> ready_for_review
     active --> waiting
+    active --> todo : unfinished
+    active --> backlog
     active --> draft
     active --> someday
     active --> done
@@ -49,6 +51,7 @@ stateDiagram-v2
     waiting --> cancelled
     draft --> backlog : released
     draft --> todo : released
+    draft --> someday
     draft --> cancelled
     someday --> backlog : revived
     someday --> todo : revived
@@ -58,6 +61,7 @@ stateDiagram-v2
     someday --> expired : auto-reap
     expired --> backlog : revived
     expired --> todo : revived
+    expired --> someday : revived
     expired --> cancelled
     done --> [*]
     cancelled --> [*]
@@ -68,10 +72,13 @@ stateDiagram-v2
 it at three levels:
 
 1. **Reopening `done` or `cancelled`** is refused unless you pass `--force`.
-2. **Any other illegal transition** (for example `active → todo`) prints a warning and goes
+2. **Any other illegal transition** (for example `draft → active`) prints a warning and goes
    ahead. With `GPTODO_STRICT_TRANSITIONS=1`, it is refused instead unless you pass
    `--force`.
 3. **Legal transitions** go through silently, subject to the completion check below.
+
+Leaving `active` for `todo` or `backlog` warns when `waiting_for` or a valid `gate` is still
+set, because the task is then queued and blocked at once. A leftover `probe` is fine.
 
 Moving into `done` requires every checklist item to be completed or intentionally
 skipped. The entire edit batch is checked before any file is written, including

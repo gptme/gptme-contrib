@@ -53,6 +53,7 @@ TRANSCRIPT_LAYER = {
     "shell_readers",
     "shell_substitutions",
     "source_stat",
+    "stored_turns",
     "trajectory",
     "trajectory_identity",
     "transcript",

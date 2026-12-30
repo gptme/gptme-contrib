@@ -129,7 +129,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          [ "$(jq -r .status publish.json)" = published ] || exit 0
+          case "$(jq -r .status publish.json)" in
+            published) ;;
+            no-change)
+              echo "::notice::The agent changed nothing, so there is no PR."
+              exit 0 ;;
+            *)
+              echo "::error::unexpected publish status"
+              exit 1 ;;
+          esac
           branch=$(jq -r .branch publish.json)
           jq -r .pr_body publish.json > pr-body.md
           # --head matches the branch name only, so a fork PR from a branch of the
@@ -138,6 +146,6 @@ jobs:
           existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --json number,headRepositoryOwner \
             | jq --arg owner "$GITHUB_REPOSITORY_OWNER" '[.[] | select(.headRepositoryOwner.login == $owner)] | length')
           if [ "$existing" = 0 ]; then
-            gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" \
+            gh pr create --draft --repo "$GITHUB_REPOSITORY" --head "$branch" \
               --title "$(jq -r .pr_title publish.json)" --body-file pr-body.md
           fi

@@ -2177,12 +2177,21 @@ def _terminal_at_head(path: Path) -> bool:
     return state in ("done", "cancelled")
 
 
+# States a task can be picked up from. `ready`, `next` and `loop` share this, so a
+# state that `next` hides is never dispatched by `loop`.
+SELECTABLE_STATES: tuple[str, ...] = ("backlog", "todo", "active")
+
+
 def is_task_ready(
     task: TaskInfo,
     all_tasks: Dict[str, TaskInfo],
     issue_cache: Dict[str, Any] | None = None,
 ) -> bool:
     """Check if a task is ready (unblocked) to work on.
+
+    Only looks at blockers, waits and dependencies, not at the task's own state:
+    a finished or deferred task can be "ready". Callers that select work must
+    also check ``SELECTABLE_STATES``.
 
     A task is ready if:
     - It has no required dependencies, OR
@@ -2257,8 +2266,9 @@ def compute_effective_state(
     """Compute the effective state of a task including virtual 'blocked' state.
 
     Effective state considers both the task's actual state AND its dependencies:
-    - If task state is 'done' or 'cancelled' → returns that state (terminal)
+    - If task state is 'done', 'cancelled' or 'expired' → returns that state (terminal)
     - If ANY required dependency (task or URL) is not resolved → returns 'blocked'
+      (an expired dependency was never finished, so it is not resolved)
     - Otherwise → returns the task's actual state
 
     'blocked' is a virtual state that is never written to frontmatter.
@@ -2273,7 +2283,7 @@ def compute_effective_state(
         Effective state string (including virtual 'blocked' state)
     """
     # Terminal states are always returned as-is
-    if task.state in ("done", "cancelled"):
+    if task.state in ("done", "cancelled", "expired"):
         return task.state or "unknown"
 
     if task_has_waiting_blocker(task):
@@ -2329,7 +2339,7 @@ def get_blocking_reasons(
         List of blocking reason strings
     """
     # Terminal states are never blocked
-    if task.state in ("done", "cancelled"):
+    if task.state in ("done", "cancelled", "expired"):
         return []
 
     if task_has_waiting_blocker(task):

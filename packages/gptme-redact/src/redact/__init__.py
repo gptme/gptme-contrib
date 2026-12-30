@@ -36,7 +36,7 @@ from enum import IntEnum
 from pathlib import Path
 
 from redact.ansi import strip_ansi
-from redact.cli_flags import CLI_FLAG_REGEXES, caps_at_high
+from redact.cli_flags import CLI_FLAG_REGEXES, caps_at_high, find_cli_flags
 
 
 class Severity(IntEnum):
@@ -383,10 +383,12 @@ def _escaped_json_assignment(level: int) -> Pattern:
     bs = 2**level - 1
     period = 2 * (bs + 1)
     end = rf"\\{{{bs}}}\""  # the closing quote's own backslashes
+    # Whitespace around the colon, real or serialized (``\n``, ``\t``).
+    ws = r"(?:\s|\\++[nrt])*+"
     return Pattern(
         re.compile(
             _SECRET_NAME
-            + rf"(?P<sep>{end}[ \t]*:[ \t]*{end})"
+            + rf"(?P<sep>{end}{ws}:{ws}{end})"
             # Tokens always consume a whole backslash run, so every boundary
             # is a run start: plain bytes, a run not followed by a quote, a
             # run+quote that does not close, or the escaped backslashes that
@@ -411,7 +413,13 @@ _ESCAPED_JSON_ASSIGNMENT_PATTERNS = [
 
 # Space-separated CLI flag secrets live in ``redact.cli_flags``.
 _CLI_FLAG_PATTERNS = [
-    Pattern(regex, Severity.CRITICAL, "cli_flag_secret", value_only=True)
+    Pattern(
+        regex,
+        Severity.CRITICAL,
+        "cli_flag_secret",
+        value_only=True,
+        finditer=find_cli_flags,
+    )
     for regex in CLI_FLAG_REGEXES
 ]
 

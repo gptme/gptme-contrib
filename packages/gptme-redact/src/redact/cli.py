@@ -7,6 +7,7 @@ import errno
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import tempfile
@@ -358,6 +359,21 @@ def _write_in_place(path: Path, data: bytes) -> None:
         raise
 
 
+def _new_file_mode(directory: Path) -> int:
+    """The mode a plain ``open()`` would give a new file in *directory*.
+
+    The kernel applies the umask to a short-lived empty file. ``os.umask`` can
+    only be read by setting it, for every thread of the process at once.
+    """
+    probe = directory / f".redact-{secrets.token_hex(8)}.probe"
+    fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    try:
+        return stat.S_IMODE(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+        os.unlink(probe)
+
+
 def _write_atomic(path: Path, text: str) -> None:
     """Write *text* to *path* via a sibling temp file and rename.
 
@@ -393,11 +409,9 @@ def _write_atomic(path: Path, text: str) -> None:
     # (a new file gets the mode open() would give it, not mkstemp's 0600).
     path = Path(os.path.realpath(path))
     try:
-        mode = stat.S_IMODE(path.stat().st_mode)
+        mode: int | None = stat.S_IMODE(path.stat().st_mode)
     except FileNotFoundError:
-        umask = os.umask(0)
-        os.umask(umask)
-        mode = 0o666 & ~umask
+        mode = None
     else:
         # os.replace only needs write permission on the *directory*, so the
         # atomic path would silently replace a target that the old
@@ -406,6 +420,8 @@ def _write_atomic(path: Path, text: str) -> None:
         if not os.access(path, os.W_OK):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
     try:
+        if mode is None:
+            mode = _new_file_mode(path.parent)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     except OSError:
         # A writable file inside a non-writable directory: the atomic path

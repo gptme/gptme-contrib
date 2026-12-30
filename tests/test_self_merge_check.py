@@ -3894,7 +3894,7 @@ def test_contrib_agent_literal_license_copyright_is_exempt(
         "packages/gptme-example/AGENTS.md",
         "packages/gptme-example/docs/CLAUDE.md",
         "packages/gptme-example/prompts/system.txt",
-        "scripts/github_resolver/prompts/issue-resolver.md",
+        "scripts/example/prompts/example.md",
         "packages/gptme-example/src/gptme_example/README.md",
     ],
 )

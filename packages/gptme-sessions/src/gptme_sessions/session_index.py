@@ -36,7 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows, continued_rows, index_stage, index_upgrade, lineage
+from . import archived_rows, continued_rows, index_stage, index_upgrade, lineage, stored_turns
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .compressed import DecompressorUnavailable, other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -282,7 +282,7 @@ def _writer_lock(path: Path) -> Iterator[None]:
 
 
 def _remove_db(path: Path) -> None:
-    for suffix in ("", "-wal", "-shm"):
+    for suffix in ("-journal", "-wal", "-shm", ""):  # a stray one would corrupt the next file
         path.with_name(path.name + suffix).unlink(missing_ok=True)
 
 
@@ -467,7 +467,9 @@ def _open_writer_counting(
     return _connect_writer(path, version is None, carry)
 
 
-def _connect_writer(path: Path, fresh: bool, carry: Path) -> tuple[sqlite3.Connection, int]:
+def _connect_writer(
+    path: Path, fresh: bool, carry: Path, *, stage: bool = False
+) -> tuple[sqlite3.Connection, int]:
     _create_private(path)
     conn = sqlite3.connect(path)
     try:
@@ -482,6 +484,8 @@ def _connect_writer(path: Path, fresh: bool, carry: Path) -> tuple[sqlite3.Conne
             # Keep the recognition schema in the main file, even if a later
             # indexing batch crashes before SQLite checkpoints its WAL.
             conn.execute("PRAGMA wal_checkpoint(FULL)")
+        if stage:
+            index_stage.write_once(conn)
         carried = archived_rows.carry_over(conn, carry) if carry.exists() else 0
         return conn, carried
     except sqlite3.DatabaseError as exc:
@@ -680,14 +684,6 @@ def _check_configured_roots(gone: Sequence[str] | None = None) -> None:
         )
 
 
-def _delete_session(conn: sqlite3.Connection, path: str) -> None:
-    row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
-    if row:
-        conn.execute("DELETE FROM session_refs WHERE session_key = ?", row)
-        conn.execute("DELETE FROM turn_rows WHERE session_key = ?", row)
-        conn.execute("DELETE FROM sessions WHERE key = ?", row)
-
-
 def _carried_join(
     conn: sqlite3.Connection, path: Path, transcript: SessionTranscript, *, verified: bool = False
 ) -> tuple[Any, ...] | None:
@@ -795,14 +791,21 @@ def _index_file(
             rendered = rendered[skip:]
             refs = [r for r in refs if r.seq >= skip]
             offset -= skip
-        else:
-            _delete_session(conn, str(path))
+        rows: list[stored_turns.TurnRow] = [
+            (seq + offset, m.timestamp, m.role, m.tool_name, int(m.is_error), text)
+            for seq, m, text in rendered
+        ]
+        if continued is None:
+            reused, stored = stored_turns.reusable(conn, str(path), rows)
+            rows = rows[stored:]
+            stored_turns.delete_session(conn, str(path), keep_turns=reused is not None)
             cur = conn.execute(
-                "INSERT INTO sessions (session_id, harness, session_name, project, model,"
+                "INSERT INTO sessions (key, session_id, harness, session_name, project, model,"
                 " started_at, last_activity, recency_at, path, turn_count,"
                 " parent_session_id, parent_reason)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
+                    reused,
                     citable_session_id(transcript, path),
                     transcript.harness,
                     transcript.session_name,
@@ -825,14 +828,7 @@ def _index_file(
                     " WHERE key = ?",
                     (*joined, key),
                 )
-        conn.executemany(
-            "INSERT INTO turn_rows (session_key, seq, ts, role, tool_name, is_error, text)"
-            " VALUES (?,?,?,?,?,?,?)",
-            [
-                (key, seq + offset, m.timestamp, m.role, m.tool_name, int(m.is_error), text)
-                for seq, m, text in rendered
-            ],
-        )
+        stored_turns.insert(conn, key, rows)
         if refs:
             conn.executemany(
                 "INSERT INTO session_refs"
@@ -1003,7 +999,7 @@ def build_index(
             if known_path in kept.prefix_only:
                 archived_rows.drop_live_suffix(conn, known_path)
                 continue
-            _delete_session(conn, known_path)
+            stored_turns.delete_session(conn, known_path)
             conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
             stats.removed += 1
         stats.archived, stats.unverified = len(kept.newly), len(kept.unverified)
@@ -1024,7 +1020,7 @@ def build_index(
         elif carried or pending_reparse:
             archived_rows.mark_reparse_pending(conn, only)
             conn.commit()
-        pending = 0
+        pending, commit_every = 0, index_stage.commit_every(conn)
         for i, source in enumerate(found):
             try:
                 # Stat before reading: a write during the read looks like a
@@ -1064,14 +1060,14 @@ def build_index(
                 else:
                     stats.failed += 1
                 pending += 1
-                if pending >= COMMIT_EVERY:
+                if pending >= commit_every:
                     conn.commit()
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
         for replaced, current in archived_rows.replaced_since(conn):
             archived_rows.hand_over(conn, replaced, current)
-            _delete_session(conn, replaced)
+            stored_turns.delete_session(conn, replaced)
             conn.execute("DELETE FROM files WHERE path = ?", (replaced,))
             stats.removed += 1
             stats.archived -= replaced in kept.newly

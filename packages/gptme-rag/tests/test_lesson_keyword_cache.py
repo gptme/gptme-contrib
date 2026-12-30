@@ -15,11 +15,8 @@ from gptme_rag import lesson_matcher as lm
 
 
 def _reference_match_keyword(keyword: str, text: str) -> bool:
-    stripped = keyword.strip()
-    if not stripped or not stripped.strip("*"):
-        return False
-    escaped = r"\w*".join(re.escape(p) for p in stripped.split("*"))
-    return bool(re.compile(escaped, re.IGNORECASE).search(text))
+    pattern = lm.keyword_to_regex(keyword)
+    return pattern is not None and bool(pattern.search(text))
 
 
 def test_ascii_literal_keywords_skip_regex_compile(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -103,6 +100,8 @@ def test_keyword_to_regex_caches_case_variants() -> None:
         ("fi", "\ufb01"),  # ligature fi must NOT match "fi" under re.IGNORECASE
         # Mixed-case un-lowercased text
         ("Git", "GitHub"),
+        ("kill", "skill"),
+        ("kill", "SKILL to Kill"),
         ("merge conflict", "MERGE CONFLICT \u2014 \u00e5\u00e4\u00f6"),
         # Non-ASCII keywords preserve re.IGNORECASE semantics
         ("\u0130", "i"),
@@ -121,3 +120,40 @@ def test_keyword_to_regex_caches_case_variants() -> None:
 )
 def test_match_keyword_parity_with_regex(keyword: str, text: str) -> None:
     assert lm.match_keyword(keyword, text) == _reference_match_keyword(keyword, text)
+
+
+@pytest.mark.parametrize(
+    ("keyword", "text", "expected"),
+    [
+        ("kill", "use the skill", False),
+        ("kill", "use the skill to kill it", True),
+        ("kill*", "use the skill", False),
+        ("*kill", "use the skill", True),
+        ("script", "two scripts", True),
+        ("error", "my_error", True),
+        ("2 files", "12 files", False),
+        ("a*c", "xabc", False),
+        ("*a*c", "xabc", True),
+        (".py", "main.py", True),
+        ("tat", "\u00e9tat", False),
+        ("tat", "e\u0301tat", False),
+        # Scripts without spaces between words match anywhere
+        ("\u9519\u8bef", "\u51fa\u73b0\u9519\u8bef", True),
+        ("gptme", "\u4f7f\u7528gptme", True),
+    ],
+)
+def test_keyword_matches_at_word_start(keyword: str, text: str, expected: bool) -> None:
+    assert lm.match_keyword(keyword, text) is expected
+
+
+def test_word_start_agrees_for_every_preceding_character() -> None:
+    """The substring path and the regex path see the same word starts."""
+    pattern = lm.keyword_to_regex("err")
+    assert pattern is not None
+    differing = [
+        hex(code)
+        for code in range(0x110000)
+        if lm._find_word_start("err", lm._ascii_folded(chr(code) + "err"))
+        is not bool(pattern.search(chr(code) + "err"))
+    ]
+    assert differing == []

@@ -39,6 +39,7 @@ from typing import (
 )
 
 import click
+from gptodo.claims import get_claimed_task_ids
 from gptodo.frontmatter_compat import frontmatter
 from rich.console import Console
 from rich.markup import escape as markup_escape
@@ -172,6 +173,7 @@ from gptodo.utils import (
     # Cache
     get_cache_path,
     has_new_activity,
+    SELECTABLE_STATES,
     is_task_ready,
     is_valid_recur_value,
     resets_on_done,
@@ -646,6 +648,8 @@ def explain_readiness(task_id: str) -> None:
     state = normalize_state(task.state or "", warn=False) if task.state else ""
     if state in ("done", "cancelled"):
         check("state", False, f"terminal state ({state}) — work is complete or cancelled")
+    elif state == "expired":
+        check("state", False, "expired — went stale without being finished; revive it first")
     elif state == "someday":
         check("state", False, "someday — explicitly deferred, not in ready pool")
     elif state == "draft":
@@ -2615,7 +2619,7 @@ def triage_cmd(output_json: bool) -> None:
     is_flag=True,
     help=(
         "Bypass state-transition legality check. Required for illegal transitions "
-        "(e.g. active → todo). Use only when you know what you're doing — the "
+        "(e.g. draft → active). Use only when you know what you're doing — the "
         "transition table exists to catch loop drift like watch-* tasks stuck in "
         "'active' when they should be 'waiting'."
     ),
@@ -2836,8 +2840,8 @@ def edit(
             #      GPTODO_STRICT_TRANSITIONS=1 to promote these to BLOCK.
             #   3. Legal transition: silent (normal case).
             #
-            # This catches the class of drift where watch-* tasks get flipped
-            # active→todo (should be `waiting`), while not breaking common
+            # Leaving active for todo/backlog is legal, but warns below when a
+            # blocker is still set (should be `waiting`). This does not break common
             # shortcuts like todo→done that appear in existing tests + real
             # workflows.
             if field == "state":
@@ -3185,7 +3189,7 @@ def edit(
                     "tasks/<id>.md path or issue ref that owns it, or 'declined: <reason>'[/]"
                 )
 
-    from gptodo.lifecycle import run_completion_effects
+    from gptodo.lifecycle import requeue_blockers, run_completion_effects
 
     completion_paths: list[Path] = []
     task_results: list[dict] = []
@@ -3201,6 +3205,14 @@ def edit(
                     f"{task.name}: {exc}" if subtask_edits else str(exc),
                     task_id=task.name,
                     click_error=bool(subtask_edits),
+                )
+            left = requeue_blockers(result.old_state, result.effective_state, result.post.metadata)
+            if left:
+                console.print(
+                    f"[yellow]Warning: {_plain(task.name)} is back in "
+                    f"'{result.effective_state}' but still has {' and '.join(left)}. "
+                    "Clear it (--set waiting_for none; remove a gate from the file), "
+                    "or use state 'waiting'.[/]"
                 )
             # Same states as mutate_task: a cancelled task releases its dependents too.
             if result.requested_state in ("done", "cancelled") and result.effective_state in (
@@ -3523,39 +3535,6 @@ def tags(state: str | None, show_tasks: bool, filter_tags: tuple[str, ...]):
     )
 
 
-def _get_claimed_task_ids(repo_root: Path) -> set[str]:
-    """Return task IDs actively claimed by another agent in the coordination DB.
-
-    Queries ``state/coordination/coord.db`` using stdlib sqlite3 — no coordination
-    package dependency.  Returns an empty set if the DB is absent or unreadable.
-    """
-    import sqlite3
-
-    db_path = repo_root / "state" / "coordination" / "coord.db"
-    if not db_path.exists():
-        return set()
-
-    prefix = "cascade:task:"
-    my_agent = (
-        os.environ.get("CASCADE_COORDINATION_AGENT") or os.environ.get("AGENT_ID") or ""
-    ).strip()
-
-    try:
-        with sqlite3.connect(str(db_path)) as conn:
-            rows = conn.execute(
-                """SELECT task_id FROM work
-                WHERE task_id LIKE 'cascade:task:%'
-                  AND status = 'claimed'
-                  AND (expires_at IS NULL OR expires_at >= datetime('now'))
-                  AND (? = '' OR claimer IS NULL OR claimer != ?)""",
-                (my_agent, my_agent),
-            ).fetchall()
-    except Exception:
-        return set()
-
-    return {r[0][len(prefix) :] if r[0].startswith(prefix) else r[0] for r in rows}
-
-
 def _overdue_gate(task):
     """Return ``(instant, field, gate_kind, gate_deadline)`` for the earliest passed gate."""
     candidates: list[tuple[float, str, str | None, datetime | None]] = []
@@ -3574,7 +3553,9 @@ def _overdue_gate(task):
     return min(candidates, key=lambda c: c[0]) if candidates else None
 
 
-def _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, exclude_pool):
+def _print_overdue_waiting(
+    all_tasks, output_json, output_jsonl, pool_filter, exclude_pool, json_extra
+):
     """Print blocked tasks whose wait: date or typed gate.deadline has passed."""
     gates = {}
     for task in all_tasks:
@@ -3610,7 +3591,11 @@ def _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, ex
     if output_json:
         print(
             json.dumps(
-                {"overdue_tasks": [_row(t) for t in overdue_tasks], "count": len(overdue_tasks)},
+                {
+                    "overdue_tasks": [_row(t) for t in overdue_tasks],
+                    "count": len(overdue_tasks),
+                    **json_extra,
+                },
                 indent=2,
             )
         )
@@ -3700,7 +3685,8 @@ def _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, ex
     is_flag=True,
     help=(
         "Skip tasks already claimed by another coordination session. "
-        "Reads state/coordination/coord.db; silently degrades if absent."
+        "Reads state/coordination/coord.db. No DB means no claims; an unreadable "
+        "DB gives a warning and '\"claims_unknown\": true' in --json."
     ),
 )
 @click.option(
@@ -3745,17 +3731,20 @@ def ready(
     else:
         # Checkboxes are counted below, for the ready tasks only.
         all_tasks = load_tasks(tasks_dir, include_subtasks=overdue)
+    claimed = get_claimed_task_ids(repo_root) if skip_claimed else set()
+    claims_unknown = claimed is None
+    unknown = {"claims_unknown": True} if claims_unknown else {}
     if overdue:
-        if skip_claimed:
-            claimed = _get_claimed_task_ids(repo_root)
-            all_tasks = [task for task in all_tasks if not is_claimed(task, claimed)]
-        _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, exclude_pool)
+        all_tasks = [task for task in all_tasks if not is_claimed(task, claimed or set())]
+        _print_overdue_waiting(
+            all_tasks, output_json, output_jsonl, pool_filter, exclude_pool, unknown
+        )
         return
 
     if not all_tasks:
         if output_json:
             print("No tasks found", file=sys.stderr)
-            print(json.dumps({"ready_tasks": [], "count": 0}, indent=2))
+            print(json.dumps({"ready_tasks": [], "count": 0, **unknown}, indent=2))
             return
         if output_jsonl:
             print("No tasks found", file=sys.stderr)
@@ -3808,7 +3797,7 @@ def ready(
         filtered_tasks = [
             task
             for task in all_tasks
-            if task.state in ["backlog", "todo", "active"]
+            if task.state in SELECTABLE_STATES
             or (task.state == "waiting" and not task_has_waiting_blocker(task))
         ]
 
@@ -3830,10 +3819,7 @@ def ready(
             task
             for task in filtered_tasks
             if (task.state == "ready_for_review" and not task_has_waiting_blocker(task))
-            or (
-                task.state in ["backlog", "todo", "active"]
-                and is_task_ready(task, dep_dict, issue_cache)
-            )
+            or (task.state in SELECTABLE_STATES and is_task_ready(task, dep_dict, issue_cache))
         ]
     else:
         ready_tasks = [
@@ -3843,7 +3829,7 @@ def ready(
     if not ready_tasks:
         if output_json:
             print("No ready tasks found", file=sys.stderr)
-            print(json.dumps({"ready_tasks": [], "count": 0}, indent=2))
+            print(json.dumps({"ready_tasks": [], "count": 0, **unknown}, indent=2))
             return
         if output_jsonl:
             print("No ready tasks found", file=sys.stderr)
@@ -3862,7 +3848,6 @@ def ready(
 
     # Filter out tasks claimed by another coordination session
     if skip_claimed:
-        claimed = _get_claimed_task_ids(repo_root)
         if claimed:
             ready_tasks = [t for t in ready_tasks if not is_claimed(t, claimed)]
         if not ready_tasks:
@@ -3891,6 +3876,8 @@ def ready(
             "ready_tasks": [task_to_dict(t) for t in ready_tasks],
             "count": len(ready_tasks),
         }
+        if claims_unknown:
+            result["claims_unknown"] = True
         print(json.dumps(result, indent=2))
         return
 
@@ -3991,7 +3978,17 @@ def ready(
         "work — surfaces the critical path rather than the priority path."
     ),
 )
-def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
+@click.option(
+    "--skip-claimed",
+    "skip_claimed",
+    is_flag=True,
+    help=(
+        "Skip tasks already claimed by another coordination session. "
+        "Reads state/coordination/coord.db. No DB means no claims; an unreadable "
+        "DB gives a warning and '\"claims_unknown\": true' in --json."
+    ),
+)
+def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order, skip_claimed=False):
     """Show the highest priority ready (unblocked) task.
 
     Picks from new or active tasks that have no dependencies
@@ -4007,6 +4004,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
     Use --use-cache to also check URL-based 'requires' against cached issue states.
     Use --pool to filter by work pool; default hides non-default pools (e.g. frontier).
     Use --pool all to see every pool; --pool frontier for frontier sessions only.
+    Use --skip-claimed to pass over tasks claimed by a concurrent coordination session.
 
     Examples:
 
@@ -4026,12 +4024,15 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
         all_tasks, dep_dict = load_store_keyed_tasks(stores)
     else:
         all_tasks = load_tasks(tasks_dir)
+    claimed = get_claimed_task_ids(repo_root) if skip_claimed else set()
+    claims_unknown = claimed is None
+    unknown = {"claims_unknown": True} if claims_unknown else {}
     if not all_tasks:
         if output_json:
             print("No tasks found", file=sys.stderr)
             print(
                 json.dumps(
-                    {"next_task": None, "alternatives": [], "error": "No tasks found"},
+                    {"next_task": None, "alternatives": [], "error": "No tasks found", **unknown},
                     indent=2,
                 )
             )
@@ -4063,7 +4064,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
     workable_tasks = [
         task
         for task in all_tasks
-        if task.state in ["backlog", "todo", "active"]
+        if task.state in SELECTABLE_STATES
         or (task.state == "waiting" and not task_has_waiting_blocker(task))
     ]
 
@@ -4083,6 +4084,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
                         "next_task": None,
                         "alternatives": [],
                         "error": "No new or active tasks found",
+                        **unknown,
                     },
                     indent=2,
                 )
@@ -4090,6 +4092,18 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
             return
         console.print("[yellow]No new or active tasks found![/]")
         return
+
+    if skip_claimed:
+        if claimed:
+            workable_tasks = [t for t in workable_tasks if not is_claimed(t, claimed)]
+        if not workable_tasks:
+            error = "No ready tasks found (all claimed by concurrent sessions)"
+            if output_json:
+                print(error, file=sys.stderr)
+                print(json.dumps({"next_task": None, "alternatives": [], "error": error}, indent=2))
+                return
+            console.print(f"[yellow]{error}![/]")
+            return
 
     # Filter for ready (unblocked) tasks
     ready_tasks = [task for task in workable_tasks if is_task_ready(task, dep_dict, issue_cache)]
@@ -4103,6 +4117,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
                         "next_task": None,
                         "alternatives": [],
                         "error": "No ready tasks found",
+                        **({"claims_unknown": True} if claims_unknown else {}),
                     },
                     indent=2,
                 )
@@ -4159,6 +4174,8 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
             result["complete"] = note is None
             result["note"] = note
             result["sequence"] = [step.to_dict() for step in steps]
+        if claims_unknown:
+            result["claims_unknown"] = True
         print(json.dumps(result, indent=2))
         return
 
@@ -4240,6 +4257,18 @@ def _render_next_sequence(
     )
 
 
+# States ``gptodo stale --state open`` reports: everything that is not finished.
+STALE_OPEN_STATES = (
+    "draft",
+    "backlog",
+    "todo",
+    "active",
+    "waiting",
+    "ready_for_review",
+    "someday",
+)
+
+
 @cli.command("stale")
 @click.option(
     "--days",
@@ -4249,9 +4278,12 @@ def _render_next_sequence(
 )
 @click.option(
     "--state",
-    type=click.Choice(["active", "backlog", "waiting", "all"]),
+    type=click.Choice([*STALE_OPEN_STATES, "open", "all"]),
     default="active",
-    help="Filter by task state (default: active)",
+    help=(
+        "Filter by task state (default: active). 'open' = every state that is not "
+        "finished; 'all' also includes done, cancelled and expired."
+    ),
 )
 @click.option(
     "--json",
@@ -4288,11 +4320,15 @@ def stale(
     """List stale tasks that haven't been modified recently.
 
     Identifies tasks that may need review for completion, archival, or reassessment.
-    By default shows active tasks not modified in 30+ days.
+    By default shows active tasks not modified in 30+ days. A task's last change is
+    the latest of its last git commit and ``modified`` field, and of the file mtime
+    if the file has uncommitted edits, is untracked or is outside git.
+    Only reports; never changes a task.
 
     Examples:
         gptodo stale                              # Active tasks unchanged for 30+ days
         gptodo stale --days 60                    # Active tasks unchanged for 60+ days
+        gptodo stale --state open                 # Every task that is not finished
         gptodo stale --state all                  # All tasks regardless of state
         gptodo stale --state waiting              # Only waiting stale tasks
         gptodo stale --json                       # Machine-readable output
@@ -4325,17 +4361,22 @@ def stale(
         console.print("[yellow]No tasks found![/]")
         return
 
-    # Calculate cutoff date
-    cutoff = datetime.now() - timedelta(days=days)
+    from gptodo.archive import last_changes
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
 
     # Filter by state
     if state == "all":
         state_filtered = all_tasks
+    elif state == "open":
+        state_filtered = [task for task in all_tasks if task.state in STALE_OPEN_STATES]
     else:
         state_filtered = [task for task in all_tasks if task.state == state]
 
-    # Filter for stale tasks (not modified since cutoff)
-    stale_tasks = [task for task in state_filtered if task.modified < cutoff]
+    # Filter for stale tasks (no change of any kind since cutoff)
+    changed = last_changes(state_filtered, tasks_dir, cutoff)
+    stale_tasks = [task for task in state_filtered if task.name in changed]
 
     # Apply pool filter
     if pool_filter is not None or exclude_pool is not None:
@@ -4363,13 +4404,13 @@ def stale(
         return
 
     # Sort by modification date (oldest first)
-    stale_tasks.sort(key=lambda t: t.modified)
+    stale_tasks.sort(key=lambda t: changed[t.name])
 
     # JSONL output - one task per line (compact for LLM consumption)
     if output_jsonl:
         for task in stale_tasks:
             task_dict = task_to_dict(task)
-            task_dict["days_since_modified"] = (datetime.now() - task.modified).days
+            task_dict["days_since_modified"] = (now - changed[task.name]).days
             print(json.dumps(task_dict))
         return
 
@@ -4379,7 +4420,7 @@ def stale(
             "stale_tasks": [
                 {
                     **task_to_dict(t),
-                    "days_since_modified": (datetime.now() - t.modified).days,
+                    "days_since_modified": (now - changed[t.name]).days,
                 }
                 for t in stale_tasks
             ],
@@ -4409,7 +4450,7 @@ def stale(
         enum_id = name_to_enum_id[task.name]
         state_emoji = STATE_EMOJIS.get(task.state or "untracked", "•")
         priority_emoji = STATE_EMOJIS.get(task.priority or "", "")
-        days_stale = (datetime.now() - task.modified).days
+        days_stale = (now - changed[task.name]).days
 
         # Progress display
         if task.subtasks.total > 0:
@@ -5099,7 +5140,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         # Determine expected task state based on issue state
         expected_state = "done" if issue_state == "CLOSED" else (task.state or "active")
         if issue_state == "OPEN" and task.state == "done":
-            expected_state = "active"  # Reopened issue
+            expected_state = "todo"  # Reopened issue: work again, but nobody is on it yet
         if task.state == "cancelled":
             expected_state = "cancelled"  # External sync never revives cancellation.
 
@@ -5114,7 +5155,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
             task.state == "cancelled"
             or recurring_closed_issue
             or (issue_state == "CLOSED" and task.state == "done")
-            or (issue_state == "OPEN" and task.state in ["backlog", "active", "waiting"])
+            or (issue_state == "OPEN" and task.state in ["backlog", "todo", "active", "waiting"])
         )
 
         # Check for new activity since waiting_since (Issue #241 feature)
@@ -5166,7 +5207,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
                 target = (
                     "done"
                     if issue_state == "CLOSED"
-                    else ("active" if fresh_state == "done" else fresh_state)
+                    else ("todo" if fresh_state == "done" else fresh_state)
                 )
                 return [("set", "state", target)]
 
@@ -5256,6 +5297,20 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         console.print(f"\n[dim]Run with --update to sync {out_of_sync} out-of-sync tasks[/]")
 
 
+#: How much finishing a task helps an open task that depends on it, by that task's
+#: state: work under way first, then scheduled work, then the backlog. The states with 0
+#: don't start just because a dependency is finished. Tasks whose work is done, also
+#: those in review, are not counted: nothing is waiting for the dependency any more.
+PLAN_STATE_WEIGHTS = {
+    "active": 2.0,
+    "todo": 1.5,
+    "backlog": 1.0,
+    "waiting": 0.0,
+    "draft": 0.0,
+    "someday": 0.0,
+}
+
+
 @cli.command()
 @click.argument("task_id")
 @click.option(
@@ -5324,23 +5379,27 @@ def plan(task_id: str, output_json: bool):
     # Find all tasks that depend on this task (reverse dependency lookup)
     dependent_tasks = []
     for t in all_tasks:
-        if task.name in t.requires:
+        if task.name in t.requires and t.state not in (
+            "ready_for_review",
+            "done",
+            "cancelled",
+            "expired",
+        ):
             dependent_tasks.append(t)
 
     # Calculate impact score
     # Scoring:
     # - Base: 1 point per dependent task
     # - Priority bonus: high=3, medium=2, low=1
-    # - State bonus: active=2, backlog=1 (these would benefit most from unblocking)
+    # - State bonus: PLAN_STATE_WEIGHTS
     impact_score = 0.0
     priority_weights = {"high": 3, "medium": 2, "low": 1}
-    state_weights = {"active": 2, "backlog": 1}
 
     impact_details = []
     for dep_task in dependent_tasks:
         task_impact = 1.0  # Base score
         task_impact += priority_weights.get(dep_task.priority or "", 0)
-        task_impact += state_weights.get(dep_task.state or "", 0)
+        task_impact += PLAN_STATE_WEIGHTS.get(normalize_state(dep_task.state or "", warn=False), 0)
         impact_score += task_impact
         impact_details.append(
             {
@@ -5419,7 +5478,7 @@ def plan(task_id: str, output_json: bool):
 
         console.print(table)
     else:
-        console.print("\n[dim]No tasks depend on this task (leaf node).[/]")
+        console.print("\n[dim]No open task depends on this task (leaf node).[/]")
 
     # Summary recommendation
     console.print()
@@ -6720,8 +6779,9 @@ def loop_cmd(
 ):
     """Process ready tasks in a loop.
 
-    Finds tasks that are ready (no unmet dependencies) and executes them
-    one by one until max-tasks is reached or no ready tasks remain.
+    Finds backlog, todo and active tasks that are ready (no unmet
+    dependencies) and executes them one by one until max-tasks is reached
+    or no ready tasks remain.
 
     This command is designed to be called by autonomous runs to churn
     through ready work without manual intervention.
@@ -6742,7 +6802,12 @@ def loop_cmd(
     all_tasks_list = load_tasks(tasks_dir)
     # Convert to dict for is_task_ready
     all_tasks_dict: Dict[str, TaskInfo] = {t.name: t for t in all_tasks_list if t.name}
-    ready_tasks = [t for t in all_tasks_list if t.name and is_task_ready(t, all_tasks_dict)]
+    # is_task_ready ignores the task's own state, so filter on that first
+    ready_tasks = [
+        t
+        for t in all_tasks_list
+        if t.name and t.state in SELECTABLE_STATES and is_task_ready(t, all_tasks_dict)
+    ]
 
     # Apply pool filter (default: general only; --pool all to see every pool)
     ready_tasks = [
@@ -7615,6 +7680,7 @@ def transitions_cmd(output_json: bool):
                 console.print(f"  {state} [dim](terminal state)[/]")
         console.print("\n[dim]State flow: backlog → todo → active → ready_for_review → done[/]")
         console.print("[dim]Alternate: active → waiting → active → done[/]")
+        console.print("[dim]Requeue:   active → todo/backlog (unfinished work)[/]")
         console.print("[dim]Deferred:  any → someday → backlog/todo (revive when ready)[/]")
         console.print("[dim]Draft:     backlog/todo/active → draft → backlog/todo (release)[/]")
 

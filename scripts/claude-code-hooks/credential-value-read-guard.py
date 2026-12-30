@@ -86,7 +86,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import time
@@ -99,6 +98,7 @@ _HOOK_DIR = str(Path(__file__).resolve().parent)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
+from installed_gptme import find_gptme_util, gptme_env  # noqa: E402
 from shell_tokens import Fragment, Word, split_commands  # noqa: E402
 
 _CRED_NAME_RE = re.compile(
@@ -807,13 +807,15 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
     return None
 
 
-def _delegate_to_gptme_util(payload: Any) -> tuple[bool, dict[str, Any] | None]:
+def _delegate_to_gptme_util(
+    payload: Mapping[str, Any],
+) -> tuple[bool, dict[str, Any] | None]:
     """Use the shared compatibility policy, retaining the local checker on error.
 
     Empty stdout is a successful allow. Unsupported CLI/policy, nonzero exits,
     invalid output and unavailable/stalled delegates use the retained fallback.
     """
-    exe = shutil.which("gptme-util")
+    exe = find_gptme_util(payload.get("cwd"))
     if exe is None:
         return False, None
     try:
@@ -834,6 +836,7 @@ def _delegate_to_gptme_util(payload: Any) -> tuple[bool, dict[str, Any] | None]:
             text=True,
             timeout=3,
             check=False,
+            env=gptme_env(),
         )
         if proc.returncode != 0:
             return False, None

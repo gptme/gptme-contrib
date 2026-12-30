@@ -209,6 +209,15 @@ Options: `--from-number`, `--public-base-url`, `--workspace`, `--context-file`,
 
 ### Farewell playback
 
+A `hangup` tool call is held back once per caller turn when neither of the
+caller's last two turns says goodbye or asks to end the call
+(`realtime/hangup_guard.py`). The model is told why. Repeating the tool call with
+no new caller words ends it. New caller turns re-arm the check, including short
+acknowledgments such as "okay"; the model must reconsider those words before
+retrying. Calls with no caller transcript are unaffected. A transcribed voicemail
+greeting is checked like any caller turn, so the first hangup may be held back;
+the receipt tells the model to retry once it has finished leaving its message.
+
 A successful `hangup` tool call and the transcript fallback share the same
 termination path. The server lets the current response finish, then waits for
 Twilio to echo a playback `mark` before completing the call through REST and
@@ -216,7 +225,10 @@ closing the WebSocket. There is no fixed pause after a successful acknowledgemen
 Caller speech cancels a pending farewell hangup before clearing queued audio;
 marks returned by `clear` do not prove playback. Until the provider starts its
 next response, tool and transcript hangup triggers are ignored, because they
-belong to the response the caller spoke over. A Twilio `stop` cancels pending
+belong to the response the caller spoke over. Caller speech during the guard's
+late-transcript wait also holds back that old hangup, even if the next response
+has already started; it does not grant a retry exemption for the new caller turn.
+A Twilio `stop` cancels pending
 teardown, including late provider events during transcript draining. A stream
 that drops without `stop` while a hangup is pending still completes the call
 through REST.
@@ -351,6 +363,24 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 `tts_first_audio_ms` (`response.created` → first audio chunk) and
 `round_trip_ms` (speech stopped → first audio chunk).
 
+### Answering a phone call
+
+An incoming call keeps ringing while the server connects to the provider and
+generates the greeting, and is answered when the greeting is ready to play
+(at most 6 seconds later; after that it is answered anyway, and the greeting
+follows when it is ready).
+
+For a call placed with `create_outbound_call` or `gptme-voice-call`, the greeting
+is prepared while the callee's phone rings. Right after placing the call, the
+client sends the call's signed parameters over https to `/outbound/prepare`; Twilio reports
+the end of the call to `/outbound/status`, which closes the session of a call
+nobody answered (after 75 seconds it is closed in any case). Both routes must be
+reachable at the public base URL. If the preparation fails or is too slow, the
+session is started after pickup.
+
+Each phone call's record has `metadata.answer_to_first_audio_ms`: the time from
+the start of the media stream to the first audio sent to the caller.
+
 ## Configuration reference
 
 | Variable | Default | Purpose |
@@ -415,6 +445,8 @@ a transient drop. Without this protocol, disconnect ends the call.
 | `realtime/missed_call_context.py` | Callback-history notes and callback context loading |
 | `realtime/twilio_integration.py`, `call.py` | Twilio TwiML, signing, outbound calls |
 | `realtime/client.py` | Local mic/speaker test client |
+| `realtime/pickup.py` | Prepares the greeting while a call rings |
+| `realtime/outbound_pickup.py` | Routes that prepare a call we place, and drop it if nobody answers |
 | `realtime/audio.py`, `latency.py` | PCM ↔ μ-law conversion, latency tracing |
 | `rag.py`, `vision.py`, `handoff.py`, `body/` | Workspace search, camera bridge, handoff protocol, body adapters |
 

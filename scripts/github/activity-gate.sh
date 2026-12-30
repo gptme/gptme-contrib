@@ -219,20 +219,35 @@ portable_hash() {
 # in a measured run were repeats. The memo lives in the run's own temp dir and
 # goes with it, and is dropped before the notification checks; a failed read is
 # not kept.
+# shellcheck source=activity-gate-comments-cache.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-comments-cache.sh"
+
 fetch_issue_comments_json() {
     local repo=$1 number=$2 raw memo=""
     if [ -n "${PARALLEL_TMPDIR:-}" ]; then
         # Dot-prefixed: the result collector globs $PARALLEL_TMPDIR/*. "__" keeps
         # a-b/c and a/b-c apart: an owner login cannot contain an underscore.
         memo="$PARALLEL_TMPDIR/.comments-${repo//\//__}-${number}"
+        # A fresh decision must not inherit a memo populated from disk, but
+        # repeated fresh reads can still share this run's live snapshot.
+        if [ "${ACTIVITY_GATE_BYPASS_COMMENTS_CACHE:-0}" = "1" ]; then
+            memo="${memo}-live"
+        fi
         if [ -s "$memo" ]; then
             cat "$memo"
             return 0
         fi
     fi
+    if declare -F _activity_gate_cache_read >/dev/null 2>&1 \
+            && _activity_gate_cache_read comments "$repo" "$number" "${GH_CACHE_TTL_COMMENTS:-0}" "$memo"; then
+        return 0
+    fi
     raw=$(gh api "repos/${repo}/issues/${number}/comments?per_page=100" --paginate 2>/dev/null) \
         || return 1
     raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
+    if declare -F _activity_gate_cache_write >/dev/null 2>&1; then
+        _activity_gate_cache_write comments "$repo" "$number" "${GH_CACHE_TTL_COMMENTS:-0}" "$raw"
+    fi
     if [ -n "$memo" ]; then
         # BASHPID, not $$: parallel repo subshells share $$.
         { printf '%s\n' "$raw" > "$memo.$BASHPID" && mv "$memo.$BASHPID" "$memo"; } 2>/dev/null \
@@ -245,7 +260,18 @@ fetch_issue_comments_json() {
 # (per_page=100) is a plain conditional GET the wrapper can answer with a 304;
 # only a full first page pays for the paginated walk.
 fetch_pr_reviews_json() {
-    local repo=$1 number=$2 raw count
+    local repo=$1 number=$2 raw count memo=""
+    if [ -n "${PARALLEL_TMPDIR:-}" ]; then
+        memo="$PARALLEL_TMPDIR/.reviews-${repo//\//__}-${number}"
+        if [ -s "$memo" ]; then
+            cat "$memo"
+            return 0
+        fi
+    fi
+    if declare -F _activity_gate_cache_read >/dev/null 2>&1 \
+            && _activity_gate_cache_read reviews "$repo" "$number" "${GH_CACHE_TTL_REVIEWS:-0}" "$memo"; then
+        return 0
+    fi
     raw=$(gh api "repos/${repo}/pulls/${number}/reviews?per_page=100" 2>/dev/null) || return 1
     raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
     count=$(printf '%s' "$raw" | jq 'length' 2>/dev/null) || return 1
@@ -253,6 +279,13 @@ fetch_pr_reviews_json() {
         raw=$(gh api "repos/${repo}/pulls/${number}/reviews?per_page=100" --paginate 2>/dev/null) \
             || return 1
         raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
+    fi
+    if declare -F _activity_gate_cache_write >/dev/null 2>&1; then
+        _activity_gate_cache_write reviews "$repo" "$number" "${GH_CACHE_TTL_REVIEWS:-0}" "$raw"
+    fi
+    if [ -n "$memo" ]; then
+        { printf '%s\n' "$raw" > "$memo.$BASHPID" && mv "$memo.$BASHPID" "$memo"; } 2>/dev/null \
+            || rm -f "$memo.$BASHPID" 2>/dev/null || true
     fi
     printf '%s' "$raw"
 }
@@ -346,6 +379,11 @@ GH_CACHE_TTL_PR="${GH_CACHE_TTL_PR:-480}"
 GH_CACHE_TTL_ISSUE="${GH_CACHE_TTL_ISSUE:-600}"
 GH_CACHE_TTL_RUN="${GH_CACHE_TTL_RUN:-600}"
 GH_CACHE_TTL_LIVE_PR="${GH_CACHE_TTL_LIVE_PR:-180}"
+# Per-PR/issue comments and reviews cache in GH_CACHE_DIR across runs.
+# Defaults to GH_CACHE_TTL_LIVE_PR so freshness stays aligned and setting
+# GH_CACHE_TTL_LIVE_PR=0 bypasses both. Set either to 0 to disable individually.
+GH_CACHE_TTL_COMMENTS="${GH_CACHE_TTL_COMMENTS:-$GH_CACHE_TTL_LIVE_PR}"
+GH_CACHE_TTL_REVIEWS="${GH_CACHE_TTL_REVIEWS:-$GH_CACHE_TTL_LIVE_PR}"
 # Review-thread probe for merge_ready (see pr_has_unresolved_human_thread).
 GH_CACHE_TTL_REVIEW_THREADS="${GH_CACHE_TTL_REVIEW_THREADS:-1800}"
 # Non-comment-bump actor probe (see fetch_pr_noncomment_actor).
@@ -393,7 +431,10 @@ gh_cache_fetch_and_store() {
 gh_cache_get_or_fetch() {
     local key="$1" ttl="$2" producer="$3" fallback="${4-}"
     if [ "$ttl" -le 0 ]; then
-        if eval "$producer"; then
+        # `gh api` prints the body of a refused call: only a success is an answer.
+        local fetched
+        if fetched=$(eval "$producer"); then
+            printf '%s\n' "$fetched"
             return 0
         fi
         if [ $# -ge 4 ]; then
@@ -470,7 +511,7 @@ gh_cache_get_or_fetch() {
 # only spends additional points on repos that actually exceed a page.
 PR_SEARCH_PAGE_SIZE=30
 PR_SEARCH_GRAPHQL_QUERY='
-fragment pr on PullRequest{number,title,updatedAt,comments(first: 100) {nodes {id,author{__typename,login,...on User{id,name}},authorAssociation,body,createdAt,includesCreatedEdit,isMinimized,minimizedReason,reactionGroups{content,users{totalCount}},url,viewerDidAuthor},pageInfo{hasNextPage,endCursor},totalCount},latestReviews(first: 100) {nodes {author{__typename,login},authorAssociation,submittedAt,body,state}},mergeable,mergeStateStatus,headRefOid,isDraft,statusCheckRollup{contexts(first:100){nodes{... on CheckRun{name,status,conclusion,startedAt,completedAt,detailsUrl,checkSuite{workflowRun{workflow{id,name}}}} ... on StatusContext{context,state,description,targetUrl,createdAt}}}}}
+fragment pr on PullRequest{number,title,updatedAt,comments(first: 100) {nodes {id,author{__typename,login,...on User{id,name}},authorAssociation,body,createdAt,includesCreatedEdit,isMinimized,minimizedReason,reactionGroups{content,users{totalCount}},url,viewerDidAuthor},pageInfo{hasNextPage,endCursor},totalCount},latestReviews(first: 100) {nodes {author{__typename,login},authorAssociation,submittedAt,body,state}},mergeable,mergeStateStatus,headRefOid,isDraft,statusCheckRollup{contexts(first:100){nodes{... on CheckRun{name,status,conclusion,startedAt,completedAt,detailsUrl,checkSuite{workflowRun{event,workflow{id,name}}}} ... on StatusContext{context,state,description,targetUrl,createdAt}}}}}
 query PullRequestSearch($q: String!, $type: SearchType!, $limit: Int!, $endCursor: String) {
   search(query: $q, type: $type, first: $limit, after: $endCursor) {
     issueCount
@@ -1033,7 +1074,13 @@ check_ci_failures() {
             # `ci_failure` on an unchanged head indefinitely —
             # ActivityWatch/aw-server#206 looped for hours this way on 2026-11-22
             # (macOS CANCELLED 11-18, macOS SUCCESS 11-22, same workflow "Build").
-            # Conservative on purpose: only CANCELLED is suppressed, only with
+            # A check that failed is dropped only when the check of exactly the
+            # same name passed in a newer run of the same workflow and event (a
+            # push run tests another tree than a pull_request run). The run id
+            # decides, not the time: an older run can finish last. Without this
+            # a new run on an unchanged head stayed `bad` after it passed
+            # (gptme/gptme#7872).
+            # Conservative on purpose: a CANCELLED check is dropped only with
             # same-workflow provenance, only against a *later* result, and only
             # when that result is itself non-cancelled. A lone cancellation, a
             # later cancellation, or a same-name result from a different
@@ -1052,6 +1099,10 @@ check_ci_failures() {
                                | if . != "" then "name:" + . else "" end)
                          end),
                      t: completed_epoch,
+                     v: (.checkSuite.workflowRun.event // ""),
+                     r: ((.detailsUrl // "")
+                         | [capture("/actions/runs/(?<r>[0-9]+)") | .r | tonumber]
+                         | first),
                      c: ((.conclusion // .state // "") | ascii_upcase) } ]) as $tagged
             | [ $tagged[]
                 | . as $x
@@ -1060,6 +1111,13 @@ check_ci_failures() {
                                  same_job($x.n; .n) and .w == $x.w and .w != ""
                                  and .t != null and $x.t != null and .t > $x.t
                                  and .c != "" and .c != "CANCELLED") | not))
+                | select(($x.c | IN("", "SUCCESS", "SKIPPED", "NEUTRAL", "CANCELLED"))
+                         or $x.r == null
+                         or (any($tagged[];
+                                 .c == "SUCCESS" and .n == $x.n
+                                 and .w == $x.w and .w != ""
+                                 and .v == $x.v and .v != ""
+                                 and .r != null and .r > $x.r) | not))
                 | .e ]
             | (any(.[]; ((.conclusion // .state // "") | ascii_upcase) == "FAILURE")) as $hard
             | (any(.[]; ((.status // "") | ascii_upcase) as $s
@@ -1186,7 +1244,8 @@ check_assigned_issues() {
         # surfacing until it's actually answered, instead of going permanently
         # silent the moment the gate first emits (or silently seeding on first
         # sight when someone else already holds the ball). See alice#55.
-        last_actor=$(fetch_issue_comments_json "$repo" "$issue_number" \
+        # Last-actor decisions must see a reply before the persistent cache TTL.
+        last_actor=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$issue_number" \
             | jq -r 'last.user.login // empty' 2>/dev/null || true)
         [ -z "$last_actor" ] && last_actor=$(gh api "repos/$repo/issues/$issue_number" \
             --jq '.user.login' 2>/dev/null || true)
@@ -1235,13 +1294,15 @@ _master_ci_created_since() {
     printf '%s\n' "$since"
 }
 
+# `gh api` instead of `gh run list`: a gh wrapper that sends the last ETag gets a
+# free 304 while nothing changed, which is nearly always so in a quiet repository.
 _list_default_branch_runs() {
     local repo=$1 branch=$2 extra=$3 cache_key=$4 since=$5
-    local created=""
-    [ -n "$since" ] && created="--created \">=${since}\""
+    local url="repos/$repo/actions/runs?branch=$branch&$extra&per_page=15&exclude_pull_requests=true"
+    [ -n "$since" ] && url="$url&created=%3E%3D$since"
     gh_cache_get_or_fetch "$cache_key" "$GH_CACHE_TTL_RUN" \
-        "gh run list --repo '$repo' --branch $branch $extra $created --limit 15 \
-            --json databaseId,name,conclusion,createdAt,event 2>/dev/null" \
+        "gh api '$url' --jq '[.workflow_runs[]
+            | {databaseId: .id, name, conclusion, createdAt: .created_at, event}]' 2>/dev/null" \
         "[]"
 }
 
@@ -1254,11 +1315,11 @@ check_master_ci() {
     local repo=$1
     local since fail_runs pass_runs push_runs runs
     since=$(_master_ci_created_since)
-    fail_runs=$(_list_default_branch_runs "$repo" master "--status failure" "run-master-failure-${repo}" "$since")
-    pass_runs=$(_list_default_branch_runs "$repo" master "--status success" "run-master-success-${repo}" "$since")
+    fail_runs=$(_list_default_branch_runs "$repo" master "status=failure" "run-master-failure-${repo}" "$since")
+    pass_runs=$(_list_default_branch_runs "$repo" master "status=success" "run-master-success-${repo}" "$since")
     # Fetch push runs separately so detached/manual runs cannot consume the
     # mixed-event result window and hide a real branch regression.
-    push_runs=$(_list_default_branch_runs "$repo" master "--event push" "run-master-push-created-${repo}" "$since")
+    push_runs=$(_list_default_branch_runs "$repo" master "event=push" "run-master-push-created-${repo}" "$since")
     [ -n "$fail_runs" ] || fail_runs='[]'
     [ -n "$pass_runs" ] || pass_runs='[]'
     [ -n "$push_runs" ] || push_runs='[]'
@@ -1267,9 +1328,9 @@ check_master_ci() {
 
     # Also try 'main' if master returned nothing.
     if [ "$runs" = "[]" ]; then
-        fail_runs=$(_list_default_branch_runs "$repo" main "--status failure" "run-main-failure-${repo}" "$since")
-        pass_runs=$(_list_default_branch_runs "$repo" main "--status success" "run-main-success-${repo}" "$since")
-        push_runs=$(_list_default_branch_runs "$repo" main "--event push" "run-main-push-created-${repo}" "$since")
+        fail_runs=$(_list_default_branch_runs "$repo" main "status=failure" "run-main-failure-${repo}" "$since")
+        pass_runs=$(_list_default_branch_runs "$repo" main "status=success" "run-main-success-${repo}" "$since")
+        push_runs=$(_list_default_branch_runs "$repo" main "event=push" "run-main-push-created-${repo}" "$since")
         [ -n "$fail_runs" ] || fail_runs='[]'
         [ -n "$pass_runs" ] || pass_runs='[]'
         [ -n "$push_runs" ] || push_runs='[]'
@@ -1530,6 +1591,9 @@ ai_review_verdict() {
 check_greptile_scores() {
     local repo=$1
     local prs=$2
+    # Do not stamp a disk-cached snapshot as a newly fetched hourly verdict.
+    # The dark branch also requires a live AI verdict on every cycle.
+    local ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1
     [ "$prs" = "[]" ] || [ -z "$prs" ] && return 0
 
     local repo_safe="${repo//\//-}"
@@ -2092,7 +2156,8 @@ has_maintainer_waiting_comment() {
     local author="${AUTHOR:-$bot}"
 
     local comments_json bot_comments
-    comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 1
+    # This decision can arm a 12-hour cooldown: require a live snapshot.
+    comments_json=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$number") || return 1
     bot_comments=$(printf '%s' "$comments_json" | jq -r \
         --arg bot "$bot" --arg author "$author" '
         [.[] | select(
@@ -3153,6 +3218,8 @@ shopt -u nullglob
 # A notification is consumed on what its thread says, so a comment newer than
 # the repo checks' copy must be seen: read those threads again.
 rm -f "$PARALLEL_TMPDIR"/.comments-*
+rm -f "$PARALLEL_TMPDIR"/.reviews-*
+export ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1
 
 if [ "$FORMAT" = "jsonl" ]; then
     notif_items=$(check_notifications)

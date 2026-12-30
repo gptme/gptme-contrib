@@ -322,6 +322,16 @@ unmarked repos are unaffected apart from the broad-staging and stash-stack rules
 The matcher, `detect(command, cwd)`, is a pure function, so other runtimes can
 reuse it. Lesson: `lessons/workflow/shared-checkout-git-safety.md`.
 
+## Which gptme the guards use
+
+The tmux, gh, credential and verify-pipe guards ask the installed gptme and keep
+a local checker for when there is none. `installed_gptme.py` picks it: the first
+`gptme-util` on `PATH` that is not inside the project being worked on, so a
+project's own virtual environment does not decide which version guards it. The
+project is the hook's `cwd`, `CLAUDE_PROJECT_DIR` and every repository around
+them; a repository at or above the home directory does not count. Install gptme
+with `uv tool` or `pipx`; if only the project has one, the local checkers run.
+
 ## `tmux-server-guard.py` — Deny commands that kill the user's tmux server
 
 A PreToolUse hook for the Bash tool. Agent sessions often run inside the
@@ -451,7 +461,8 @@ sensitive text. Malformed hook JSON or a non-Bash payload is a no-op, and the
 hook exits 0.
 
 Register it in `~/.claude/settings.json` (or a project's settings). The path
-must point at the guard file, and `shell_tokens.py` must sit beside it:
+must point at the guard file, and `shell_tokens.py` and `installed_gptme.py` must
+sit beside it:
 
 ```json
 {
@@ -595,7 +606,7 @@ copies, symlinks created or retargeted earlier in the same command
 relative symlink aliases once the cwd is unknown (after `cd`). Reasons are generic
 and never echo the command; malformed hook JSON or a non-Bash payload is a no-op.
 
-Register it like the gh guard (`shell_tokens.py` must sit beside it):
+Register it like the gh guard (with the same two files beside it):
 
 ```json
 {
@@ -621,6 +632,34 @@ status and the Bash tool runs without `pipefail`, so in
 `pytest -q | tail -1 && git commit -m x` the commit lands even when pytest is
 red. A piped work claim (`coordination work-claim ... | cat && edit`) can hide
 a DENIED claim the same way.
+
+When the installed `gptme-util` belongs to a gptme with the shared `verify-pipe`
+engine and its `Policy` API, that engine decides. The hook runs itself with that
+install's Python (`python` beside the real `gptme-util`, as in venv, `uv tool`
+and pipx installs) and adds only the names gptme does not know:
+`git-safe-commit`, `git-safe-push-master` and the work claims below. No gptme,
+an older one, an error, a timeout or a malformed answer keeps the local checker,
+so a command is never let through because the engine failed. The local checker
+stays for one release after the API ships.
+
+The engine refuses less than the local checker, which refuses nearly any
+command that has a pipe, a word like `push` and syntax it cannot read. On 1,383
+commands from real sessions the local checker refused 445 and the hook now 211 of
+those, and none that the local checker allowed. The rest are mostly heredoc text
+that mentions a push, `git show $REF:file | sed`, and shell names as plain data
+(`grep -rn eval src | head && git push`).
+
+The engine knows checks by name, so in syntax it cannot read, such as
+`(git add f && git commit)`, it would miss a project's own check. There the hook
+does not guess what runs a check: it refuses when anything but a plain output
+producer (`cat`, `ls`, `grep` without `-q`, ...) comes before a pipe and a
+publication comes after it. In a command with a loop or function the order of
+the publication does not matter. Such commands need splitting into separate Bash
+calls even when the piped part is harmless. The engine still allows
+`if ...; then git push; fi | pytest`. Commands without a pipe, or without a word
+such as `commit`, `push` or a claim, are allowed without starting a process.
+
+The rest of this section describes the local checker.
 
 The guard does not maintain a table of verification spellings (`python3 -u -m
 pytest`, `npx`, `uvx`, package runners, wrappers). It uses a small fail-closed
@@ -709,7 +748,7 @@ publication in prose and contains a pipe anywhere (for example a heredoc commit
 message with a `|`) is refused (false positive). Reasons are generic and never
 echo the command; malformed hook JSON or a non-Bash payload is a no-op.
 
-Register it like the gh guard (`shell_tokens.py` must sit beside it):
+Register it like the gh guard (with the same two files beside it):
 
 ```json
 {

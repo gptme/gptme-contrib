@@ -244,7 +244,9 @@ _HTML_SCRIPT_REGEX = re.compile(
 _MARKDOWN_URI_REGEX = re.compile(
     r"(?:\]\(\s*|^[ ]{0,3}\[(?:\\.|[^\]\\\r\n])+\]:"
     r"[ \t]*(?:\r?\n[ \t]*)?)"
-    r"(?:<(?P<angle>[^<>\r\n]*)>|(?P<bare>[^\s)<>]+))",
+    r"(?:<(?P<angle>[^<>\r\n]*)>|(?P<bare>[^\s)<>]+))"
+    # Autolink (``<scheme:...>``).
+    r"|<(?P<autolink>[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>",
     re.MULTILINE,
 )
 
@@ -405,6 +407,9 @@ def scan_document(
         :class:`DocumentScanResult` with findings and a ``blocked`` flag.
     """
     findings: dict[str, Finding] = {}
+    input_chars = len(text)
+    # A lone CR ends a line in Markdown and in spreadsheets; ``^`` needs LF.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
 
     # 1. Formula injection -- CRITICAL because re-importing the cell into
     # a spreadsheet (the canonical agent follow-up path) executes the
@@ -426,7 +431,9 @@ def scan_document(
     html_matches = [m.group(0) for m in _HTML_SCRIPT_REGEX.finditer(text)]
     html_matches.extend(uri_scanner.matches)
     for match in _MARKDOWN_URI_REGEX.finditer(text):
-        destination = match.group("angle") or match.group("bare") or ""
+        destination = (
+            match.group("angle") or match.group("bare") or match.group("autolink") or ""
+        )
         decoded = _MARKDOWN_ESCAPE_REGEX.sub(
             lambda m: m.group(1) if m.group(1) is not None else unescape(m.group(0)),
             destination,
@@ -464,7 +471,7 @@ def scan_document(
     blocked = any(int(f.severity) >= int(block_severity) for f in ordered)
 
     return DocumentScanResult(
-        input_chars=len(text),
+        input_chars=input_chars,
         findings=ordered,
         blocked=blocked,
     )
