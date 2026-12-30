@@ -1614,6 +1614,10 @@ class GptmeToolBridge:
                         "the call will end when the caller hangs up."
                     ),
                 }
+            # Before the owed question: a wrong hangup must not lead to it.
+            if await self._unrequested_hangup.should_defer():
+                logger.info("Hangup deferred once: the caller has not ended the call")
+                return dict(HANGUP_NOT_REQUESTED)
             question = self._owed_hangup_question()
             if question:
                 logger.info("Hangup deferred once for an unasked question")
@@ -1629,9 +1633,6 @@ class GptmeToolBridge:
                         "call stays scheduled."
                     ),
                 }
-            if await self._unrequested_hangup.should_defer():
-                logger.info("Hangup deferred once: the caller has not ended the call")
-                return dict(HANGUP_NOT_REQUESTED)
             # Register the background teardown before returning. Deferring this
             # callback races with caller speech cancelling a pending hangup.
             await self.on_hangup(reason)

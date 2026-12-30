@@ -24,7 +24,8 @@ _POLL_SECONDS = 0.05
 _NOISE_RE = re.compile(r"(?:[^\w']|\b(?:uh|uhm|um|er|erm|eh|ehm)\b)+", re.IGNORECASE)
 _NOT_AN_END_RE = re.compile(
     r"\b(?:\w+n't|not|never)\s+(?:\w+\s+){0,2}?"
-    r"(?:hang(?:ing)?\s*up|disconnect"
+    r"(?:hang(?:ing)?\s*up|disconnect|say\s+(?:good)?bye"
+    r"|(?:done|finished)\s+(?:here|with\s+(?:the|this|our)\s+call|for\s+(?:now|today))"
     r"|(?:end|ending|conclude|finish|stop)\s+(?:the|this|our)\s+call)\b",
     re.IGNORECASE,
 )

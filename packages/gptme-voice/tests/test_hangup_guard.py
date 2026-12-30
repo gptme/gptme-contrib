@@ -119,6 +119,27 @@ async def test_only_the_hangup_right_after_the_skipped_question_is_exempt(
 
 
 @pytest.mark.asyncio
+async def test_a_wrong_hangup_does_not_lead_to_the_skipped_question():
+    turns = [_user("How many minutes did the build use?")]
+    bridge = GptmeToolBridge(
+        on_hangup=lambda reason: asyncio.sleep(0),
+        transcript_provider=lambda: turns,
+        pending_hangup_question=lambda: "Should I skip the later call?",
+    )
+    result = await bridge.handle_function_call("hangup", {})
+    assert result["status"] == "goodbye_not_recognised"
+
+    turns.append(_user("No, but how many yesterday?"))
+    result = await bridge.handle_function_call("hangup", {})
+    assert result["status"] == "goodbye_not_recognised"
+
+    # The question is still asked once the caller says goodbye.
+    turns.append(_user("Thanks, bye."))
+    result = await bridge.handle_function_call("hangup", {})
+    assert result["status"] == "question_pending"
+
+
+@pytest.mark.asyncio
 async def test_unreadable_transcript_does_not_block_the_hangup():
     hung_up: list[str | None] = []
 
@@ -145,6 +166,7 @@ async def test_unreadable_transcript_does_not_block_the_hangup():
         "You can hang up now.",
         "Please end the call.",
         "Talk to you later",
+        "I don't need anything else, bye.",
         "Okay, hej då!",
     ],
 )
@@ -159,6 +181,9 @@ def test_caller_ends_the_call(text):
         "Please don't hang up.",
         "You shouldn't hang up yet.",
         "Don't stop the call yet.",
+        "I'm not done here, one more question.",
+        "I'm not done with this call yet.",
+        "Wait, don't say goodbye yet.",
         "Do not just end the call.",
         "Are you done with the report?",
         "What happens when the build ends?",
