@@ -278,11 +278,22 @@ def unasked_skip_question(
                 for text in _turns([turn], "assistant")
             )
         ]
-        asked = bool(questions) and (
-            questions[-1] >= attempt
-            or _keeps_later_call(
-                " ".join(_turns(transcript[questions[-1] : attempt], "user"))
+        # The answer is the caller's first turn after the question. Later turns
+        # answer other things, and ``attempt`` moves with every retry.
+        answer = (
+            next(
+                (
+                    text
+                    for turn in transcript[questions[-1] + 1 :]
+                    for text in _turns([turn], "user")
+                ),
+                "",
             )
+            if questions
+            else ""
+        )
+        asked = bool(questions) and (
+            questions[-1] >= attempt or _keeps_later_call(answer)
         )
         if (
             _brief_delivered(

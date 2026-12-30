@@ -731,6 +731,23 @@ def test_a_caller_who_keeps_the_later_call_is_not_asked_again(
     assert owed == (reconfirm_question(plan) if asked_again else None)
 
 
+def test_a_later_no_is_not_the_answer_to_the_skip_question(tmp_path):
+    plan = register(tmp_path)
+    transcript = [
+        SimpleNamespace(
+            role="assistant", text=f"{plan['context']['text']} {skip_question(plan)}"
+        ),
+        SimpleNamespace(role="user", text="Yeah. But how many minutes did you save?"),
+        SimpleNamespace(role="assistant", text="About 40."),
+        SimpleNamespace(role="user", text="Nope, that's all, thanks."),
+    ]
+    # The agent retried the tool after the later turns, moving the attempt mark.
+    owed = unasked_skip_question(
+        str(tmp_path), [plan], transcript, {plan["plan_id"]: len(transcript)}
+    )
+    assert owed == reconfirm_question(plan)
+
+
 def test_hangup_waits_for_the_reconfirmation_but_never_more_than_twice():
     from gptme_voice.realtime.planned_calls import DeferOnce
 
