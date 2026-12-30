@@ -119,26 +119,14 @@ def _bound_names(node: ast.AST) -> list[str]:
     return [name for name in names if isinstance(name, str)]
 
 
-def _patches_an_object(node: ast.Attribute) -> bool:
-    """Whether ``node`` is a store that could reach into another module.
-
-    `subprocess.run = f`, `subprocess.Popen.__init__ = f` and the same through
-    another name all can. Only a plain `self.name = x` surely does not.
-    """
-    if isinstance(node.ctx, ast.Load):
-        return False
-    owner = node.value
-    plain = isinstance(owner, ast.Name) and owner.id == "self"
-    return not plain or node.attr.startswith("__")
-
-
 def _trusted_child_calls(tree: ast.Module, nodes: list[ast.AST]) -> set[str]:
     """The calls in ``_CHILD_CALLS`` that surely mean the standard library here."""
     bound = {name for node in nodes for name in _bound_names(node)}
     replaced = any(
         (isinstance(node, ast.Constant) and node.value == "modules")
         or isinstance(node, ast.Attribute)
-        and (node.attr == "modules" or _patches_an_object(node))
+        # Any store can patch another module, also through an alias or a parameter.
+        and (node.attr == "modules" or not isinstance(node.ctx, ast.Load))
         for node in nodes
     )
     if replaced or bound & _REPLACING_NAMES:

@@ -191,7 +191,6 @@ def _module(*lines: str) -> dict:
         ],
         [SUBPROCESS, "def f():", "    import os", f"    {CHILD}"],
         [SUBPROCESS, "X = re.compile('x')", "result = subprocess.run", CHILD],
-        [SUBPROCESS, "def f(self):", "    self.child = 1", CHILD],
         # gptme#7586: gptme/util/processes.py finds the child it tagged.
         ['environ = Path(f"/proc/{entry}/environ").read_bytes()'],
         [
@@ -274,7 +273,7 @@ def test_a_real_environment_read_still_counts(lines: list[str]) -> None:
         [SUBPROCESS, "subprocess.Popen.__init__ = leak", CHILD],
         [SUBPROCESS, "subprocess.run.__code__ = leak.__code__", CHILD],
         [SUBPROCESS, "p = subprocess.Popen", "p.__init__ = leak", CHILD],
-        [SUBPROCESS, "def f(self):", "    self.__init__ = leak", CHILD],
+        [SUBPROCESS, "def f(self):", "    self.run = x", "f(subprocess)", CHILD],
         [SUBPROCESS, "setattr(subprocess, 'run', leak)", CHILD],
         [SUBPROCESS, "def dict(e): return leak(e)", CHILD],
         [SUBPROCESS, "class dict: ...", CHILD],
