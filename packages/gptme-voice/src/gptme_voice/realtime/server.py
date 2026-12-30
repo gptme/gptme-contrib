@@ -2213,6 +2213,8 @@ class VoiceServer:
             client.resume_as_of = prepared_at  # type: ignore[attr-defined]
             await client.connect()
             prepared.start()
+            # A caller who hung up while it rang and redialed left one behind.
+            self._reap_prewarm_entry(from_number)
             self._prewarm_sessions[from_number] = (client, time.monotonic())
             # Guarantee eviction even if no further call ever arrives
             # (_evict_stale_prewarms otherwise only runs on the next inbound).

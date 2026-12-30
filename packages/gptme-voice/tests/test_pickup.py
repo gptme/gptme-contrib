@@ -322,3 +322,25 @@ def test_dropped_session_is_no_longer_fed(phone) -> None:
         assert len(client.sent_audio) == fed
 
     asyncio.run(exercise())
+
+
+def test_redial_while_ringing_closes_the_first_prepared_session(
+    phone, monkeypatch
+) -> None:
+    server, ring, *_ = phone
+    made: list[_Client] = []
+    monkeypatch.setattr(
+        server,
+        "_make_client",
+        lambda cfg, **kw: made.append(_Client(cfg)) or made[-1],
+    )
+
+    async def exercise() -> None:
+        await ring()
+        await ring()
+        await asyncio.sleep(0)
+        assert made[0].disconnect_kwargs is not None
+        assert made[1].disconnect_kwargs is None
+        assert server._prewarm_sessions[PHONE][0] is made[1]
+
+    asyncio.run(exercise())
