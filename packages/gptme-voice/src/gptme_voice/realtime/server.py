@@ -2267,6 +2267,7 @@ class VoiceServer:
         def _cleanup(done: asyncio.Task, num: str = from_number) -> None:
             if self._prewarm_tasks.get(num) is done:
                 self._prewarm_tasks.pop(num, None)
+                self._forget_prewarm_call_sid(num)
 
         task.add_done_callback(_cleanup)
 
@@ -2372,6 +2373,7 @@ class VoiceServer:
         if entry is None:
             return None
         client, created_at = entry
+        self._forget_prewarm_call_sid(from_number)
         age = time.monotonic() - created_at
         if age > self._prewarm_ttl_seconds:
             logger.info(
@@ -2388,6 +2390,12 @@ class VoiceServer:
         if entry is not None:
             client, _ = entry
             asyncio.create_task(self._disconnect_realtime_client(client))
+        self._forget_prewarm_call_sid(from_number)
+
+    def _forget_prewarm_call_sid(self, from_number: str) -> None:
+        """Drop a number's CallSid once no preparation or session needs it."""
+        if from_number not in self._prewarm_tasks | self._prewarm_sessions.keys():
+            self._prewarm_call_sids.pop(from_number, None)
 
     def _base_instructions(self, workspace: str | None) -> str:
         """Identity + runtime + the project prompt files of *workspace*."""

@@ -572,3 +572,38 @@ def test_stream_timing_out_does_not_reap_a_redials_session(phone, monkeypatch) -
         assert await server._claim_prewarm(PHONE, call_sid="CA2") is stored[1]
 
     asyncio.run(exercise())
+
+
+def test_call_sid_of_a_preparation_is_forgotten_once_it_is_over(
+    phone, monkeypatch
+) -> None:
+    """One entry per caller number must not outlive the call it was kept for."""
+    server, ring, stream, _ = phone
+    made: list[_Client] = []
+    monkeypatch.setattr(
+        server,
+        "_make_client",
+        lambda cfg, **kw: made.append(_Client(cfg, delay=0.0)) or made[-1],
+    )
+
+    async def exercise() -> None:
+        # Claimed by its stream.
+        _, params = await ring()
+        assert server._prewarm_call_sids == {PHONE: "CA1"}
+        await stream(params)
+        assert server._prewarm_call_sids == {}
+        # Never claimed: reaped by the eviction.
+        await ring()
+        assert server._prewarm_call_sids == {PHONE: "CA1"}
+        server._prewarm_ttl_seconds = -1
+        server._evict_stale_prewarms()
+        assert server._prewarm_call_sids == {}
+        # A preparation that dies before it stores anything.
+        monkeypatch.setattr(
+            server, "_load_call_context", lambda *a, **k: (_ for _ in ()).throw(OSError)
+        )
+        server._register_prewarm_task(PHONE, load_context=True, call_sid="CA3")
+        await asyncio.sleep(0.01)
+        assert server._prewarm_call_sids == {}
+
+    asyncio.run(exercise())
