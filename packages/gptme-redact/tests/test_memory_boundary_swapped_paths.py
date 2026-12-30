@@ -26,13 +26,6 @@ def workspace(tmp_path: Path) -> Path:
     return ws
 
 
-@pytest.fixture(params=["from the directory", "by name"])
-def any_open(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run with and without ``dir_fd`` support; Windows has none."""
-    if request.param == "by name":
-        monkeypatch.setattr(os, "supports_dir_fd", set())
-
-
 def _audit_with_swap(
     ws: Path, monkeypatch: pytest.MonkeyPatch, swap: Callable[[Path], None]
 ) -> AuditResult:
@@ -73,7 +66,6 @@ def _assert_refused(result: AuditResult) -> None:
     assert verdict.migration_preview["action"] == "refuse"
 
 
-@pytest.mark.usefixtures("any_open")
 def test_file_replaced_by_symlink_is_refused(workspace: Path, monkeypatch):
     def swap(note: Path) -> None:
         note.unlink()
@@ -82,7 +74,6 @@ def test_file_replaced_by_symlink_is_refused(workspace: Path, monkeypatch):
     _assert_refused(_audit_with_swap(workspace, monkeypatch, swap))
 
 
-@pytest.mark.usefixtures("any_open")
 def test_parent_directory_replaced_by_symlink_is_refused(workspace: Path, monkeypatch):
     def swap(note: Path) -> None:
         note.parent.rename(workspace.parents[1] / "moved")
@@ -99,32 +90,14 @@ def test_file_replaced_by_fifo_is_refused_without_waiting(workspace: Path, monke
     _assert_refused(_audit_with_swap(workspace, monkeypatch, swap))
 
 
-@pytest.mark.parametrize("swapped", ["note", "parent"])
-def test_link_put_back_after_the_open_is_refused(
-    workspace: Path, monkeypatch, swapped: str
+def test_refused_where_a_file_cannot_be_opened_from_its_directory(
+    workspace: Path, monkeypatch
 ):
-    """Opened through a link that is gone again when the name is checked."""
+    """Windows: a check by name says nothing about the file that was opened."""
     monkeypatch.setattr(os, "supports_dir_fd", set())
-    note = workspace / "notes" / "note.md"
-    target = note if swapped == "note" else note.parent
-    moved = workspace.parents[1] / "moved"
-    path_open = Path.open
-
-    def open_through_link(self: Path, *args, **kwargs):
-        target.rename(moved)
-        target.symlink_to(
-            workspace.parents[1] / "outside" / ("note.md" if target == note else "")
-        )
-        handle = path_open(self, *args, **kwargs)
-        target.unlink()
-        moved.rename(target)
-        return handle
-
-    monkeypatch.setattr(Path, "open", open_through_link)
     _assert_refused(audit_workspace(workspace.parent))
 
 
-@pytest.mark.usefixtures("any_open")
 def test_symlinked_root_is_still_audited(workspace: Path):
     link = workspace.parents[1] / "link"
     link.symlink_to(workspace.parent)
@@ -133,7 +106,6 @@ def test_symlinked_root_is_still_audited(workspace: Path):
     assert verdict.provenance["name"] == "inside"
 
 
-@pytest.mark.usefixtures("any_open")
 def test_file_outside_the_given_root_is_still_classified(
     workspace: Path, tmp_path: Path
 ):

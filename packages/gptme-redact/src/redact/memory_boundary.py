@@ -411,24 +411,6 @@ def _classify(
     )
 
 
-def _read_checked_after_open(base: Path, rel: Path) -> bytes:
-    """``_read_regular_file`` for platforms that cannot open from a directory.
-
-    Opens by name, then refuses unless the name leads below ``base`` without a
-    link and still names the file that was opened.
-    """
-    path = base / rel
-    with path.open("rb") as handle:
-        opened = os.fstat(handle.fileno())
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or Path(os.path.realpath(path)) != Path(os.path.realpath(base)) / rel
-            or not os.path.samestat(opened, os.lstat(path))
-        ):
-            raise OSError("not the file that was checked")
-        return handle.read()
-
-
 def _read_regular_file(base: Path, rel: Path) -> bytes:
     """Read ``base / rel`` without following a symlink below ``base``.
 
@@ -437,8 +419,10 @@ def _read_regular_file(base: Path, rel: Path) -> bytes:
     step is an ``OSError``, and so is anything but a regular file. ``O_NONBLOCK``
     keeps the open of a FIFO from waiting for a writer.
     """
-    if os.open not in os.supports_dir_fd:  # Windows
-        return _read_checked_after_open(base, rel)
+    if os.open not in os.supports_dir_fd:
+        # Windows. By name, the folders on the way can change between the check
+        # and the open, so the audit reports the file as unreadable instead.
+        raise OSError("this platform cannot open a file from its directory")
     # O_PATH needs only search permission on a directory, as a plain open does.
     dir_flags = os.O_DIRECTORY | getattr(os, "O_PATH", os.O_RDONLY)
     dir_fd = os.open(base, dir_flags)
