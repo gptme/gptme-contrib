@@ -3,6 +3,7 @@
 from pathlib import Path
 
 
+import json
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
@@ -749,7 +750,9 @@ def test_sync_uses_completion_and_reopen_lifecycle(tmp_path, monkeypatch, initia
         patch("gptodo.cli.fetch_github_issue_details", return_value={}),
     ):
         result = CliRunner().invoke(cli, ["sync", "--update", "--json"])
+        rerun = CliRunner().invoke(cli, ["sync", "--json"])
     assert result.exit_code == 0, result.output
+    assert json.loads(rerun.output)["out_of_sync"] == 0, rerun.output
     post = frontmatter.load(path)
     assert post.metadata["state"] == target
     if target == "done":

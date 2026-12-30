@@ -5155,7 +5155,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
             task.state == "cancelled"
             or recurring_closed_issue
             or (issue_state == "CLOSED" and task.state == "done")
-            or (issue_state == "OPEN" and task.state in ["backlog", "active", "waiting"])
+            or (issue_state == "OPEN" and task.state in ["backlog", "todo", "active", "waiting"])
         )
 
         # Check for new activity since waiting_since (Issue #241 feature)
