@@ -40,14 +40,38 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def needed_by_open_tasks(tasks: Iterable[TaskInfo]) -> Set[str]:
-    """Names that an unfinished task depends on."""
-    return {
-        str(dep)
-        for task in tasks
-        if task.state not in _CLOSED_STATES
-        for dep in [*task.requires, *task.depends]
-    }
+def without_needed(candidates: List[TaskInfo], all_tasks: Iterable[TaskInfo]) -> List[TaskInfo]:
+    """Leave out candidates that an unfinished task depends on.
+
+    Tasks that depend on each other in a circle can't keep each other: the circle goes
+    as a whole, or stays as a whole if one of its tasks is no candidate or is needed
+    from outside.
+    """
+    dependents: Dict[str, Set[str]] = {}
+    for task in all_tasks:
+        if task.state not in _CLOSED_STATES:
+            for dep in [*task.requires, *task.depends]:
+                dependents.setdefault(str(dep), set()).add(task.name)
+
+    kept = {task.name: task for task in candidates}
+
+    def in_a_circle(name: str) -> bool:
+        """Whether all that depends on the task is also, through others, needed by it."""
+        needs: Set[str] = set()
+        todo = [name]
+        while todo:
+            task = kept[todo.pop()]
+            for dep in map(str, [*task.requires, *task.depends]):
+                if dep in kept and dep not in needs:
+                    needs.add(dep)
+                    todo.append(dep)
+        return dependents[name] <= needs
+
+    # A task that stays keeps what it depends on, so look again until nothing changes.
+    while needed := [name for name in kept if name in dependents and not in_a_circle(name)]:
+        for name in needed:
+            del kept[name]
+    return list(kept.values())
 
 
 def quiet_since(
@@ -69,12 +93,12 @@ def is_expirable(
     task: TaskInfo,
     cutoff: datetime,
     states: Collection[str],
-    needed: Collection[str] = (),
     *,
     in_git: bool = False,
     git_times: Optional[Dict[str, int]] = None,
 ) -> bool:
-    """Whether ``task`` may be reaped: eligible, not marked as kept, quiet since ``cutoff``.
+    """Whether ``task`` by itself may be reaped: eligible, not marked as kept, quiet
+    since ``cutoff``. What depends on it is up to `without_needed`.
 
     A future ``wait:`` is later than any cutoff, so it needs no check of its own.
     """
@@ -86,8 +110,6 @@ def is_expirable(
     # claim more than ordinary work.
     value = task.metadata.get("value")
     if value is not None and not (isinstance(value, dict) and value.get("kind") == "internal"):
-        return False
-    if task.name in needed or task.id in needed:
         return False
     quiet = quiet_since(task, in_git=in_git, git_times=git_times)
     return quiet is not None and quiet <= cutoff
@@ -105,23 +127,23 @@ class ExpiryPolicy:
     ) -> None:
         self.cutoff = cutoff
         self.states = states
-        self.needed = needed_by_open_tasks(all_tasks)
         self.in_git = False
         self.git_times: Optional[Dict[str, int]] = None
         # Reading git history is slow on a large repo: only do it for tasks that
         # frontmatter and mtime already call quiet.
-        self.candidates = [task for task in all_tasks if self.allows(task)]
+        self.candidates = without_needed([t for t in all_tasks if self.allows(t)], all_tasks)
         if self.candidates and _git(tasks_dir, "rev-parse", "--is-inside-work-tree"):
             self.in_git = True
             self.git_times = _git_commit_times(tasks_dir)
-            self.candidates = [task for task in self.candidates if self.allows(task)]
+            self.candidates = without_needed(
+                [task for task in self.candidates if self.allows(task)], all_tasks
+            )
 
     def allows(self, task: TaskInfo) -> bool:
         return is_expirable(
             task,
             self.cutoff,
             self.states,
-            self.needed,
             in_git=self.in_git,
             git_times=self.git_times,
         )

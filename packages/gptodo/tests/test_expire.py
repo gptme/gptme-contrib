@@ -701,6 +701,59 @@ def test_dependency_chain_expires_from_the_top(tasks_dir: Path, monkeypatch) -> 
     assert [_expire_at(monkeypatch, NOW) for _ in range(4)] == [["goal"], ["step"], ["base"], []]
 
 
+@pytest.mark.parametrize("state", ["someday", "draft"])
+def test_a_parked_task_keeps_its_prerequisite(tasks_dir: Path, monkeypatch, state: str) -> None:
+    _write(tasks_dir, "maybe", state, OLD.isoformat(), extra="depends: [base]")
+    _write(tasks_dir, "base", "backlog", OLD.isoformat())
+
+    assert _expire_at(monkeypatch, NOW) == []
+
+
+@pytest.mark.parametrize(
+    "extra_task, expired",
+    [
+        (None, ["a", "b", "c"]),
+        # Only the task that needs the circle goes in this run, as in a chain.
+        (("top", "backlog", "depends: [a]"), ["top"]),
+        # A live task that needs one of them keeps all three.
+        (("live", "active", "depends: [b]"), []),
+        (("finished", "done", "depends: [b]"), ["a", "b", "c"]),
+    ],
+)
+def test_a_circle_of_dependencies_expires_as_a_whole(
+    tasks_dir: Path, monkeypatch, extra_task: tuple[str, str, str] | None, expired: list[str]
+) -> None:
+    created = OLD.isoformat()
+    _write(tasks_dir, "a", "backlog", created, extra="depends: [b]")
+    _write(tasks_dir, "b", "todo", created, extra="requires: [c]")
+    _write(tasks_dir, "c", "backlog", created, extra="depends: [a, base]")
+    _write(tasks_dir, "base", "backlog", created)
+    if extra_task:
+        name, state, extra = extra_task
+        _write(tasks_dir, name, state, created, extra=extra)
+
+    assert _expire_at(monkeypatch, NOW) == expired
+
+
+@pytest.mark.parametrize(
+    "state, extra", [("active", ""), ("someday", ""), ("backlog", "priority: high\n")]
+)
+def test_one_kept_task_keeps_the_whole_circle(
+    tasks_dir: Path, monkeypatch, state: str, extra: str
+) -> None:
+    _write(tasks_dir, "a", "backlog", OLD.isoformat(), extra="depends: [b]")
+    _write(tasks_dir, "b", "backlog", OLD.isoformat(), extra="depends: [c]")
+    _write(tasks_dir, "c", state, OLD.isoformat(), extra=f"{extra}depends: [a]")
+
+    assert _expire_at(monkeypatch, NOW) == []
+
+
+def test_a_task_that_depends_on_itself_expires(tasks_dir: Path, monkeypatch) -> None:
+    _write(tasks_dir, "loop", "backlog", OLD.isoformat(), extra="depends: [loop]")
+
+    assert _expire_at(monkeypatch, NOW) == ["loop"]
+
+
 def test_looking_for_expired_tasks_does_not_touch_files(tasks_dir: Path, monkeypatch) -> None:
     _write(tasks_dir, "quiet", "todo", OLD.isoformat())
     _write(tasks_dir, "fresh", "todo", NOW.isoformat())

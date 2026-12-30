@@ -4535,7 +4535,7 @@ def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool)
       - Tasks with `recur:` set (legitimately dormant between fires).
       - Tasks with a future `wait:` date (intentionally hidden).
       - Tasks with `priority: high` or `urgent`, or a `value:` other than internal.
-      - Tasks that an unfinished task depends on.
+      - Tasks that an unfinished task depends on, unless only in a circle.
 
     Examples:
         gptodo expire                       # 90d default, backlog and todo

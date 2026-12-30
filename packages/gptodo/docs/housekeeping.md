@@ -22,7 +22,10 @@ It skips:
 - tasks with a future `wait:` date
 - tasks with `priority: high` or `urgent`, or a `value:` of any kind but `internal`
 - tasks that an unfinished task depends on, even if that one expires in the same run: a
-  quiet chain of dependencies goes one task per run, so nothing loses its prerequisite
+  quiet chain of dependencies goes one task per run, so nothing loses its prerequisite.
+  A `someday` or `draft` task counts as unfinished too. Tasks that depend on each other in
+  a circle don't keep each other: the circle expires as a whole once nothing else holds
+  one of them
 
 The clock is the latest of `created`, the task's last change (the `modified` field, file
 mtime or last git commit) and a `wait:` date that has passed, all in UTC. So a task that
