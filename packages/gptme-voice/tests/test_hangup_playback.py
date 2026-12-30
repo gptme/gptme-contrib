@@ -573,6 +573,26 @@ def test_a_cut_names_how_much_of_the_reply_that_was_playing_was_heard(monkeypatc
     assert cut.partial == pytest.approx((38 - PLAYOUT_LAG_SECONDS) / 40)
 
 
+@pytest.mark.parametrize("elapsed", [38, 45])
+def test_a_disconnect_does_not_credit_elapsed_time_before_detection(
+    monkeypatch, elapsed
+):
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    clock = _Clock(monkeypatch)
+    playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+    _speak(playback, 40)
+    # The link died early, but the handler notices only much later, possibly
+    # after even the estimated end of playback. This is the handler's finally.
+    clock.now += elapsed
+    playback.stopped = True
+    playback.disconnected = True
+    playback.cancel_hangup()
+    assert len(playback.cuts) == 1
+    assert playback.cuts[0].heard == 0
+    assert playback.cuts[0].partial == 0.0
+
+
 def test_the_opening_of_a_cut_reply_is_heard_only_after_the_lag(monkeypatch):
     from gptme_voice.realtime.playback import TwilioPlayback
 

@@ -444,6 +444,52 @@ def test_the_caller_leaving_near_the_end_of_a_brief_keeps_it_delivered(
     assert (tmp_path / "state/voice-calls/delivered/standup-1.json").is_file()
 
 
+def test_an_unclean_disconnect_near_the_estimated_end_leaves_the_brief_owed(
+    run, tmp_path, short_lag
+):
+    """No stop or incoming media confirms how long the queued audio played."""
+
+    async def scenario(h):
+        h.server._twilio_body_grant_idle_s = 0.3
+        async with h.call(stop=False) as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(
+                f"Your standup is due. {BRIEF}", seconds=3, audible=True
+            )
+            # The server detects the missing stream late. Elapsed time is not
+            # proof that the caller heard the audio before the link failed.
+            await asyncio.sleep(2.5)
+            assert not scheduled.done()
+        assert await scheduled == "no_live_call"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "not delivered"}
+        _no_receipt(h, tmp_path)
+        assert await h.schedule() == "no_live_call"
+
+    run(scenario)
+
+
+def test_an_unclean_disconnect_reinjects_the_unconfirmed_brief_on_reconnect(
+    run, tmp_path, short_lag
+):
+    async def scenario(h):
+        async with h.call(stop=False) as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(
+                f"Your standup is due. {BRIEF}", seconds=3, audible=True
+            )
+            await asyncio.sleep(2.5)
+        assert not scheduled.done()
+        _no_receipt(h, tmp_path)
+        async with h.call() as client:
+            await _until(lambda: client.injected)
+            await client.speak(BRIEF)
+            assert await scheduled == "delivered"
+
+    run(scenario)
+
+
 def test_a_brief_generated_while_the_session_drains_is_not_delivered(run, tmp_path):
     async def scenario(h):
         async with h.call() as client:

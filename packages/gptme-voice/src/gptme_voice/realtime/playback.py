@@ -160,16 +160,23 @@ class TwilioPlayback:
         )
 
     def cancel_hangup(self) -> None:
-        if self.is_playing():
+        if self.is_playing() or (self.disconnected and self._run_playouts):
             now = utc_now_iso()
             at = time.monotonic()
-            heard = sum(end <= at for _, end in self._run_playouts)
+            # A dropped stream may be detected long after audio stopped reaching
+            # the caller. Even an elapsed whole reply in this run is unconfirmed;
+            # only caller speech or an explicit stop supports the time estimate.
+            heard = (
+                0
+                if self.disconnected
+                else sum(end <= at for _, end in self._run_playouts)
+            )
             self.cuts.append(
                 Cut(
                     self._playing_since or now,
                     now,
                     heard,
-                    self._played_fraction(heard, at),
+                    0.0 if self.disconnected else self._played_fraction(heard, at),
                 )
             )
             # What is generated from here on is a new run: the next cut must not
