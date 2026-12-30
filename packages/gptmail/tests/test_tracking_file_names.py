@@ -1,5 +1,6 @@
 """Every conversation's state stays in its own file inside the state directory."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -91,3 +92,17 @@ def test_id_that_looks_like_a_digest_does_not_share_state(tmp_path: Path) -> Non
     assert tracker.get_pending_messages(state_file.stem) == []
     tracker.track_message(state_file.stem, "msg2")
     assert [m.message_id for m in tracker.get_pending_messages("a/b")] == ["msg1"]
+
+
+def test_older_state_of_an_id_that_starts_like_a_digest_is_still_found(tmp_path: Path) -> None:
+    old = {
+        "conversation_id": "sha256-example",
+        "messages": {"msg1": {"message_id": "msg1", "state": "completed"}},
+    }
+    (tmp_path / "sha256-example.json").write_text(json.dumps(old))
+    tracker = ConversationTracker(tmp_path)
+
+    info = tracker.get_message_state("sha256-example", "msg1")
+    assert info is not None and info.state is MessageState.COMPLETED
+    tracker.track_message("sha256-example", "msg2")
+    assert [p.name for p in tmp_path.glob("*.json")] == ["sha256-example.json"]

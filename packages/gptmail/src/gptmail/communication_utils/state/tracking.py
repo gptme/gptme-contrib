@@ -8,6 +8,7 @@ messages, and completion status across platforms.
 import hashlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
@@ -121,13 +122,29 @@ class ConversationTracker:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
 
+    def _stem(self, conversation_id: str) -> str:
+        """``_file_stem``, or the ID itself where an older version stored it so.
+
+        That is only open for an ID that starts like a digest. The file must name
+        this very ID: it may as well be the digest file of another conversation.
+        """
+        stem = _file_stem(conversation_id)
+        if stem != conversation_id and re.fullmatch(r"sha256-[\w.@|:+-]{1,200}", conversation_id):
+            try:
+                data = json.loads((self.state_dir / f"{conversation_id}.json").read_text("utf-8"))
+            except (OSError, ValueError):
+                return stem
+            if isinstance(data, dict) and data.get("conversation_id") == conversation_id:
+                return conversation_id
+        return stem
+
     def _get_state_file(self, conversation_id: str) -> Path:
         """Get path to state file for conversation."""
-        return self.state_dir / f"{_file_stem(conversation_id)}.json"
+        return self.state_dir / f"{self._stem(conversation_id)}.json"
 
     def _get_lock_file(self, conversation_id: str) -> Path:
         """Get path to lock file for conversation."""
-        return self.state_dir / f"{_file_stem(conversation_id)}.lock"
+        return self.state_dir / f"{self._stem(conversation_id)}.lock"
 
     def get_message_state(self, conversation_id: str, message_id: str) -> MessageInfo | None:
         """
