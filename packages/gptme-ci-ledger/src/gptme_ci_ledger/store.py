@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS budgets (
     repo TEXT PRIMARY KEY,
     minutes REAL NOT NULL
 );
--- The last pass over a repository that listed all of its runs.
+-- Up to this time every run was listed, without a gap.
 CREATE TABLE IF NOT EXISTS collected (
     repo TEXT PRIMARY KEY,
     at TEXT NOT NULL

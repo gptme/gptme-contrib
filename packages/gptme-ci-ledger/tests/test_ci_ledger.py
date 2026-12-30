@@ -430,6 +430,22 @@ def test_another_pass_can_write_while_the_runs_are_listed(
     assert other.execute("SELECT count(*) FROM notes").fetchone()[0] > 0
 
 
+@pytest.mark.parametrize(
+    ("hours", "expected"), [(12, ago(hours=30)), (48, ago(hours=0))]
+)
+def test_collected_at_stops_at_a_gap_until_it_is_closed(
+    db, monkeypatch, hours, expected
+) -> None:
+    db.execute("INSERT INTO collected VALUES ('o/r', ?)", (ago(hours=30),))
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "default_branch", lambda *_: "master")
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=hours), 0)
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == expected
+
+
 def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
     def runs(repo: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
         if start == NOW - timedelta(days=1):

@@ -394,8 +394,12 @@ def collect(
         # A gap would read as cheap CI, so it must not pass for a good run.
         missing = len(slices) - len(listed)
         raise github.ApiError(f"{missing} of {len(slices)} days not listed")
+    # After a gap this pass doesn't reach back to, the time stays where it was: only a
+    # pass that closes the gap (``--hours``) moves it on.
     db.execute(
-        "INSERT OR REPLACE INTO collected VALUES (?, ?)", (repo.name, github.iso(now))
+        "INSERT INTO collected VALUES (?, ?) ON CONFLICT (repo) "
+        "DO UPDATE SET at = excluded.at WHERE at >= ?",
+        (repo.name, github.iso(now), github.iso(since)),
     )
     db.commit()
     late = [

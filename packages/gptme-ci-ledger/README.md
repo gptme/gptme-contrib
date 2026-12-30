@@ -57,7 +57,7 @@ For each repository, over the last 7 days unless a key says otherwise:
 | `per_push` | the same per commit pushed to a pull request (`pr`) and to the default branch (`master`), with the 7 days before (`previous_week`) and each of the 14 `days` |
 | `outcomes` | finished runs that were ok, failed, cancelled or skipped, per day too, and the minutes the cancelled ones had used |
 | `workflows` | minutes, outcomes and minutes per pull request of the ten most expensive workflows; the rest is `(other)` |
-| `collected_at` | the last pass that listed every run |
+| `collected_at` | every run up to this time was listed. It stops at a gap (passes that failed for longer than `--hours`) until one `collect --hours N` reaches back over it |
 
 The averages have different denominators, so compare each one only with its own past. A
 number that could not be measured is `null`, not 0. A configured repository with no run in
