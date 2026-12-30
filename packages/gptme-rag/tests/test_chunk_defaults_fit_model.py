@@ -44,19 +44,23 @@ def _fake_models(monkeypatch):
 def test_new_index_and_auto_reuse_get_the_same_fitting_default(
     tmp_path: Path, name: str, expected: tuple[int, int]
 ):
-    created = Indexer(persist_directory=tmp_path, embedding_function=name)
+    created = Indexer(persist_directory=tmp_path, enable_persist=True, embedding_function=name)
     assert (created.chunk_size, created.chunk_overlap) == expected
 
-    reused = Indexer(persist_directory=tmp_path, embedding_function="auto")
+    reused = Indexer(persist_directory=tmp_path, enable_persist=True, embedding_function="auto")
     assert isinstance(reused.embedding_function, _FakeSentenceTransformer)
     assert (reused.chunk_size, reused.chunk_overlap) == expected
     assert (reused.processor.chunk_size, reused.processor.chunk_overlap) == expected
 
 
 def test_explicit_values_win(tmp_path: Path):
-    Indexer(persist_directory=tmp_path, embedding_function="minilm")
+    Indexer(persist_directory=tmp_path, enable_persist=True, embedding_function="minilm")
     reused = Indexer(
-        persist_directory=tmp_path, embedding_function="auto", chunk_size=300, chunk_overlap=10
+        persist_directory=tmp_path,
+        enable_persist=True,
+        embedding_function="auto",
+        chunk_size=300,
+        chunk_overlap=10,
     )
     assert (reused.chunk_size, reused.chunk_overlap) == (300, 10)
 

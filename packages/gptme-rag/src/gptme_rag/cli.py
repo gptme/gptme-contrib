@@ -57,7 +57,8 @@ CHUNK_SIZE_HELP = (
 )
 CHUNK_OVERLAP_HELP = (
     "Overlap between chunks in tokens. The default depends on the embedding model: 32 for the "
-    "default ONNX MiniLM and for minilm, 48 for mpnet, 64 for modernbert, 200 for openrouter."
+    "default ONNX MiniLM and for minilm, 48 for mpnet, 64 for modernbert, 200 for openrouter. "
+    "Must be smaller than the chunk size."
 )
 
 
