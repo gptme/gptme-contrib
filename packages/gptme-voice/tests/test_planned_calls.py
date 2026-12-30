@@ -686,10 +686,13 @@ def test_a_rejected_answer_to_the_skip_question_owes_it_once_more(tmp_path):
         say("assistant", f"{plan['context']['text']} {skip_question(plan)}"),
         say("user", "Yeah. But how many CPU minutes did you save in total?"),
     ]
-    rejected = fulfill(
-        tmp_path, plan, transcript=transcript, caller_confirmation="Yeah."
-    )
-    assert "ask the same question once more" in rejected["error"]
+    # The agent may quote only the yes, or the whole turn as the tool asks.
+    for quote in ("Yeah.", transcript[-1].text):
+        rejected = fulfill(
+            tmp_path, plan, transcript=transcript, caller_confirmation=quote
+        )
+        assert "respond to that first" in rejected["error"]
+        assert "ask the same question once more" in rejected["error"]
     assert owed({}) is None
     attempt = {plan["plan_id"]: len(transcript)}
     assert owed(attempt) == reconfirm_question(plan)

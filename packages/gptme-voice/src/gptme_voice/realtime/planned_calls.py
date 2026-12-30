@@ -439,6 +439,13 @@ def fulfillment_tool_schema() -> dict:
     }
 
 
+_ASK_AGAIN = (
+    "If they agreed and went on to something else, respond to that first, then ask the "
+    "same question once more before the call ends. If they want to keep the later call, "
+    "leave it and do not ask again."
+)
+
+
 def fulfill_planned_call(
     workspace: str,
     *,
@@ -485,9 +492,7 @@ def fulfill_planned_call(
         != confirmation
     ):
         return {
-            "error": "The exact confirmation must be the latest caller turn. If they "
-            "agreed and went on to something else, respond to that first, then ask the "
-            "same question once more before the call ends."
+            "error": f"The exact confirmation must be the latest caller turn. {_ASK_AGAIN}"
         }
     if not any(
         getattr(turn, "role", None) == "assistant" and getattr(turn, "text", "").strip()
@@ -538,7 +543,10 @@ def fulfill_planned_call(
     answer = rf"(?:{assent_clause}|{soft_assent}|{skip_clause})"
     clause = rf"(?:{answer}|{coverage_clause}|{cancellation_clause}|{courtesy})"
     if not re.fullmatch(rf"{clause}(?:[.!?, ]+{clause})*[.!, ]*", confirmation):
-        return {"error": "Please reconfirm full coverage and skipping the later call."}
+        return {
+            "error": "Only a plain yes confirms full coverage and skipping the later "
+            f"call. {_ASK_AGAIN}"
+        }
     # Confirmations arrive as ordinary speech, so evaluate sentence by sentence:
     # a caller may split coverage from the skip decision into two sentences
     # ("That covers the standup. No need for the later call.").
