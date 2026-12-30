@@ -484,3 +484,25 @@ def test_only_the_conditional_launch_in_a_call_loses_confirmation() -> None:
     )
     assert got["count"] == 2
     assert got["confirmed"] == 1
+
+
+def test_separators_inside_a_trailing_shell_comment_are_not_launches() -> None:
+    for cmd in (
+        "cd repo  # usage: cd repo && codex exec --ephemeral task",
+        "echo hi # try: x; claude -p --no-session-persistence y",
+        "ls\n# codex exec --ephemeral task || true\nls",
+    ):
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == 0, cmd
+        assert got["observable_launches"] == 0, cmd
+
+
+def test_hash_that_is_not_a_comment_does_not_hide_a_launch() -> None:
+    for cmd in (
+        "echo a#b && codex exec --ephemeral task",
+        "echo $# && codex exec --ephemeral task",
+        "echo '# x' && codex exec --ephemeral task # trailing",
+    ):
+        got = ephemeral_launches(_shell_call(cmd), "claude-code")
+        assert got["count"] == 1, cmd
+        assert got["confirmed"] == 1, cmd

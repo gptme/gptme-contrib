@@ -289,6 +289,13 @@ def _split_segments(cmd: str) -> list[tuple[str, bool]]:
             i += 1
             continue
         if not in_single and not in_double:
+            if ch == "#" and (not buf or buf[-1].isspace()):
+                # A shell comment runs to end of line; separators inside it
+                # (`cd repo  # usage: cd repo && codex exec --ephemeral x`)
+                # must not start new segments.
+                while i < n and cmd[i] != "\n":
+                    i += 1
+                continue
             if ch in (";", "\n"):
                 flush()
                 hard, soft = base, False
