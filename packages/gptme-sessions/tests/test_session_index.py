@@ -435,7 +435,7 @@ def test_interrupted_rebuild_leaves_the_old_index_and_is_continued(
         if done == 2:
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(session_index, "COMMIT_EVERY", 1)
+    monkeypatch.setattr(index_stage, "COMMIT_EVERY", 1)
     with pytest.raises(KeyboardInterrupt):
         build_index(paths=corpus, progress=crash)
     assert stage.exists()
@@ -453,6 +453,54 @@ def test_interrupted_rebuild_leaves_the_old_index_and_is_continued(
     _downgrade(stage, session_index.INDEX_VERSION - 1)
     assert build_index(paths=corpus, rebuild=True).indexed == 3
     assert not stage.exists()
+
+
+def test_rebuild_killed_while_writing_a_page_is_rolled_back_and_continued(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    path = default_index_path()
+    stage = path.with_name(path.name + ".new")
+    journal = stage.with_name(stage.name + "-journal")
+    with closing(open_reader()) as conn:
+        expected = content_digest(conn)
+    _downgrade(path, session_index.INDEX_VERSION - 1)
+
+    def crash(done: int, total: int) -> None:
+        if done == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(index_stage, "COMMIT_EVERY", 1)
+    with pytest.raises(KeyboardInterrupt):
+        build_index(paths=corpus, progress=crash)
+    # What a kill leaves: pages of an open transaction in the main file, the old ones in the journal.
+    with closing(sqlite3.connect(stage)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        conn.execute("PRAGMA cache_size=1")
+        conn.execute("UPDATE turn_rows SET text = 'half written'")
+        conn.execute("CREATE TABLE filler AS SELECT randomblob(200000) AS x")
+        torn, undo = stage.read_bytes(), journal.read_bytes()
+    stage.write_bytes(torn)
+    journal.write_bytes(undo)
+    assert b"half written" in torn
+
+    assert 0 < build_index(paths=corpus).indexed < 3
+    with closing(open_reader()) as conn:
+        assert content_digest(conn) == expected
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+def test_discarded_build_takes_its_journal_along(corpus: list[Path]) -> None:
+    """SQLite would apply it to the next file of that name."""
+    build_index(paths=corpus)
+    path = default_index_path()
+    stage = path.with_name(path.name + ".new")
+    shutil.copyfile(path, stage)
+    journal = stage.with_name(stage.name + "-journal")
+    journal.write_bytes(b"left by a killed build")
+    build_index(paths=corpus, rebuild=True)
+    assert not journal.exists()
 
 
 def test_finished_rebuild_that_could_not_be_swapped_in_is_kept(

@@ -1326,13 +1326,15 @@ def test_copying_archived_sessions_leaves_no_wal_behind(
 
     def measured(conn: sqlite3.Connection, carry: Path) -> int:
         carried = carry_over(conn, carry)
-        sizes.append(index.with_name(index.name + ".new-wal").stat().st_size)
+        for suffix in (".new-wal", ".new-journal"):
+            left = index.with_name(index.name + suffix)
+            sizes.append(left.stat().st_size if left.exists() else 0)
         return carried
 
     monkeypatch.setattr(archived_rows, "carry_over", measured)
     build_index(index, rebuild=True, paths=env["paths"][1:], archives=[env["bundles"]])
 
-    assert sizes == [0]
+    assert sizes == [0, 0]
     assert _citations(index, "zebra")
 
 
