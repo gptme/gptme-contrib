@@ -712,9 +712,36 @@ def test_heredoc_placeholder_is_not_a_positional_reference(command: str, target:
     assert refs(f'{command} "{target}"') == []
 
 
+@pytest.mark.parametrize("target", ["{sub}x/r#12", "x/{sub}r#12", "x/r#12{sub}"])
+def test_a_reference_joined_to_opaque_heredoc_output_is_not_trusted(target: str) -> None:
+    target = target.format(sub="$(cat <<'EOF'\no\nEOF\n)")
+    assert refs(f'curl "{target}"') == []
+
+
 @pytest.mark.parametrize("name", ["__REFS_notes__", "__REFS_HEREDOC_0__"])
 def test_a_literal_repository_with_refs_in_its_name_is_preserved(name: str) -> None:
     assert refs(f'gh pr view 12 -R "o/{name}"') == [(f"o/{name.lower()}", 12, "viewed", 1)]
+
+
+@pytest.mark.parametrize("marker", ["__REFS_STDIN_0__", "__REFS_FD_0__"])
+def test_a_literal_marker_does_not_change_the_target(marker: str) -> None:
+    assert refs(f"gh pr view {marker} 12 -R o/r") == []
+
+
+@pytest.mark.parametrize("marker", ["__REFS_STDIN_0__", "__REFS_FD_0__"])
+@pytest.mark.parametrize("redirect", ["", " <<'EOF'\ntext\nEOF\n"])
+def test_a_literal_marker_in_a_repo_is_not_a_heredoc(marker: str, redirect: str) -> None:
+    assert refs(f"gh pr view 12 -R o/{marker}{redirect}") == [
+        (f"o/{marker.lower()}", 12, "viewed", 1)
+    ]
+
+
+def test_a_literal_body_marker_is_not_restored_from_another_heredoc() -> None:
+    command = (
+        'gh pr comment 5 -R o/r --body "Closes __REFS_HEREDOC_0__~; '
+        "example $(cat <<'EOF'\n#12\nEOF\n)\""
+    )
+    assert refs(command) == [("o/r", 5, "commented", 1)]
 
 
 def test_heredoc_in_a_head_argument_does_not_invent_a_fork() -> None:

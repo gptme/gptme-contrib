@@ -1913,7 +1913,11 @@ def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
                         break
                     body.append(line.lstrip("\t") if strip_tabs else line)
                 if stdin is not None and not script:
-                    marker = f"__REFS_{'STDIN' if reads_stdin else 'FD'}_{len(stdin)}__"
+                    marker_id = len(stdin)
+                    marker = f"__REFS_{'STDIN' if reads_stdin else 'FD'}_{marker_id}__"
+                    while marker in cmd or marker in stdin:
+                        marker_id += 1
+                        marker = f"__REFS_{'STDIN' if reads_stdin else 'FD'}_{marker_id}__"
                     text = "\n".join(body)
                     # Restored bodies must be literal: unquoted heredocs allow
                     # expansions and escaped newlines that can change links.

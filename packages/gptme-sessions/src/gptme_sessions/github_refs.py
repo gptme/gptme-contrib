@@ -555,7 +555,11 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
         quoted = _mask_quoted_with_status(prefix)[1]
         # A shell word, but never a valid repository component in flags, URLs
         # or API paths. Only body extraction may restore its literal contents.
-        marker = f"__REFS_HEREDOC_{len(texts)}__~"
+        marker_id = len(texts)
+        marker = f"__REFS_HEREDOC_{marker_id}__~"
+        while marker in cmd or marker in texts:
+            marker_id += 1
+            marker = f"__REFS_HEREDOC_{marker_id}__~"
         if m.group(1):
             text = "\n".join(line.lstrip("\t") for line in text.split("\n"))
         texts[marker] = text.rstrip("\n") if quoted else ""
@@ -732,7 +736,9 @@ def _parse_git_push(tokens: list[str]) -> tuple[str | None, str | None] | None:
     return remote, branch
 
 
-def _extract_non_body_refs(tokens: list[str]) -> list[ParsedRef]:
+def _extract_non_body_refs(
+    tokens: list[str], heredocs: dict[str, str] | None = None
+) -> list[ParsedRef]:
     """Find explicit ``owner/repo#N`` or GitHub URLs in CLI tokens outside body flags."""
     refs: list[ParsedRef] = []
     seen: set[tuple[str, int]] = set()
@@ -744,6 +750,9 @@ def _extract_non_body_refs(tokens: list[str]) -> list[ParsedRef]:
             i += 2
             continue
         if any(tok.startswith(f + "=") for f in _BODY_VALUE_FLAGS):
+            i += 1
+            continue
+        if any(marker in tok for marker in (heredocs or ())):
             i += 1
             continue
         for m in _GH_URL_RE.finditer(tok):
@@ -771,7 +780,8 @@ def _stdin_heredoc(segment: str, bodies: dict[str, str]) -> str:
         r"__REFS_STDIN_\d+__|(?:(?<![^\s()])(?P<fd>\d+))?(?P<op>[<>]+)", syntax
     ):
         if match["op"] is None:
-            marker = match[0]
+            if match[0] in bodies:
+                marker = match[0]
         elif int(match["fd"] or ("0" if match["op"].startswith("<") else "1")) == 0:
             # A later file, here-string, or fd duplication/close supersedes it,
             # including an output redirect explicitly applied to descriptor 0.
@@ -850,7 +860,11 @@ def _extract_from_shell(
         else [{} for _ in segments]
     )
     for seg, assigned in zip(segments, certain_repos):
-        all_markers = re.findall(r"__REFS_(?:STDIN|FD)_\d+__", _mask_substitutions(seg))
+        all_markers = [
+            marker
+            for marker in re.findall(r"__REFS_(?:STDIN|FD)_\d+__", _mask_substitutions(seg))
+            if marker in heredocs
+        ]
         stdin_body = _stdin_heredoc(seg, heredocs)
         for marker in all_markers:
             seg = seg.replace(marker, "")
@@ -1191,7 +1205,7 @@ def _extract_from_shell(
                 continue
 
         # 4. Fallback: explicit ref in command line outside body flags -> `referenced`
-        for ref in _extract_non_body_refs(tokens):
+        for ref in _extract_non_body_refs(tokens, heredocs):
             if (ref.repo, ref.number) not in seg_emitted_refs:
                 events.append(
                     RefEvent(
