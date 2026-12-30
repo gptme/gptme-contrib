@@ -27,12 +27,15 @@ from typing import Any
 
 from gptme_sessions.transcript import NormalizedMessage, read_transcript
 
+from .ephemeral_launches import ephemeral_launches
+
 VERSIONS = {
     "slow_searches": "slow-searches-v1",
     "minutes_left": "minutes-left-v1",
     "blocked_waiting": "blocked-waiting-v1",
     "failed_calls": "failed-calls-v1",
     "auto_compaction": "auto-compaction-v1",
+    "ephemeral_launches": "ephemeral-launches-v1",
 }
 
 SLOW_SECONDS = 30
@@ -475,13 +478,14 @@ def auto_compactions(messages: list[NormalizedMessage]) -> dict[str, Any]:
 
 @dataclass
 class BehaviorCounts:
-    """The five counters for one session. Every value names its version."""
+    """The behavior counters for one session. Every value names its version."""
 
     slow_searches: dict[str, Any] | None
     minutes_left: dict[str, Any]
     blocked_waiting: dict[str, Any]
     failed_calls: dict[str, Any]
     auto_compaction: dict[str, Any]
+    ephemeral_launches: dict[str, Any]
     versions: dict[str, str] = field(default_factory=lambda: dict(VERSIONS))
 
     def to_dict(self) -> dict[str, Any]:
@@ -504,6 +508,7 @@ def count_messages(
         blocked_waiting=blocked_waiting(messages),
         failed_calls=failed_calls(messages),
         auto_compaction=auto_compactions(messages),
+        ephemeral_launches=ephemeral_launches(messages, harness),
     )
 
 

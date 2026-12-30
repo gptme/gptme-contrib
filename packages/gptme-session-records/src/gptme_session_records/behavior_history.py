@@ -35,7 +35,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 BEHAVIOR_FILE = "behavior-counters.jsonl"
-_COUNTERS = ("slow_searches", "minutes_left", "blocked_waiting", "failed_calls", "auto_compaction")
+_COUNTERS = (
+    "slow_searches",
+    "minutes_left",
+    "blocked_waiting",
+    "failed_calls",
+    "auto_compaction",
+    "ephemeral_launches",
+)
 
 
 @dataclass

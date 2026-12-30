@@ -1,0 +1,570 @@
+"""Count parent-side agent launch attempts that disable trajectory persistence.
+
+Reads parent session tool calls (shell, watch, SSH, and common wrappers) to
+measure identifiable agent launches with persistence-disabling flags such as
+``codex exec --ephemeral`` and ``claude --no-session-persistence``.
+
+Measuring only: nothing here blocks launches or feeds a reward/bandit.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+from dataclasses import dataclass
+from typing import Any
+
+from gptme_sessions.transcript import NormalizedMessage
+
+# Shell / command execution tool names across harnesses (lowercased).
+_SHELL_TOOLS = frozenset(
+    {
+        "bash",
+        "shell",
+        "run_command",
+        "exec_command",
+        "shell_command",
+        "terminal",
+        "run_shell_command",
+        "sh",
+        "zsh",
+        "cmd",
+        "command",
+    }
+)
+
+# Verified persistence-disabling flags per target agent CLI.
+# Only flags verified against the target CLI's own help/docs belong here.
+_PERSISTENCE_DISABLED_FLAGS: dict[str, frozenset[str]] = {
+    "codex": frozenset({"--ephemeral"}),
+    "claude": frozenset({"--no-session-persistence"}),
+    "gptme": frozenset(),
+}
+
+# Non-launch subcommands per target agent CLI (e.g. help, login, status, logs).
+_NON_LAUNCH_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "codex": frozenset({"help", "login", "logout", "mcp", "completion", "features"}),
+    "claude": frozenset(
+        {
+            "help",
+            "doctor",
+            "config",
+            "mcp",
+            "update",
+            "install",
+            "setup-token",
+            "auth",
+            "attach",
+            "logs",
+            "stop",
+            "kill",
+            "rm",
+            "respawn",
+        }
+    ),
+    "gptme": frozenset({"help", "search", "snapshot", "sessions", "tools", "models"}),
+}
+
+_HELP_OR_VERSION = frozenset({"-h", "--help", "-V", "--version", "-v"})
+
+# Simple prefix wrappers that take no positional command-string argument.
+_SIMPLE_WRAPPERS = frozenset({"time", "command", "exec", "nohup", "setsid"})
+
+# SSH options that consume a separate argument token.
+_SSH_ARG_OPTS = frozenset(
+    {
+        "-B",
+        "-b",
+        "-c",
+        "-D",
+        "-E",
+        "-e",
+        "-F",
+        "-I",
+        "-i",
+        "-J",
+        "-L",
+        "-l",
+        "-m",
+        "-O",
+        "-o",
+        "-p",
+        "-Q",
+        "-R",
+        "-S",
+        "-W",
+        "-w",
+    }
+)
+
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?(?:\n\s*\2\b|\Z)", re.DOTALL)
+_BAD_EXIT = re.compile(r"(?i)(?:(?:command |process )?exit(?:ed with)? code:? )[1-9]\d*\.?")
+_BAD_JOB = re.compile(r"(?m)^\*\*Job #\d+\*\* - Finished \(exit code: [1-9]\d*\)")
+_MAX_EVIDENCE = 50
+_MAX_UNWRAP_DEPTH = 6
+
+
+@dataclass(frozen=True)
+class _ParsedLaunch:
+    target: str
+    subcommand: str | None
+    flags: tuple[str, ...]
+    via: tuple[str, ...]
+
+
+def _command_text(m: NormalizedMessage) -> str:
+    i = m.tool_input
+    if isinstance(i, dict):
+        for k in ("command", "cmd", "CommandLine", "code", "script", "input", "raw"):
+            v = i.get(k)
+            if isinstance(v, str):
+                return v.replace("\\n", "\n").replace('\\"', '"') if k == "raw" else v
+            if isinstance(v, list):
+                return " ".join(map(str, v))
+        return ""
+    return i if isinstance(i, str) else ""
+
+
+def _without_heredocs(s: str) -> str:
+    return _HEREDOC.sub("\n", s)
+
+
+def _reports_failure(body: str) -> bool:
+    lines = body.strip().splitlines()
+    return bool(
+        lines
+        and (
+            any(_BAD_EXIT.fullmatch(line.strip()) for line in (lines[0], lines[-1]))
+            or _BAD_JOB.search(body[:1500])
+        )
+    )
+
+
+def _split_segments(cmd: str) -> list[str]:
+    """Split a shell command on unquoted separators (; && || | & \\n)."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch in (";", "\n"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 1
+                continue
+            if ch in ("&", "|"):
+                # Keep redirections like 2>&1 or >&2 intact.
+                if ch == "&" and buf and buf[-1] in (">", "<"):
+                    buf.append(ch)
+                    i += 1
+                    continue
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                if i + 1 < n and cmd[i + 1] == ch:
+                    i += 2
+                else:
+                    i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _tokenize(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, comments=True)
+    except ValueError:
+        # Unbalanced quotes: fall back to whitespace split so we don't crash.
+        return segment.split()
+
+
+def _basename(token: str) -> str:
+    return os.path.basename(token)
+
+
+def _extract_from_command(cmd: str, via: tuple[str, ...], depth: int = 0) -> list[_ParsedLaunch]:
+    if depth > _MAX_UNWRAP_DEPTH or not cmd.strip():
+        return []
+    found: list[_ParsedLaunch] = []
+    for segment in _split_segments(_without_heredocs(cmd)):
+        tokens = _tokenize(segment)
+        if not tokens:
+            continue
+        found.extend(_extract_from_tokens(tokens, via, depth))
+    return found
+
+
+def _extract_from_tokens(
+    tokens: list[str], via: tuple[str, ...], depth: int
+) -> list[_ParsedLaunch]:
+    if depth > _MAX_UNWRAP_DEPTH or not tokens:
+        return []
+
+    i = 0
+    cur_via = list(via)
+    while i < len(tokens):
+        tok = tokens[i]
+        # Skip leading shell keywords or env assignments.
+        if tok in ("if", "then", "else", "elif", "do", "!") or _ENV_ASSIGN.match(tok):
+            i += 1
+            continue
+
+        base = _basename(tok)
+
+        if base in _SIMPLE_WRAPPERS:
+            i += 1
+            continue
+
+        if base == "env":
+            i += 1
+            while i < len(tokens) and (tokens[i].startswith("-") or _ENV_ASSIGN.match(tokens[i])):
+                if tokens[i] in ("-u", "--unset", "-C", "--chdir") and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        if base == "sudo":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in ("-u", "-g", "-C", "-h", "-p") and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        if base == "nice":
+            i += 1
+            if i < len(tokens) and tokens[i] in ("-n", "--adjustment"):
+                i += 2
+            elif i < len(tokens) and re.fullmatch(r"-\d+", tokens[i]):
+                i += 1
+            continue
+
+        if base == "ionice":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in ("-c", "-n", "-p") and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        if base == "timeout":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in ("-k", "-s", "--kill-after", "--signal") and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            if i < len(tokens):
+                i += 1  # duration argument
+            continue
+
+        if base == "stdbuf":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in ("-i", "-o", "-e") and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        if base == "xvfb-run":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in ("-n", "-f", "-e", "-s", "-w") and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        if base == "uv" and i + 1 < len(tokens) and tokens[i + 1] == "run":
+            i += 2
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in (
+                    "--package",
+                    "--directory",
+                    "--project",
+                    "--python",
+                    "--with",
+                    "-p",
+                    "-w",
+                ) and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        if base == "npx":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in ("-p", "--package") and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        # Wrappers that carry a nested command string or argv.
+        if base == "watch":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in ("-n", "--interval", "-d", "--differences") and i + 1 < len(tokens):
+                    if tokens[i] in ("-n", "--interval"):
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    i += 1
+            rem = tokens[i:]
+            next_via = (*cur_via, "watch")
+            if len(rem) == 1:
+                return _extract_from_command(rem[0], next_via, depth + 1)
+            return _extract_from_tokens(rem, next_via, depth + 1)
+
+        if base == "ssh":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in _SSH_ARG_OPTS and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            if i < len(tokens):
+                i += 1  # destination [user@]host
+            rem = tokens[i:]
+            if not rem:
+                return []
+            next_via = (*cur_via, "ssh")
+            if len(rem) == 1:
+                return _extract_from_command(rem[0], next_via, depth + 1)
+            return _extract_from_command(" ".join(rem), next_via, depth + 1)
+
+        if base in ("bash", "sh", "zsh", "dash"):
+            j = i + 1
+            cmd_arg: str | None = None
+            while j < len(tokens):
+                t = tokens[j]
+                if t == "--":
+                    break
+                if t.startswith("-") and "c" in t[1:] and not t.startswith("--"):
+                    if j + 1 < len(tokens):
+                        cmd_arg = tokens[j + 1]
+                    break
+                if t.startswith("-"):
+                    j += 1
+                    continue
+                break
+            if cmd_arg is not None:
+                return _extract_from_command(cmd_arg, (*cur_via, f"{base}-c"), depth + 1)
+            return []
+
+        if base == "systemd-run":
+            i += 1
+            while i < len(tokens):
+                if tokens[i] == "--":
+                    i += 1
+                    break
+                if tokens[i].startswith("-"):
+                    if tokens[i] in (
+                        "-p",
+                        "-u",
+                        "--unit",
+                        "--property",
+                        "--working-directory",
+                    ) and i + 1 < len(tokens):
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                break
+            return _extract_from_tokens(tokens[i:], (*cur_via, "systemd-run"), depth + 1)
+
+        if base == "tmux" and i + 1 < len(tokens) and tokens[i + 1] in ("new-session", "new"):
+            j = i + 2
+            while j < len(tokens) and tokens[j].startswith("-"):
+                if tokens[j] in ("-s", "-n", "-c", "-t", "-x", "-y", "-e") and j + 1 < len(tokens):
+                    j += 2
+                else:
+                    j += 1
+            rem = tokens[j:]
+            if not rem:
+                return []
+            next_via = (*cur_via, "tmux")
+            if len(rem) == 1:
+                return _extract_from_command(rem[0], next_via, depth + 1)
+            return _extract_from_tokens(rem, next_via, depth + 1)
+
+        # python3 -m gptme ...
+        if re.fullmatch(r"python3?(?:\.\d+)?", base):
+            j = i + 1
+            while j < len(tokens) and tokens[j].startswith("-") and tokens[j] != "-m":
+                j += 1
+            if j + 1 < len(tokens) and tokens[j] == "-m" and tokens[j + 1] == "gptme":
+                return _classify_target("gptme", tokens[j + 2 :], (*cur_via, "python-m"))
+            return []
+
+        # Direct target agent CLI.
+        if base in _PERSISTENCE_DISABLED_FLAGS:
+            return _classify_target(base, tokens[i + 1 :], tuple(cur_via))
+
+        # Any other executable (grep, rg, echo, gh, git, pytest, etc.): not an agent launch.
+        return []
+
+    return []
+
+
+def _classify_target(target: str, args: list[str], via: tuple[str, ...]) -> list[_ParsedLaunch]:
+    # Help or version invocations are never agent launches.
+    for tok in args:
+        if tok == "--":
+            break
+        if tok in _HELP_OR_VERSION:
+            return []
+
+    # Find first positional subcommand (if any) before '--'.
+    subcommand: str | None = None
+    for tok in args:
+        if tok == "--":
+            break
+        if not tok.startswith("-"):
+            subcommand = tok
+            break
+
+    if subcommand in _NON_LAUNCH_SUBCOMMANDS.get(target, ()):
+        return []
+
+    # Match verified persistence-disabling flags as exact option tokens before '--'.
+    flag_set = _PERSISTENCE_DISABLED_FLAGS[target]
+    matched_flags: list[str] = []
+    for tok in args:
+        if tok == "--":
+            break
+        if tok in flag_set and tok not in matched_flags:
+            matched_flags.append(tok)
+
+    # Keep only known launch subcommands (e.g. "exec") in redacted evidence,
+    # never arbitrary positional prompts.
+    safe_subcommand = subcommand if (target == "codex" and subcommand == "exec") else None
+    safe_via = via if via else ("direct",)
+    return [
+        _ParsedLaunch(
+            target=target,
+            subcommand=safe_subcommand,
+            flags=tuple(sorted(matched_flags)),
+            via=safe_via,
+        )
+    ]
+
+
+def ephemeral_launches(messages: list[NormalizedMessage], harness: str) -> dict[str, Any]:
+    """Count observable and persistence-disabled agent launches from parent tool calls.
+
+    Separates attempts from confirmed execution (paired non-error ``tool_result``),
+    distinguishes the launching ``harness`` from the launched ``target``,
+    deduplicates repeated observations of a single launch, and returns redacted
+    audit evidence without raw argv or private prompts.
+    """
+    # Map tool_call_id -> confirmed execution bool from paired tool_result.
+    results: dict[str, bool] = {}
+    for m in messages:
+        if m.role == "tool_result" and m.tool_call_id:
+            body = str(m.tool_result or m.content or "")
+            ok = not m.is_error and not _reports_failure(body)
+            results[m.tool_call_id] = ok
+
+    seen_call_ids: set[str] = set()
+    call_index = 0
+    observable_launches = 0
+    confirmed_launches = 0
+    ephemeral_count = 0
+    ephemeral_confirmed = 0
+    targets: dict[str, int] = {}
+    observable_targets: dict[str, int] = {}
+    evidence: list[dict[str, Any]] = []
+
+    for m in messages:
+        if m.role != "assistant" or not m.tool_name:
+            continue
+        call_index += 1
+        if m.tool_name.lower() not in _SHELL_TOOLS:
+            continue
+        if m.tool_call_id:
+            if m.tool_call_id in seen_call_ids:
+                continue
+            seen_call_ids.add(m.tool_call_id)
+
+        cmd = _command_text(m)
+        if not cmd:
+            continue
+        launches = _extract_from_command(cmd, via=())
+        if not launches:
+            continue
+
+        confirmed = results.get(m.tool_call_id or "", False)
+        for launch in launches:
+            observable_launches += 1
+            observable_targets[launch.target] = observable_targets.get(launch.target, 0) + 1
+            if confirmed:
+                confirmed_launches += 1
+            if launch.flags:
+                ephemeral_count += 1
+                targets[launch.target] = targets.get(launch.target, 0) + 1
+                if confirmed:
+                    ephemeral_confirmed += 1
+                if len(evidence) < _MAX_EVIDENCE:
+                    evidence.append(
+                        {
+                            "target": launch.target,
+                            "subcommand": launch.subcommand,
+                            "flags": list(launch.flags),
+                            "via": list(launch.via),
+                            "tool": m.tool_name,
+                            "confirmed": confirmed,
+                            "call_index": call_index,
+                        }
+                    )
+
+    return {
+        "count": ephemeral_count,
+        "confirmed": ephemeral_confirmed,
+        "observable_launches": observable_launches,
+        "confirmed_launches": confirmed_launches,
+        "launching_harness": harness,
+        "targets": targets,
+        "observable_targets": observable_targets,
+        "evidence": evidence,
+    }
