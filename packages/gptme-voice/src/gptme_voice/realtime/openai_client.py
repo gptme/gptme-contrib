@@ -513,6 +513,9 @@ class OpenAIRealtimeClient:
         self.on_user_transcript = on_user_transcript
         self.on_function_call = on_function_call
         self.on_speech_started = on_speech_started
+        # Unlike a response-scoped interruption flag, this never resets when
+        # the next response starts while a tool is awaiting a late transcript.
+        self.caller_speech_generation = 0
         self._turn_starts: dict[tuple[str, str | None], str] = {}
         self.latency_trace = latency_trace
         # Invoked once (with a short reason) when the provider rejects the
@@ -939,6 +942,8 @@ class OpenAIRealtimeClient:
                 }
             },
         )
+        # Caller words, like speech: they end any waiting hangup check.
+        self.caller_speech_generation += 1
         await self._send_event("response.create", {})
 
     @property
@@ -977,6 +982,9 @@ class OpenAIRealtimeClient:
         # The provider has the message now: record it before anything that
         # waits (cancels, the reply acknowledgement), so it can't be ordered
         # after its own answer or lost to a teardown cancel.
+        # Typed words are caller words: they end any waiting hangup check the
+        # same way speech does.
+        self.caller_speech_generation += 1
         if on_delivered is not None:
             on_delivered()
         # A reply can start while the item is sent (e.g. for an injected
@@ -1647,6 +1655,7 @@ class OpenAIRealtimeClient:
 
         # VAD events
         elif event_type == "input_audio_buffer.speech_started":
+            self.caller_speech_generation += 1
             logger.debug("Speech detected")
             if self.on_speech_started:
                 await self._call_callback(self.on_speech_started)

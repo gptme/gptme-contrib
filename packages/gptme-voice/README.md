@@ -209,6 +209,15 @@ Options: `--from-number`, `--public-base-url`, `--workspace`, `--context-file`,
 
 ### Farewell playback
 
+A `hangup` tool call is held back once per caller turn when neither of the
+caller's last two turns says goodbye or asks to end the call
+(`realtime/hangup_guard.py`). The model is told why. Repeating the tool call with
+no new caller words ends it. New caller turns re-arm the check, including short
+acknowledgments such as "okay"; the model must reconsider those words before
+retrying. Calls with no caller transcript are unaffected. A transcribed voicemail
+greeting is checked like any caller turn, so the first hangup may be held back;
+the receipt tells the model to retry once it has finished leaving its message.
+
 A successful `hangup` tool call and the transcript fallback share the same
 termination path. The server lets the current response finish, then waits for
 Twilio to echo a playback `mark` before completing the call through REST and
@@ -216,7 +225,10 @@ closing the WebSocket. There is no fixed pause after a successful acknowledgemen
 Caller speech cancels a pending farewell hangup before clearing queued audio;
 marks returned by `clear` do not prove playback. Until the provider starts its
 next response, tool and transcript hangup triggers are ignored, because they
-belong to the response the caller spoke over. A Twilio `stop` cancels pending
+belong to the response the caller spoke over. Caller speech during the guard's
+late-transcript wait also holds back that old hangup, even if the next response
+has already started; it does not grant a retry exemption for the new caller turn.
+A Twilio `stop` cancels pending
 teardown, including late provider events during transcript draining. A stream
 that drops without `stop` while a hangup is pending still completes the call
 through REST.
