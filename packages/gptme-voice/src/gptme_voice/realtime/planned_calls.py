@@ -283,18 +283,17 @@ def unasked_skip_question(
                 for text in _turns([turn], "assistant")
             )
         ]
-        # The answer is the caller's first turn after the question, and only
-        # before the assistant says anything else: a "no" to "anything else?"
-        # answers that. Later turns answer other things, and ``attempt`` moves
-        # with every retry.
-        answer = ""
+        # The caller can correct an answer in another turn before the assistant
+        # responds. Honour a request to keep the call in any of those turns, but
+        # stop when the assistant speaks: a "no" to "anything else?" answers that.
+        answers = []
         for turn in transcript[questions[-1] + 1 :] if questions else ():
             if getattr(turn, "role", None) == "assistant":
                 break
-            if answer := next(iter(_turns([turn], "user")), ""):
-                break
+            answers.extend(_turns([turn], "user"))
         asked = bool(questions) and (
-            questions[-1] >= attempt or _keeps_later_call(answer)
+            questions[-1] >= attempt
+            or any(_keeps_later_call(answer) for answer in answers)
         )
         if (
             _brief_delivered(

@@ -736,6 +736,32 @@ def test_a_caller_who_keeps_the_later_call_is_not_asked_again(
     assert owed == (reconfirm_question(plan) if asked_again else None)
 
 
+@pytest.mark.parametrize(
+    "correction", ["Actually, keep the later call.", "No, thanks."]
+)
+def test_a_corrected_answer_before_the_assistant_replies_keeps_the_call(
+    tmp_path, correction
+):
+    plan = register(tmp_path)
+    transcript = [
+        SimpleNamespace(
+            role="assistant", text=f"{plan['context']['text']} {skip_question(plan)}"
+        ),
+        SimpleNamespace(role="user", text="Yes."),
+        SimpleNamespace(role="user", text=correction),
+    ]
+    rejected = fulfill(
+        tmp_path, plan, transcript=transcript, caller_confirmation="Yes."
+    )
+    assert "error" in rejected
+    assert (
+        unasked_skip_question(
+            str(tmp_path), [plan], transcript, {plan["plan_id"]: len(transcript)}
+        )
+        is None
+    )
+
+
 def test_a_later_no_is_not_the_answer_to_the_skip_question(tmp_path):
     plan = register(tmp_path)
     transcript = [
