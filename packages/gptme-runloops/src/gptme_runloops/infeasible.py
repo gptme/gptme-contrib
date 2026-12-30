@@ -181,7 +181,7 @@ def render_mail(row: AccountWeek) -> tuple[str, str]:
         f"accept {_pct(row.projected_stale)} going stale this week",
         "move the account to a host that has work",
     ]
-    if not row.owner:
+    if not (row.owner and set(row.consumers) - {row.owner}):
         options.insert(0, "add a consumer to this account")
     body = "\n".join(
         [
