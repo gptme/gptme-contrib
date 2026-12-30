@@ -24,10 +24,13 @@ class Cut(NamedTuple):
 
     ``since`` is when the current run of replies began: the clear drops the audio
     of every reply in it that was still queued, not only of the latest one.
+    ``heard`` is how many of the run's first replies had already finished playing
+    by then: the clear dropped nothing of those.
     """
 
     since: str
     at: str
+    heard: int = 0
 
 
 class TwilioPlayback:
@@ -71,12 +74,17 @@ class TwilioPlayback:
         self._generated_at = utc_now_iso()
         self._played_out_at = self._generated_at
         self._playing_since: str | None = None
+        # When each finished reply of the current run, which sent audio, plays
+        # out (monotonic). Replies play in the order they were generated.
+        self._run_playouts: list[float] = []
+        self._reply_sent_audio = False
 
     def response_started(self) -> None:
         # The provider runs one response at a time, so every late event of an
         # interrupted response precedes this one. Do not wait for the caller's
         # transcript here: it is asynchronous and often arrives afterwards.
         self._mark_playing_since()
+        self._reply_sent_audio = False
         self.interrupted = False
         self._revision += 1
         self._response_done.clear()
@@ -84,13 +92,18 @@ class TwilioPlayback:
     def response_finished(self) -> None:
         self._response_done.set()
         self._generated_at = utc_now_iso()
+        if self._reply_sent_audio:
+            self._run_playouts.append(self._playing_until)
+        self._reply_sent_audio = False
 
     def _mark_playing_since(self) -> None:
         if not self.is_playing():
             self._playing_since = max(self._generated_at, self._played_out_at)
+            self._run_playouts = []
 
     def audio_sent(self, size: int = 0) -> None:
         self._mark_playing_since()
+        self._reply_sent_audio = True
         self._revision += 1
         now = time.monotonic()
         self._playing_until = (
@@ -113,7 +126,9 @@ class TwilioPlayback:
     def cancel_hangup(self) -> None:
         if self.is_playing():
             now = utc_now_iso()
-            self.cuts.append(Cut(self._playing_since or now, now))
+            heard = sum(end <= time.monotonic() for end in self._run_playouts)
+            self.cuts.append(Cut(self._playing_since or now, now, heard))
+        self._run_playouts = []
         # The clear emptied the buffer: nothing is left to play out.
         self._played_out_at = utc_now_iso()
         self._playing_until = 0.0

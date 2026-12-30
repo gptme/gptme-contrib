@@ -100,7 +100,8 @@ def _unheard_turns(
     That is a reply started after the phone transport closed (the teardown
     still drains replies the model generates), and every reply started in a run
     that the caller spoke over: the clear drops the audio queued for all of
-    them. Turns without a start time are never cut.
+    them, except the first ``cut.heard`` replies of the run, which had finished
+    playing. Turns without a start time are never cut.
     """
     starts = [
         (index, start)
@@ -108,12 +109,13 @@ def _unheard_turns(
         if getattr(turn, "role", None) == "assistant"
         and (start := getattr(turn, "at", None)) is not None
     ]
-    return {
-        index
-        for index, start in starts
-        if (ended is not None and start > ended)
-        or any(cut.since <= start <= cut.at for cut in cuts)
-    }
+    unheard = {index for index, start in starts if ended is not None and start > ended}
+    for cut in cuts:
+        run = sorted(
+            (start, index) for index, start in starts if cut.since <= start <= cut.at
+        )
+        unheard.update(index for _, index in run[cut.heard :])
+    return unheard
 
 
 @dataclass
@@ -129,13 +131,16 @@ class _Injected:
         attempted: Collection[str],
         cuts: Sequence[Cut] = (),
         ended: str | None = None,
+        resumed: bool = False,
     ) -> bool:
         """Whether the assistant conveyed the request after receiving it.
 
         ``cuts`` are the times the caller spoke over a reply still generating or
         playing; ``ended`` is when the phone transport closed. The transcript
         holds what was generated, so a cut reply may hold the whole brief of
-        which the caller heard the opening.
+        which the caller heard the opening. On a ``resumed`` leg the model holds
+        the prior leg's speech, so it may say the request was covered without
+        repeating it.
         """
         # A reply already under way when the request arrived is not a reaction to
         # it: turns are stamped with the time their speech started.
@@ -176,7 +181,7 @@ class _Injected:
             else _DELIVERED_SHARE
         )
         if _brings_up(after, self.request.purpose) and (
-            len(prepared & _spoken(heard)) / len(prepared) >= needed
+            resumed or len(prepared & _spoken(heard)) / len(prepared) >= needed
         ):
             return True
         # Or a paraphrase that never names it. Only words new to the call count,
@@ -200,6 +205,8 @@ class LiveCall:
     # When the phone transport closed (set by the server before teardown drains
     # the session); None while the call is up.
     ended_at: str | None = None
+    # True when the session began from the prior leg of a dropped call.
+    resumed: bool = False
     # True while a reply is generating or its audio is playing: what was said
     # is not yet what was heard.
     is_playing: Callable[[], bool] = lambda: False
@@ -261,7 +268,7 @@ class LiveCalls:
         This is not a fulfillment receipt: it claims no caller confirmation.
         """
         if not injected.was_spoken(
-            call.transcript, call.attempted, call.cuts, call.ended_at
+            call.transcript, call.attempted, call.cuts, call.ended_at, call.resumed
         ):
             return False
         request = injected.request

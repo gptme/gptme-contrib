@@ -3348,6 +3348,10 @@ class VoiceServer:
                                 anonymous_is_operator=False,
                             )
                         instructions = bootstrap.instructions
+                        if live_call is not None:
+                            # The model already holds the prior leg's speech,
+                            # which the caller may not have heard in full.
+                            live_call.resumed = "prior_leg" in bootstrap.context_sources
                         if pending_plans:
                             instructions = (
                                 planned_call_guidance(

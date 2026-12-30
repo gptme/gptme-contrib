@@ -465,3 +465,26 @@ def test_a_cut_names_when_the_run_of_replies_it_cleared_began():
         assert playback.cuts[1].since >= playback.cuts[0].at
 
     asyncio.run(run())
+
+
+def test_a_cut_counts_the_replies_of_the_run_that_had_finished_playing():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.response_started()  # A: a short brief.
+        playback.audio_sent(800)  # 0.1 s of audio.
+        playback.response_finished()
+        playback.response_started()  # B, while A is still queued.
+        playback.audio_sent(8000 * 60)  # A minute of audio.
+        playback.response_finished()
+        await asyncio.sleep(0.15)  # A has played out; B has not.
+        playback.cancel_hangup()
+        assert playback.cuts[0].heard == 1
+        # A cut during B's generation counts only what had played.
+        playback.response_started()
+        playback.audio_sent(8000 * 60)
+        playback.cancel_hangup()
+        assert playback.cuts[1].heard == 0
+
+    asyncio.run(run())

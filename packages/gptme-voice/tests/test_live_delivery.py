@@ -33,10 +33,10 @@ TOKEN = "test-token"
 BRIEF = "Release shipped yesterday. Decide pricing experiment before Friday."
 
 
-def _cut(since: str, at: str):
+def _cut(since: str, at: str, heard: int = 0):
     from gptme_voice.realtime.playback import Cut
 
-    return Cut(f"2026-12-30T{since}", f"2026-12-30T{at}")
+    return Cut(f"2026-12-30T{since}", f"2026-12-30T{at}", heard)
 
 
 class _Client:
@@ -605,6 +605,47 @@ def test_a_clear_drops_the_audio_of_every_reply_still_queued():
     cut = _cut("09:00:00.900", "09:00:08.000")
     assert injected.was_spoken([a, b], set())
     assert not injected.was_spoken([a, b], set(), [cut])
+
+
+def test_a_reply_that_finished_playing_before_the_cut_stays_delivered():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    # A delivered the brief (1 s of audio); B started generating while A was
+    # queued and added 20 s. The caller spoke over B five seconds later: the clear
+    # dropped B's audio, not A's, which had finished playing.
+    a = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T09:00:01.000")
+    b = TranscriptTurn(
+        role="assistant", text="Anything else?", at="2026-12-30T09:00:01.500"
+    )
+    assert injected.was_spoken([a, b], set(), [_cut("09:00:00.900", "09:00:06.000", 1)])
+    assert not injected.was_spoken(
+        [a, b], set(), [_cut("09:00:00.900", "09:00:06.000")]
+    )
+
+
+def test_a_resumed_leg_may_say_the_cut_brief_was_already_covered():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    # The stream dropped while the brief played; the new leg's model holds it in
+    # its resumed context and says so instead of repeating it.
+    reply = TranscriptTurn(
+        role="assistant",
+        text="Your daily standup is due; we already covered it.",
+        at="2026-12-30T09:00:01.000",
+    )
+    assert not injected.was_spoken([reply], set())
+    assert injected.was_spoken([reply], set(), resumed=True)
+    # Any other reply is still no evidence.
+    other = TranscriptTurn(
+        role="assistant", text="Sure, what next?", at="2026-12-30T09:00:01.000"
+    )
+    assert not injected.was_spoken([other], set(), resumed=True)
 
 
 def test_a_reply_generated_after_the_transport_closed_is_not_the_delivery():
