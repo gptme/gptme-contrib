@@ -26,6 +26,7 @@ MAX_BODY_BYTES = 100_000
 POLL_SECONDS = 5.0
 _VERSION = "v1"
 # A server restart ends its calls, but a short outage must not cause a second call.
+# The live call is hosted by this server, so one that stays unreachable has ended it.
 _MAX_CONSECUTIVE_ERRORS = 12
 
 

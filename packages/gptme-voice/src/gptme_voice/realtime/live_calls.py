@@ -97,9 +97,13 @@ class _Injected:
         ]
         if not any(turn.strip() for turn in _turns(after, "assistant")):
             return False
-        prepared = {word for word in _words(self.request.text) if len(word) > 3}
-        if not prepared:  # Too short to compare: the reply is the evidence.
-            return True
+        words = set(_words(self.request.text))
+        # A brief of only short words ("Run CI") is compared on all of them: any
+        # reply is not the evidence.
+        prepared = {word for word in words if len(word) > 3} or words
+        if not prepared:
+            about = {word for word in _words(self.request.purpose) if len(word) > 3}
+            return bool((about | {"due"}) & _spoken(after))
         # Most of it was said on this call, possibly before the request came, and
         # the assistant has since brought it up ("your standup is due"). Any other
         # reply may just finish the current topic.

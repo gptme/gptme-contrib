@@ -558,7 +558,19 @@ def test_unrelated_talk_after_injection_is_not_delivery():
         TranscriptTurn(role="user", text=BRIEF),
         TranscriptTurn(role="assistant", text="Friday works, I will look at it."),
     ]
-    assert not _Injected(request, 0).was_spoken(talk, set())
+    at = "2026-12-30T09:00:00.000"
+    assert not _Injected(request, 0, at=at).was_spoken(talk, set())
+
+
+def test_a_brief_of_short_words_is_not_delivered_by_any_reply():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    at = "2026-12-30T09:00:00.000"
+    injected = _Injected(LiveRequest("r", PHONE, "CI check", "Run CI"), 0, at=at)
+    unrelated = [TranscriptTurn(role="assistant", text="Friday works for me.")]
+    assert not injected.was_spoken(unrelated, set())
+    due = [TranscriptTurn(role="assistant", text="Your CI run is due, so run CI.")]
+    assert injected.was_spoken(due, set())
 
 
 def test_a_reply_already_under_way_is_not_a_reaction():
