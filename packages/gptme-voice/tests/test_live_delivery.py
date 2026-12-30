@@ -42,16 +42,32 @@ def _cut(since: str, at: str):
 class _Client:
     """Stands in for the voice model: records injections, speaks on demand."""
 
-    def __init__(self, on_ai_transcript):
+    def __init__(self, on_ai_transcript, **callbacks):
         self.speak = on_ai_transcript
+        self.callbacks = callbacks
         self.injected: list[tuple[str, str]] = []
         self.fail = False
+        # Runs while teardown drains the session, like the replies a real model
+        # still generates after the phone transport closed.
+        self.on_disconnect = None
 
     async def connect(self):
         pass
 
     async def disconnect(self, **_kwargs):
-        pass
+        if self.on_disconnect is not None:
+            await self.on_disconnect()
+
+    async def speak_queued(self, text, seconds):
+        """A reply generated at once whose audio then plays for ``seconds``.
+
+        Generation outruns playback: the transcript holds the whole text while
+        Twilio has played only the opening, until the stream is cleared or ends.
+        """
+        self.callbacks["on_response_start"]()
+        await self.speak(text)
+        await self.callbacks["on_audio"](b"\0\0" * 24000 * seconds)  # 24 kHz PCM16
+        self.callbacks["on_response_end"]()
 
     async def inject_message(self, text, *, label, wait_until_idle, on_send, abandon):
         assert wait_until_idle
@@ -117,7 +133,7 @@ def run(monkeypatch, tmp_path):
     ended: list[dict] = []
 
     def make_client(_config, **kwargs):
-        clients.append(_Client(kwargs["on_ai_transcript"]))
+        clients.append(_Client(**kwargs))
         return clients[-1]
 
     async def bootstrap(**_kwargs):
@@ -230,6 +246,82 @@ def test_call_ending_before_delivery_falls_back_to_dialing(run, tmp_path):
 
     run(scenario)
     assert not (tmp_path / "state/voice-calls/delivered").exists()
+
+
+def _no_receipt(h, tmp_path):
+    assert h.server._live_calls._delivered == set()
+    assert not (tmp_path / "state/voice-calls/delivered").exists()
+
+
+def test_a_brief_played_out_in_full_is_delivered_by_the_live_call(run, tmp_path):
+    """Positive control for the partial-playback tests below."""
+
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(f"Your standup is due. {BRIEF}", seconds=1)
+            # Generated, queued, not yet played: the caller may still speak over it.
+            await asyncio.sleep(0.2)
+            assert not scheduled.done()
+            assert await scheduled == "delivered"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "delivered"}
+
+    run(scenario)
+    assert (tmp_path / "state/voice-calls/delivered/standup-1.json").is_file()
+
+
+@pytest.mark.parametrize("stop", [True, False], ids=["stop", "disconnect"])
+def test_teardown_with_audio_still_queued_does_not_deliver(run, tmp_path, stop):
+    """The whole brief is generated, 30 s of audio is queued, the caller leaves.
+
+    ``LiveCalls.close`` itself never asks ``is_playing``: it is the server's
+    ``cancel_hangup`` in the stream's ``finally`` that records the cut, so this
+    drives the real app instead of calling the helper alone.
+    """
+
+    async def scenario(h):
+        h.server._twilio_body_grant_idle_s = 0.3
+        async with h.call(stop=stop) as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(f"Your standup is due. {BRIEF}", seconds=30)
+            await asyncio.sleep(0.2)
+            assert not scheduled.done()
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            assert playback.is_playing()
+        # Not delivered, so the scheduler dials instead of staying silent.
+        assert await scheduled == "no_live_call"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "not delivered"}
+        assert playback.cuts, "the teardown recorded what the caller did not hear"
+        _no_receipt(h, tmp_path)
+        # A retry (the next scheduler poll) is still owed, not delivered.
+        assert await h.schedule() == "no_live_call"
+
+    run(scenario)
+
+
+def test_a_brief_generated_while_the_session_drains_is_not_delivered(run, tmp_path):
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+
+            async def drain():
+                # Teardown has committed the caller's last audio: the model answers
+                # into the closed phone line. (Timestamps have millisecond
+                # resolution; a model needs longer than that to start a reply.)
+                await asyncio.sleep(0.01)
+                client.callbacks["on_response_start"]()
+                await client.speak(f"Your standup is due. {BRIEF}")
+                client.callbacks["on_response_end"]()
+
+            client.on_disconnect = drain
+        assert await scheduled == "no_live_call"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "not delivered"}
+        _no_receipt(h, tmp_path)
+
+    run(scenario)
 
 
 def test_a_dropped_stream_is_not_the_end_of_the_call(run):
