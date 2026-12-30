@@ -395,10 +395,11 @@ def collect(
         missing = len(slices) - len(listed)
         raise github.ApiError(f"{missing} of {len(slices)} days not listed")
     # After a gap this pass doesn't reach back to, the time stays where it was: only a
-    # pass that closes the gap (``--hours``) moves it on.
+    # pass that closes the gap (``--hours``) moves it on. A long backfill can end after
+    # a pass that began later, and must not turn it back.
     db.execute(
         "INSERT INTO collected VALUES (?, ?) ON CONFLICT (repo) "
-        "DO UPDATE SET at = excluded.at WHERE at >= ?",
+        "DO UPDATE SET at = max(at, excluded.at) WHERE at >= ?",
         (repo.name, github.iso(now), github.iso(since)),
     )
     db.commit()

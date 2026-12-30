@@ -431,12 +431,18 @@ def test_another_pass_can_write_while_the_runs_are_listed(
 
 
 @pytest.mark.parametrize(
-    ("hours", "expected"), [(12, ago(hours=30)), (48, ago(hours=0))]
+    ("before", "hours", "expected"),
+    [
+        (ago(hours=30), 12, ago(hours=30)),
+        (ago(hours=30), 48, ago(hours=0)),
+        # A long backfill ends after a pass that began later.
+        (ago(hours=-3), 48, ago(hours=-3)),
+    ],
 )
 def test_collected_at_stops_at_a_gap_until_it_is_closed(
-    db, monkeypatch, hours, expected
+    db, monkeypatch, before, hours, expected
 ) -> None:
-    db.execute("INSERT INTO collected VALUES ('o/r', ?)", (ago(hours=30),))
+    db.execute("INSERT INTO collected VALUES ('o/r', ?)", (before,))
     monkeypatch.setattr(github, "calls_left", lambda: 5000)
     monkeypatch.setattr(github, "pull_requests", lambda *_: [])
     monkeypatch.setattr(github, "default_branch", lambda *_: "master")
@@ -1124,16 +1130,18 @@ def test_outcomes_count_cancelled_and_skipped_runs(db) -> None:
         "cancelled",
         "skipped",
         "action_required",
+        "neutral",
+        "stale",
     ]
     for i, conclusion in enumerate(ends):
         minutes = None if conclusion == "skipped" else 3
         add_run(db, i, ago(days=1), conclusion=conclusion, minutes=minutes)
-    add_run(db, 9, ago(days=9), conclusion="cancelled", minutes=8)
-    add_run(db, 10, ago(days=1), status="in_progress", conclusion="", minutes=None)
+    add_run(db, 19, ago(days=9), conclusion="cancelled", minutes=8)
+    add_run(db, 20, ago(days=1), status="in_progress", conclusion="", minutes=None)
     found = numbers(db)["outcomes"]
-    assert found["runs"] == {"ok": 1, "failed": 2, "cancelled": 1, "skipped": 1}
+    assert found["runs"] == {"ok": 2, "failed": 2, "cancelled": 2, "skipped": 1}
     assert found["days"][ago(days=9)[:10]]["cancelled"] == 1
-    assert found["cancelled_minutes"] == 3
+    assert found["cancelled_minutes"] == 6
 
 
 def test_workflows_keep_every_minute_and_run(db) -> None:

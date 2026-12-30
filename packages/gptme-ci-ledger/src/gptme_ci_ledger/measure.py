@@ -79,7 +79,12 @@ def all_finished(
             (repo, start, end),
         )
     ]
-    ends = {"success": "ok", "cancelled": "cancelled"}
+    ends = {
+        "success": "ok",
+        "neutral": "ok",
+        "cancelled": "cancelled",
+        "stale": "cancelled",  # GitHub gave up on it: it never came to a verdict
+    }
     return sorted(
         [{**run, "ended": ends.get(run["conclusion"], "failed")} for run in runs]
         + skipped,

@@ -55,7 +55,7 @@ For each repository, over the last 7 days unless a key says otherwise:
 | `cost` | all runner minutes divided by merged pull requests: one average, also over master, nightly and deployment runs |
 | `per_pr` | count, mean, p25, p50, p90 and p99 of the minutes of each pull request merged in the 7 days: all its draft, pull request and merge queue runs, whenever they ran |
 | `per_push` | the same per commit pushed to a pull request (`pr`) and to the default branch (`master`), with the 7 days before (`previous_week`) and each of the 14 `days` |
-| `outcomes` | finished runs that were ok, failed, cancelled or skipped, per day too, and the minutes the cancelled ones had used |
+| `outcomes` | finished runs that were ok (also neutral), failed, cancelled (also stale) or skipped, per day too, and the minutes the cancelled ones had used |
 | `workflows` | minutes, outcomes and minutes per pull request of the ten most expensive workflows; the rest is `(other)` |
 | `collected_at` | every run up to this time was listed. It stops at a gap (passes that failed for longer than `--hours`) until one `collect --hours N` reaches back over it |
 
