@@ -10,6 +10,40 @@ import sys
 LISTING_LIMIT = 3000
 
 _QUOTED = re.compile(r'[\x00-\x1f\x7f"\\]')
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _patch_is_whole(patch: str, changes: object) -> bool:
+    """Whether every hunk of ``patch`` has all the lines its header counts.
+
+    GitHub cuts a long patch without saying so, so a patch that is there is not
+    necessarily all of it. A cut inside a hunk leaves fewer lines than the header
+    counts; a cut between hunks leaves fewer changed lines than ``changes``.
+    """
+    old = new = changed = 0
+    for line in patch.split("\n"):
+        if m := _HUNK.match(line):
+            if old or new:
+                return False
+            old = int(1 if m[1] is None else m[1])
+            new = int(1 if m[2] is None else m[2])
+        elif line.startswith("\\"):  # "\ No newline at end of file"
+            continue
+        elif not (old or new):
+            if line:  # text outside a hunk
+                return False
+        elif line.startswith("-"):
+            old -= 1
+            changed += 1
+        elif line.startswith("+"):
+            new -= 1
+            changed += 1
+        else:  # context; a blank one may have lost its leading space
+            old -= 1
+            new -= 1
+        if old < 0 or new < 0:
+            return False
+    return not (old or new) and (changes is None or changes == changed)
 
 
 def _section(entry: dict) -> str | None:
@@ -31,6 +65,8 @@ def _section(entry: dict) -> str | None:
         header += f"{verb} from {old}\n{verb} to {path}\n"
     patch = entry.get("patch")
     if patch:
+        if not _patch_is_whole(patch, entry.get("changes")):
+            return None
         before = "/dev/null" if status == "added" else f"a/{old}"
         after = "/dev/null" if status == "removed" else f"b/{path}"
         return f"{header}--- {before}\n+++ {after}\n{patch}"

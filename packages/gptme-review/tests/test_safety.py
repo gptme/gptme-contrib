@@ -92,6 +92,10 @@ def _files_api_diff(*rows: dict | str) -> str:
         {"filename": "uv.lock", "changes": 9308, "patch": None},
         {"filename": "app.py", "patch": None},
         '{"filename": "app.py", "pat',
+        # a patch that GitHub cut short: inside a hunk, or between two hunks
+        {"filename": "app.py", "changes": 4, "patch": "@@ -1,3 +1,3 @@\n a\n-b\n+B"},
+        {"filename": "app.py", "changes": 4, "patch": "@@ -1 +1 @@\n-a\n+A"},
+        {"filename": "app.py", "patch": "@@ -1,3 +1,3 @@\n a\n-b"},
     ],
 )
 def test_files_api_diff_is_refused_when_a_files_text_is_missing(row, capsys):
@@ -180,6 +184,16 @@ def test_files_api_diff_does_not_call_a_copy_a_rename():
 @pytest.mark.parametrize("key", ["filename", "previous_filename"])
 def test_files_api_diff_is_refused_when_a_name_has_control_characters(name, key):
     assert _files_api_diff(PATCHED, {**PATCHED, key: name}) == ""
+
+
+def test_files_api_diff_keeps_a_patch_whose_hunks_are_all_there():
+    patch = (
+        "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"
+        "@@ -9 +9,2 @@\n-x\n+y\n+z\n\\ No newline at end of file\n"
+        "@@ -20,2 +21,2 @@\n-- a dash\n+++ a plus\n"
+    )
+    row = {"filename": "app.py", "changes": 7, "patch": patch}
+    assert patch in _files_api_diff(PATCHED, row)
 
 
 def test_files_api_diff_keeps_a_patch_with_a_unicode_line_separator():
