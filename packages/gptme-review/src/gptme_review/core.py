@@ -79,6 +79,7 @@ if _AGENT_UTILS_SRC.is_dir() and str(_AGENT_UTILS_SRC) not in sys.path:
 from gptme_agent_utils.jsonl import iter_jsonl  # noqa: E402
 from gptme_block_registry import BlockRegistry  # noqa: E402
 
+from gptme_review.files_api import diff_from_listing  # noqa: E402
 from gptme_review.lockfile_diff import is_lockfile  # noqa: E402
 from gptme_review.policy import blocking_shortfall  # noqa: E402
 from gptme_review.untrusted_text import (  # noqa: E402
@@ -1822,10 +1823,10 @@ def fetch_pr_diff_via_files_api(
     (a blog resync bundling required OG images, a lockfile bump, a bulk
     rename). The REST list-files endpoint serves up to 3,000 files with
     per-file ``patch`` fields, so rebuild the ``diff --git`` framing the
-    diff consumers expect. Files with no patch (binary / above the API's
-    patch limit) are skipped, matching how binary content is already
-    handled. Returns ``""`` when the API itself fails, so callers keep
-    their existing fail-closed path.
+    diff consumers expect. Files without changed lines (binary, rename) get a
+    section without hunks, like in ``gh pr diff``. Returns ``""`` when the API
+    itself fails or doesn't give the text of every changed file, so callers
+    keep their existing fail-closed path.
 
     ``run`` is the caller's command runner (a ``subprocess.run``-compatible
     callable) so tests can stub it; defaults to :func:`subprocess.run`.
@@ -1836,7 +1837,7 @@ def fetch_pr_diff_via_files_api(
         f"repos/{repo}/pulls/{number}/files?per_page=100",
         "--paginate",
         "--jq",
-        ".[] | {filename, patch}",
+        ".[] | {filename, previous_filename, changes, patch}",
     ]
     # The caller's runner (ai-review.py's `run`) already sets
     # capture_output/text/check and forwards **kwargs, so pass only timeout.
@@ -1848,25 +1849,7 @@ def fetch_pr_diff_via_files_api(
         proc = run(cmd, timeout=timeout)
     if proc.returncode != 0 or not proc.stdout.strip():
         return ""
-    blocks: list[str] = []
-    for ln in proc.stdout.splitlines():
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            entry = json.loads(ln)
-        except json.JSONDecodeError:
-            continue
-        path = entry.get("filename")
-        patch = entry.get("patch")
-        if not path or not patch:
-            continue
-        blocks.append(
-            f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{patch}"
-        )
-    # End every block with a newline (a patch usually lacks a final one), so
-    # the result is a terminated unified diff like ``gh pr diff`` output.
-    return "".join(b if b.endswith("\n") else f"{b}\n" for b in blocks)
+    return diff_from_listing(proc.stdout)
 
 
 def reconcile_change_summary(

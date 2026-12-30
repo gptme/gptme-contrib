@@ -1,8 +1,10 @@
 """Security and preload regressions for the extracted reviewer engine."""
 
+import json
 import subprocess
 
-from gptme_review import core
+import pytest
+from gptme_review import core, files_api, writer
 
 
 def test_runtime_claims_never_execute_model_output(monkeypatch):
@@ -57,8 +59,6 @@ def test_package_commit_root_requires_checkout_marker(tmp_path):
 
 
 def test_files_api_diff_is_readable_by_diff_consumers():
-    import json
-
     def run(*args, **kwargs):
         return subprocess.CompletedProcess(
             args,
@@ -71,6 +71,73 @@ def test_files_api_diff_is_readable_by_diff_consumers():
     diff = core.fetch_pr_diff_via_files_api("owner/repo", 1, run=run)
     assert core.changed_paths(diff) == ["src/a.py"]
     assert core.commentable_lines(diff) == {"src/a.py": {1}}
+
+
+PATCHED = {"filename": "docs/a.md", "changes": 2, "patch": "@@ -1 +1 @@\n-a\n+b"}
+
+
+def _files_api_diff(*rows: dict | str) -> str:
+    lines = [row if isinstance(row, str) else json.dumps(row) for row in rows]
+
+    def run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines))
+
+    return core.fetch_pr_diff_via_files_api("owner/repo", 1, run=run)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"filename": "app.py", "changes": 4000, "patch": None},
+        {"filename": "uv.lock", "changes": 9308, "patch": None},
+        {"filename": "app.py", "patch": None},
+        '{"filename": "app.py", "pat',
+    ],
+)
+def test_files_api_diff_is_refused_when_a_files_text_is_missing(row, capsys):
+    assert _files_api_diff(PATCHED, row) == ""
+    if isinstance(row, dict):
+        assert row["filename"] in capsys.readouterr().err
+
+
+def test_files_api_diff_names_files_without_changed_lines():
+    diff = _files_api_diff(
+        PATCHED,
+        {"filename": "my logo.png", "changes": 0, "patch": None},
+        {
+            "filename": "new/b.py",
+            "previous_filename": "old/b.py",
+            "changes": 0,
+            "patch": None,
+        },
+    )
+    touched, reviewable, _, elided = writer.extract_touched_files_and_reviewable_diff(
+        diff
+    )
+    assert touched == {"docs/a.md", "my logo.png", "new/b.py"}
+    assert "diff --git a/my logo.png b/my logo.png\nNo text diff: binary" in reviewable
+    assert "rename from old/b.py" in reviewable
+    assert elided == []
+
+
+def test_files_api_diff_names_both_sides_of_an_edited_rename():
+    row = {**PATCHED, "filename": "new.md", "previous_filename": "old.md"}
+    diff = _files_api_diff(row)
+    assert "rename from old.md\nrename to new.md\n--- a/old.md\n+++ b/new.md" in diff
+    assert core.changed_paths(diff) == ["old.md", "new.md"]
+    assert core.commentable_lines(diff) == {"new.md": {1}}
+
+
+def test_files_api_diff_keeps_a_patch_with_a_unicode_line_separator():
+    row = {"filename": "app.py", "changes": 1, "patch": "@@ -0,0 +1 @@\n+x = '\u2028'"}
+    diff = _files_api_diff(PATCHED, json.dumps(row, ensure_ascii=False))
+    assert "+x = '\u2028'" in diff
+
+
+def test_files_api_diff_is_refused_at_the_listing_limit(monkeypatch):
+    monkeypatch.setattr(files_api, "LISTING_LIMIT", 2)
+    assert _files_api_diff(PATCHED) != ""
+    assert _files_api_diff(PATCHED, {**PATCHED, "filename": "docs/b.md"}) == ""
 
 
 def test_preload_does_not_follow_symlink_outside_checkout(monkeypatch, tmp_path):
