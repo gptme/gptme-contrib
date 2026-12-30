@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from gptme_sessions import session_index
-from gptme_sessions.github_refs import RefEvent, extract_refs
+from gptme_sessions.github_refs import RefEvent, _repo_flag_slug, extract_refs
 from gptme_sessions.index_cli import _parse_since, refs_command
 from gptme_sessions.transcript import NormalizedMessage
 
@@ -301,6 +301,32 @@ def test_an_environment_only_command_cannot_assign_a_parent_repo(wrapper: str) -
 def test_an_option_value_is_not_a_stdin_body_flag(flag: str, value: str) -> None:
     command = f"gh pr comment 5 -R o/r {flag} '{value}' <<'EOF'\nCloses #12\nEOF\n"
     assert refs(command, "") == [("o/r", 5, "commented", 1)]
+
+
+@pytest.mark.parametrize("flag", ["--body-file", "-F"])
+def test_a_real_body_file_is_consumed_not_read_as_a_reference(flag: str) -> None:
+    """``notes.txt`` is the flag's value: not a positional and not a body."""
+    assert refs(f"gh pr comment 5 -R o/r {flag} notes.txt", "") == [("o/r", 5, "commented", 1)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "owner/repo",
+        "Owner/Repo",
+        "owner/repo.git",
+        "owner/repo.git/",
+        "github.com/owner/repo/",
+        "https://github.com/owner/repo",
+    ],
+)
+def test_repo_flag_accepts_the_forms_gh_accepts(value: str) -> None:
+    assert _repo_flag_slug(value) == "owner/repo"
+
+
+@pytest.mark.parametrize("value", ["$REPO", "gitlab.com/owner/repo", "owner/repo#12", "-"])
+def test_repo_flag_rejects_what_it_cannot_resolve(value: str) -> None:
+    assert _repo_flag_slug(value) is None
 
 
 @pytest.mark.parametrize("source", ["cat", "stdin"])
