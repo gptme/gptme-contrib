@@ -1071,7 +1071,12 @@ check_ci_failures() {
             # `ci_failure` on an unchanged head indefinitely —
             # ActivityWatch/aw-server#206 looped for hours this way on 2026-11-22
             # (macOS CANCELLED 11-18, macOS SUCCESS 11-22, same workflow "Build").
-            # Conservative on purpose: only CANCELLED is suppressed, only with
+            # A check that failed is dropped only when the check of exactly the
+            # same name passed in a newer run of the same workflow. The run id
+            # decides, not the time: an older run can finish last. Without this
+            # a new run on an unchanged head stayed `bad` after it passed
+            # (gptme/gptme#7872).
+            # Conservative on purpose: a CANCELLED check is dropped only with
             # same-workflow provenance, only against a *later* result, and only
             # when that result is itself non-cancelled. A lone cancellation, a
             # later cancellation, or a same-name result from a different
@@ -1090,6 +1095,9 @@ check_ci_failures() {
                                | if . != "" then "name:" + . else "" end)
                          end),
                      t: completed_epoch,
+                     r: ((.detailsUrl // "")
+                         | [capture("/actions/runs/(?<r>[0-9]+)") | .r | tonumber]
+                         | first),
                      c: ((.conclusion // .state // "") | ascii_upcase) } ]) as $tagged
             | [ $tagged[]
                 | . as $x
@@ -1098,6 +1106,12 @@ check_ci_failures() {
                                  same_job($x.n; .n) and .w == $x.w and .w != ""
                                  and .t != null and $x.t != null and .t > $x.t
                                  and .c != "" and .c != "CANCELLED") | not))
+                | select(($x.c | IN("", "SUCCESS", "SKIPPED", "NEUTRAL", "CANCELLED"))
+                         or $x.r == null
+                         or (any($tagged[];
+                                 .c == "SUCCESS" and .n == $x.n
+                                 and .w == $x.w and .w != ""
+                                 and .r != null and .r > $x.r) | not))
                 | .e ]
             | (any(.[]; ((.conclusion // .state // "") | ascii_upcase) == "FAILURE")) as $hard
             | (any(.[]; ((.status // "") | ascii_upcase) as $s
