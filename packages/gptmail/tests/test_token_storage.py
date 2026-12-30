@@ -136,6 +136,8 @@ ORIGINAL_ENV = 'KEEP=me\nTOKEN=old\nAFTER="quoted"\n'
         "tok>PWNED",
         "tok$HOME",
         "tok*",
+        "~root",  # a shell would read a home directory here
+        "tok:~root",
     ],
 )
 def test_value_that_is_not_one_plain_assignment_is_refused(

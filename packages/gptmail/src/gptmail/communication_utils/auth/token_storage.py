@@ -12,8 +12,9 @@ logger = logging.getLogger(__name__)
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Characters tokens are made of. The .env file is also read by shells with
 # ``source``, so quotes, ``$``, backticks, ``; & | < >``, spaces and line breaks
-# stay out: they would start a command, a new assignment or an expansion.
-_ENV_VALUE = re.compile(r"[A-Za-z0-9._~+/=:,@%-]*")
+# stay out: they would start a command, a new assignment or an expansion. A shell
+# also turns ``~`` into a home directory at the start of a value and after ``:``.
+_ENV_VALUE = re.compile(r"(?!~)(?:(?!:~)[A-Za-z0-9._~+/=:,@%-])*")
 
 
 def _env_assignment(token_name: str, token_value: str) -> str | None:
