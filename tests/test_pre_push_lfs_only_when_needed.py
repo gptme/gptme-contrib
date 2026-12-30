@@ -88,9 +88,18 @@ def test_pointer_the_remote_already_has(
     _push(repo, env, sha)
     assert sha in log.read_text()
     log.write_text("")
-    # Neither does another remote's ref.
+    # Nor does a remote whose name continues this one's.
     _git(repo, "remote", "set-url", "mirror", url)
     _git(repo, "update-ref", "-d", "refs/remotes/mirror/main")
+    _git(repo, "remote", "add", "mirror/fork", "git@example.com:fork/r.git")
+    _git(repo, "update-ref", "refs/remotes/mirror/fork/main", pushed)
+    _push(repo, env, sha)
+    assert sha in log.read_text()
+    log.write_text("")
+    _git(repo, "update-ref", "-d", "refs/remotes/mirror/fork/main")
+    _git(repo, "remote", "remove", "mirror/fork")
+    # Neither does another remote's ref.
+    _git(repo, "remote", "set-url", "mirror", url)
     _git(repo, "update-ref", "refs/remotes/other/main", pushed)
     _push(repo, env, sha)
     assert sha in log.read_text()
