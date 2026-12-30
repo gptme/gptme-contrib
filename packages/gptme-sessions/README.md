@@ -413,7 +413,9 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
   reads, including parser errors, stay due and are retried on later runs even if the file has
   not changed, without holding the version back; archived sessions wait for a run
   that can read their bundles. In-place upgrades keep existing ledger fields when no records
-  are supplied, unlike rebuilds.
+  are supplied, unlike rebuilds. An unrelated or unreadable file at an archived path is tried
+  again on each run: keeping the archived fingerprint is necessary to find its sealed bundle,
+  rather than replacing that fingerprint with the unrelated file's.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.

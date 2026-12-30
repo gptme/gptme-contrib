@@ -121,8 +121,9 @@ def begin(conn: sqlite3.Connection) -> None:
         f" LEFT JOIN sessions s ON s.path = f.path WHERE {where}",
         params,
     )
-    # Keep archived work visible even if its fingerprint record was lost. Without
-    # that record reparse cannot identify its bundle, so it remains pending.
+    # Keep work for the named harnesses visible even if a fingerprint was lost.
+    # Unnamed harnesses do not need this parser change. Without the fingerprint
+    # reparse cannot identify a bundle, so touched archived rows remain pending.
     conn.execute(
         "INSERT OR IGNORE INTO upgrade_due SELECT s.path FROM sessions s"  # noqa: S608
         f" LEFT JOIN files f ON f.path = s.path WHERE f.path IS NULL AND {where}",

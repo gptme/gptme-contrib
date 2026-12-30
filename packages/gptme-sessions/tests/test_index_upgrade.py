@@ -355,7 +355,10 @@ def test_failed_continued_suffix_upgrade_stays_due(env: Env) -> None:
     assert index_upgrade.due_share(env.index) == 0
 
 
-def test_archived_row_without_a_file_record_keeps_its_upgrade_pending(env: Env) -> None:
+@pytest.mark.parametrize("harness", ["claude-code", "gptme", index_upgrade.EVERY_HARNESS])
+def test_archived_row_without_a_file_record_tracks_only_its_harness_upgrade(
+    env: Env, harness: str
+) -> None:
     archive.seal(env.cc, env.bundles, older_than_days=7)
     env.build(archives=[env.bundles])
     victim = env.cc[0]
@@ -364,12 +367,16 @@ def test_archived_row_without_a_file_record_keeps_its_upgrade_pending(env: Env) 
     with closing(sqlite3.connect(env.index)) as conn:
         conn.execute("DELETE FROM files WHERE path = ?", (str(victim),))
         conn.commit()
-    env.deploy(V + 1, "claude-code")
+    env.deploy(V + 1, harness)
+    touched = harness in {"claude-code", index_upgrade.EVERY_HARNESS}
+    with closing(sqlite3.connect(env.index)) as conn:
+        index_upgrade.begin(conn)
+        assert (str(victim) in index_upgrade.due(conn)) == touched
 
     env.build(archives=[env.bundles])
     with closing(sqlite3.connect(env.index)) as conn:
         pending, only = session_index.archived_rows.take_reparse_pending(conn)
-        assert pending and str(victim) in (only or ())
+        assert bool(pending and str(victim) in (only or ())) == touched
     assert "find the zebra" in env.texts()  # no fingerprint: cannot identify a sealed member
 
 
