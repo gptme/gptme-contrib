@@ -165,6 +165,7 @@ from gptodo.utils import (
     # Cache
     get_cache_path,
     has_new_activity,
+    SELECTABLE_STATES,
     is_task_ready,
     is_valid_recur_value,
     resets_on_done,
@@ -3801,7 +3802,7 @@ def ready(
         filtered_tasks = [
             task
             for task in all_tasks
-            if task.state in ["backlog", "todo", "active"]
+            if task.state in SELECTABLE_STATES
             or (task.state == "waiting" and not task_has_waiting_blocker(task))
         ]
 
@@ -3823,10 +3824,7 @@ def ready(
             task
             for task in filtered_tasks
             if (task.state == "ready_for_review" and not task_has_waiting_blocker(task))
-            or (
-                task.state in ["backlog", "todo", "active"]
-                and is_task_ready(task, dep_dict, issue_cache)
-            )
+            or (task.state in SELECTABLE_STATES and is_task_ready(task, dep_dict, issue_cache))
         ]
     else:
         ready_tasks = [
@@ -4056,7 +4054,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
     workable_tasks = [
         task
         for task in all_tasks
-        if task.state in ["backlog", "todo", "active"]
+        if task.state in SELECTABLE_STATES
         or (task.state == "waiting" and not task_has_waiting_blocker(task))
     ]
 
@@ -6761,8 +6759,9 @@ def loop_cmd(
 ):
     """Process ready tasks in a loop.
 
-    Finds tasks that are ready (no unmet dependencies) and executes them
-    one by one until max-tasks is reached or no ready tasks remain.
+    Finds backlog, todo and active tasks that are ready (no unmet
+    dependencies) and executes them one by one until max-tasks is reached
+    or no ready tasks remain.
 
     This command is designed to be called by autonomous runs to churn
     through ready work without manual intervention.
@@ -6783,7 +6782,12 @@ def loop_cmd(
     all_tasks_list = load_tasks(tasks_dir)
     # Convert to dict for is_task_ready
     all_tasks_dict: Dict[str, TaskInfo] = {t.name: t for t in all_tasks_list if t.name}
-    ready_tasks = [t for t in all_tasks_list if t.name and is_task_ready(t, all_tasks_dict)]
+    # is_task_ready ignores the task's own state, so filter on that first
+    ready_tasks = [
+        t
+        for t in all_tasks_list
+        if t.name and t.state in SELECTABLE_STATES and is_task_ready(t, all_tasks_dict)
+    ]
 
     # Apply pool filter (default: general only; --pool all to see every pool)
     ready_tasks = [

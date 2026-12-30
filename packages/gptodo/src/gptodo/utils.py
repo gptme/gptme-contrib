@@ -2177,12 +2177,21 @@ def _terminal_at_head(path: Path) -> bool:
     return state in ("done", "cancelled")
 
 
+# States a task can be picked up from. `ready`, `next` and `loop` share this, so a
+# state that `next` hides is never dispatched by `loop`.
+SELECTABLE_STATES: tuple[str, ...] = ("backlog", "todo", "active")
+
+
 def is_task_ready(
     task: TaskInfo,
     all_tasks: Dict[str, TaskInfo],
     issue_cache: Dict[str, Any] | None = None,
 ) -> bool:
     """Check if a task is ready (unblocked) to work on.
+
+    Only looks at blockers, waits and dependencies, not at the task's own state:
+    a finished or deferred task can be "ready". Callers that select work must
+    also check ``SELECTABLE_STATES``.
 
     A task is ready if:
     - It has no required dependencies, OR
