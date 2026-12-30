@@ -10,6 +10,7 @@ from gptme_voice.realtime.planned_calls import (
     is_planned_call_fulfilled,
     load_pending_planned_calls,
     planned_call_guidance,
+    reconfirm_question,
     register_planned_call,
     skip_question,
     unasked_skip_question,
@@ -522,20 +523,21 @@ def test_a_rejected_fulfillment_attempt_owes_the_skip_question(tmp_path):
 
     # Too little of the prepared text was spoken to count as delivered.
     assert owed() is None
-    assert owed(attempted={plan["plan_id"]}) == skip_question(plan)
-    assert owed(attempted={"another-plan"}) is None
+    assert owed(attempted={plan["plan_id"]: 3}) == reconfirm_question(plan)
+    assert owed(attempted={"another-plan": 3}) is None
     # A reflexive attempt on an unrelated call owes nothing.
     unrelated = [say("assistant", "Hi Erik."), say("user", "Yeah, hi")]
     assert (
-        unasked_skip_question(str(tmp_path), [plan], unrelated, {plan["plan_id"]})
+        unasked_skip_question(str(tmp_path), [plan], unrelated, {plan["plan_id"]: 2})
         is None
     )
     asked = [*turns, say("assistant", QUESTION)]
     assert (
-        unasked_skip_question(str(tmp_path), [plan], asked, {plan["plan_id"]}) is None
+        unasked_skip_question(str(tmp_path), [plan], asked, {plan["plan_id"]: 3})
+        is None
     )
     fulfill(tmp_path, plan)
-    assert owed(attempted={plan["plan_id"]}) is None
+    assert owed(attempted={plan["plan_id"]: 3}) is None
 
 
 @pytest.mark.asyncio
@@ -668,3 +670,146 @@ def test_planned_call_guidance_defers_live_feedback(tmp_path):
         in guidance
     )
     assert "unless a post-call workflow is configured" not in guidance
+
+
+def test_a_rejected_answer_to_the_skip_question_owes_it_once_more(tmp_path):
+    """2026-12-30: "Yeah. But how many ...?" was rejected and nobody asked again."""
+    plan = register(tmp_path)
+
+    def say(role, text):
+        return SimpleNamespace(role=role, text=text)
+
+    def owed(attempted):
+        return unasked_skip_question(str(tmp_path), [plan], transcript, attempted)
+
+    transcript = [
+        say("assistant", f"{plan['context']['text']} {skip_question(plan)}"),
+        say("user", "Yeah. But how many CPU minutes did you save in total?"),
+    ]
+    # The agent may quote only the yes, or the whole turn as the tool asks.
+    for quote in ("Yeah.", transcript[-1].text):
+        rejected = fulfill(
+            tmp_path, plan, transcript=transcript, caller_confirmation=quote
+        )
+        assert "respond to that first" in rejected["error"]
+        assert "ask the same question once more" in rejected["error"]
+    assert owed({}) is None
+    attempt = {plan["plan_id"]: len(transcript)}
+    assert owed(attempt) == reconfirm_question(plan)
+    transcript += [say("assistant", reconfirm_question(plan)), say("user", "Yes.")]
+    assert owed(attempt) is None
+    confirmed = fulfill(
+        tmp_path, plan, transcript=transcript, caller_confirmation="Yes."
+    )
+    assert confirmed.get("status") == "fulfilled", confirmed
+
+
+@pytest.mark.parametrize(
+    ("answer", "asked_again"),
+    [
+        ("Yes. But keep the later call.", False),
+        ("Yeah, but don't skip it.", False),
+        ("No, call me later.", False),
+        ("Yeah. No need for the call. What about the budget?", True),
+        ("Yeah. But how many minutes did you save?", True),
+        ("Yeah. Keep going: what about the budget?", True),
+        ("Yeah. Call me Sam, by the way. What about the budget?", True),
+        ("Yeah, I still want to hear about the CI. How long did it take?", True),
+        ("Yeah, no, that covers it. What about the budget?", True),
+        ("Yep, no, that is done. How long did it take?", True),
+        ("Yes, don't call me later. How many minutes did you save?", True),
+        ("Yeah, no need to call me back. What about the budget?", True),
+        ("Yes, you don't have to keep the later call. How is the CI?", True),
+        ("Yes, I do not want you to call me again. How is the CI?", True),
+        ("Yeah, but don't cancel, call me later.", False),
+        ("Not now, call me later.", False),
+    ],
+)
+def test_a_caller_who_keeps_the_later_call_is_not_asked_again(
+    tmp_path, answer, asked_again
+):
+    plan = register(tmp_path)
+    transcript = [
+        SimpleNamespace(
+            role="assistant", text=f"{plan['context']['text']} {skip_question(plan)}"
+        ),
+        SimpleNamespace(role="user", text=answer),
+    ]
+    rejected = fulfill(
+        tmp_path, plan, transcript=transcript, caller_confirmation=answer
+    )
+    assert "error" in rejected
+    owed = unasked_skip_question(
+        str(tmp_path), [plan], transcript, {plan["plan_id"]: len(transcript)}
+    )
+    assert owed == (reconfirm_question(plan) if asked_again else None)
+
+
+@pytest.mark.parametrize(
+    "correction", ["Actually, keep the later call.", "No, thanks."]
+)
+def test_a_corrected_answer_before_the_assistant_replies_keeps_the_call(
+    tmp_path, correction
+):
+    plan = register(tmp_path)
+    transcript = [
+        SimpleNamespace(
+            role="assistant", text=f"{plan['context']['text']} {skip_question(plan)}"
+        ),
+        SimpleNamespace(role="user", text="Yes."),
+        SimpleNamespace(role="user", text=correction),
+    ]
+    rejected = fulfill(
+        tmp_path, plan, transcript=transcript, caller_confirmation="Yes."
+    )
+    assert "error" in rejected
+    assert (
+        unasked_skip_question(
+            str(tmp_path), [plan], transcript, {plan["plan_id"]: len(transcript)}
+        )
+        is None
+    )
+
+
+def test_a_later_no_is_not_the_answer_to_the_skip_question(tmp_path):
+    plan = register(tmp_path)
+    transcript = [
+        SimpleNamespace(
+            role="assistant", text=f"{plan['context']['text']} {skip_question(plan)}"
+        ),
+        SimpleNamespace(role="user", text="Yeah. But how many minutes did you save?"),
+        SimpleNamespace(role="assistant", text="About 40."),
+        SimpleNamespace(role="user", text="Nope, that's all, thanks."),
+    ]
+    # The agent retried the tool after the later turns, moving the attempt mark.
+    owed = unasked_skip_question(
+        str(tmp_path), [plan], transcript, {plan["plan_id"]: len(transcript)}
+    )
+    assert owed == reconfirm_question(plan)
+
+
+def test_a_no_to_another_question_does_not_keep_the_later_call(tmp_path):
+    plan = register(tmp_path)
+    transcript = [
+        SimpleNamespace(
+            role="assistant", text=f"{plan['context']['text']} {skip_question(plan)}"
+        ),
+        SimpleNamespace(role="assistant", text="Do you need anything else?"),
+        SimpleNamespace(role="user", text="No, thanks."),
+    ]
+    owed = unasked_skip_question(
+        str(tmp_path), [plan], transcript, {plan["plan_id"]: len(transcript)}
+    )
+    assert owed == reconfirm_question(plan)
+
+
+def test_hangup_waits_for_the_reconfirmation_but_never_more_than_twice():
+    from gptme_voice.realtime.planned_calls import DeferOnce
+
+    question = ["first"]
+    defer = DeferOnce(lambda: question[0])
+    assert [defer(), defer()] == ["first", None]
+    question[0] = "again"  # The answer to the first question was rejected.
+    assert [defer(), defer()] == ["again", None]
+    question[0] = "third"
+    assert defer() is None
