@@ -689,3 +689,57 @@ def test_slot_logger_survives_percent_signs_in_messages(
         logger_fn("probe_ok BYPASS for slot bob%: 100% exhausted")
 
     assert "100% exhausted" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "hold_until",
+    [None, 123, "2099-01-01T00:00:00"],
+    ids=["null", "int", "naive-iso"],
+)
+def test_load_rebalance_state_unlinks_corrupt_hold_until(
+    tmp_path: Path, hold_until: object
+) -> None:
+    """Non-string or timezone-naive hold_until must unlink the state file and return None."""
+    sm = _make_manager(tmp_path)
+    state_file = sm.config.rebalance_state_file
+    state_file.write_text(
+        json.dumps({"mode": "rebalance", "hold_until": hold_until}),
+        encoding="utf-8",
+    )
+
+    assert sm.load_rebalance_state() is None
+    assert not state_file.exists()
+
+
+@pytest.mark.parametrize(
+    "stdout_json",
+    ["null", "123", '["err"]', '[["a", 1]]'],
+    ids=["null", "int", "list", "pairs"],
+)
+def test_check_usage_ignores_non_object_json_and_falls_back_to_stale_cache(
+    tmp_path: Path, stdout_json: str
+) -> None:
+    """Non-object JSON from usage_script must not crash and should fall back to stale_cache."""
+    script = tmp_path / "fake_usage.sh"
+    script.write_text(f"#!/bin/sh\nprintf '%s\\n' '{stdout_json}'\n", encoding="utf-8")
+    script.chmod(0o755)
+    cfg = Config(
+        state_dir=tmp_path,
+        creds_dir=tmp_path / "creds",
+        usage_script=script,
+    )
+    sm = SubscriptionManager(cfg)
+
+    assert sm.check_usage() is None
+
+    stale = tmp_path / "stale.json"
+    stale.write_text(
+        json.dumps(
+            {"_ok": True, "seven_day": {"utilization": 0.25, "resets_in_seconds": 3600}}
+        ),
+        encoding="utf-8",
+    )
+    fallback = sm.check_usage(stale_cache=stale)
+    assert fallback is not None
+    assert fallback["_stale"] is True
+    assert fallback["seven_day"]["utilization"] == 0.25
