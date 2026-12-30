@@ -1076,6 +1076,7 @@ class OpenAIRealtimeClient:
         label: str = "Subagent result",
         wait_until_idle: bool = False,
         on_send: Callable[[], None] | None = None,
+        abandon: Callable[[], bool] | None = None,
     ) -> None:
         """Inject a message into the conversation and trigger a response.
 
@@ -1084,7 +1085,9 @@ class OpenAIRealtimeClient:
         With ``wait_until_idle`` the session is configured and greeted, and a
         reply under way is finished first: the provider would reject a second
         ``response.create`` and leave the message unanswered. ``on_send`` is
-        called when the message is handed to the session.
+        called when the message is handed to the session. ``abandon`` is asked
+        after each wait: a farewell that ends in a hangup finishes without a
+        follow-up reply, and nothing may be said after it.
         """
         if not wait_until_idle:
             await self._send_injected(text, label, on_send=on_send)
@@ -1092,10 +1095,15 @@ class OpenAIRealtimeClient:
         await self.wait_until_ready()
         async with self._tool_response_lock:
             await self._wait_response_idle()
-            if self._closing:  # The call ended while this waited its turn.
+            # The call ended, or is about to, while this waited its turn.
+            if self._closing or (abandon is not None and abandon()):
                 return
             await self._send_injected(
-                text, label, on_send=on_send, before_reply=self._wait_response_idle
+                text,
+                label,
+                on_send=on_send,
+                before_reply=self._wait_response_idle,
+                abandon=abandon,
             )
 
     async def _wait_response_idle(self) -> None:
@@ -1108,6 +1116,7 @@ class OpenAIRealtimeClient:
         label: str,
         on_send: Callable[[], None] | None = None,
         before_reply: Callable[[], Awaitable[None]] | None = None,
+        abandon: Callable[[], bool] | None = None,
     ) -> None:
         logger.info(f"Injecting message: {text[:100]}...")
         # A subagent task spawned from a tool callback inherits that tool's
@@ -1135,7 +1144,7 @@ class OpenAIRealtimeClient:
             # A reply can start while the item is sent.
             if before_reply is not None:
                 await before_reply()
-                if self._closing:
+                if self._closing or (abandon is not None and abandon()):
                     return
             await self._send_event("response.create", {})
         finally:

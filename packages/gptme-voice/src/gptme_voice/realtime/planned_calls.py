@@ -233,12 +233,15 @@ def _brief_delivered(
 def _keeps_later_call(answer: str) -> bool:
     """Whether an answer to the skip question asks for the later call anyway.
 
-    A wrong yes only leaves the call scheduled; a wrong no asks once more.
+    A wrong yes ends the questions, so the scheduled call rings: "Yeah, no, that
+    covers it" is assent, and a bare "no" counts only as the way the answer
+    begins. A wrong no asks once more.
     """
     answer = re.sub(r"\bno (?:need|problem|worries)\b", "", answer.lower())
     return bool(
-        re.search(
-            r"\b(?:no|nope|nah|keep|still (?:call|want)|call me)\b|"
+        re.match(r"\W*no\b", answer)
+        or re.search(
+            r"\b(?:nope|nah|keep|still (?:call|want)|call me)\b|"
             r"(?:don.t|do not|not) (?:skip|cancel)\b",
             answer,
         )

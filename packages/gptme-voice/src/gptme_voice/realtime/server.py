@@ -3094,7 +3094,7 @@ class VoiceServer:
                             )
                             assert playback is not None
                             async with playback.send_lock:
-                                playback.audio_sent()
+                                playback.audio_sent(len(payload))
                                 await self._send_to_twilio(
                                     websocket, _stream_sid, payload
                                 )
@@ -3201,6 +3201,7 @@ class VoiceServer:
                                 and not stream.hangup_task.done()
                             ),
                             attempted=fulfill_attempts,
+                            cuts=stream.cuts,
                         )
                         self._live_calls.open(live_call)
                     body_adapter = self._body_adapter_for_websocket(

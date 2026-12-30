@@ -47,7 +47,7 @@ class _Client:
     async def disconnect(self, **_kwargs):
         pass
 
-    async def inject_message(self, text, *, label, wait_until_idle, on_send):
+    async def inject_message(self, text, *, label, wait_until_idle, on_send, abandon):
         assert wait_until_idle
         if self.fail:
             raise RuntimeError("socket closed")
@@ -386,6 +386,64 @@ def test_a_waiting_injection_asks_for_nothing_once_the_call_is_closing():
         assert socket.sent == []
 
     asyncio.run(main())
+
+
+def test_a_request_waiting_behind_a_farewell_is_not_spoken_after_it():
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+        await client._handle_event({"type": "response.created"})
+        ending = False
+        sent = []
+        task = asyncio.create_task(
+            client.inject_message(
+                "x",
+                wait_until_idle=True,
+                on_send=lambda: sent.append(1),
+                abandon=lambda: ending,
+            )
+        )
+        await asyncio.sleep(0.01)
+        # The farewell's hangup was requested; its reply asks for no follow-up.
+        ending = True
+        await client._handle_event({"type": "response.done"})
+        await task
+        assert socket.sent == [] and sent == []
+
+    asyncio.run(main())
+
+
+def test_a_hangup_while_the_item_is_sent_asks_for_no_reply():
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+        ending = False
+
+        async def hang_up(event):
+            nonlocal ending
+            ending = True
+
+        socket.on_send = hang_up
+        await client.inject_message("x", wait_until_idle=True, abandon=lambda: ending)
+        assert _types(socket) == ["conversation.item.create"]
+
+    asyncio.run(main())
+
+
+def test_a_reply_the_caller_spoke_over_is_not_the_delivery():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    at = "2026-12-30T09:00:00.000"
+    injected = _Injected(LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at=at)
+    reply = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T09:00:01.000")
+    # Generation is done, but the caller spoke over the first seconds of playback.
+    assert injected.was_spoken([reply], set())
+    assert not injected.was_spoken([reply], set(), ["2026-12-30T09:00:03.000"])
+    # Its repetition afterwards is the delivery.
+    again = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T09:00:08.000")
+    assert injected.was_spoken([reply, again], set(), ["2026-12-30T09:00:03.000"])
+    # A cut before the request arrived belongs to an earlier reply.
+    assert injected.was_spoken([reply], set(), ["2026-12-30T08:59:00.000"])
 
 
 def test_injection_and_a_tool_result_do_not_request_replies_together():

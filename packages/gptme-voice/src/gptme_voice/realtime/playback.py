@@ -3,12 +3,18 @@
 import asyncio
 import json
 import logging
+import time
+
+from .call_record import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
 # Safety bound for a lost provider response.done or Twilio mark, not a pause
 # added to successful calls. Normal hangup proceeds as soon as playback ends.
 HANGUP_DRAIN_TIMEOUT_SECONDS = 30.0
+
+# Twilio media is 8 kHz mu-law: one byte per sample.
+_TWILIO_BYTES_PER_SECOND = 8000
 
 
 class TwilioPlayback:
@@ -37,6 +43,13 @@ class TwilioPlayback:
         self._mark_number = 0
         self._pending_mark: str | None = None
         self._played = asyncio.Event()
+        # When the audio sent so far will have been played, if played in real
+        # time. Generation outruns playback, so a reply's text can be complete
+        # while the caller has heard only its opening.
+        self._playing_until = 0.0
+        # When the caller spoke over a reply that was still generating or
+        # playing. The transcript holds what was generated, not what was heard.
+        self.cuts: list[str] = []
 
     def response_started(self) -> None:
         # The provider runs one response at a time, so every late event of an
@@ -49,14 +62,21 @@ class TwilioPlayback:
     def response_finished(self) -> None:
         self._response_done.set()
 
-    def audio_sent(self) -> None:
+    def audio_sent(self, size: int = 0) -> None:
         self._revision += 1
+        now = time.monotonic()
+        self._playing_until = (
+            max(now, self._playing_until) + size / _TWILIO_BYTES_PER_SECOND
+        )
 
     def acknowledge(self, name: str) -> None:
         if name == self._pending_mark:
             self._played.set()
 
     def cancel_hangup(self) -> None:
+        if not self._response_done.is_set() or time.monotonic() < self._playing_until:
+            self.cuts.append(utc_now_iso())
+        self._playing_until = 0.0
         self.interrupted = True
         if self.hangup_task is not None and not self.terminating:
             self.hangup_task.cancel()

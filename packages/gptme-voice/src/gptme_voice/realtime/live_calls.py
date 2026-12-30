@@ -74,6 +74,30 @@ def _spoken(transcript: Sequence[object]) -> set[str]:
     return set(_words(" ".join(_turns(transcript, "assistant"))))
 
 
+def _uncut(turns: list[object], cuts: Sequence[str]) -> list[object]:
+    """The turns the caller did not speak over.
+
+    A cut belongs to the assistant turn that started last before it. Turns
+    without a start time are kept.
+    """
+    starts = [getattr(turn, "at", None) for turn in turns]
+    cut: set[int] = set()
+    for moment in cuts:
+        owner = max(
+            (
+                index
+                for index, start in enumerate(starts)
+                if start is not None
+                and start <= moment
+                and getattr(turns[index], "role", None) == "assistant"
+            ),
+            default=None,
+        )
+        if owner is not None:
+            cut.add(owner)
+    return [turn for index, turn in enumerate(turns) if index not in cut]
+
+
 @dataclass
 class _Injected:
     request: LiveRequest
@@ -82,19 +106,30 @@ class _Injected:
     task: asyncio.Task[None] | None = None
 
     def was_spoken(
-        self, transcript: Sequence[object], attempted: Collection[str]
+        self,
+        transcript: Sequence[object],
+        attempted: Collection[str],
+        cuts: Sequence[str] = (),
     ) -> bool:
-        """Whether the assistant conveyed the request after receiving it."""
+        """Whether the assistant conveyed the request after receiving it.
+
+        ``cuts`` are the times the caller spoke over a reply still generating or
+        playing. The transcript holds what was generated, so a cut reply may
+        hold the whole brief of which the caller heard the opening.
+        """
         # A reply already under way when the request arrived is not a reaction to
         # it: turns are stamped with the time their speech started.
         at = self.at
         if at is None:
             return False
-        after = [
-            turn
-            for turn in transcript[self.turns_before :]
-            if (getattr(turn, "at", None) or at) >= at
-        ]
+        after = _uncut(
+            [
+                turn
+                for turn in transcript[self.turns_before :]
+                if (getattr(turn, "at", None) or at) >= at
+            ],
+            cuts,
+        )
         if not any(turn.strip() for turn in _turns(after, "assistant")):
             return False
         words = set(_words(self.request.text))
@@ -133,9 +168,13 @@ class LiveCall:
     is_ending: Callable[[], bool]
     # Plan IDs the agent tried to fulfill on this call (shared with the server).
     attempted: Collection[str]
+    # When the caller spoke over a reply still generating or playing (shared
+    # with the playback; empty without Twilio playback).
+    cuts: Sequence[str] = ()
     # None until the realtime client is connected. It waits for the session to be
     # configured itself.
-    # Called with the message and ``on_send``, to be called as it is handed over.
+    # Called with the message, ``on_send`` (to be called as it is handed over)
+    # and ``abandon`` (true once the call is ending).
     inject: Callable[..., Awaitable[None]] | None = None
     injected: dict[str, _Injected] = field(default_factory=dict)
 
@@ -189,7 +228,7 @@ class LiveCalls:
 
         This is not a fulfillment receipt: it claims no caller confirmation.
         """
-        if not injected.was_spoken(call.transcript, call.attempted):
+        if not injected.was_spoken(call.transcript, call.attempted, call.cuts):
             return False
         request = injected.request
         self._delivered.add(request.request_id)
@@ -260,7 +299,9 @@ class LiveCalls:
             injected.at = utc_now_iso()
 
         try:
-            await inject(injected.request.message(), on_send=on_send)
+            await inject(
+                injected.request.message(), on_send=on_send, abandon=call.is_ending
+            )
         except Exception:
             # Forgotten, so the scheduler's next poll tries again.
             logger.exception("Could not inject request %s", request_id)

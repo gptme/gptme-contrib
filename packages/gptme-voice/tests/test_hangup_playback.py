@@ -420,3 +420,23 @@ def test_transcription_after_next_response_start_keeps_fallback(monkeypatch):
         await playback.hangup_task
 
     asyncio.run(run())
+
+
+def test_caller_speech_cuts_only_a_reply_still_generating_or_playing():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.cancel_hangup()  # Nothing is playing: not a cut.
+        assert playback.cuts == []
+        playback.response_started()
+        playback.cancel_hangup()  # Still generating.
+        assert len(playback.cuts) == 1
+        playback.response_finished()
+        playback.audio_sent(8000 * 60)  # A minute of audio is queued.
+        playback.cancel_hangup()  # Still playing.
+        assert len(playback.cuts) == 2
+        playback.cancel_hangup()  # The clear emptied the buffer.
+        assert len(playback.cuts) == 2
+
+    asyncio.run(run())
