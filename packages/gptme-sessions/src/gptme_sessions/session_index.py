@@ -537,16 +537,18 @@ def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]
     snapshot covers, which changed since the last build, and which are missing.
     Sources whose file identity changed (including atomic rewrites with the
     same size and timestamp) are omitted so callers schedule a rebuild without
-    changing the public fingerprint tuple. Missing sources are omitted too.
+    changing the public fingerprint tuple. Missing sources are omitted too, and
+    those that still wait for a version upgrade (:func:`.index_upgrade.outdated`).
     Raises :class:`IndexMissing` if the index is unusable.
     """
     with closing(open_reader(path)) as conn:
         fingerprints = {}
+        outdated = index_upgrade.outdated(conn)
         for source, size, mtime_ns, file_id in conn.execute(
             "SELECT path, size, mtime_ns, file_id FROM files WHERE error IS NULL"
         ):
             try:
-                if _source_identity(Path(source)) == file_id:
+                if source not in outdated and _source_identity(Path(source)) == file_id:
                     fingerprints[source] = (size, mtime_ns)
             except OSError:
                 continue
@@ -1156,6 +1158,7 @@ def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
         " (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, file_id TEXT)"
     )
     rows = []
+    outdated = index_upgrade.outdated(conn)
     for source, expected in sources.items():
         source = Path(source)
         canonical = source.resolve()
@@ -1165,7 +1168,7 @@ def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
             raise SessionIndexError("invalid source fingerprint")
         try:
             file_id = _source_identity(source)
-            if _source_fingerprint(source) != expected:
+            if str(source) in outdated or _source_fingerprint(source) != expected:
                 continue
         except OSError:
             continue

@@ -185,8 +185,10 @@ def test_archived_session_waits_for_a_run_that_can_read_its_bundle(env: Env) -> 
 
     assert env.build().reparsed == 0
     assert "find the zebra" in env.texts()
+    assert index_upgrade.due_share(env.index) == 0.25  # waits for its bundle
     assert env.build(archives=[env.bundles]).reparsed == 1
     assert f"v{V + 1} find the zebra" in env.texts()
+    assert index_upgrade.due_share(env.index) == 0
 
 
 @pytest.mark.parametrize("failure", ["missing-bundle", "parse-error"])
@@ -481,3 +483,67 @@ def test_archived_collision_does_not_consume_the_bundle_upgrade(
     assert "unrelated replacement" not in env.texts()
     assert env.build(archives=[env.bundles]).reparsed == 0
     assert index_upgrade.due_share(env.index) == 0  # work moved to the bundle queue, then finished
+
+
+def _scoped_hits(env: Env, source: Path, word: str) -> list[str]:
+    scope = {source: session_index.source_fingerprint(source)}
+    found = session_index.search_index(word, path=env.index, sources=scope)
+    return [r.path for r in found.results]
+
+
+def _assert_scoped_readers(env: Env, source: Path, word: str, served: bool) -> None:
+    """Scoped callers cite turn numbers of the current parser, or read the file themselves."""
+    assert (str(source) in session_index.indexed_fingerprints(env.index)) == served
+    assert _scoped_hits(env, source, word) == ([str(source)] if served else [])
+    scope = {source: session_index.source_fingerprint(source)}
+    if served:
+        assert session_index.read_turns(str(source), path=env.index, sources=scope)[1] == 1
+    else:
+        with pytest.raises(session_index.SessionIndexError, match="stale indexed source"):
+            session_index.read_turns(str(source), path=env.index, sources=scope)
+
+
+def test_restored_source_is_not_served_to_scoped_readers_before_its_upgrade(
+    env: Env, tmp_path: Path
+) -> None:
+    env.build()
+    victim, other = env.cc
+    _assert_scoped_readers(env, victim, "zebra", served=True)
+    env.deploy(V + 1, "claude-code")
+    away = tmp_path / "away.jsonl"
+    victim.rename(away)
+    victim.symlink_to(tmp_path / "unmounted.jsonl")
+    assert env.build(paths=env.gptme).failed == 1
+    victim.unlink()
+    away.rename(victim)  # the same bytes, stat and inode as in the old index
+
+    _assert_scoped_readers(env, victim, "zebra", served=False)
+    _assert_scoped_readers(env, other, "okapi", served=True)
+    assert "find the zebra" in env.texts()  # the snapshot keeps it
+
+    env.build(paths=env.gptme)
+    _assert_scoped_readers(env, victim, "zebra", served=True)
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_archived_session_restored_before_its_bundle_was_read_is_upgraded(
+    env: Env, tmp_path: Path, rebuilt: bool
+) -> None:
+    archive.seal(env.cc, env.bundles, older_than_days=7)
+    env.build(archives=[env.bundles])
+    victim = env.cc[0]
+    away = tmp_path / "away.jsonl"
+    victim.rename(away)
+    env.build(archives=[env.bundles])
+    env.deploy(V + 1, *([] if rebuilt else ["claude-code"]))
+    env.build()  # no bundles: the archived session waits
+    assert index_upgrade.due_share(env.index) == 0.25
+    away.rename(victim)
+    _assert_scoped_readers(env, victim, "zebra", served=False)
+
+    env.build(paths=env.gptme)  # still without bundles, and the file is not named
+    env.build(paths=env.gptme)
+
+    assert f"v{V + 1} find the zebra" in env.texts()
+    assert index_upgrade.due_share(env.index) == 0
+    _assert_scoped_readers(env, victim, "zebra", served=True)

@@ -412,7 +412,8 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
   transcript that cannot be read keeps its old turns, as in any `index` run. Failed upgrade
   reads, including parser errors, stay due and are retried on later runs even if the file has
   not changed, without holding the version back; archived sessions wait for a run
-  that can read their bundles. In-place upgrades keep existing ledger fields when no records
+  that can read their bundles. Until then `search` shows their old turns, but searches and reads
+  limited to given sources treat them like a changed file. In-place upgrades keep existing ledger fields when no records
   are supplied, unlike rebuilds. An unrelated or unreadable file at an archived path is tried
   again on each run: keeping the archived fingerprint is necessary to find its sealed bundle,
   rather than replacing that fingerprint with the unrelated file's.

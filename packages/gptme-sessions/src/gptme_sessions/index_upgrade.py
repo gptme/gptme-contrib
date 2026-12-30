@@ -29,6 +29,9 @@ UPGRADES: dict[int, tuple[str, ...] | None] = {19: None}
 _TARGET = "upgrading_to"  # meta key: sessions due for this version are listed in upgrade_due
 
 
+_DUE_TABLE = "CREATE TABLE IF NOT EXISTS upgrade_due (path TEXT PRIMARY KEY)"
+
+
 def _target(conn: sqlite3.Connection) -> int | None:
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (_TARGET,)).fetchone()
     return int(row[0]) if row else None
@@ -77,7 +80,8 @@ def _touched(harnesses: Collection[str]) -> tuple[str, tuple[object, ...]]:
 def due_share(path: Path) -> float | None:
     """Share of indexed turns due for a version upgrade, from 0 to 1.
 
-    Includes sources still due from a finished run, even at the current version.
+    Includes what a finished run left due, even at the current version: sources it
+    could not read, and archived sessions that wait for their bundle.
     Returns 0 when there is no index yet, or None if the next run builds or
     continues a second index instead.
 
@@ -92,7 +96,7 @@ def due_share(path: Path) -> float | None:
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
         harnesses = _steps(session_index._stored_version(conn), _target(conn)) or set()
         where, params = _touched(harnesses)
-        left = due(conn)
+        left = outdated(conn)
         total = again = 0
         for source, turns, touched in conn.execute(
             f"SELECT s.path, s.turn_count, {where}"  # noqa: S608
@@ -114,7 +118,7 @@ def begin(conn: sqlite3.Connection) -> None:
         return
     harnesses = _steps(version, target)
     assert harnesses is not None, "the caller checked needs_rebuild()"
-    conn.execute("CREATE TABLE IF NOT EXISTS upgrade_due (path TEXT PRIMARY KEY)")
+    conn.execute(_DUE_TABLE)
     where, params = _touched(harnesses)
     conn.execute(
         "INSERT OR IGNORE INTO upgrade_due SELECT f.path FROM files f"  # noqa: S608
@@ -137,6 +141,21 @@ def due(conn: sqlite3.Connection) -> set[str]:
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'upgrade_due'").fetchone():
         return set()
     return {path for (path,) in conn.execute("SELECT path FROM upgrade_due")}
+
+
+def add_due(conn: sqlite3.Connection, paths: Collection[str]) -> None:
+    if paths:
+        conn.execute(_DUE_TABLE)
+        conn.executemany("INSERT OR IGNORE INTO upgrade_due VALUES (?)", [(p,) for p in paths])
+
+
+def outdated(conn: sqlite3.Connection) -> set[str]:
+    """Sessions whose rows an older parser wrote, though the index is current.
+
+    The rows stay for a search of the snapshot. Their turn numbers may not be the
+    current parser's, so callers that cite sources must read the file instead.
+    """
+    return due(conn) | archived_rows.reparse_pending(conn)
 
 
 def done(conn: sqlite3.Connection, path: str) -> None:

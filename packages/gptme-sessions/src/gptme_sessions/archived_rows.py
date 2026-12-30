@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from itertools import product
 from pathlib import Path
 
-from . import session_index
+from . import index_upgrade, session_index
 from .agy import full_companion_path, restore_truncated_fields
 from .archive import SealedMember, iter_verified, verify_members
 from .compressed import COMPRESSED_SUFFIX
@@ -295,6 +295,18 @@ def take_reparse_pending(conn: sqlite3.Connection) -> tuple[bool, list[str] | No
     return True, only if isinstance(only, list) else None
 
 
+def reparse_pending(conn: sqlite3.Connection) -> set[str]:
+    """Archived sessions that still wait for that re-read."""
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (REPARSE_PENDING,)).fetchone()
+    if row is None:
+        return set()
+    only = json.loads(row[0])
+    archived = {
+        path for (path,) in conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL")
+    }
+    return archived.intersection(only) if isinstance(only, list) else archived
+
+
 def sealed_as(path: str, stored: Fingerprint, sealed: Sealed) -> tuple[SealedMember, ...] | None:
     """The sealed members holding exactly the bytes a ``files`` row describes.
 
@@ -382,9 +394,12 @@ def archive_gone(
     # session, and an unrelated one at the same path must not take the rows.
     marked = conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL").fetchall()
     back = [row for row in marked if os.path.lexists(row[0]) and _is_indexed_file(row[0], known)]
+    pending = reparse_pending(conn)
     conn.executemany(
         "UPDATE sessions SET archived_at = NULL WHERE path = ? AND archived_prefix = 0", back
     )
+    # No longer archived, so the re-read from a bundle passes them by.
+    index_upgrade.add_due(conn, pending - reparse_pending(conn))
     # Seen again unchanged, so the prune that meant to remove it was killed first.
     conn.executemany("UPDATE sessions SET prune_prefix = NULL WHERE path = ?", back)
     if not gone:
