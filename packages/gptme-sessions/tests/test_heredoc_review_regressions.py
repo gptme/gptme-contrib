@@ -994,3 +994,47 @@ def test_conditional_descriptor_can_overwrite_a_script(
     writer = f"bash -c 'cat alias.sh >&{descriptor}' {descriptor}>{destination}"
     command = _SCRIPT.format("# first\n" + _WRITES_B) + f"{_CUT} && {writer}; bash run.sh"
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+_FIRST = "# first\n" + _WRITES_B
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("setup", "later", "written"),
+    [
+        # Replacing a bounded copy with a link to the script: the whole script can run.
+        ("", 'head -n 1 a.sh > run.sh; ln -sf "$PWD/a.sh" run.sh; bash run.sh', ["a.sh", "b.md"]),
+        ("", "head -n 1 a.sh > run.sh; ln -sf a.sh run.sh; bash run.sh", ["a.sh", "b.md"]),
+        ("", 'head -n 1 a.sh > run.sh; ln -s --force "$PWD/a.sh" run.sh; bash run.sh', None),
+        ("", 'head -n 1 a.sh > run.sh; ln -sfT "$PWD/a.sh" run.sh; bash run.sh', None),
+        ("", 'head -n 1 a.sh > run.sh; ln -sb "$PWD/a.sh" run.sh; bash run.sh', None),
+        ("", 'head -n 1 a.sh > run.sh; ln -f "$PWD/a.sh" run.sh; bash run.sh', None),
+        (
+            "mkdir d\n",
+            'head -n 1 a.sh > d/a.sh; ln -sf -t d "$PWD/a.sh"; bash d/a.sh',
+            None,
+        ),
+        ("mkdir d\n", "head -n 1 a.sh > d/a.sh; ln -sf -t d ../a.sh; bash d/a.sh", None),
+        (
+            "mkdir d\n",
+            "head -n 1 a.sh > d/a.sh; ln -sf --target-directory=d ../a.sh; bash d/a.sh",
+            None,
+        ),
+        ("mkdir d\n", "head -n 1 a.sh > d/run.sh; ln -sf ../a.sh d/run.sh; bash d/run.sh", None),
+        # Without -f ln leaves an existing destination as it was, so the cut copy stays cut.
+        ("", 'head -n 1 a.sh > run.sh; ln -s "$PWD/a.sh" run.sh; bash run.sh', ["a.sh"]),
+        # A link to a cut copy is as cut as the copy.
+        ("", "head -n 1 a.sh > run.sh; ln -sf run.sh x.sh; bash x.sh", ["a.sh"]),
+        ("", "head -n 1 a.sh > run.sh; ln run.sh x.sh; bash x.sh", ["a.sh"]),
+        # dd replaces its output file like a copy.
+        ("", "head -n 1 a.sh > run.sh; dd if=a.sh of=run.sh 2>/dev/null; bash run.sh", None),
+        ("", 'head -n 1 a.sh > run.sh; dd if="$PWD/a.sh" of=run.sh 2>/dev/null; bash run.sh', None),
+        ("", "head -n 1 a.sh > run.sh; dd if=run.sh of=x.sh 2>/dev/null; bash x.sh", ["a.sh"]),
+    ],
+)
+def test_link_and_dd_replacements_invalidate_a_cut_copy(
+    tmp_path, monkeypatch, tree_sitter, setup, later, written
+):
+    command = setup + _SCRIPT.format(_FIRST) + later
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, written or ["a.sh", "b.md"])
