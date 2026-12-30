@@ -416,3 +416,38 @@ def test_line_chart_without_usable_targets_is_unchanged() -> None:
     assert c.line_chart(*args, targets={}) == plain
     assert c.line_chart(*args, targets={"other": [(9, "x")]}) == plain
     assert c.line_chart(*args, targets={"s": [None, (float("nan"), "x")]}) == plain
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_heatmap_handles_non_finite_cells(bad: float) -> None:
+    html = c.heatmap("H", ["r1"], ["c1", "c2"], [[bad, 1.0]])
+    assert 'fill="var(--viz-track)"' in html
+    assert 'fill="var(--viz-seq6)"' in html
+
+
+def test_heatmap_clamps_negative_cells_to_valid_seq_var() -> None:
+    html = c.heatmap("H", ["r1"], ["c1", "c2"], [[-10.0, 10.0]])
+    assert "var(--viz-seq-" not in html
+    assert 'fill="var(--viz-seq1)"' in html
+    assert 'fill="var(--viz-seq6)"' in html
+
+    all_neg = c.heatmap("H", ["r1"], ["c1", "c2"], [[-10.0, -1.0]])
+    assert "var(--viz-seq-" not in all_neg
+    assert 'fill="var(--viz-seq1)"' in all_neg
+    assert 'fill="var(--viz-seq6)"' not in all_neg
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_line_chart_dumbbell_waterfall_handle_non_finite(bad: float) -> None:
+    line_html = c.line_chart(
+        "T", ["a", "b"], [("s", [1.0, 2.0])], baseline=bad, baseline_label="base"
+    )
+    assert "stroke-dasharray" not in line_html
+
+    db_html = c.dumbbell("T", [("item", bad, 1.0), ("item2", 2.0, bad)])
+    assert "<circle" in db_html
+    assert "nan" not in db_html.lower()
+
+    wf_html = c.waterfall("T", [("step1", 5.0), ("step2", bad)])
+    assert "Known:" in wf_html
+    assert 'stroke-dasharray="4 3"' in wf_html
