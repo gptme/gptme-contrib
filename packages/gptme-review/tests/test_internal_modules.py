@@ -179,10 +179,11 @@ def _module(*lines: str) -> dict:
 @pytest.mark.parametrize(
     "lines",
     [
-        # gptme#7586: gptme/util/processes.py tags a child and finds it again.
-        ['return {**os.environ, name: "1"}, f"{name}=1"'],
-        ["env = dict(os.environ)"],
-        ["env = os.environ.copy()"],
+        ['subprocess.Popen(cmd, env={**os.environ, name: "1"})'],
+        ["subprocess.run(", "    cmd,", "    env=dict(os.environ),", ")"],
+        ["subprocess.run(['é'], env=os.environ.copy())"],
+        ["asyncio.create_subprocess_exec(cmd, env={**os.environ, **extra})"],
+        # gptme#7586: gptme/util/processes.py finds the child it tagged.
         ['environ = Path(f"/proc/{entry}/environ").read_bytes()'],
         [
             'environ = Path(f"/proc/{entry}/environ").read_bytes()',
@@ -191,7 +192,7 @@ def _module(*lines: str) -> dict:
         ["from os import path", "x = environ"],
     ],
 )
-def test_a_copied_environment_or_a_local_named_environ_is_not_a_read(
+def test_a_childs_environment_or_a_local_named_environ_is_not_a_read(
     lines: list[str],
 ) -> None:
     assert new_modules_are_internal("fix(precommit): x", [_module(*lines)], {NEW})
@@ -207,7 +208,31 @@ def test_a_copied_environment_or_a_local_named_environ_is_not_a_read(
         ['x = os.environ["GPTME_X"]'],
         ["x = os.environ.get(name)"],
         ["import os as o", 'x = o.environ["GPTME_X"]'],
-        ['x = {**os.environ}["GPTME_X"]'.replace("{**os.environ}", "os.environ")],
+        ['x = {**os.environ}["GPTME_X"]'],
+        ['x = dict(os.environ)["GPTME_X"]'],
+        ['x = os.environ.copy().get("GPTME_X")'],
+        ["env = dict(os.environ)", 'x = env["GPTME_X"]'],
+        ["env = os.environ.copy()", 'x = env["GPTME_X"]'],
+        ['env = {**os.environ, name: "1"}'],
+        ["requests.post(u, json=os.environ.copy())"],
+        ["helper(env=os.environ.copy())"],
+        ['subprocess.run(cmd, env={**os.environ}["GPTME_X"])'],
+        ['subprocess.run(cmd, env={"A": os.environ})'],
+        ['subprocess.run(os.environ["GPTME_X"], env={**os.environ})'],
+        ['subprocess.run(cmd, env={**os.environ, "A": os.environ["GPTME_X"]})'],
+        ["from os import(environ)", "x = environ[name]"],
+        ["from os import \\", "    environ", "x = environ[name]"],
+        ["from os import (  # x )", "    environ,", ")", "x = environ[name]"],
+        ["from posix import environ", "x = environ[name]"],
+        ["from nt import environ", "x = environ[name]"],
+        ["from gptme.x import environ", "x = environ[name]"],
+        ["def f():", "    from os import *", "x = environ[name]"],
+        ["x = os. environ[name]"],
+        ["x = (os.", "    environ[name])"],
+        ["x = environ[name]", "this does not parse"],
+        ["# a\rb", "x = (os.", "    environ[name])"],
+        ['x = os.environb[b"GPTME_X"]'],
+        ['x = os.getenvb(b"GPTME_X")'],
     ],
 )
 def test_a_real_environment_read_still_counts(lines: list[str]) -> None:

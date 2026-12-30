@@ -8,6 +8,7 @@ the size bound still do.
 
 from __future__ import annotations
 
+import ast
 import re
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
@@ -27,7 +28,7 @@ _SURFACE_RE = re.compile(
     r"@click\.|\b(?:import|from) (?:click|argparse|typer)\b|\bBlueprint\(|"
     # A decorator called on an object registers something: a route, a command.
     r"@(?!functools\.|contextlib\.|dataclasses\.)\w+(?:\.\w+)+\(|\badd_url_rule\b|"
-    r"\benviron\b|\bgetenv\b|\bget_env\w*\("
+    r"\benvironb?\b|\bgetenvb?\b|\bget_env\w*\("
 )
 # `"module:function"` in any TOML form, or a table of scripts or plugins.
 _ENTRY_POINT_RE = re.compile(
@@ -38,15 +39,14 @@ _NAMED_ENV_READ_RE = re.compile(
     r"\b(?:environ(?:\.get\(|\[)|getenv\(|get_env\w*\()\s*([\"'])\w+\1"
 )
 
-
-# Copying the whole environment to hand it to a child reads no variable by name.
-_ENV_COPY_RE = re.compile(
-    r"\*\*\s*os\.environ\b|\bdict\(\s*os\.environ\s*\)|\bos\.environ\.copy\("
-)
-# A bare `environ` (a local name, or the `/proc/<pid>/environ` file) is the
-# process environment only when the module imports it from os.
+# A bare `environ` can be a local name or the `/proc/<pid>/environ` file.
 _BARE_ENVIRON_RE = re.compile(r"(?<![.\w\"'])environ\b")
-_FROM_OS_IMPORT_RE = re.compile(r"\bfrom\s+os\s+import\s+(?:\([^)]*\)|[^\n]*)")
+_CHILD_CALLS = {
+    *(f"subprocess.{f}" for f in ("Popen", "run", "call", "check_call")),
+    "subprocess.check_output",
+    "asyncio.create_subprocess_exec",
+    "asyncio.create_subprocess_shell",
+}
 
 
 def _lines(patch: str | None, sign: str) -> list[str]:
@@ -55,6 +55,69 @@ def _lines(patch: str | None, sign: str) -> list[str]:
         for line in (patch or "").split("\n")  # splitlines() also cuts at a form feed
         if line.startswith(sign) and not line.startswith(sign * 3)
     ]
+
+
+def _copied_environ(value: ast.expr) -> list[ast.expr]:
+    """The ``os.environ`` that ``value`` copies whole, if it is such a copy."""
+    found: list[ast.expr] = []
+    if isinstance(value, ast.Dict):
+        found = [v for k, v in zip(value.keys, value.values) if k is None]
+    elif isinstance(value, ast.Call) and ast.unparse(value.func) == "dict":
+        found = value.args
+    elif isinstance(value, ast.Call) and ast.unparse(value.func) == "os.environ.copy":
+        assert isinstance(value.func, ast.Attribute)
+        found = [value.func.value]
+    return [node for node in found if ast.unparse(node) == "os.environ"]
+
+
+def _without_harmless_environ(lines: list[str]) -> list[str]:
+    """Blank the mentions of ``environ`` in a whole module that read no variable.
+
+    Those are a copy passed straight to a child process as ``env=``, and a bare
+    ``environ`` that no import brings in. A copy that goes anywhere else can be
+    indexed later, so it stays. So does everything in a file that does not parse.
+    """
+    source = "\n".join(lines) + "\n"
+    if "\r" in source.replace("\r\n", "\n"):  # Python would count more lines
+        return lines
+    try:
+        nodes = list(ast.walk(ast.parse(source)))
+        copies = [
+            copy
+            for node in nodes
+            if isinstance(node, ast.Call) and ast.unparse(node.func) in _CHILD_CALLS
+            for keyword in node.keywords
+            if keyword.arg == "env"
+            for copy in _copied_environ(keyword.value)
+        ]
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return lines
+    imported = any(
+        alias.name in ("environ", "*")
+        for node in nodes
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    )
+    # `os. environ` and `os.` with `environ` on the next line only look bare.
+    attribute_lines = {
+        node.end_lineno
+        for node in nodes
+        if isinstance(node, ast.Attribute) and node.attr == "environ"
+    }
+    result = [
+        line
+        if imported or number in attribute_lines
+        else _BARE_ENVIRON_RE.sub("", line)
+        for number, line in enumerate(lines, 1)
+    ]
+    for copy in copies:
+        if copy.lineno == copy.end_lineno:
+            # Same length, so the offsets (in bytes) of a second copy still fit.
+            raw = result[copy.lineno - 1].encode()
+            start, end = copy.col_offset, copy.end_col_offset or 0
+            blanked = raw[:start] + b" " * (end - start) + raw[end:]
+            result[copy.lineno - 1] = blanked.decode()
+    return result
 
 
 def _path(entry: Mapping[str, Any]) -> str:
@@ -102,12 +165,9 @@ def new_modules_are_internal(
             return False
         if path not in new_modules and not _is_product(path):
             continue
-        # A new module's patch is the whole file, so its imports are all in view.
-        imports_environ = path not in new_modules or any(
-            "environ" in m or "*" in m
-            for m in _FROM_OS_IMPORT_RE.findall("\n".join(added))
-        )
-        for line in added:
+        # A new module's patch is the whole file, so it can be parsed.
+        scans = _without_harmless_environ(added) if path in new_modules else added
+        for line, scan in zip(added, scans):
             if path == "pyproject.toml" and _ENTRY_POINT_RE.search(line):
                 return False
             # `commands={` can stay an unchanged line above the new entry, or lie
@@ -118,9 +178,6 @@ def new_modules_are_internal(
                 and _NAMED_ENTRY_RE.match(line)
             ):
                 return False
-            scan = _ENV_COPY_RE.sub("", line)
-            if not imports_environ:
-                scan = _BARE_ENVIRON_RE.sub("", scan)
             if not _SURFACE_RE.search(scan):
                 continue
             if _SURFACE_RE.search(_NAMED_ENV_READ_RE.sub("", scan)):
