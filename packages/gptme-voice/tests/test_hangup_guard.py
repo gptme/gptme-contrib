@@ -68,6 +68,22 @@ async def test_hangup_goes_through_at_once(turns):
     assert hung_up == ["done"]
 
 
+@pytest.mark.asyncio
+async def test_unreadable_transcript_does_not_block_the_hangup():
+    hung_up: list[str | None] = []
+
+    async def on_hangup(reason: str | None) -> None:
+        hung_up.append(reason)
+
+    def broken() -> list[object]:
+        raise OSError("transcript store is gone")
+
+    bridge = GptmeToolBridge(on_hangup=on_hangup, transcript_provider=broken)
+    result = await bridge.handle_function_call("hangup", {"reason": "bye"})
+    assert result["status"] == "hanging_up"
+    assert hung_up == ["bye"]
+
+
 @pytest.mark.parametrize(
     "text",
     [

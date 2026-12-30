@@ -7,8 +7,11 @@ the assistant's own goodbye reaches the transcript after the tool call.
 
 from __future__ import annotations
 
+import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+
+logger = logging.getLogger(__name__)
 
 # A goodbye is often followed by a short extra turn ("yeah, thanks").
 _RECENT_CALLER_TURNS = 2
@@ -60,10 +63,27 @@ def caller_ended_call(caller_turns: Sequence[str]) -> bool:
 class UnrequestedHangupGuard:
     """Defer a hangup at most once per caller turn, so a caller is never trapped."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        transcript_provider: Callable[[], Sequence[object]] | None,
+        extract_turn: Callable[[object], tuple[str, str] | None],
+    ) -> None:
+        self._transcript_provider = transcript_provider
+        self._extract_turn = extract_turn
         self._deferred_at_turn = 0
 
-    def should_defer(self, caller_turns: Sequence[str]) -> bool:
+    def _caller_turns(self) -> list[str]:
+        if self._transcript_provider is None:
+            return []
+        try:
+            turns = map(self._extract_turn, self._transcript_provider() or [])
+            return [turn[1] for turn in turns if turn and turn[0] == "user"]
+        except Exception:
+            logger.exception("Could not read the transcript; not holding the hangup")
+            return []
+
+    def should_defer(self) -> bool:
+        caller_turns = self._caller_turns()
         # No caller words: voicemail, silence or no transcript. Nothing to judge.
         if not caller_turns or caller_ended_call(caller_turns):
             return False
