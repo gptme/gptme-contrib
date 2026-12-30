@@ -117,3 +117,26 @@ def test_a_range_git_cannot_read_is_left_to_lfs(
     (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
     _run(repo, sha, env)
     assert sha in log.read_text()
+
+
+@pytest.mark.parametrize(
+    ("content", "lfs_exit", "done"),
+    [("plain\n", 1, "1"), (POINTER, 0, "1"), (POINTER, 1, "")],
+)
+def test_repo_hook_is_told_whether_lfs_is_done(
+    tmp_path: Path,
+    lfs: tuple[dict[str, str], Path],
+    content: str,
+    lfs_exit: int,
+    done: str,
+) -> None:
+    env, _ = lfs
+    seen = tmp_path / "seen"
+    repo, _ = _repo(
+        tmp_path, f'#!/bin/sh\necho "done=$BOB_LFS_PREPUSH_DONE" > "{seen}"\n'
+    )
+    with (tmp_path / "bin" / "git-lfs").open("a") as stub:
+        stub.write(f"exit {lfs_exit}\n")
+    sha = _commit(repo, "file", content)
+    _push(repo, env, sha)
+    assert seen.read_text() == f"done={done}\n"

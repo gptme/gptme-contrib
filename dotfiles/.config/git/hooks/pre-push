@@ -781,8 +781,12 @@ _may_add_lfs_pointer() {
     )" || return 0
     [ "$found" != 0 ]
 }
-if command -v git-lfs >/dev/null 2>&1 && _may_add_lfs_pointer "$PUSH_REMOTE_NAME" "${2:-}"; then
-    printf '%s\n' "${STDIN_LINES[@]}" | git lfs pre-push "$@" 2>/dev/null || true
+_LFS_DONE=""  # set once this push needs no (further) upload
+if command -v git-lfs >/dev/null 2>&1; then
+    if ! _may_add_lfs_pointer "$PUSH_REMOTE_NAME" "${2:-}" ||
+       printf '%s\n' "${STDIN_LINES[@]}" | git lfs pre-push "$@" 2>/dev/null; then
+        _LFS_DONE=1
+    fi
 fi
 
 # --- Chain the repository's own .git/hooks/pre-push ---
@@ -795,7 +799,8 @@ fi
 #
 # The local guard may itself chain the global hook; BOB_SKIP_GLOBAL_PREPUSH=1
 # stops that direction, and BOB_SKIP_REPO_PREPUSH=1 (set for the child) stops a
-# global hook it calls from chaining back. Its slow scoped-test phase stays off
+# global hook it calls from chaining back. BOB_LFS_PREPUSH_DONE=1 tells it that
+# the LFS step above succeeded or had nothing to upload. Its slow scoped-test phase stays off
 # by default (the status quo, since the chain never ran); set
 # BOB_SKIP_PREPUSH_TESTS=0 to opt in.
 # Existing local hooks (including LFS/framework shims) are now authoritative:
@@ -809,7 +814,8 @@ if [ -z "${BOB_SKIP_REPO_PREPUSH:-}" ]; then
         _REPO_HOOK_RC=0
         # Process substitution preserves the hook's own exit status even if
         # it accepts without consuming stdin (the writer may get SIGPIPE).
-        BOB_SKIP_GLOBAL_PREPUSH=1 BOB_SKIP_REPO_PREPUSH=1 BOB_SKIP_PREPUSH_TESTS="${BOB_SKIP_PREPUSH_TESTS-1}" \
+        BOB_LFS_PREPUSH_DONE="$_LFS_DONE" \
+            BOB_SKIP_GLOBAL_PREPUSH=1 BOB_SKIP_REPO_PREPUSH=1 BOB_SKIP_PREPUSH_TESTS="${BOB_SKIP_PREPUSH_TESTS-1}" \
             "$_REPO_LOCAL_HOOK" "$@" < <(
                 if [ "${#STDIN_LINES[@]}" -gt 0 ]; then
                     printf '%s\n' "${STDIN_LINES[@]}"
