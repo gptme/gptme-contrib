@@ -105,6 +105,40 @@ def test_deliberate_tradeoff_remains_a_decision_not_a_proof_of_fix():
     assert shortfall({"fp": FP, "reason": "accepted-tradeoff"}) is None
 
 
+@pytest.mark.parametrize("reason", ["accepted-tradeoff", "fixed"])
+@pytest.mark.parametrize(
+    ("trailing", "is_decision"),
+    [
+        ("", True),
+        ("\n  ", True),
+        ("\n<!-- host signature -->", True),
+        (
+            '\n<!-- bob-ai-review-disposition {"fp":"another","reason":"other"} -->',
+            True,
+        ),
+        (" This is not my decision.", False),
+        ("\nThis is not my decision.\n<!-- host signature -->", False),
+        ("\n```", False),
+    ],
+)
+def test_only_terminal_stamps_authorize_a_resolved_finding(
+    reason, trailing, is_decision
+):
+    """Feed the real GitHub reply shape into the consuming merge predicate."""
+    stamped = thread({"fp": FP, "reason": reason, "sha": FIX})
+    reply = stamped["comments"]["nodes"][1]
+    reply["body"] = "Example: " + reply["body"] + trailing
+    result = gate._ai_review_disposition_shortfall(
+        ([], [stamped]),
+        marker={"sha": HEAD, "score": 3, "findings": [{"fp": FP, "severity": "P1"}]},
+        score=3,
+        head_sha=HEAD,
+        expected_author="TimeToBuildBob",
+        verify_fix=lambda sha, reviewed: sha == FIX and reviewed == REVIEWED,
+    )
+    assert (result is None) is is_decision
+
+
 def test_carried_retirement_cannot_bless_an_invalid_fix_for_a_current_finding():
     stamp = {"fp": FP, "reason": "fixed", "sha": FIX}
     carried = thread(stamp)

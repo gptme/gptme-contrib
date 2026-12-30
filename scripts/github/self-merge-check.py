@@ -1322,27 +1322,22 @@ def _ai_review_disposition_evidence(
     error = None
     latest = None
     evidence = _load_review_module("disposition_evidence")
+    replies = _load_review_module("disposition_reply")
     for node in nodes[1:]:
         if (node.get("author") or {}).get("login") != allowed:
             continue
-        for raw in _AI_REVIEW_DISPOSITION_FP_RE.findall(str(node.get("body") or "")):
-            try:
-                stamp = json.loads(raw)
-            except json.JSONDecodeError:
-                error = "unreadable disposition evidence"
-                continue
-            if isinstance(stamp, dict) and stamp.get("fp") == fp:
-                if stamp.get("reason") == "other":
-                    continue
-                latest = stamp
-                error = evidence.disposition_evidence_error(
-                    stamp,
-                    severity,
-                    verify_fix=verify_fix,
-                    reviewed_sha=str(
-                        (nodes[0].get("originalCommit") or {}).get("oid") or ""
-                    ),
-                )
+        stamp = replies._closing_stamp(
+            str(node.get("body") or ""), _AI_REVIEW_DISPOSITION_FP_RE, fp
+        )
+        if not stamp or stamp.get("reason") == "other":
+            continue
+        latest = stamp
+        error = evidence.disposition_evidence_error(
+            stamp,
+            severity,
+            verify_fix=verify_fix,
+            reviewed_sha=str((nodes[0].get("originalCommit") or {}).get("oid") or ""),
+        )
     return latest, error
 
 
