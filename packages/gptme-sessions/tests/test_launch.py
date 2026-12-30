@@ -711,3 +711,99 @@ def test_nested_wrapper_overrides_reach_the_single_ledger_row(tmp_path: Path) ->
         assert event["child_session_id"] == "explicit-sid-7"
         assert event["child_harness"] == "custom"
         assert event["persistence_off"] is True
+
+
+def test_nested_wrapper_ledger_option_selects_the_single_ledger(tmp_path: Path) -> None:
+    default_ledger = tmp_path / "default.jsonl"
+    custom_ledger = tmp_path / "custom.jsonl"
+    shim = _make_stub_bin(
+        tmp_path,
+        "gptme-sessions",
+        f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n',
+    )
+    proc = subprocess.run(
+        [
+            str(shim),
+            "launch",
+            "--",
+            str(shim),
+            "launch",
+            "--ledger",
+            str(custom_ledger),
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ],  # fmt: skip
+        env={**os.environ, LAUNCH_LEDGER_ENV: str(default_ledger)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert [e["event"] for e in read_launch_events(custom_ledger)] == ["start", "end"]
+    assert not default_ledger.exists()
+
+
+def test_unwritable_ledger_still_runs_child_and_keeps_exit_code(tmp_path: Path) -> None:
+    ledger_dir = tmp_path / "ledger-is-a-directory"
+    ledger_dir.mkdir()
+    marker = tmp_path / "ran"
+    code = run_launch(
+        [
+            sys.executable,
+            "-c",
+            f"import pathlib, sys; pathlib.Path({str(marker)!r}).touch(); sys.exit(42)",
+        ],
+        ledger_path=ledger_dir,
+    )
+    assert code == 42
+    assert marker.exists()
+
+
+def test_group_level_sessions_dir_wrapper_is_unwrapped_and_recorded_once(
+    tmp_path: Path,
+) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    shim = _make_stub_bin(
+        tmp_path,
+        "gptme-sessions",
+        f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n',
+    )
+    sessions_dir = tmp_path / "sessions"
+    assert _unwrap_nested_launch(
+        [
+            "gptme-sessions",
+            "--sessions-dir",
+            str(sessions_dir),
+            "launch",
+            "--",
+            "claude",
+            "-p",
+            "hi",
+        ]
+    ) == ("claude", "-p", "hi")
+    assert _unwrap_nested_launch(
+        ["gptme-sessions", f"--sessions-dir={sessions_dir}", "launch", "--", "claude"]
+    ) == ("claude",)
+    proc = subprocess.run(
+        [
+            str(shim),
+            "launch",
+            "--",
+            str(shim),
+            "--sessions-dir",
+            str(sessions_dir),
+            "launch",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ],  # fmt: skip
+        env={**os.environ, LAUNCH_LEDGER_ENV: str(ledger)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert [e["event"] for e in read_launch_events(ledger)] == ["start", "end"]

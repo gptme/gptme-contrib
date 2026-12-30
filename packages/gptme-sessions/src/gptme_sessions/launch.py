@@ -207,15 +207,30 @@ def _unwrap_nested_launch(cmd: Sequence[str]) -> tuple[str, ...]:
     return _unwrap_with_overrides(cmd)[0]
 
 
+def _launch_subcommand_index(items: Sequence[str]) -> int | None:
+    """Index of ``launch`` in ``gptme-sessions [--sessions-dir DIR] launch ...``, else None."""
+    if not items or Path(items[0]).name != "gptme-sessions":
+        return None
+    idx = 1
+    if idx < len(items):
+        if items[idx] == "--sessions-dir":  # group option; value is the next token
+            idx += 2
+        elif items[idx].startswith("--sessions-dir="):
+            idx += 1
+    if idx < len(items) and items[idx] == "launch":
+        return idx
+    return None
+
+
 def _unwrap_with_overrides(
     cmd: Sequence[str],
 ) -> tuple[tuple[str, ...], dict[str, str | bool]]:
     items = tuple(cmd)
     overrides: dict[str, str | bool] = {}
     while len(items) >= 3:
-        exe = Path(items[0]).name
-        if exe == "gptme-sessions" and items[1] == "launch":
-            inner, found = _parse_launch_wrapper(items[2:])
+        launch_idx = _launch_subcommand_index(items)
+        if launch_idx is not None:
+            inner, found = _parse_launch_wrapper(items[launch_idx + 1 :])
             if inner:
                 # An outer wrapper's explicit option beats an inner one's.
                 overrides = {**found, **overrides}
@@ -469,12 +484,18 @@ def run_launch(
         exit_code, _, _ = _exec_child_recording(cmd, passthrough_env, grace)
         return exit_code
 
-    target_ledger = ledger_path if ledger_path is not None else default_ledger_path()
     detected_caller_harness, detected_caller_sid = detect_caller(
         base_env, ancestry=process_ancestry_harnesses() if env is None else ()
     )
     meta = inspect_command(cmd)
     nested = nested_launch_overrides(cmd)
+    nested_ledger = nested.get("ledger")
+    if ledger_path is not None:
+        target_ledger = ledger_path
+    elif isinstance(nested_ledger, str) and nested_ledger:
+        target_ledger = Path(nested_ledger)
+    else:
+        target_ledger = default_ledger_path()
 
     launch_id = uuid.uuid4().hex
     resolved_host = (host or "").strip() or str(nested.get("host") or "") or host_name()
@@ -505,14 +526,21 @@ def run_launch(
         "persistence_off": resolved_persistence_off,
     }
 
-    append_launch_event(
-        target_ledger,
-        {
-            **common,
-            "event": "start",
-            "ts": _utc_now_iso(),
-        },
-    )
+    try:
+        append_launch_event(
+            target_ledger,
+            {
+                **common,
+                "event": "start",
+                "ts": _utc_now_iso(),
+            },
+        )
+    except OSError as exc:
+        # Bookkeeping must not stop the wrapped command from running.
+        print(
+            f"gptme-sessions launch: could not write start row to {target_ledger}: {exc}",
+            file=sys.stderr,
+        )
 
     child_env = dict(base_env)
     child_env[LAUNCH_ID_ENV] = launch_id
