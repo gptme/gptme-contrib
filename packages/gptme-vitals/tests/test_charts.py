@@ -465,7 +465,16 @@ def test_remaining_forms_handle_non_finite(bad: float) -> None:
     folded = c.ranked_bars("T", [("a", 4.0), ("b", 2.0), ("bad", bad)], limit=2)
     assert "Other (2, 1 unknown)" in folded and "<td>2</td>" in folded
 
+    # With nothing known in the tail, its total is unknown too, not zero.
+    unknown_tail = c.ranked_bars("T", [("a", 4.0), ("x", bad), ("y", bad)], limit=2)
+    assert "<td>Other (2, 2 unknown)</td><td>—</td>" in unknown_tail
+
     diverging = c.diverging_bars("T", [("a", 4.0), ("bad", bad)])
+    # One bar for the known row; the unknown one is outlined, not a tiny bar.
+    for html in (ranked, diverging):
+        assert html.count('stroke-dasharray="4 3"') == 1
+    assert len(re.findall(r'<path d="', ranked)) == 2
+    assert len(re.findall(r'<path d="', diverging)) == 1
     assert re.findall(r'<path d="[^"]+"', diverging)[0] in c.diverging_bars(
         "T", [("a", 4.0)]
     )
@@ -483,7 +492,7 @@ def test_remaining_forms_handle_non_finite(bad: float) -> None:
     )
 
     assert "—" in ranked and "—" in diverging
-    for html in (ranked, folded, diverging):
+    for html in (ranked, folded, unknown_tail, diverging):
         assert not re.search(r"\b(nan|inf)\b", html)
 
 

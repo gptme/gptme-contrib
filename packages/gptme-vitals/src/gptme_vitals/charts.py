@@ -69,6 +69,7 @@ __all__ = [
 
 #: Categorical slots, fixed order (never cycled). Index into ``--s1``..``--s6``.
 MAX_SERIES = 6
+UNKNOWN_HBAR_W = 20
 
 _BASE_CSS = """
 /* Ink, surface and grid follow the page's own tokens, so a chart matches its page
@@ -327,6 +328,14 @@ def _hbar_path(x: float, y: float, w: float, h: float, r: float = 4.0) -> str:
     return (
         f"M{x:.1f},{y:.1f}H{x + w - r:.1f}Q{x + w:.1f},{y:.1f} {x + w:.1f},{y + r:.1f}"
         f"V{y + h - r:.1f}Q{x + w:.1f},{y + h:.1f} {x + w - r:.1f},{y + h:.1f}H{x:.1f}Z"
+    )
+
+
+def _unknown_hbar(x: float, y: float, h: float, attrs: str = "") -> str:
+    """Dashed outline where a horizontal bar would start: a gap, never a zero."""
+    return (
+        f'<rect x="{x:.1f}" y="{y}" width="{UNKNOWN_HBAR_W}" height="{h}" rx="3" fill="none" '
+        f'stroke="var(--viz-ink2)" stroke-dasharray="4 3" {attrs}/>'
     )
 
 
@@ -801,7 +810,7 @@ def ranked_bars(
     emphasize: str | None = None,
 ) -> str:
     """Horizontal bars, largest first, one hue; the tail folds into 'Other'."""
-    # A non-finite value ranks last and keeps its row: no bar, labelled "—".
+    # A non-finite value ranks last and keeps its row, outlined and labelled "—".
     items = sorted(
         ((n, float(v or 0)) for n, v in items),
         key=lambda kv: (not _finite(kv[1]), -_num(kv[1])),
@@ -812,7 +821,8 @@ def ranked_bars(
         unknown = sum(not _finite(v) for v in tail)
         missing = f", {unknown} unknown" if unknown else ""
         other = f"Other ({len(tail)}{missing})"
-        items = items[: limit - 1] + [(other, sum(_num(v) for v in tail))]
+        rest = math.nan if unknown == len(tail) else sum(_num(v) for v in tail)
+        items = items[: limit - 1] + [(other, rest)]
     W, L, R, rowh, bh = 880, 150, 70, 26, 14
     H = rowh * len(items) + 6
     # A magnitude chart: scale by the largest absolute value and clamp
@@ -821,14 +831,19 @@ def ranked_bars(
     parts = []
     for i, (name, v) in enumerate(items):
         y = 4 + i * rowh
-        w = (W - L - R) * max(_num(v), 0.0) / vmax
         color = "var(--s1)" if emphasize in (None, name) else "var(--viz-deemph)"
+        if _finite(v):
+            w = (W - L - R) * max(v, 0.0) / vmax
+            bar = f'<path d="{_hbar_path(L, y, max(w, 0.5), bh)}" fill="{color}" pointer-events="none"/>'
+        else:
+            w = UNKNOWN_HBAR_W
+            bar = _unknown_hbar(L, y, bh, 'pointer-events="none"')
         label = name if len(name) <= 22 else name[:21] + "…"
         parts.append(
             f'<text x="{L - 8}" y="{y + bh - 2}" text-anchor="end">{escape(label)}</text>'
             f'<rect x="{L}" y="{y - 4}" width="{W - L}" height="{rowh - 2}" fill="transparent" '
             f'data-tip="{_tip(name, fmt_num(v, unit))}" tabindex="0"/>'
-            f'<path d="{_hbar_path(L, y, max(w, 0.5), bh)}" fill="{color}" pointer-events="none"/>'
+            f"{bar}"
             f'<text class="viz-val" x="{L + w + 6:.1f}" y="{y + bh - 2}">{escape(fmt_num(v, unit))}</text>'
         )
     parts.append(f'<line class="viz-axis" x1="{L}" x2="{L}" y1="0" y2="{H}"/>')
@@ -1043,10 +1058,16 @@ def diverging_bars(
     out = []
     for i, (name, v) in enumerate(items):
         y = 4 + i * rowh
-        # A non-finite value gets no bar and the label "—".
-        size = _num(v)
-        w = half * abs(size) / vmax
-        if size >= 0:
+        if not _finite(v):
+            tip = f'data-tip="{_tip(name, "unknown")}" tabindex="0"'
+            out.append(
+                f'<text x="{L - 8}" y="{y + bh - 2}" text-anchor="end">{escape(name[:24])}</text>'
+                f"{_unknown_hbar(mid, y, bh, tip)}"
+                f'<text class="viz-val" x="{mid + UNKNOWN_HBAR_W + 5:.1f}" y="{y + bh - 2}">—</text>'
+            )
+            continue
+        w = half * abs(v) / vmax
+        if v >= 0:
             d = _hbar_path(mid, y, max(w, 0.5), bh)
             tx, anchor = mid + w + 5, "start"
         else:
@@ -1057,10 +1078,10 @@ def diverging_bars(
                 else f"M{mid:.1f},{y}h{-max(w, 0.5):.1f}v{bh}h{max(w, 0.5):.1f}Z"
             )
             tx, anchor = mid - w - 5, "end"
-        sign = "+" if size > 0 else ""
+        sign = "+" if v > 0 else ""
         out.append(
             f'<text x="{L - 8}" y="{y + bh - 2}" text-anchor="end">{escape(name[:24])}</text>'
-            f'<path d="{d}" fill="{pos if size >= 0 else neg}" data-tip="{_tip(name, sign + fmt_num(v, unit))}" tabindex="0"/>'
+            f'<path d="{d}" fill="{pos if v >= 0 else neg}" data-tip="{_tip(name, sign + fmt_num(v, unit))}" tabindex="0"/>'
             f'<text class="viz-val" x="{tx:.1f}" y="{y + bh - 2}" text-anchor="{anchor}">{escape(sign + fmt_num(v, unit))}</text>'
         )
     out.append(f'<line class="viz-axis" x1="{mid}" x2="{mid}" y1="0" y2="{H - 18}"/>')
