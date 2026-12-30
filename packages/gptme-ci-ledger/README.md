@@ -20,6 +20,7 @@ To start with history, run `collect` once with `--hours 336 --jobs 250`.
 budget = 180                  # runner minutes per merged PR, until the repo has a budget file
 guards = ["cost", "repeats"]  # guards that may raise an alert; the others are only shown
 partial_on_pr = ["test.yml"]  # workflows that run only some of the tests on a pull request
+publish_on_master = ["images.yml"]  # publish from every master commit, so never a repeat there
 junit_artifacts = ["junit-*"] # artifacts with junit files, for the two test guards
 
 [limits]                      # optional, for all repositories

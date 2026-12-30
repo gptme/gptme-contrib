@@ -98,6 +98,7 @@ def repeats(repo: Repo, week: list[dict[str, Any]]) -> dict[str, Any]:
     A pull request's run tests the merge with its base, which GitHub does not name.
     So two runs on one pull request count when the branch's own tree is the same.
     A green draft proves nothing later: many workflows skip their long jobs there.
+    A workflow that publishes something has to run on master, whatever passed before.
     """
     order = {"draft": 0, "pr": 1, "queue": 2, "master": 2}
     green: dict[tuple[str, str], list[tuple[int, str, int]]] = defaultdict(list)
@@ -109,6 +110,8 @@ def repeats(repo: Repo, week: list[dict[str, Any]]) -> dict[str, Any]:
     repeated: dict[str, float] = defaultdict(float)
     for run in week:
         if not run["tree"] or run["stage"] not in order:
+            continue
+        if run["stage"] == "master" and run["workflow"] in repo.publish_on_master:
             continue
         partial = run["workflow"] in repo.partial_on_pr
         for other, completed, stage in green[run["workflow"], run["tree"]]:
