@@ -5,6 +5,7 @@ Provides thread-safe state management for tracking conversations,
 messages, and completion status across platforms.
 """
 
+import hashlib
 import json
 import os
 import tempfile
@@ -60,6 +61,36 @@ class MessageInfo:
         return cls(**data)
 
 
+# Longest ID that fits in a file name (NAME_MAX is 255 bytes) with what
+# ``_write_state`` puts around it: ``.<id>.json.<8 random characters>.tmp``.
+_MAX_PLAIN_NAME_BYTES = 236
+_DIGEST_PREFIX = "sha256-"
+
+
+def _file_stem(conversation_id: str) -> str:
+    """Return the file name (without suffix) that holds a conversation's state.
+
+    An ID that cannot be a file name is replaced by its digest. Raising would be
+    worse: callers record a message after sending it, and a failure at that point
+    makes them send it again. The state file keeps the original ID. Every other ID
+    is used as it is, so that existing state is still found. This module needs
+    ``fcntl``, so ``/`` is the only path separator.
+    """
+    try:
+        size = len(os.fsencode(conversation_id))
+    except UnicodeEncodeError:
+        size = None
+    if (
+        size is not None
+        and size <= _MAX_PLAIN_NAME_BYTES
+        and not {"/", "\0"} & set(conversation_id)
+        and not conversation_id.startswith(_DIGEST_PREFIX)  # cannot pose as a digest
+    ):
+        return conversation_id
+    raw = conversation_id.encode("utf-8", "surrogatepass")
+    return f"{_DIGEST_PREFIX}{hashlib.sha256(raw).hexdigest()}"
+
+
 def _write_state(state_file: Path, data: dict) -> None:
     """Write ``data`` atomically: a crash mid-write leaves the previous file intact."""
     fd, tmp = tempfile.mkstemp(dir=state_file.parent, prefix=f".{state_file.name}.", suffix=".tmp")
@@ -92,11 +123,11 @@ class ConversationTracker:
 
     def _get_state_file(self, conversation_id: str) -> Path:
         """Get path to state file for conversation."""
-        return self.state_dir / f"{conversation_id}.json"
+        return self.state_dir / f"{_file_stem(conversation_id)}.json"
 
     def _get_lock_file(self, conversation_id: str) -> Path:
         """Get path to lock file for conversation."""
-        return self.state_dir / f"{conversation_id}.lock"
+        return self.state_dir / f"{_file_stem(conversation_id)}.lock"
 
     def get_message_state(self, conversation_id: str, message_id: str) -> MessageInfo | None:
         """
