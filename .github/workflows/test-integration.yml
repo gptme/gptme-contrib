@@ -49,6 +49,7 @@ jobs:
         if: github.event.pull_request.draft != true
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # Need full history for git hook tests and merge-group/PR diffs
           fetch-depth: 0
 
