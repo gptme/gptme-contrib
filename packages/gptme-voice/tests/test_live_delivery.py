@@ -542,6 +542,22 @@ def test_injection_waits_for_the_caller_who_is_speaking():
     asyncio.run(main())
 
 
+def test_a_caller_who_starts_speaking_while_the_item_is_sent_is_not_spoken_over():
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+
+        async def caller_speaks(event):
+            await client._handle_event({"type": "input_audio_buffer.speech_started"})
+
+        socket.on_send = caller_speaks
+        # The reply to the caller has the item in its context.
+        assert await client.inject_message("x", wait_until_idle=True)
+        assert _types(socket) == ["conversation.item.create"]
+
+    asyncio.run(main())
+
+
 def test_injection_does_not_wait_forever_for_speech_that_gets_no_reply(monkeypatch):
     from gptme_voice.realtime import openai_client
 

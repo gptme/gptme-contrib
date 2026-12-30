@@ -322,6 +322,25 @@ def test_transcripts_are_segmented_by_turn() -> None:
     asyncio.run(_run())
 
 
+def test_a_waiting_message_goes_in_once_the_caller_is_being_answered() -> None:
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            ws.push({"type": "session.started", "session": {}})
+            ws.push(_heard("One more thing"))
+            await _settle()
+            task = asyncio.create_task(client.inject_message("x", wait_until_idle=True))
+            await _settle()
+            assert ws.types() == ["session.start"]
+            ws.push(_said("Sure."))
+            ws.push(_audio(0.2, loud=True))
+            await asyncio.wait_for(task, 2)
+            assert ws.types() == ["session.start", "session.commentary.append"]
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
 def test_unsupported_events_dropped_and_injected_text_becomes_commentary() -> None:
     async def _run() -> None:
         with pytest.MonkeyPatch.context() as mp:

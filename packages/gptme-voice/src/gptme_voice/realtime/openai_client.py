@@ -1184,6 +1184,10 @@ class OpenAIRealtimeClient:
                 await before_reply()
                 if self._closing or (abandon is not None and abandon()):
                     return False
+                if not self._caller_answered.is_set():
+                    # The caller started to speak. The provider replies to that
+                    # by itself, with this message in the conversation.
+                    return True
             await self._send_event("response.create", {})
             return True
         finally:

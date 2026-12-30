@@ -553,6 +553,7 @@ class GPTLiveClient(OpenAIRealtimeClient):
             )
         if started:
             self._response_started.set()  # a typed message waits for its reply
+            self._caller_answered.set()
         callback = self.on_response_start if started else self.on_response_end
         if callback:
             await self._call_callback(callback)
