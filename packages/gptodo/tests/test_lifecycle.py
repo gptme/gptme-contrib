@@ -148,6 +148,20 @@ def test_requeue_returns_active_to_backlog_but_not_elsewhere(tmp_path):
         mutate_task(path, patch={"state": "ready_for_review"}, strict=True, intent="requeue")
 
 
+def test_requeue_intent_allows_exactly_what_the_table_allows():
+    """The name is kept for old callers; it must not open an edge of its own."""
+    from gptodo.checker import VALID_TRANSITIONS
+    from gptodo.lifecycle import validate_transition
+
+    for old, targets in VALID_TRANSITIONS.items():
+        for new in VALID_TRANSITIONS:
+            if new in targets or new == old:
+                assert validate_transition(old, new, intent="requeue", strict=True) == new
+            else:
+                with pytest.raises(TransitionError):
+                    validate_transition(old, new, intent="requeue", strict=True)
+
+
 def test_stale_candidate_does_not_overwrite_terminal(tmp_path):
     path = write_task(tmp_path)
     mutate_task(path, patch={"state": "done"})
