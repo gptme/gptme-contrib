@@ -226,3 +226,14 @@ def test_comments_cache_does_not_cache_failed_read(tmp_path):
     )
     assert reads == 2
     assert lines[0] == "failed" and '"id":2' in lines[1]
+
+
+def test_persistent_comments_and_reviews_cache_files_are_private(tmp_path):
+    _run_with_cache(
+        tmp_path,
+        "umask 022; fetch_issue_comments_json o/r 7; fetch_pr_reviews_json o/r 7",
+        include_reviews=True,
+    )
+    for prefix in ("comments", "reviews"):
+        cache_file = tmp_path / "gh-cache" / f"{prefix}-o__r-7.json"
+        assert cache_file.stat().st_mode & 0o777 == 0o600

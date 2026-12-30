@@ -33,9 +33,11 @@ _activity_gate_cache_write() {
     local prefix=$1 repo=$2 number=$3 ttl=$4 payload=$5
     [ "${ACTIVITY_GATE_BYPASS_COMMENTS_CACHE:-0}" != "1" ] || return 0
     [ -n "${GH_CACHE_DIR:-}" ] && [ "${ttl:-0}" -gt 0 ] || return 0
-    local cache_file
+    local cache_file temp_file
     cache_file=$(_activity_gate_cache_path "$prefix" "$repo" "$number")
     mkdir -p "$GH_CACHE_DIR" 2>/dev/null || true
-    { printf '%s\n' "$payload" > "$cache_file.$BASHPID" && mv "$cache_file.$BASHPID" "$cache_file"; } 2>/dev/null \
-        || rm -f "$cache_file.$BASHPID" 2>/dev/null || true
+    # Comment and review bodies may be private; mktemp keeps them owner-only.
+    temp_file=$(mktemp "$cache_file.XXXXXX" 2>/dev/null) || return 0
+    { printf '%s\n' "$payload" > "$temp_file" && mv "$temp_file" "$cache_file"; } 2>/dev/null \
+        || rm -f "$temp_file" 2>/dev/null || true
 }
