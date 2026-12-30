@@ -1775,13 +1775,15 @@ def changed_paths(diff: str) -> list[str]:
 
     Broader than :func:`commentable_lines`, which only knows paths that have a
     NEW-side line — a pure deletion is ``+++ /dev/null`` and would be missed.
-    Used to check the change description against the diff.
+    The source of a copy is not touched. Used to check the change description
+    against the diff.
     """
     from .shard import _unquote_path
 
     out: list[str] = []
     seen: set[str] = set()
     old_left = new_left = 0
+    copied = False
     for raw in diff.split("\n"):
         # Inside a hunk, ``--- x`` is a removed ``-- x`` line, not a header.
         if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
@@ -1794,7 +1796,9 @@ def changed_paths(diff: str) -> list[str]:
         if hunk := re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", raw):
             old_left, new_left = (1 if n is None else int(n) for n in hunk.groups())
             continue
-        if not raw.startswith(("--- ", "+++ ")):
+        if raw.startswith(("diff --git ", "copy from ")):
+            copied = raw.startswith("copy from ")
+        if not raw.startswith(("--- ", "+++ ")) or (copied and raw[0] == "-"):
             continue
         # Split timestamps before unquoting: an escaped tab belongs to the path.
         target = _unquote_path(_header_target(raw))
@@ -1837,7 +1841,7 @@ def fetch_pr_diff_via_files_api(
         f"repos/{repo}/pulls/{number}/files?per_page=100",
         "--paginate",
         "--jq",
-        ".[] | {filename, previous_filename, changes, patch}",
+        ".[] | {filename, previous_filename, status, changes, patch}",
     ]
     # The caller's runner (ai-review.py's `run`) already sets
     # capture_output/text/check and forwards **kwargs, so pass only timeout.

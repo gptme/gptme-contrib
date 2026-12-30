@@ -26,15 +26,17 @@ def _section(entry: dict) -> str | None:
         return None
     header = f"diff --git a/{old} b/{path}\n"
     if old != path:
-        header += f"rename from {old}\nrename to {path}\n"
+        # A copy has a previous name too, but that file is still there, unchanged.
+        verb = "copy" if entry.get("status") == "copied" else "rename"
+        header += f"{verb} from {old}\n{verb} to {path}\n"
     patch = entry.get("patch")
     if patch:
         return f"{header}--- a/{old}\n+++ b/{path}\n{patch}"
     # GitHub also leaves ``patch`` out of large text diffs. Only a file with no
-    # changed lines (binary, empty, rename, mode) has nothing to show.
+    # changed lines (binary, empty, rename, copy, mode) has nothing to show.
     if entry.get("changes") != 0:
         return None
-    return f"{header}No text diff: binary file, empty file, rename or mode change"
+    return f"{header}No text diff: binary file, empty file, rename, copy or mode change"
 
 
 def diff_from_listing(listing: str) -> str:

@@ -128,6 +128,17 @@ def test_files_api_diff_names_both_sides_of_an_edited_rename():
     assert core.commentable_lines(diff) == {"new.md": {1}}
 
 
+def test_files_api_diff_does_not_call_a_copy_a_rename():
+    copy = {**PATCHED, "filename": "new.md", "previous_filename": "old.md"}
+    diff = _files_api_diff({**copy, "status": "copied"}, PATCHED)
+    assert "copy from old.md\ncopy to new.md\n--- a/old.md\n+++ b/new.md" in diff
+    assert "rename" not in diff
+    # the source is unchanged; the next file's old side counts again
+    renamed = {**copy, "filename": "c.md", "previous_filename": "b.md"}
+    diff += _files_api_diff({**renamed, "status": "renamed"})
+    assert core.changed_paths(diff) == ["new.md", "docs/a.md", "b.md", "c.md"]
+
+
 @pytest.mark.parametrize(
     "name", ["a.py\n+++ b/dist/b.js", "a.py\r", "a\u2028b.py", "a.md\tb"]
 )
