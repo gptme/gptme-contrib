@@ -128,6 +128,12 @@ def test_files_api_diff_names_both_sides_of_an_edited_rename():
     assert core.commentable_lines(diff) == {"new.md": {1}}
 
 
+@pytest.mark.parametrize("name", ["a.py\n+++ b/dist/b.js", "a.py\r", "a\u2028b.py"])
+@pytest.mark.parametrize("key", ["filename", "previous_filename"])
+def test_files_api_diff_is_refused_when_a_name_has_a_line_break(name, key):
+    assert _files_api_diff(PATCHED, {**PATCHED, key: name}) == ""
+
+
 def test_files_api_diff_keeps_a_patch_with_a_unicode_line_separator():
     row = {"filename": "app.py", "changes": 1, "patch": "@@ -0,0 +1 @@\n+x = '\u2028'"}
     diff = _files_api_diff(PATCHED, json.dumps(row, ensure_ascii=False))

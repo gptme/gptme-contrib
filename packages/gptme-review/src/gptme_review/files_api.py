@@ -10,11 +10,14 @@ LISTING_LIMIT = 3000
 
 
 def _section(entry: dict) -> str | None:
-    """One file of the PR files API as a diff section; ``None`` if its text is missing."""
+    """One file of the PR files API as a diff section; ``None`` if it can't be shown whole."""
     path = entry.get("filename")
     if not path:
         return None
     old = entry.get("previous_filename") or path
+    # A name with a line break would write further header lines of its own.
+    if any(name.splitlines() != [name] for name in (old, path)):
+        return None
     header = f"diff --git a/{old} b/{path}\n"
     if old != path:
         header += f"rename from {old}\nrename to {path}\n"
