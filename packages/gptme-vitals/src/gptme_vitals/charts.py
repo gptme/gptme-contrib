@@ -807,8 +807,12 @@ def ranked_bars(
         key=lambda kv: (not _finite(kv[1]), -_num(kv[1])),
     )
     if len(items) > limit:
-        rest = sum(_num(v) for _, v in items[limit - 1 :])
-        items = items[: limit - 1] + [(f"Other ({len(items) - limit + 1})", rest)]
+        tail = [v for _, v in items[limit - 1 :]]
+        # The total covers the known values only, so the label says what it lacks.
+        unknown = sum(not _finite(v) for v in tail)
+        missing = f", {unknown} unknown" if unknown else ""
+        other = f"Other ({len(tail)}{missing})"
+        items = items[: limit - 1] + [(other, sum(_num(v) for v in tail))]
     W, L, R, rowh, bh = 880, 150, 70, 26, 14
     H = rowh * len(items) + 6
     # A magnitude chart: scale by the largest absolute value and clamp
@@ -928,7 +932,7 @@ def meter_list(
         [
             [
                 r.get("name", ""),
-                fmt_num(r.get("ratio")) if r.get("ratio") is not None else "—",
+                "∞" if r.get("ratio") == math.inf else fmt_num(r.get("ratio")),
                 r.get("figure", ""),
             ]
             for r in rows

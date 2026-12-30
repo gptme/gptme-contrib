@@ -463,7 +463,7 @@ def test_remaining_forms_handle_non_finite(bad: float) -> None:
         assert bar in ranked
     assert ranked.index(">b</text>") < ranked.index(">bad</text>")
     folded = c.ranked_bars("T", [("a", 4.0), ("b", 2.0), ("bad", bad)], limit=2)
-    assert "Other (2)" in folded and "<td>2</td>" in folded
+    assert "Other (2, 1 unknown)" in folded and "<td>2</td>" in folded
 
     diverging = c.diverging_bars("T", [("a", 4.0), ("bad", bad)])
     assert re.findall(r'<path d="[^"]+"', diverging)[0] in c.diverging_bars(
@@ -493,3 +493,4 @@ def test_meter_list_nan_ratio_has_no_fill() -> None:
     # An infinite ratio (a zero limit in use) is over its limit, so stays full.
     full = c.meter_list("T", [{"name": "a", "ratio": float("inf"), "figure": "?"}])
     assert "width:100.0%;background:var(--viz-crit)" in full
+    assert "<td>∞</td>" in full and "<td>∞</td>" not in html
