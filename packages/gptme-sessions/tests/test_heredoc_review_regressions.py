@@ -214,8 +214,7 @@ def test_head_executes_only_retained_bytes(tmp_path, monkeypatch, tree_sitter, r
 @pytest.mark.parametrize("tree_sitter", [True, False])
 def test_head_does_not_execute_later_commands(tmp_path, monkeypatch, tree_sitter):
     command = (
-        "cat > a.sh <<'EOF'\n# first line\ncat > b.md <<X\nhi\nX\nEOF\n"
-        "cat a.sh | head -n 1 | bash"
+        "cat > a.sh <<'EOF'\n# first line\ncat > b.md <<X\nhi\nX\nEOF\ncat a.sh | head -n 1 | bash"
     )
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
 
@@ -481,7 +480,7 @@ def test_numeric_filename_before_a_redirect_is_an_operand(
 @pytest.mark.parametrize("tree_sitter", [True, False])
 @pytest.mark.parametrize("option", ["-n", "-b"])
 def test_numbered_cat_still_performs_output_redirection(tmp_path, monkeypatch, tree_sitter, option):
-    command = "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n" f"cat {option} a.sh | bash; true"
+    command = f"cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\ncat {option} a.sh | bash; true"
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
     assert (tmp_path / "b.md").read_bytes() == b""
 

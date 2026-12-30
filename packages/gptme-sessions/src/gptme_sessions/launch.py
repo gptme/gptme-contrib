@@ -40,7 +40,7 @@ CALLER_SESSION_ID_ENV = "GPTME_SESSIONS_CALLER_SESSION_ID"
 
 LAUNCH_GRACE_ENV = "GPTME_SESSIONS_LAUNCH_GRACE_S"
 _DEFAULT_TERMINATE_GRACE_S = 10.0
-_MIN_TERMINATE_GRACE_S = 0.5
+_MIN_TERMINATE_GRACE_S = 0.01
 # Session IDs are recorded only when they look like an identifier, so a flag
 # value that is really prompt text (e.g. ``--system-prompt '--session-id=...'``) is dropped.
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")

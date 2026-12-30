@@ -660,3 +660,17 @@ def test_end_row_write_failure_keeps_child_exit_code(tmp_path: Path) -> None:
         f"import os, sys\nos.remove({str(ledger)!r}); os.mkdir({str(ledger)!r})\nsys.exit(42)\n"
     )
     assert run_launch([sys.executable, "-c", child_code], ledger_path=ledger) == 42
+
+
+def test_nested_grace_keeps_shrinking_below_half_a_second(tmp_path: Path) -> None:
+    out = tmp_path / "grace.txt"
+    child_code = (
+        "import os, pathlib\n"
+        f"pathlib.Path({str(out)!r}).write_text(os.environ['GPTME_SESSIONS_LAUNCH_GRACE_S'])\n"
+    )
+    env = {**os.environ, "GPTME_SESSIONS_LAUNCH_GRACE_S": "0.5"}
+    assert (
+        run_launch([sys.executable, "-c", child_code], ledger_path=tmp_path / "l.jsonl", env=env)
+        == 0
+    )
+    assert float(out.read_text()) < 0.5

@@ -311,8 +311,7 @@ def test_extract_signals_cc_bash_heredoc_cd_inside_a_body_is_not_executed(
     monkeypatch.chdir(analyzer_cwd)
 
     command = (
-        "cat >> journal/a.md <<'EOF1'\ncd /tmp\nEOF1\n"
-        "cat >> journal/b.md <<'EOF2'\n## Entry\nEOF2"
+        "cat >> journal/a.md <<'EOF1'\ncd /tmp\nEOF1\ncat >> journal/b.md <<'EOF2'\n## Entry\nEOF2"
     )
     msgs = [
         {
