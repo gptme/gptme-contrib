@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from gptme_sessions.launch import (
+    _CALLER_ENV_VARS,
     LAUNCH_CHILD_HARNESS_ENV,
     LAUNCH_ID_ENV,
     LAUNCH_LEDGER_ENV,
@@ -28,6 +29,17 @@ from gptme_sessions.launch import (
     read_launch_events,
     run_launch,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_launch_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests copy ``os.environ``: drop caller and launch settings of the surrounding session."""
+    session_vars = {name for name, _harness in _CALLER_ENV_VARS}
+    for name in list(os.environ):
+        if name in session_vars or name.startswith(
+            ("GPTME_SESSIONS_CALLER_", "GPTME_SESSIONS_LAUNCH_")
+        ):
+            monkeypatch.delenv(name)
 
 
 def _make_stub_bin(directory: Path, name: str, body: str = "#!/bin/sh\nexit 0\n") -> Path:
