@@ -7,6 +7,7 @@ the assistant's own goodbye reaches the transcript after the tool call.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Callable, Sequence
@@ -15,6 +16,9 @@ logger = logging.getLogger(__name__)
 
 # A goodbye is often followed by a short extra turn ("yeah, thanks").
 _RECENT_CALLER_TURNS = 2
+# Some providers transcribe the caller after the model already acted on the audio.
+_LATE_TRANSCRIPT_SECONDS = 1.5
+_POLL_SECONDS = 0.05
 
 # Transcripts keep fillers and stray punctuation: "done with this uh, call".
 _NOISE_RE = re.compile(r"(?:[^\w']|\b(?:uh|uhm|um|er|erm|eh|ehm)\b)+", re.IGNORECASE)
@@ -71,6 +75,7 @@ class UnrequestedHangupGuard:
         self._transcript_provider = transcript_provider
         self._extract_turn = extract_turn
         self._deferred_at_turn = 0
+        self._allow_next = False
 
     def _caller_turns(self) -> list[str]:
         if self._transcript_provider is None:
@@ -82,12 +87,21 @@ class UnrequestedHangupGuard:
             logger.exception("Could not read the transcript; not holding the hangup")
             return []
 
-    def should_defer(self) -> bool:
+    def allow_next(self) -> None:
+        """Let the next hangup through: the model was just told when to repeat it."""
+        self._allow_next = True
+
+    async def should_defer(self) -> bool:
+        allowed, self._allow_next = self._allow_next, False
         caller_turns = self._caller_turns()
         # No caller words: voicemail, silence or no transcript. Nothing to judge.
-        if not caller_turns or caller_ended_call(caller_turns):
+        if allowed or not caller_turns or self._deferred_at_turn == len(caller_turns):
             return False
-        if self._deferred_at_turn == len(caller_turns):
-            return False
-        self._deferred_at_turn = len(caller_turns)
-        return True
+        deadline = asyncio.get_running_loop().time() + _LATE_TRANSCRIPT_SECONDS
+        while not caller_ended_call(caller_turns):
+            if asyncio.get_running_loop().time() >= deadline:
+                self._deferred_at_turn = len(caller_turns)
+                return True
+            await asyncio.sleep(_POLL_SECONDS)
+            caller_turns = self._caller_turns()
+        return False

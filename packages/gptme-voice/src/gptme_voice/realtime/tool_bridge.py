@@ -1617,6 +1617,7 @@ class GptmeToolBridge:
             question = self._owed_hangup_question()
             if question:
                 logger.info("Hangup deferred once for an unasked question")
+                self._unrequested_hangup.allow_next()
                 return {
                     "status": "question_pending",
                     "question": question,
@@ -1628,7 +1629,7 @@ class GptmeToolBridge:
                         "call stays scheduled."
                     ),
                 }
-            if self._unrequested_hangup.should_defer():
+            if await self._unrequested_hangup.should_defer():
                 logger.info("Hangup deferred once: the caller has not ended the call")
                 return dict(HANGUP_NOT_REQUESTED)
             # Register the background teardown before returning. Deferring this

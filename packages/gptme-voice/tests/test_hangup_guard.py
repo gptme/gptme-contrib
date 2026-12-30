@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
+from gptme_voice.realtime import hangup_guard
 from gptme_voice.realtime.hangup_guard import caller_ended_call
 from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+
+@pytest.fixture(autouse=True)
+def _short_wait(monkeypatch):
+    monkeypatch.setattr(hangup_guard, "_LATE_TRANSCRIPT_SECONDS", 0.2)
 
 
 def _bridge(turns: list[dict]) -> tuple[GptmeToolBridge, list[str | None]]:
@@ -66,6 +74,39 @@ async def test_hangup_goes_through_at_once(turns):
     result = await bridge.handle_function_call("hangup", {"reason": "done"})
     assert result["status"] == "hanging_up"
     assert hung_up == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_goodbye_transcribed_after_the_tool_call_still_counts():
+    turns = [_user("How many minutes did the build use?")]
+    bridge, hung_up = _bridge(turns)
+    asyncio.get_running_loop().call_later(0.06, turns.append, _user("Thanks, bye!"))
+
+    result = await bridge.handle_function_call("hangup", {"reason": "bye"})
+    assert result["status"] == "hanging_up"
+    assert hung_up == ["bye"]
+
+
+@pytest.mark.asyncio
+async def test_hangup_after_the_skipped_question_is_answered_goes_through():
+    turns = [_user("Okay, bye.")]
+    hung_up: list[str | None] = []
+
+    async def on_hangup(reason: str | None) -> None:
+        hung_up.append(reason)
+
+    bridge = GptmeToolBridge(
+        on_hangup=on_hangup,
+        transcript_provider=lambda: turns,
+        pending_hangup_question=lambda: "Should I skip the later call?",
+    )
+    first = await bridge.handle_function_call("hangup", {})
+    assert first["status"] == "question_pending"
+    turns += [_user("Hm?"), _user("No, keep it.")]
+
+    result = await bridge.handle_function_call("hangup", {"reason": "answered"})
+    assert result["status"] == "hanging_up"
+    assert hung_up == ["answered"]
 
 
 @pytest.mark.asyncio
