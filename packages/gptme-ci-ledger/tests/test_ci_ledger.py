@@ -416,6 +416,59 @@ def test_it_leaves_quota_for_others(db, monkeypatch) -> None:
         collect.collect(db, REPO, NOW, timedelta(hours=1), 10)
 
 
+def test_another_pass_can_write_while_the_runs_are_listed(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "ci.sqlite"
+    db = connect(path)
+    other = sqlite3.connect(path, timeout=0)
+    node: dict[str, Any] = {
+        "number": 1,
+        "headRepository": None,
+        "headRefName": "b",
+        "createdAt": ago(days=1),
+        "mergedAt": None,
+        "isDraft": False,
+        "timelineItems": {"nodes": []},
+    }
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [node])
+    monkeypatch.setattr(github, "default_branch", lambda *_: "master")
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+
+    def listing(items: Any, read: Any) -> list[Any]:
+        # Raises "database is locked" while the pull requests are uncommitted.
+        other.execute("INSERT INTO notes SELECT 'o/r', count(*) FROM notes")
+        other.commit()
+        return [(item, []) for item in items]
+
+    monkeypatch.setattr(collect, "_each", listing)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=1), 0)
+    assert other.execute("SELECT count(*) FROM notes").fetchone()[0] > 0
+
+
+@pytest.mark.parametrize(
+    ("before", "hours", "expected"),
+    [
+        (ago(hours=30), 12, ago(hours=30)),
+        (ago(hours=30), 48, ago(hours=0)),
+        # A long backfill ends after a pass that began later.
+        (ago(hours=-3), 48, ago(hours=-3)),
+    ],
+)
+def test_collected_at_stops_at_a_gap_until_it_is_closed(
+    db, monkeypatch, before, hours, expected
+) -> None:
+    db.execute("INSERT INTO collected VALUES ('o/r', ?)", (before,))
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "default_branch", lambda *_: "master")
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=hours), 0)
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == expected
+
+
 def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
     def runs(repo: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
         if start == NOW - timedelta(days=1):
@@ -428,8 +481,45 @@ def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
     monkeypatch.setattr(github, "runs", runs)
     with pytest.raises(github.ApiError, match="1 of 2 days"):
         collect.collect(db, REPO, NOW, timedelta(days=2), 10)
-    # What was listed is kept for the next pass.
+    # What was listed is kept for the next pass, but it is no complete pass.
     assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+    gap = github.iso(NOW - timedelta(days=1))
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == gap
+    # Nor does a later short pass hide the gap, also when it was the first pass ever.
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=12), 0)
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == gap
+
+
+def test_a_failed_backfill_records_gap_after_an_overlapping_short_pass(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "overlapping.sqlite"
+    db = connect(path)
+
+    def runs(repo: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
+        if start == NOW - timedelta(days=1):
+            # A short pass completes while the older backfill is listing runs.
+            with connect(path) as other:
+                collect.collect(other, Repo("o/r"), NOW, timedelta(hours=12), 0)
+            raise github.ApiError("server error")
+        return []
+
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "default_branch", lambda *_: "master")
+    monkeypatch.setattr(github, "runs", runs)
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    with pytest.raises(github.ApiError, match="1 of 2 days"):
+        collect.collect(db, Repo("o/r"), NOW, timedelta(days=2), 0)
+    gap = ago(days=1)
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == gap
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=12), 0)
+    assert db.execute("SELECT at FROM collected").fetchone()[0] == gap
+    db.close()
 
 
 def test_reading_stops_when_the_quota_is_used_up(monkeypatch) -> None:
@@ -680,7 +770,16 @@ def test_default_branch_is_read_from_repository_metadata(monkeypatch):
     assert calls == [("repos/o/r", "--jq", ".default_branch")]
 
 
-def test_collect_classifies_listed_and_late_pushes_with_default_branch(db, monkeypatch):
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"status": "in_progress"},
+        {"status": "completed", "conclusion": "action_required"},  # approved later
+    ],
+)
+def test_collect_classifies_listed_and_late_pushes_with_default_branch(
+    db, monkeypatch, state
+):
     collect.store_runs(
         db,
         "o/r",
@@ -689,7 +788,7 @@ def test_collect_classifies_listed_and_late_pushes_with_default_branch(db, monke
                 id=10,
                 event="push",
                 head_branch="main",
-                status="in_progress",
+                **state,
                 created_at=ago(hours=2),
             )
         ],
@@ -722,6 +821,7 @@ def test_collect_classifies_listed_and_late_pushes_with_default_branch(db, monke
         (11, "master"),
         (12, "other"),
     ]
+    assert numbers(db)["collected_at"] == github.iso(NOW)
 
 
 def test_failed_log_download_keeps_run_retryable(db, monkeypatch):
@@ -1011,3 +1111,255 @@ def test_a_junit_report_may_have_any_xml_name(monkeypatch):
 
     monkeypatch.setattr(github, "_gh", gh)
     assert github.run_test_times("o/r", 1, ("junit-*",)) == {"tests.test_a::test_x": 2}
+
+
+# --- distributions, pushes and outcomes ----------------------------------------
+
+
+def numbers(db: sqlite3.Connection) -> dict[str, Any]:
+    result = measure.report(db, Config((REPO,), DEFAULT_LIMITS), NOW)
+    found: dict[str, Any] = result["repos"]["o/r"]
+    return found
+
+
+def test_an_unread_run_is_estimated_from_its_own_time(db) -> None:
+    for i in range(10):
+        add_run(db, i, ago(days=12, minutes=-i), minutes=30)
+        add_run(db, 100 + i, ago(days=2, minutes=-i), minutes=10)
+    add_run(db, 200, ago(days=12, minutes=-20), minutes=None)
+    add_run(db, 201, ago(days=2, minutes=-20), minutes=None)
+    runs = measure.run_minutes(db, "o/r", ago(days=14), ago(days=0))
+    found = {run["id"]: run["minutes"] for run in runs if run["estimated"]}
+    # 200 has 10 reads of its own time before it and 5 cheaper ones after it.
+    assert found == {200: 20, 201: 10}
+
+
+def test_per_pr_is_a_distribution_over_merged_pull_requests(db) -> None:
+    for pr in range(1, 6):
+        add_pr(db, pr, merged=ago(days=1))
+        # The draft run is older than the week and still part of the cost.
+        add_run(db, pr, ago(days=9), stage="draft", pr=pr, minutes=pr * 10)
+        add_run(db, 10 + pr, ago(days=2), stage="queue", pr=pr, minutes=pr * 10)
+    add_pr(db, 6)  # open
+    add_run(db, 6, ago(days=2), stage="pr", pr=6, minutes=999)
+    add_run(db, 7, ago(days=2), stage="master", minutes=999)
+    found = numbers(db)["per_pr"]
+    assert (found["count"], found["mean"], found["p50"]) == (5, 60, 60)
+    assert (found["p25"], found["p90"], found["p99"]) == pytest.approx((40, 92, 99.2))
+
+
+@pytest.mark.parametrize("stage", ["draft", "pr", "queue"])
+def test_skipped_runs_count_as_zero_in_per_pr_distributions(db, stage) -> None:
+    for pr in range(1, 5):
+        add_pr(db, pr, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), stage=stage, pr=1, minutes=20)
+    # The same workflow on another merged PR skipped entirely, with no jobs read.
+    add_run(db, 2, ago(days=2), stage=stage, pr=2, conclusion="skipped", minutes=None)
+    # No run for PR 3; approval waiting alone for PR 4 isn't a finished zero.
+    add_run(
+        db,
+        3,
+        ago(days=2),
+        stage=stage,
+        pr=4,
+        conclusion="action_required",
+        minutes=None,
+    )
+    found = numbers(db)
+    assert (found["per_pr"]["count"], found["per_pr"]["without_runs"]) == (2, 2)
+    assert (found["per_pr"]["mean"], found["per_pr"]["p50"]) == (10, 10)
+    assert found["per_pr"]["p25"] == 5
+    workflow = found["workflows"]["test.yml"]["per_pr"]
+    assert (workflow["count"], workflow["mean"], workflow["p50"]) == (2, 10, 10)
+
+
+def test_a_pull_request_without_known_runs_is_not_a_free_one(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), stage="master")
+    found = numbers(db)["per_pr"]
+    assert (found["count"], found["mean"], found["without_runs"]) == (0, None, 1)
+
+
+def test_a_pull_request_older_than_the_ledger_is_marked(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))  # created 13 days ago
+    add_run(db, 1, ago(days=3), stage="pr", pr=1)
+    assert numbers(db)["per_pr"]["older_than_ledger"] == 1
+    add_run(db, 2, ago(days=14), stage="master")
+    assert numbers(db)["per_pr"]["older_than_ledger"] == 0
+
+
+def test_per_push_adds_the_workflows_of_one_commit(db) -> None:
+    add_run(db, 1, ago(days=2), stage="draft", pr=1, head_sha="a", minutes=10)
+    add_run(db, 2, ago(days=2), stage="pr", pr=1, head_sha="a", minutes=20)
+    # All skipped: a push that cost nothing.
+    skipped = {"conclusion": "skipped", "minutes": None}
+    add_run(db, 3, ago(days=2), stage="pr", pr=1, head_sha="b", **skipped)
+    add_run(db, 4, ago(days=9), stage="pr", pr=1, head_sha="c", minutes=50)
+    add_run(db, 5, ago(days=2), stage="master", head_sha="m", minutes=7)
+    add_run(db, 6, ago(days=2), stage="queue", pr=1, head_sha="q", minutes=999)
+    waits = {"conclusion": "action_required", "minutes": None}
+    add_run(db, 7, ago(days=2), stage="pr", pr=2, head_sha="d", **waits)
+    found = numbers(db)["per_push"]
+    assert (found["pr"]["count"], found["pr"]["mean"]) == (2, 15)
+    assert found["pr"]["previous_week"]["mean"] == 50
+    assert found["pr"]["days"] == {
+        ago(days=9)[:10]: {"count": 1, "mean": 50},
+        ago(days=2)[:10]: {"count": 2, "mean": 15},
+    }
+    assert (found["master"]["count"], found["master"]["mean"]) == (1, 7)
+
+
+def test_outcomes_count_cancelled_and_skipped_runs(db) -> None:
+    ends = [
+        "success",
+        "failure",
+        "timed_out",
+        "cancelled",
+        "skipped",
+        "action_required",
+        "neutral",
+        "stale",
+    ]
+    for i, conclusion in enumerate(ends):
+        minutes = None if conclusion == "skipped" else 3
+        add_run(db, i, ago(days=1), conclusion=conclusion, minutes=minutes)
+    add_run(db, 19, ago(days=9), conclusion="cancelled", minutes=8)
+    add_run(db, 20, ago(days=1), status="in_progress", conclusion="", minutes=None)
+    found = numbers(db)["outcomes"]
+    assert found["runs"] == {"ok": 2, "failed": 2, "cancelled": 2, "skipped": 1}
+    assert found["days"][ago(days=9)[:10]]["cancelled"] == 1
+    assert found["cancelled_minutes"] == 6
+
+
+def test_workflows_keep_every_minute_and_run(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    for i in range(12):
+        add_run(db, i, ago(days=2), workflow=f"w{i}.yml", pr=1, minutes=i + 1)
+    add_run(db, 20, ago(days=9), workflow="old.yml", minutes=999)
+    found = numbers(db)["workflows"]
+    assert len(found) == measure.TOP_WORKFLOWS + 1
+    assert sum(row["minutes"] for row in found.values()) == sum(range(13))
+    assert found["(other)"]["runs"]["ok"] == 2
+    assert found["w11.yml"]["per_pr"]["p50"] == 12
+
+
+@pytest.mark.parametrize(
+    ("old_stage", "new_stage", "expected"),
+    [
+        ("draft", "pr", 1),
+        ("pr", "draft", 1),
+        ("master", "master", 1),
+        ("queue", "pr", 2),
+        ("pr", "master", 2),
+    ],
+)
+def test_an_old_commit_is_not_a_new_push_at_the_report_boundary(
+    db, old_stage, new_stage, expected
+) -> None:
+    add_run(
+        db,
+        1,
+        ago(days=15),
+        stage=old_stage,
+        pr=None if old_stage == "master" else 1,
+        head_sha="same",
+        minutes=30,
+    )
+    add_run(
+        db,
+        2,
+        ago(days=1),
+        stage=new_stage,
+        pr=None if new_stage == "master" else 1,
+        head_sha="same",
+        minutes=20,
+    )
+    # The same SHA on a different PR remains its own push.
+    add_run(
+        db,
+        3,
+        ago(days=1),
+        stage=new_stage,
+        pr=None if new_stage == "master" else 2,
+        head_sha="other" if new_stage == "master" else "same",
+        minutes=5,
+    )
+    kind = "master" if new_stage == "master" else "pr"
+    push = numbers(db)["per_push"][kind]
+    assert push["count"] == expected
+    assert push["mean"] == (5 if expected == 1 else 12.5)
+    assert push["previous_week"]["count"] == 0
+    assert push["days"][ago(days=1)[:10]]["count"] == expected
+
+
+def test_a_repository_without_runs_is_named_as_missing(db) -> None:
+    add_run(db, 1, ago(days=2))
+    config = Config((REPO, Repo("o/quiet")), DEFAULT_LIMITS)
+    found = measure.report(db, config, NOW)
+    assert (found["missing"], list(found["repos"])) == (["o/quiet"], ["o/r"])
+
+
+def test_a_repository_that_skipped_everything_is_cheap_not_missing(db) -> None:
+    skipped = {"conclusion": "skipped", "minutes": None}
+    add_run(db, 1, ago(days=2), stage="pr", pr=1, **skipped)
+    found = numbers(db)
+    assert found["outcomes"]["runs"]["skipped"] == 1
+    assert (found["per_push"]["pr"]["count"], found["per_push"]["pr"]["mean"]) == (1, 0)
+    assert found["cost"]["read_share"] is None
+
+
+@pytest.mark.parametrize(
+    "waits",
+    [
+        {"status": "in_progress", "conclusion": "", "minutes": None},
+        # Waits for a maintainer's approval, and costs something after it.
+        {"conclusion": "action_required", "minutes": None},
+    ],
+)
+def test_a_push_that_is_still_running_is_not_a_cheap_one(db, waits) -> None:
+    for sha, hours in (("now", 1), ("lost", 72)):
+        add_run(db, hours, ago(hours=hours), stage="pr", pr=1, head_sha=sha, minutes=4)
+        add_run(
+            db, hours + 1, ago(hours=hours), stage="pr", pr=1, head_sha=sha, **waits
+        )
+    # The run of three days ago has lost its result; its push is not held back forever.
+    assert numbers(db)["per_push"]["pr"]["count"] == 1
+
+
+def test_a_waiting_run_holds_back_only_its_own_push(db) -> None:
+    waits = {"status": "in_progress", "conclusion": "", "minutes": None}
+    when = ago(hours=1)
+    # One commit: finished on the default branch and on pull request 1, while a
+    # deployment waits for approval and pull request 2 is still running it.
+    add_run(db, 1, when, stage="master", head_sha="a", minutes=4)
+    add_run(db, 2, when, stage="deploy", head_sha="a", **waits)
+    add_run(db, 3, when, stage="pr", pr=1, head_sha="a", minutes=6)
+    add_run(db, 4, when, stage="pr", pr=2, head_sha="a", **waits)
+    found = numbers(db)["per_push"]
+    assert (found["master"]["count"], found["master"]["mean"]) == (1, 4)
+    assert (found["pr"]["count"], found["pr"]["mean"]) == (1, 6)
+
+
+def test_a_push_is_dated_by_its_first_run_even_one_that_never_finished(db) -> None:
+    # The first run of the commit was lost eight days ago; a workflow finished later.
+    lost = {"status": "in_progress", "conclusion": "", "minutes": None}
+    add_run(db, 1, ago(days=8), stage="pr", pr=1, head_sha="a", **lost)
+    add_run(db, 2, ago(days=1), stage="pr", pr=1, head_sha="a", minutes=5)
+    push = numbers(db)["per_push"]["pr"]
+    assert (push["count"], push["previous_week"]["count"]) == (0, 1)
+    assert push["days"][ago(days=8)[:10]]["count"] == 1
+
+
+def test_a_run_whose_pr_was_found_between_the_reads_still_counts(
+    db, monkeypatch
+) -> None:
+    add_run(db, 1, ago(days=1), stage="pr", pr=1, head_sha="a", minutes=5)
+    real = measure._still_running
+
+    def found_late(db, repo, now):
+        # The collector attaches the pull request after the finished runs were read.
+        db.execute("UPDATE runs SET pr = 2")
+        return real(db, repo, now)
+
+    monkeypatch.setattr(measure, "_still_running", found_late)
+    assert numbers(db)["per_push"]["pr"]["count"] == 1

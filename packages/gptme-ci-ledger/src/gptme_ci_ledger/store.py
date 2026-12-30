@@ -57,6 +57,11 @@ CREATE TABLE IF NOT EXISTS budgets (
     repo TEXT PRIMARY KEY,
     minutes REAL NOT NULL
 );
+-- Up to this time every run was listed, without a gap.
+CREATE TABLE IF NOT EXISTS collected (
+    repo TEXT PRIMARY KEY,
+    at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS notes (
     repo TEXT NOT NULL,
     pr INTEGER NOT NULL,

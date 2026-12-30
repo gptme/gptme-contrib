@@ -47,10 +47,44 @@ change in a pull request:
 `report` gives each guard a `ratio` (above 1 is broken) and says whether it is `enabled`.
 Turning a broken guard into a task or a page is up to the caller.
 
+## What the report holds
+
+For each repository, over the last 7 days unless a key says otherwise:
+
+| Key | What it is |
+|---|---|
+| `cost` | all runner minutes divided by merged pull requests: one average, also over master, nightly and deployment runs |
+| `per_pr` | count, mean, p25, p50, p90 and p99 of the minutes of each pull request merged in the 7 days: all its draft, pull request and merge queue runs, whenever they ran |
+| `per_push` | the same per commit pushed to a pull request (`pr`) and to the default branch (`master`), with the 7 days before (`previous_week`) and each of the 14 `days` |
+| `outcomes` | finished runs that were ok (also neutral), failed, cancelled (also stale) or skipped, per day too, and the minutes the cancelled ones had used |
+| `workflows` | minutes, outcomes and minutes per pull request of the ten most expensive workflows; the rest is `(other)` |
+| `collected_at` | every run up to this time was listed. It stops at a gap (passes that failed for longer than `--hours`) until one `collect --hours N` reaches back over it |
+
+The averages have different denominators, so compare each one only with its own past. A
+number that could not be measured is `null`, not 0. A configured repository with no
+finished run in 14 days is under `missing`; one whose runs were all skipped is not.
+
+- `per_pr.without_runs` counts merged pull requests with no known finished run. They are
+  left out of the distribution; PRs with only skipped runs count with 0 minutes.
+  `older_than_ledger` counts those that may have had runs before the
+  ledger began, so their cost is a lower bound.
+- A push whose workflows were all skipped counts with 0 minutes. Several commits pushed at
+  once are one push, because GitHub tests only the last. A push with a run still going is
+  left out until it ends. The date is its first known run in the ledger; a later workflow
+  on a commit first seen before the 14-day window does not become a new push.
+- A failed listing conservatively moves `collected_at` back to the earliest known gap,
+  even if a concurrent short pass has already reported success. A successful backfill
+  never moves it backwards.
+- Outcomes count workflow runs. A job skipped inside a run that went on is not in them.
+
 ## How far to trust the numbers
 
 - **Minutes are estimates.** Every run is listed, but only a sample has its jobs read. The
-  others get the mean of the read runs with the same workflow, stage and outcome.
+  others get the mean of up to five reads before and five at or after their creation
+  time, with the same workflow, stage and outcome. This is not the ten closest reads
+  by elapsed time: a sparse side can include distant reads. Sums and means hold up well.
+  The percentiles are smoothed, so
+  with a low `read_share` the real tail is somewhat longer than p99 says.
   `read_share` says how large the sample is.
 - **The `master` stage means the repository's default branch**, including repositories
   that call it `main`. Other branch/tag pushes go to `other`, unless the workflow name
@@ -61,8 +95,8 @@ Turning a broken guard into a task or a page is up to the caller.
 - **Repeats on a pull request** compare the branch's own tree. GitHub doesn't say which
   base a run was merged with, so a rerun after the base moved counts as a repeat. A green draft run never makes a
   later run a repeat, because many workflows skip their long jobs on drafts.
-- **Runs are refreshed for two days**: those still running, and those that failed (a rerun
-  is almost always of a failure). A successful run rerun after it left the listing window
+- **Runs are refreshed for two days**: those still running or waiting for
+  approval, and those that failed (a rerun is almost always of a failure). A successful run rerun after it left the listing window
   is not seen.
 - **Failed tests come from the log**: pytest, vitest and playwright are understood.
 - **The two test guards need junit artifacts** and read them within a day, before they expire.
