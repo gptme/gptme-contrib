@@ -63,8 +63,9 @@ The averages have different denominators, so compare each one only with its own 
 number that could not be measured is `null`, not 0. A configured repository with no
 finished run in 14 days is under `missing`; one whose runs were all skipped is not.
 
-- `per_pr.without_runs` counts merged pull requests with no known run. They are left out of
-  the distribution. `older_than_ledger` counts those that may have had runs before the
+- `per_pr.without_runs` counts merged pull requests with no known finished run. They are
+  left out of the distribution; PRs with only skipped runs count with 0 minutes.
+  `older_than_ledger` counts those that may have had runs before the
   ledger began, so their cost is a lower bound.
 - A push whose workflows were all skipped counts with 0 minutes. Several commits pushed at
   once are one push, because GitHub tests only the last. A push with a run still going is
@@ -74,8 +75,10 @@ finished run in 14 days is under `missing`; one whose runs were all skipped is n
 ## How far to trust the numbers
 
 - **Minutes are estimates.** Every run is listed, but only a sample has its jobs read. The
-  others get the mean of up to ten read runs with the same workflow, stage and outcome,
-  those nearest in time. Sums and means hold up well. The percentiles are smoothed, so
+  others get the mean of up to five reads before and five at or after their creation
+  time, with the same workflow, stage and outcome. This is not the ten closest reads
+  by elapsed time: a sparse side can include distant reads. Sums and means hold up well.
+  The percentiles are smoothed, so
   with a low `read_share` the real tail is somewhat longer than p99 says.
   `read_share` says how large the sample is.
 - **The `master` stage means the repository's default branch**, including repositories

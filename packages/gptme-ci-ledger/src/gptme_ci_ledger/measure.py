@@ -33,7 +33,7 @@ def run_minutes(
 ) -> list[dict[str, Any]]:
     """Every run that can have cost something, with its minutes read or estimated.
 
-    An unread run gets the mean of the read runs of its kind that are nearest in time.
+    An unread run gets the mean of up to NEAREST reads of its kind on each side in time.
     The mean of the whole period would carry a saving back into the weeks before it.
     """
     rows = [
@@ -182,13 +182,14 @@ def per_pr(
     total: dict[int, float] = defaultdict(float)
     by_workflow: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
     start = max(min(prs.values(), default=end), oldest or end)
-    for run in run_minutes(db, repo.name, start, end):
+    runs = run_minutes(db, repo.name, start, end)
+    for run in all_finished(db, repo.name, start, end, runs):
         if run["pr"] in prs and run["stage"] in PR_STAGES:
             total[run["pr"]] += run["minutes"]
             by_workflow[run["workflow"]][run["pr"]] += run["minutes"]
     return {
         **_distribution(list(total.values())),
-        # Merged, but no run that can have cost something is known: not a zero.
+        # Merged, but no finished run is known: not a zero.
         "without_runs": len(prs.keys() - total.keys()),
         # Older than the ledger, so an early part of the cost may be missing.
         "older_than_ledger": sum(prs[pr] < (oldest or end) for pr in total),

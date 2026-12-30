@@ -1101,6 +1101,31 @@ def test_per_pr_is_a_distribution_over_merged_pull_requests(db) -> None:
     assert (found["p25"], found["p90"], found["p99"]) == pytest.approx((40, 92, 99.2))
 
 
+@pytest.mark.parametrize("stage", ["draft", "pr", "queue"])
+def test_skipped_runs_count_as_zero_in_per_pr_distributions(db, stage) -> None:
+    for pr in range(1, 5):
+        add_pr(db, pr, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), stage=stage, pr=1, minutes=20)
+    # The same workflow on another merged PR skipped entirely, with no jobs read.
+    add_run(db, 2, ago(days=2), stage=stage, pr=2, conclusion="skipped", minutes=None)
+    # No run for PR 3; approval waiting alone for PR 4 isn't a finished zero.
+    add_run(
+        db,
+        3,
+        ago(days=2),
+        stage=stage,
+        pr=4,
+        conclusion="action_required",
+        minutes=None,
+    )
+    found = numbers(db)
+    assert (found["per_pr"]["count"], found["per_pr"]["without_runs"]) == (2, 2)
+    assert (found["per_pr"]["mean"], found["per_pr"]["p50"]) == (10, 10)
+    assert found["per_pr"]["p25"] == 5
+    workflow = found["workflows"]["test.yml"]["per_pr"]
+    assert (workflow["count"], workflow["mean"], workflow["p50"]) == (2, 10, 10)
+
+
 def test_a_pull_request_without_known_runs_is_not_a_free_one(db) -> None:
     add_pr(db, 1, merged=ago(days=1))
     add_run(db, 1, ago(days=2), stage="master")
