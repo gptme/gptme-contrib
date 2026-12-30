@@ -1005,9 +1005,10 @@ def test_delivery_is_remembered_when_no_receipt_can_be_written(
             # poll can settle it from the entry the call still holds. Only
             # the lookup of remembered IDs can answer the scheduler after the call.
             assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            await _until(lambda: client.injected)
             assert len(client.injected) == 1
             await client.speak(BRIEF)
-        assert h.ended[0]["live_requests"] == json.dumps({"standup-1": "delivered"})
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "delivered"}
         assert h.server._live_calls._calls == []
         assert not list(tmp_path.rglob("standup-1.json"))
         assert await h.schedule() == "delivered"
