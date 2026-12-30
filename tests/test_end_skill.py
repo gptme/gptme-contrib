@@ -854,3 +854,45 @@ def test_empty_session_id_does_not_attribute_sibling_work(repo: Path):
     assert rc == 0, rep
     assert _status(rep, "journal") != "block"
     assert rep["verdict"] == "CLEAN_LIGHT"
+
+
+def test_multiple_dirty_worktrees_preserve_order_and_ignore_submodules(
+    repo: Path, tmp_path: Path, check, monkeypatch: pytest.MonkeyPatch
+):
+    wt_a = tmp_path / "wt-a"
+    wt_b = tmp_path / "wt-b"
+    _git(repo, "worktree", "add", "-q", "-b", "branch-a", str(wt_a))
+    _git(repo, "worktree", "add", "-q", "-b", "branch-b", str(wt_b))
+    (wt_a / "a.txt").write_text("a\n")
+    (wt_b / "b.txt").write_text("b\n")
+
+    seen_status_args: list[tuple[Path, list[str]]] = []
+    real_git = check.git
+
+    def spy_git(args: list[str], cwd: Path, timeout: int = 20):
+        if "status" in args:
+            seen_status_args.append((cwd.resolve(), list(args)))
+        return real_git(args, cwd, timeout=timeout)
+
+    monkeypatch.setattr(check, "git", spy_git)
+    rep = _report(check, repo, since=datetime.now(timezone.utc) - timedelta(hours=1))
+    check.check_dirty(rep)
+    check.check_worktrees(rep)
+
+    root_calls = [args for cwd, args in seen_status_args if cwd == repo.resolve()]
+    wt_calls = [args for cwd, args in seen_status_args if cwd != repo.resolve()]
+    assert root_calls and "--ignore-submodules=dirty" in root_calls[0]
+    assert len(wt_calls) == 2
+    assert all("--ignore-submodules=all" in args for args in wt_calls)
+
+    wt_check = next(c for c in rep.checks if c.name == "worktrees")
+    assert wt_check.status == "block"
+    assert len(wt_check.items) == 2
+    assert str(wt_a) in wt_check.items[0]
+    assert str(wt_b) in wt_check.items[1]
+
+    # Under --paths, undeclared worktrees are skipped without calling git status.
+    seen_status_args.clear()
+    rep2 = _report(check, repo, since=datetime.now(timezone.utc) - timedelta(hours=1))
+    check.check_worktrees(rep2, declared=[wt_a], footprint_given=True)
+    assert [cwd for cwd, _ in seen_status_args] == [wt_a.resolve()]

@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -175,7 +176,7 @@ def parse_since(value: str) -> datetime:
 def git(args: list[str], cwd: Path, timeout: int = 20) -> tuple[int, str]:
     try:
         p = subprocess.run(
-            ["git", *args],
+            ["git", "--no-optional-locks", *args],
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -295,7 +296,11 @@ def _in_scope(rel: str, scope: list[str] | None) -> bool:
 
 
 def _dirty_entries(
-    root: Path, since: datetime | None, scope: list[str] | None = None
+    root: Path,
+    since: datetime | None,
+    scope: list[str] | None = None,
+    *,
+    ignore_submodules: str | None = None,
 ) -> tuple[list[str], list[str], list[str], str | None]:
     """Classify `git status` entries: (this-session, older, submodules, error).
 
@@ -304,7 +309,17 @@ def _dirty_entries(
     This is the escape hatch for shared worktrees where parallel sessions
     share the same time window.
     """
-    rc, out = git(["status", "--porcelain", "--untracked-files=normal", "-z"], root)
+    status_args = [
+        "-c",
+        "core.preloadIndex=false",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "-z",
+    ]
+    if ignore_submodules:
+        status_args.append(f"--ignore-submodules={ignore_submodules}")
+    rc, out = git(status_args, root)
     if rc != 0:
         return [], [], [], out
     entries = [e for e in out.split("\0") if e]
@@ -318,7 +333,7 @@ def _dirty_entries(
         if code[0] == "R" or code[1] == "R":  # rename: next entry is the source
             i += 1
         i += 1
-        if _is_submodule(root, rel):
+        if ignore_submodules != "all" and _is_submodule(root, rel):
             submods.append(rel)
             continue
         label = f"{code.strip() or '??'} {rel}"
@@ -335,7 +350,9 @@ def _dirty_entries(
 
 
 def check_dirty(rep: Report, scope: list[str] | None = None) -> None:
-    mine, others, submods, err = _dirty_entries(rep.root, rep.since, scope)
+    mine, others, submods, err = _dirty_entries(
+        rep.root, rep.since, scope, ignore_submodules="dirty"
+    )
     if err is not None:
         rep.add(Check("uncommitted", "warn", "git status failed", [err]))
         return
@@ -509,6 +526,42 @@ def check_unpushed(
     return Check(label, "ok", f"in sync with {up}"), None
 
 
+def _inspect_worktree(
+    rep: Report,
+    wt: Path,
+    declared_set: set[Path],
+    footprint_given: bool,
+) -> tuple[str | None, str | None]:
+    """Inspect one linked worktree, returning (blocked_msg, info_msg)."""
+    if not wt.exists():
+        return None, f"{wt} (missing on disk — `git worktree prune`)"
+    if footprint_given and wt.resolve() not in declared_set:
+        return None, f"{wt} (not declared in --paths — skipped)"
+    # Display the checkout path, not a gitdir (submodule main checkouts list as .git/modules/...)
+    rc, top = git(["rev-parse", "--show-toplevel"], wt)
+    shown = top if rc == 0 and top else str(wt)
+    mine, others, _, err = _dirty_entries(wt, rep.since, ignore_submodules="all")
+    if err is not None:
+        return None, f"{shown}: git status failed"
+    unpushed, newest = check_unpushed(rep, wt, "worktree")
+    unpushed_recent = unpushed.status == "block" and (
+        rep.since is None or newest is None or newest >= rep.since
+    )
+    recent_problems: list[str] = []
+    old_problems: list[str] = []
+    if mine:
+        recent_problems.append(f"{len(mine)} uncommitted change(s)")
+    elif others:
+        old_problems.append(f"{len(others)} uncommitted change(s)")
+    if unpushed.status == "block":
+        (recent_problems if unpushed_recent else old_problems).append(unpushed.summary)
+    if recent_problems:
+        return f"{shown}: {', '.join(recent_problems)}", None
+    if old_problems:
+        return None, f"{shown}: {', '.join(old_problems)} (older than this session)"
+    return None, None
+
+
 def check_worktrees(
     rep: Report, declared: list[Path] | None = None, footprint_given: bool = False
 ) -> None:
@@ -524,47 +577,22 @@ def check_worktrees(
                 p = Path(line[len("worktree ") :])
                 if p.resolve() != rep.root.resolve():
                     paths.append(p)
-    blocked: list[str] = []
-    infos: list[str] = []
-    for wt in paths:
-        if not wt.exists():
-            infos.append(f"{wt} (missing on disk — `git worktree prune`)")
-            continue
-        # Display the checkout path, not a gitdir (submodule main checkouts list as .git/modules/...)
-        rc, top = git(["rev-parse", "--show-toplevel"], wt)
-        shown = top if rc == 0 and top else str(wt)
-        mine, others, _, err = _dirty_entries(wt, rep.since)
-        if err is not None:
-            infos.append(f"{shown}: git status failed")
-            continue
-        unpushed, newest = check_unpushed(rep, wt, "worktree")
-        unpushed_recent = unpushed.status == "block" and (
-            rep.since is None or newest is None or newest >= rep.since
-        )
-        recent_problems: list[str] = []
-        old_problems: list[str] = []
-        if mine:
-            recent_problems.append(f"{len(mine)} uncommitted change(s)")
-        elif others:
-            old_problems.append(f"{len(others)} uncommitted change(s)")
-        if unpushed.status == "block":
-            (recent_problems if unpushed_recent else old_problems).append(
-                unpushed.summary
-            )
-        if footprint_given and wt.resolve() not in declared_set:
-            old_problems = recent_problems + old_problems
-            recent_problems = []
-            if old_problems:
-                infos.append(
-                    f"{shown}: {', '.join(old_problems)} (not declared in --paths)"
+    if len(paths) > 1:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            results = list(
+                ex.map(
+                    lambda wt: _inspect_worktree(
+                        rep, wt, declared_set, footprint_given
+                    ),
+                    paths,
                 )
-                continue
-        if recent_problems:
-            blocked.append(f"{shown}: {', '.join(recent_problems)}")
-        elif old_problems:
-            infos.append(
-                f"{shown}: {', '.join(old_problems)} (older than this session)"
             )
+    else:
+        results = [
+            _inspect_worktree(rep, wt, declared_set, footprint_given) for wt in paths
+        ]
+    blocked = [b for b, _ in results if b is not None]
+    infos = [info for _, info in results if info is not None]
     if blocked:
         rep.add(
             Check(
