@@ -28,6 +28,8 @@ _VERSION = "v1"
 # A server restart ends its calls, but a short outage must not cause a second call.
 # The live call is hosted by this server, so one that stays unreachable has ended it.
 _MAX_CONSECUTIVE_ERRORS = 12
+# Tries while no live call was seen and an answer may only have been lost.
+_MAX_UNSEEN_TRIES = 3
 
 
 def _digest(auth_token: str, issued_at: int, body: bytes) -> str:
@@ -72,6 +74,13 @@ def _post(base_url: str, auth_token: str, body: bytes) -> str:
     )
     with urllib.request.urlopen(request, timeout=15) as response:
         return str(json.loads(response.read())["status"])
+
+
+def _may_have_arrived(exc: Exception) -> bool:
+    """Whether the server may have processed a request whose answer was lost."""
+    if isinstance(exc, urllib.error.URLError):
+        exc = exc.reason if isinstance(exc.reason, Exception) else exc
+    return isinstance(exc, http.client.HTTPException | TimeoutError)
 
 
 def deliver_into_live_call(
@@ -128,6 +137,11 @@ def deliver_into_live_call(
                 logger.warning("Voice server refused request %s: %s", request_id, exc)
             # Includes HTTPError: a server without this route answers 404.
             errors += 1
+            if not seen_live and _may_have_arrived(exc) and errors < _MAX_UNSEEN_TRIES:
+                # The server may have taken the request and lost the answer:
+                # ask again (it is keyed on ``request_id``) before dialing.
+                sleep(POLL_SECONDS)
+                continue
             if not seen_live or errors >= _MAX_CONSECUTIVE_ERRORS:
                 return "no_live_call"
             status = "error"

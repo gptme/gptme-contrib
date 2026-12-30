@@ -710,6 +710,7 @@ def test_a_rejected_answer_to_the_skip_question_owes_it_once_more(tmp_path):
         ("Yeah. No need for the call. What about the budget?", True),
         ("Yeah. But how many minutes did you save?", True),
         ("Yeah. Keep going: what about the budget?", True),
+        ("Yeah. Call me Sam, by the way. What about the budget?", True),
         ("Yeah, I still want to hear about the CI. How long did it take?", True),
         ("Yeah, no, that covers it. What about the budget?", True),
         ("Yep, no, that is done. How long did it take?", True),
@@ -746,6 +747,21 @@ def test_a_later_no_is_not_the_answer_to_the_skip_question(tmp_path):
         SimpleNamespace(role="user", text="Nope, that's all, thanks."),
     ]
     # The agent retried the tool after the later turns, moving the attempt mark.
+    owed = unasked_skip_question(
+        str(tmp_path), [plan], transcript, {plan["plan_id"]: len(transcript)}
+    )
+    assert owed == reconfirm_question(plan)
+
+
+def test_a_no_to_another_question_does_not_keep_the_later_call(tmp_path):
+    plan = register(tmp_path)
+    transcript = [
+        SimpleNamespace(
+            role="assistant", text=f"{plan['context']['text']} {skip_question(plan)}"
+        ),
+        SimpleNamespace(role="assistant", text="Do you need anything else?"),
+        SimpleNamespace(role="user", text="No, thanks."),
+    ]
     owed = unasked_skip_question(
         str(tmp_path), [plan], transcript, {plan["plan_id"]: len(transcript)}
     )

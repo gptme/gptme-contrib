@@ -241,7 +241,7 @@ def _keeps_later_call(answer: str) -> bool:
     return bool(
         re.match(r"\W*no\b", answer)
         or re.search(
-            r"\b(?:nope|nah|call me)\b|"
+            r"\b(?:nope|nah)\b|\bcall me (?:later|anyway|back|again|instead|then)\b|"
             r"\bkeep (?:the |that |this |my |your |it )?(?:(?:later|scheduled|planned) )?call\b|"
             r"\bstill (?:call|want (?:the |that |this |a |you to )?(?:(?:later|scheduled|planned) )?call)\b|"
             r"(?:don.t|do not|not) (?:skip|cancel)\b",
@@ -283,20 +283,16 @@ def unasked_skip_question(
                 for text in _turns([turn], "assistant")
             )
         ]
-        # The answer is the caller's first turn after the question. Later turns
-        # answer other things, and ``attempt`` moves with every retry.
-        answer = (
-            next(
-                (
-                    text
-                    for turn in transcript[questions[-1] + 1 :]
-                    for text in _turns([turn], "user")
-                ),
-                "",
-            )
-            if questions
-            else ""
-        )
+        # The answer is the caller's first turn after the question, and only
+        # before the assistant says anything else: a "no" to "anything else?"
+        # answers that. Later turns answer other things, and ``attempt`` moves
+        # with every retry.
+        answer = ""
+        for turn in transcript[questions[-1] + 1 :] if questions else ():
+            if getattr(turn, "role", None) == "assistant":
+                break
+            if answer := next(iter(_turns([turn], "user")), ""):
+                break
         asked = bool(questions) and (
             questions[-1] >= attempt or _keeps_later_call(answer)
         )

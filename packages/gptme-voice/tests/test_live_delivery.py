@@ -742,7 +742,10 @@ def test_scheduler_outcomes():
     # An old or stopped server must never cost the caller their standup.
     assert _outcome([down]) == "no_live_call"
     cut_off = http.client.IncompleteRead(b"")
-    assert _outcome([cut_off]) == "no_live_call"
+    # An answer lost on the way may follow a request the server took: ask again.
+    assert _outcome([cut_off, "delivered"]) == "delivered"
+    assert _outcome([cut_off, "injected", "delivered"]) == "delivered"
+    assert _outcome([cut_off] * 3) == "no_live_call"
     assert _outcome(["injected", cut_off, "delivered"]) == "delivered"
     # A reconnecting stream or a short outage is not the end of the call.
     assert _outcome(["injected", "no_live_call", "delivered"]) == "delivered"
