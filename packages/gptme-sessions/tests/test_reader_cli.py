@@ -53,6 +53,8 @@ def _reader_cli_modules() -> set[str]:
                 "archived_rows",
                 "index_stage",
                 "index_upgrade",
+                "launch",
+                "launch_cli",
                 "prune",
                 "_moved",
             }
@@ -226,6 +228,7 @@ def test_record_command_table_matches_full_cli() -> None:
     reader_only = {
         "active",
         "discover",
+        "launch",
         "transcript",
         "search",
         "index",
