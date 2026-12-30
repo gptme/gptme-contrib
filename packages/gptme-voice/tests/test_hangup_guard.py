@@ -525,6 +525,8 @@ async def test_unreadable_transcript_does_not_block_the_hangup():
         "I'm not done but I gotta go.",
         "I'm not feeling well so I have to go.",
         "I didn't sleep and I gotta go.",
+        "I'm not feeling well so gotta go.",
+        "I didn't sleep and have to go.",
     ],
 )
 def test_caller_ends_the_call(text):

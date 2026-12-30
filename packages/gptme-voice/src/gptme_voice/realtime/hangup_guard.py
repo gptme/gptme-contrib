@@ -40,7 +40,9 @@ _ENDING_PHRASE = (
 # go", "I'm not well so I have to go". "because" stays inside the negation:
 # "it's not because I have to go" is no goodbye.
 _NOT_AN_END_RE = re.compile(
-    r"\b(?:\w+n't|not|never)\s+(?:(?!but\b|(?:so|and)\s+(?:i|we)\b)\w+\s+){0,4}?"
+    r"\b(?:\w+n't|not|never)\s+"
+    # A clause may drop its pronoun: "not feeling well so gotta go".
+    r"(?:(?!but\b|(?:so|and)\s+(?:i|we|have\s+to\s+go|got(?:ta|\s+to)\s+go)\b)\w+\s+){0,4}?"
     + _ENDING_PHRASE
     + r"(?:(?:\s*,)?\s+(?:(?:or|and|nor)\s+)?"
     + _ENDING_PHRASE
