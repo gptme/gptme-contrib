@@ -509,6 +509,11 @@ def test_unexpanded_matrix_job_is_superseded_by_its_shards(
     assert _classify([old, *new]) == expected
 
 
+def _suite(workflow: str = "W1", event: str | None = "pull_request") -> dict:
+    run: dict = {"workflow": {"id": workflow, "name": "Test"}}
+    return {"workflowRun": {**run, "event": event} if event else run}
+
+
 def _run_entry(conclusion: str, run: int | None, at: str = "10:00", **other) -> dict:
     url = f"https://github.com/o/r/actions/runs/{run}/job/{run}1" if run else ""
     return {
@@ -517,7 +522,7 @@ def _run_entry(conclusion: str, run: int | None, at: str = "10:00", **other) -> 
         "conclusion": conclusion,
         "completedAt": f"2026-12-30T{at}:00Z",
         "detailsUrl": url,
-        "checkSuite": {"workflowRun": {"workflow": {"id": "W1", "name": "Test"}}},
+        "checkSuite": _suite(),
         **other,
     }
 
@@ -547,11 +552,17 @@ def test_a_failure_is_replaced_by_a_pass_in_a_newer_run(failed: str) -> None:
         (
             "another workflow",
             _run_entry("FAILURE", 5),
-            _run_entry(
-                "SUCCESS",
-                7,
-                checkSuite={"workflowRun": {"workflow": {"id": "W2", "name": "Test"}}},
-            ),
+            _run_entry("SUCCESS", 7, checkSuite=_suite("W2")),
+        ),
+        (
+            "a push run tests another tree",
+            _run_entry("FAILURE", 5),
+            _run_entry("SUCCESS", 7, checkSuite=_suite(event="push")),
+        ),
+        (
+            "unknown event",
+            _run_entry("FAILURE", 5, checkSuite=_suite(event=None)),
+            _run_entry("SUCCESS", 7, checkSuite=_suite(event=None)),
         ),
         (
             "unknown workflow",

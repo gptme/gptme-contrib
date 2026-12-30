@@ -508,7 +508,7 @@ gh_cache_get_or_fetch() {
 # only spends additional points on repos that actually exceed a page.
 PR_SEARCH_PAGE_SIZE=30
 PR_SEARCH_GRAPHQL_QUERY='
-fragment pr on PullRequest{number,title,updatedAt,comments(first: 100) {nodes {id,author{__typename,login,...on User{id,name}},authorAssociation,body,createdAt,includesCreatedEdit,isMinimized,minimizedReason,reactionGroups{content,users{totalCount}},url,viewerDidAuthor},pageInfo{hasNextPage,endCursor},totalCount},latestReviews(first: 100) {nodes {author{__typename,login},authorAssociation,submittedAt,body,state}},mergeable,mergeStateStatus,headRefOid,isDraft,statusCheckRollup{contexts(first:100){nodes{... on CheckRun{name,status,conclusion,startedAt,completedAt,detailsUrl,checkSuite{workflowRun{workflow{id,name}}}} ... on StatusContext{context,state,description,targetUrl,createdAt}}}}}
+fragment pr on PullRequest{number,title,updatedAt,comments(first: 100) {nodes {id,author{__typename,login,...on User{id,name}},authorAssociation,body,createdAt,includesCreatedEdit,isMinimized,minimizedReason,reactionGroups{content,users{totalCount}},url,viewerDidAuthor},pageInfo{hasNextPage,endCursor},totalCount},latestReviews(first: 100) {nodes {author{__typename,login},authorAssociation,submittedAt,body,state}},mergeable,mergeStateStatus,headRefOid,isDraft,statusCheckRollup{contexts(first:100){nodes{... on CheckRun{name,status,conclusion,startedAt,completedAt,detailsUrl,checkSuite{workflowRun{event,workflow{id,name}}}} ... on StatusContext{context,state,description,targetUrl,createdAt}}}}}
 query PullRequestSearch($q: String!, $type: SearchType!, $limit: Int!, $endCursor: String) {
   search(query: $q, type: $type, first: $limit, after: $endCursor) {
     issueCount
@@ -1072,7 +1072,8 @@ check_ci_failures() {
             # ActivityWatch/aw-server#206 looped for hours this way on 2026-11-22
             # (macOS CANCELLED 11-18, macOS SUCCESS 11-22, same workflow "Build").
             # A check that failed is dropped only when the check of exactly the
-            # same name passed in a newer run of the same workflow. The run id
+            # same name passed in a newer run of the same workflow and event (a
+            # push run tests another tree than a pull_request run). The run id
             # decides, not the time: an older run can finish last. Without this
             # a new run on an unchanged head stayed `bad` after it passed
             # (gptme/gptme#7872).
@@ -1095,6 +1096,7 @@ check_ci_failures() {
                                | if . != "" then "name:" + . else "" end)
                          end),
                      t: completed_epoch,
+                     v: (.checkSuite.workflowRun.event // ""),
                      r: ((.detailsUrl // "")
                          | [capture("/actions/runs/(?<r>[0-9]+)") | .r | tonumber]
                          | first),
@@ -1111,6 +1113,7 @@ check_ci_failures() {
                          or (any($tagged[];
                                  .c == "SUCCESS" and .n == $x.n
                                  and .w == $x.w and .w != ""
+                                 and .v == $x.v and .v != ""
                                  and .r != null and .r > $x.r) | not))
                 | .e ]
             | (any(.[]; ((.conclusion // .state // "") | ascii_upcase) == "FAILURE")) as $hard
