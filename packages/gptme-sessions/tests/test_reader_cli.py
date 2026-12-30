@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import types
@@ -18,6 +19,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from gptme_sessions import index_cli, reader_cli
 
@@ -324,3 +326,41 @@ def test_records_missing_survives_a_module_without_a_spec(
     # The unfindable modules count as absent; the real cli module is still found.
     exc = ModuleNotFoundError(name="gptme_sessions.wake_summary")
     assert index_cli.records_missing(exc) is False
+
+
+def test_transcript_readable_output_has_no_terminal_controls(tmp_path: Path) -> None:
+    esc = "\x1b]52;c;ZWNobw==\x07\x9b2J"
+    call = {"type": "tool_use", "id": f"t{esc}", "name": f"Bash{esc}", "input": {"command": esc}}
+    result = {"type": "tool_result", "tool_use_id": call["id"], "content": f"{esc}giraffe\nzebra"}
+    shared = {
+        "sessionId": f"sid{esc}",
+        "cwd": f"/work{esc}",
+        "timestamp": "2026-01-01T00:00:00Z",
+    }
+    entries = [
+        {"type": "user", "message": {"role": "user", "content": f"{esc}hello"}},
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": f"claude{esc}\nHarness: forged",
+                "content": [call],
+            },
+        },
+        {"type": "user", "message": {"role": "user", "content": [result]}},
+    ]
+    log = tmp_path / "log.jsonl"
+    log.write_text("".join(json.dumps({**shared, **entry}) + "\n" for entry in entries))
+
+    readable = CliRunner().invoke(reader_cli.cli, ["transcript", str(log)])
+    assert readable.exit_code == 0, readable.output
+    assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", readable.output)
+    assert "giraffe\\nzebra" in readable.output
+    assert "hello" in readable.output
+    assert "claude]52;c;ZWNobw==2J\\nHarness: forged" in readable.output
+    assert not re.search(r"^Harness: forged", readable.output, re.MULTILINE)
+
+    # The JSON contract keeps the recorded text.
+    as_json = CliRunner().invoke(reader_cli.cli, ["transcript", str(log), "--json"])
+    messages = json.loads(as_json.output)["messages"]
+    assert f"{esc}hello" in [message["content"] for message in messages]
