@@ -179,7 +179,7 @@ def _command_text(m: NormalizedMessage) -> str:
             if isinstance(v, str):
                 return v.replace("\\n", "\n").replace('\\"', '"') if k == "raw" else v
             if isinstance(v, list):
-                return " ".join(map(str, v))
+                return shlex.join(map(str, v))
         return ""
     return i if isinstance(i, str) else ""
 
@@ -506,11 +506,11 @@ class _Walk:
             _OUTER_DECIDES.reset(reset)
 
     def redirect(self, node: Any, command: Any, conditional: bool, decides: bool) -> None:
-        heredoc = next(
-            (self.heredocs[t] for c in node.named_children if (t := _text(c)) in self.heredocs),
-            None,
+        heredoc_name = next(
+            (t for c in node.named_children if (t := _text(c)) in self.heredocs), None
         )
-        if heredoc is None:
+        heredoc = self.heredocs[heredoc_name] if heredoc_name else None
+        if heredoc is None or heredoc_name is None:
             self.visit(node, conditional, False)
             return
         tokens = [
@@ -524,8 +524,28 @@ class _Walk:
             body, commands = _expand_heredoc(body)
             for command_text in commands:
                 self.nested(command_text, conditional, False)
-        if _reads_shell_stdin(tokens):
+        if self._is_stdin(node.parent, heredoc_name) and _reads_shell_stdin(tokens):
             self.nested(body, conditional, decides)
+
+    def _is_stdin(self, owner: Any, name: str) -> bool:
+        """True when the heredoc ``name`` is what the command reads as stdin.
+
+        ``bash 3<<EOF`` fills descriptor 3, and a later ``< file`` or ``<<< x``
+        replaces an earlier heredoc: the last stdin redirect is the one read.
+        """
+        last: str | None = None
+        for c in owner.named_children:
+            if c.type == "herestring_redirect":
+                last = ""
+            elif c.type == "file_redirect":
+                text = _text(c)
+                fd = c.child_by_field_name("descriptor")
+                operator = text[len(_text(fd)) :].lstrip() if fd is not None else text
+                if operator.startswith("<") and not operator.startswith(("<&", "<>")):
+                    if fd is None or _text(fd) == "0":
+                        dest = c.child_by_field_name("destination")
+                        last = _text(dest) if dest is not None else ""
+        return last == name
 
     def nested(self, text: str, conditional: bool, decides: bool) -> None:
         reset = _OUTER_DECIDES.set(_OUTER_DECIDES.get() and decides)

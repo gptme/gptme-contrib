@@ -789,3 +789,35 @@ def test_a_parser_failure_leaves_only_this_counter_unknown() -> None:
     counts = count_messages(msgs, "claude-code")
     assert counts.ephemeral_launches is None
     assert counts.failed_calls["calls"] == 1
+
+
+def test_list_valued_command_keeps_its_argument_boundaries() -> None:
+    msgs = [
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_call_id="c1",
+            tool_input={"command": ["bash", "-c", "codex exec --ephemeral task"]},
+        ),
+        NormalizedMessage(
+            role="tool_result", content="ok", tool_call_id="c1", tool_result="ok", is_error=False
+        ),
+    ]
+    got = ephemeral_launches(msgs, "claude-code")
+    assert got["count"] == 1
+
+
+@pytest.mark.parametrize(
+    "cmd, count",
+    [
+        ("bash 3<<'EOF'\ncodex exec --ephemeral task\nEOF", 0),
+        ("bash </dev/null 3<<'EOF'\ncodex exec --ephemeral task\nEOF", 0),
+        ("bash <<'EOF' </dev/null\ncodex exec --ephemeral task\nEOF", 0),
+        ("bash </dev/null <<'EOF'\ncodex exec --ephemeral task\nEOF", 1),
+        ("bash <<'EOF' 2>/dev/null\ncodex exec --ephemeral task\nEOF", 1),
+    ],
+)
+def test_heredoc_feeds_a_shell_only_when_it_is_the_stdin_read(cmd: str, count: int) -> None:
+    got = ephemeral_launches(_shell_call(cmd), "claude-code")
+    assert got["count"] == count
