@@ -536,6 +536,8 @@ def test_scheduler_outcomes():
     ended = ["no_live_call"] * 2
     assert _outcome(["injected"] * 4 + ended, wait_seconds=20) == "no_live_call"
     assert _outcome(["injected"] * 4 + [down] * 12, wait_seconds=20) == "no_live_call"
+    dropped = ["busy"] * 18 + ended
+    assert _outcome(["injected"] * 4 + dropped, wait_seconds=20) == "no_live_call"
 
 
 def test_a_refused_request_is_dialed_and_logged(caplog):

@@ -140,8 +140,9 @@ def deliver_into_live_call(
         elif status != "error":
             seen_live = True
             absent = 0
-            # Only a call seen live just now can use up the wait. An absence or
-            # an outage is settled by its own limit above.
-            if clock() >= deadline:
+            # Only a call that has the request can use up the wait. "busy" (starting,
+            # ending, may reconnect) ends by itself; an absence or an outage is
+            # settled by its own limit above.
+            if status == "injected" and clock() >= deadline:
                 return "unconfirmed"
         sleep(POLL_SECONDS)
