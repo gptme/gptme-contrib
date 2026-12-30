@@ -514,6 +514,49 @@ def test_injection_waits_for_a_reply_that_starts_while_it_is_sent():
     asyncio.run(main())
 
 
+def test_injection_waits_for_the_caller_who_is_speaking():
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        task = asyncio.create_task(client.inject_message("x", wait_until_idle=True))
+        await asyncio.sleep(0.01)
+        # The reply to them follows on its own; until it starts, a request for
+        # another one would collide with it.
+        await client._handle_event({"type": "input_audio_buffer.speech_stopped"})
+        await asyncio.sleep(0.01)
+        assert socket.sent == []
+        await client._handle_event({"type": "response.created"})
+        # They speak over that reply: it is their turn again.
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        await client._handle_event({"type": "response.done"})
+        await asyncio.sleep(0.01)
+        assert socket.sent == []
+        # Meanwhile a tool's reply is not held up.
+        assert not client._tool_response_lock.locked()
+        await client._handle_event({"type": "response.created"})
+        await client._handle_event({"type": "response.done"})
+        await task
+        assert _types(socket) == ["conversation.item.create", "response.create"]
+
+    asyncio.run(main())
+
+
+def test_injection_does_not_wait_forever_for_speech_that_gets_no_reply(monkeypatch):
+    from gptme_voice.realtime import openai_client
+
+    monkeypatch.setattr(openai_client, "_CALLER_TURN_TIMEOUT_SECONDS", 0.05)
+
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        await asyncio.wait_for(client.inject_message("x", wait_until_idle=True), 2)
+        assert _types(socket) == ["conversation.item.create", "response.create"]
+
+    asyncio.run(main())
+
+
 def test_a_reply_that_starts_right_after_the_handover_counts_as_delivery():
     from gptme_voice.realtime.live_calls import LiveCall, LiveCalls, LiveRequest
 
@@ -1023,6 +1066,22 @@ def test_a_refused_request_is_dialed_and_logged(caplog):
     assert not caplog.records
     assert _outcome([refusal(403)]) == "no_live_call"
     assert "403" in caplog.text
+
+
+def test_the_whole_brief_repeated_after_injection_is_a_delivery():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    request = LiveRequest("r", PHONE, "daily standup", BRIEF)
+    turns = [
+        TranscriptTurn(
+            role="assistant", text="Release shipped yesterday. Decide pricing."
+        ),
+        TranscriptTurn(role="assistant", text="Anything else?"),
+    ]
+    injected = _Injected(request, 1, at=utc_now_iso())
+    assert not injected.was_spoken(turns, set())
+    turns.append(TranscriptTurn(role="assistant", text=BRIEF))
+    assert injected.was_spoken(turns, set())
 
 
 def test_unrelated_talk_after_injection_is_not_delivery():

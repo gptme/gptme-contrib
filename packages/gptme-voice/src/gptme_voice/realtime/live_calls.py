@@ -193,6 +193,12 @@ class _Injected:
             len(prepared & _spoken(heard)) / len(prepared) >= needed
         ):
             return True
+        # Or one reply that says most of it, repeated or not.
+        if any(
+            len(prepared & set(_words(text))) / len(prepared) >= _DELIVERED_SHARE
+            for text in _turns(after, "assistant")
+        ):
+            return True
         # Or a paraphrase that never names it. Only words new to the call count,
         # so ordinary conversation does not add up to a delivery, and a part of
         # the brief is no more a delivery here than above.
