@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 # "- [ ] step", "* [x] step" or "1. [ ] step"
 _CHECKBOX_STEP = re.compile(
-    r"^\s*(?P<marker>[-*]|\d+[.)])\s*\[(?P<check>[ xX])\]\s*(?P<desc>.+)$", re.MULTILINE
+    r"^(?P<marker>[-*]|\d+[.)])\s*\[(?P<check>[ xX])\]\s*(?P<desc>.+)$", re.MULTILINE
 )
 # The space is required, so "3.14 is the ratio" is not a step.
 _NUMBERED_STEP = re.compile(r"^(?P<marker>\s*\d+[.)])\s+(?P<desc>.+)$")

@@ -80,6 +80,20 @@ class TestPlan:
         assert plan.current_step == 3  # Beyond the last step
         assert plan.get_current_step() is None
 
+    @pytest.mark.parametrize("indent", [" ", "   ", "    ", "\t"])
+    @pytest.mark.parametrize("marker", ["-", "*", "1."])
+    @pytest.mark.parametrize("checked", [" ", "x"])
+    def test_nested_checkboxes_are_details_not_steps(self, indent, marker, checked):
+        nested = f"{indent}{marker} [{checked}] write handler\n"
+        assert Plan.from_markdown(nested).steps == []
+        for parent, expected in (
+            ("1. Build API", ["Add tests"]),
+            ("1. [ ] Build API", ["Build API", "Add tests"]),
+        ):
+            # Explicit top-level checkboxes retain precedence over plain lists.
+            plan = Plan.from_markdown(f"{parent}\n{nested}2. [ ] Add tests\n")
+            assert [step.description for step in plan.steps] == expected
+
     @pytest.mark.parametrize("fence", ["```", "~~~"])
     @pytest.mark.parametrize("indent", ["", " ", "  ", "   "])
     def test_fence_indentation_limits(self, fence, indent):
@@ -369,6 +383,55 @@ class TestRunLoop:
             )
         assert (workspace / "plan.md").read_text(encoding="utf-8") == plan.replace(
             "1. Build\n2. Test", "1. [x] Build\n2. [x] Test"
+        )
+
+    @pytest.mark.parametrize("background", [False, True])
+    @pytest.mark.parametrize("backend", ["claude", "gptme"])
+    @pytest.mark.parametrize("marker", ["-", "*", "1."])
+    def test_nested_checkbox_does_not_replace_top_level_steps(
+        self, workspace, fake_cli, monkeypatch, background, backend, marker
+    ):
+        plan = f"1. Build API\n   {marker} [ ] write handler\n2. Add tests\n"
+        # Follow the requested top-level step instead of ticking a sub-item
+        # merely because it is the first unchecked box in the file.
+        fake_cli(
+            backend,
+            FAKE_CLAUDE.replace(
+                'text = plan.read_text().replace("[ ]", "[x]", 1)',
+                'text = re.sub(r"(?m)^(\\d+\\. )\\[ \\]", r"\\g<1>[x]", '
+                "plan.read_text(), count=1)",
+            ),
+        )
+        if background:
+            fake_cli(
+                "tmux",
+                "import pathlib, subprocess, sys\n"
+                "out = subprocess.run([sys.argv[-1]], capture_output=True, text=True, check=True).stdout\n"
+                "pathlib.Path('log').write_text(out)\n",
+            )
+            monkeypatch.chdir(workspace)
+        (workspace / "spec.md").write_text("Build the demo", encoding="utf-8")
+        (workspace / "plan.md").write_text(plan, encoding="utf-8")
+        result = run_loop(
+            "spec.md",
+            "plan.md",
+            workspace=str(workspace),
+            backend=backend,
+            background=background,
+            max_iterations=2,
+        )
+        if background:
+            log = (workspace / "log").read_text(encoding="utf-8")
+            assert log.count("did a step") == 2
+            assert "All steps completed!" in log
+        else:
+            assert (result.status, result.completed_steps, result.total_steps) == (
+                "completed",
+                2,
+                2,
+            )
+        assert (workspace / "plan.md").read_text(encoding="utf-8") == (
+            f"1. [x] Build API\n   {marker} [ ] write handler\n2. [x] Add tests\n"
         )
 
     @pytest.mark.parametrize("background", [False, True])
