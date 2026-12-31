@@ -775,6 +775,7 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Log out" [ref=e1]\n', "click check out"),
         ('- button "Check out" [ref=e1]\n', "log out"),
         ('- button "Log out of account" [ref=e1]\n', "check out account"),
+        ('- button "Log me out" [ref=e1]\n', "check me out"),
         # A negated word is not a request for it.
         ('- button "Delete" [ref=e1]\n', "do not delete"),
         # Every identifying word in a negated clause stays excluded.
@@ -910,9 +911,19 @@ def test_browser_act_says_that_an_exclusion_is_not_supported(
         ('- link "Sign in or sign up" [ref=e1]\n', "click sign in", "[ref=e1]"),
         ('- link "Sign up for free" [ref=e1]\n', "click sign up", "[ref=e1]"),
         ('- link "Sign in to work on it" [ref=e1]\n', "sign in to work", "[ref=e1]"),
+        *[
+            (f'- button "{name}" [ref=e1]\n', instruction, "[ref=e1]")
+            for name in ("Turn on notifications", "Notifications on")
+            for instruction in (
+                "turn notifications on in the settings",
+                "turn on notifications in the settings",
+                "in the settings turn on notifications",
+            )
+        ],
+        ('- button "Log me out" [ref=e1]\n', "log out", "[ref=e1]"),
         (
-            '- button "Turn on notifications" [ref=e1]\n',
-            "turn notifications on in the settings",
+            '- button "Notifications off" [ref=e1]\n',
+            "turn off notifications",
             "[ref=e1]",
         ),
         # The role boost ranks the unrelated button first; act skips to the

@@ -309,8 +309,8 @@ def _requested_label(words: list[str]) -> list[str]:
     return words[start:end]
 
 
-def _first_in_or_on(words: list[str], shared: set[str]) -> str:
-    start = next((i for i, w in enumerate(words) if w in shared), len(words))
+def _first_in_or_on(words: list[str], after: set[str]) -> str:
+    start = next((i for i, w in enumerate(words) if w in after), len(words))
     same = {"in": "in", "into": "in", "on": "on", "onto": "on"}
     return next((same[w] for w in words[start:] if w in same), "")
 
@@ -350,18 +350,20 @@ def _means_otherwise(query: str, name: str) -> bool:
         n_directions
         and not set(q_words) <= _DIRECTIONS | _POINTING_WORDS | _FILLER_WORDS
     ):
-        # "check out" for "Log out": the same direction of another verb.
+        # "check me out" for "Log me out": the same direction of another verb.
         first = min(i for i, w in enumerate(n_words) if w in _DIRECTIONS)
-        if first and set(n_words[:first]).isdisjoint(q_words):
+        before = [w for w in n_words[:first] if w not in generic]
+        if before and before[0] not in q_words and not quoted:
             return True
 
-    # "in" and "on" mostly say where. Only the first one after the first shared word
-    # belongs to the action: neither "turn on" nor "turn it on in this page" is
-    # "Turn in assignment". For logins they are the same.
+    # "in" and "on" mostly say where. Only the first one after the first word that
+    # says something belongs to the action: neither "turn on" nor "turn it on in
+    # this page" is "Turn in assignment". For logins they are the same.
     shared = set(q_words) & set(n_words) - generic - {"in", "on"}
     if quoted or shared & {"log", "sign"}:
         return False
-    asked, named = _first_in_or_on(q_words, shared), _first_in_or_on(n_words, shared)
+    asked = _first_in_or_on(q_words, set(q_words) - generic - _POINTING_WORDS)
+    named = _first_in_or_on(n_words, shared)
     return bool(asked and named and asked != named)
 
 
