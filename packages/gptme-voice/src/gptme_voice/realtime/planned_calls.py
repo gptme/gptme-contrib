@@ -234,8 +234,8 @@ def _keeps_later_call(answer: str) -> bool:
     """Whether an answer to the skip question asks for the later call anyway.
 
     A wrong yes ends the questions, so the scheduled call rings: "Yeah, no, that
-    covers it" is assent, and a bare "no" counts only as the way the answer
-    begins. A wrong no asks once more.
+    covers it" is assent, and a bare "no", "nope" or "nah" counts only as the way
+    the answer begins. A wrong no asks once more.
     """
     answer = answer.lower()
     # "Don't call me later" and "no need to keep the call" ask for the opposite.
@@ -248,9 +248,9 @@ def _keeps_later_call(answer: str) -> bool:
     )
     answer = re.sub(r"\bno (?:need|problem|worries)\b", "", answer)
     return bool(
-        re.match(r"\W*no\b", answer)
+        re.match(r"\W*(?:no|nope|nah)\b", answer)
         or re.search(
-            r"\b(?:nope|nah)\b|\bcall me (?:later|anyway|back|again|instead|then)\b|"
+            r"\bcall me (?:later|anyway|back|again|instead|then)\b|"
             r"\bkeep (?:the |that |this |my |your |it )?(?:(?:later|scheduled|planned) )?call\b|"
             r"\bstill (?:call|want (?:the |that |this |a |you to )?(?:(?:later|scheduled|planned) )?call)\b|"
             r"(?:don.t|do not|not) (?:skip|cancel)\b",

@@ -1,14 +1,44 @@
 """Twilio farewell drain: generation completion is not playback completion."""
 
 import asyncio
+import audioop
 import json
 import logging
+import time
+from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
+
+from .call_record import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
 # Safety bound for a lost provider response.done or Twilio mark, not a pause
 # added to successful calls. Normal hangup proceeds as soon as playback ends.
 HANGUP_DRAIN_TIMEOUT_SECONDS = 30.0
+
+# Twilio media is 8 kHz mu-law: one byte per sample.
+_TWILIO_BYTES_PER_SECOND = 8000
+
+# Below this 16-bit RMS a chunk is silence (as in ``live_client``).
+_QUIET_RMS = 60
+
+
+def is_quiet(mulaw: bytes) -> bool:
+    return audioop.rms(audioop.ulaw2lin(mulaw, 2), 2) < _QUIET_RMS
+
+
+class Cut(NamedTuple):
+    """The caller spoke over what was being played, from ``since`` to ``at``.
+
+    ``since`` is when the current run of replies began: the clear drops the audio
+    of every reply in it that was still queued, not only of the latest one.
+    ``heard`` is how many of the run's first replies had already finished playing
+    by then: the clear dropped nothing of those.
+    """
+
+    since: str
+    at: str
+    heard: int = 0
 
 
 class TwilioPlayback:
@@ -37,26 +67,97 @@ class TwilioPlayback:
         self._mark_number = 0
         self._pending_mark: str | None = None
         self._played = asyncio.Event()
+        # When the audio sent so far will have been played, if played in real
+        # time. Generation outruns playback, so a reply's text can be complete
+        # while the caller has heard only its opening.
+        self._playing_until = 0.0
+        # The same for the last of it that was not silence: GPT-Live ends a reply
+        # only after some quiet audio, and a caller who answers within that has
+        # heard the reply.
+        self._audible_until = 0.0
+        # When the caller spoke over a reply that was still generating or
+        # playing. The transcript holds what was generated, not what was heard.
+        self.cuts: list[Cut] = []
+        # When the last reply finished generating and when the audio sent so far
+        # plays out: the player was idle from the later of the two. A run of
+        # replies cannot have begun before that, and may have begun a moment
+        # before it is noticed here (the client stamps ``response.created``
+        # before it calls ``response_started``).
+        self._generated_at = utc_now_iso()
+        self._played_out_at = self._generated_at
+        self._playing_since: str | None = None
+        # When each finished reply of the current run, which sent audio, plays
+        # out (monotonic). Replies play in the order they were generated.
+        self._run_playouts: list[float] = []
+        self._reply_sent_audio = False
 
     def response_started(self) -> None:
         # The provider runs one response at a time, so every late event of an
         # interrupted response precedes this one. Do not wait for the caller's
         # transcript here: it is asynchronous and often arrives afterwards.
+        self._mark_playing_since()
+        self._reply_sent_audio = False
         self.interrupted = False
         self._revision += 1
         self._response_done.clear()
 
     def response_finished(self) -> None:
         self._response_done.set()
+        self._generated_at = utc_now_iso()
+        # Not a reply that was cut: audio of it that arrives late plays in the next
+        # run, but its turn belongs to the run that was cut.
+        if self._reply_sent_audio and not self.interrupted:
+            self._run_playouts.append(self._audible_until)
+        self._reply_sent_audio = False
 
-    def audio_sent(self) -> None:
+    def _mark_playing_since(self) -> None:
+        if not self.is_playing():
+            self._playing_since = max(self._generated_at, self._played_out_at)
+            self._run_playouts = []
+
+    def audio_sent(
+        self, size: int = 0, *, reply: bool = True, quiet: bool = False
+    ) -> None:
+        """Count ``size`` bytes of audio queued for playing.
+
+        A tool sound cue is no ``reply``: it has no transcript turn, but what is
+        queued after it plays later. ``quiet`` audio is silence.
+        """
+        self._mark_playing_since()
         self._revision += 1
+        now = time.monotonic()
+        self._playing_until = (
+            max(now, self._playing_until) + size / _TWILIO_BYTES_PER_SECOND
+        )
+        if size and reply and not quiet:
+            self._reply_sent_audio = True
+            self._audible_until = self._playing_until
+        self._played_out_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=self._playing_until - now)
+        ).isoformat(timespec="milliseconds")
 
     def acknowledge(self, name: str) -> None:
         if name == self._pending_mark:
             self._played.set()
 
+    def is_playing(self) -> bool:
+        """Whether a reply is generating or its audio is still being played."""
+        return (
+            not self._response_done.is_set() or time.monotonic() < self._playing_until
+        )
+
     def cancel_hangup(self) -> None:
+        if self.is_playing():
+            now = utc_now_iso()
+            heard = sum(end <= time.monotonic() for end in self._run_playouts)
+            self.cuts.append(Cut(self._playing_since or now, now, heard))
+            # What is generated from here on is a new run: the next cut must not
+            # cover this one again, with the replies that played counted as lost.
+            self._playing_since = now
+        self._run_playouts = []
+        # The clear emptied the buffer: nothing is left to play out.
+        self._played_out_at = utc_now_iso()
+        self._playing_until = 0.0
         self.interrupted = True
         if self.hangup_task is not None and not self.terminating:
             self.hangup_task.cancel()

@@ -8,6 +8,7 @@ voice conversations with gptme tool access.
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -29,7 +30,7 @@ import click
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, PlainTextResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocketDisconnect
 
@@ -52,7 +53,7 @@ from .browser_call import (  # noqa: F401 - re-exported: /local and tests use th
     _probe_reporting,
     _same_dir,
 )
-from .call_record import current_transcript_start, turn_payload
+from .call_record import current_transcript_start, turn_payload, utc_now_iso
 
 # Used by browser_call via this module (and patched here in tests).
 from .conversation_link import (  # noqa: F401
@@ -61,7 +62,14 @@ from .conversation_link import (  # noqa: F401
 )
 from .hangup_guard import caller_ended_call
 from .latency import latency_trace_from_env
+from .live_calls import LiveCall, LiveCalls, LiveRequest, outcomes_metadata
 from .live_client import GPTLiveClient
+from .live_delivery import (
+    DELIVER_PATH,
+    MAX_BODY_BYTES,
+    SIGNATURE_HEADER,
+    verify_body,
+)
 from .local_caller import build_local_call_instructions, client_context_from
 from .local_client import (
     _is_local_client,
@@ -99,7 +107,7 @@ from .planned_calls import (
     planned_call_guidance,
     unasked_skip_question,
 )
-from .playback import TwilioPlayback
+from .playback import TwilioPlayback, is_quiet
 from .resumable import ResumableSocket
 from .session_brief import record_session_brief
 from .tool_bridge import GptmeToolBridge
@@ -1171,9 +1179,12 @@ class VoiceServer:
         self._twilio_body_grant_idle_s = 90.0
         self._twilio_grant_idle_tasks: dict[str, asyncio.Task[None]] = {}
 
+        self._live_calls = LiveCalls(self.workspace)
+
         routes = [
             Route("/", self.health_check, methods=["GET"]),
             Route("/incoming", self.handle_incoming_call, methods=["POST"]),
+            Route(DELIVER_PATH, self.handle_live_delivery, methods=["POST"]),
             *outbound_routes(self),
             WebSocketRoute("/twilio", self.handle_twilio_websocket),
             WebSocketRoute("/local", self.handle_local_websocket),
@@ -3054,6 +3065,28 @@ class VoiceServer:
         """Health check endpoint."""
         return PlainTextResponse("OK")
 
+    async def handle_live_delivery(self, request: Request) -> JSONResponse:
+        """Speak a scheduled request on its recipient's live call, if there is one.
+
+        The server is publicly reachable, so the body must be signed with a key
+        derived from the Twilio auth token. Without that token nothing is accepted.
+        """
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY_BYTES:
+                return JSONResponse({"error": "request too large"}, status_code=413)
+        auth_token = _get_config_env("TWILIO_AUTH_TOKEN")
+        if not auth_token or not verify_body(
+            body, request.headers.get(SIGNATURE_HEADER), auth_token
+        ):
+            return JSONResponse({"error": "invalid signature"}, status_code=403)
+        try:
+            live_request = LiveRequest.parse(json.loads(body))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"status": await self._live_calls.deliver(live_request)})
+
     async def serve_browser_client(self, request: Request) -> FileResponse:
         """Serve the browser WebSocket client HTML."""
         static_dir = Path(__file__).parent.parent / "static"
@@ -3197,6 +3230,7 @@ class VoiceServer:
         stop_received = False
         playback: TwilioPlayback | None = None
         started_at: float | None = None
+        live_call: LiveCall | None = None
 
         try:
             async for message in websocket.iter_text():
@@ -3283,7 +3317,9 @@ class VoiceServer:
                             )
                             assert playback is not None
                             async with playback.send_lock:
-                                playback.audio_sent()
+                                playback.audio_sent(
+                                    len(payload), quiet=is_quiet(payload)
+                                )
                                 await self._send_to_twilio(
                                     websocket, _stream_sid, payload
                                 )
@@ -3385,6 +3421,21 @@ class VoiceServer:
                         # still applies to the dialed party. Without a Twilio
                         # auth token nothing is verified and nothing is granted.
                         granted_from = remote_party
+                    if granted_from:
+                        stream = playback
+                        live_call = LiveCall(
+                            call_sid=call_sid,
+                            party=granted_from,
+                            transcript=transcript,
+                            is_ending=lambda: (
+                                stream.hangup_task is not None
+                                and not stream.hangup_task.done()
+                            ),
+                            attempted=fulfill_attempts,
+                            cuts=stream.cuts,
+                            is_playing=stream.is_playing,
+                        )
+                        self._live_calls.open(live_call)
                     body_adapter = self._body_adapter_for_websocket(
                         websocket,
                         transport="twilio",
@@ -3532,6 +3583,7 @@ class VoiceServer:
                         if prepared is None:
                             for name, callback in callbacks.items():
                                 setattr(realtime_client, name, callback)
+                        session_cfg = getattr(prewarm_client, "session_config", None)
                     else:
                         # Cold path: build session from scratch.
                         session_cfg = await self._build_twilio_session_config(
@@ -3554,6 +3606,11 @@ class VoiceServer:
                             **callbacks,
                         )
 
+                    if live_call is not None:
+                        live_call.resumed = "prior_leg" in (
+                            getattr(session_cfg, "context_sources", None) or []
+                        )
+
                     # Wire tool bridge BEFORE connect/activate so on_function_call
                     # is set when the initial greeting response fires.
                     def _make_twilio_cue_callback(
@@ -3563,11 +3620,10 @@ class VoiceServer:
                             async with stream.send_lock:
                                 if stream.stopped:
                                     return
-                                stream.audio_sent()
+                                payload = sounds.MULAW_CUES[cue]
+                                stream.audio_sent(len(payload), reply=False)
                                 await self._send_to_twilio(
-                                    stream.websocket,
-                                    stream.stream_sid,
-                                    sounds.MULAW_CUES[cue],
+                                    stream.websocket, stream.stream_sid, payload
                                 )
 
                         return _cb
@@ -3607,6 +3663,12 @@ class VoiceServer:
                         await realtime_client.connect()
 
                     self._connections[call_sid] = (websocket, realtime_client)
+                    if live_call is not None:
+                        live_call.inject = functools.partial(
+                            realtime_client.inject_message,
+                            label="Scheduled request",
+                            wait_until_idle=True,
+                        )
                     # A reconnect arrived inside the idle window — keep grants and auth.
                     self._cancel_twilio_body_grant_idle_revoke(call_sid)
                     self._cancel_stream_auth_idle_discard(call_sid)
@@ -3661,6 +3723,11 @@ class VoiceServer:
         except Exception as e:
             logger.exception("Error handling Twilio connection: %s", e)
         finally:
+            # First: a request must not be injected into a session being torn down.
+            if live_call is not None:
+                live_call.inject = None
+                # Replies generated from here on never reach the caller.
+                live_call.ended_at = utc_now_iso()
             if playback is not None:
                 playback.stopped = True
                 if not stop_received:
@@ -3686,6 +3753,18 @@ class VoiceServer:
             # indefinitely.  On a clean ``stop`` the discard already ran above.
             if not stop_received:
                 self._schedule_stream_auth_idle_discard(call_sid)
+            # After the disconnect drained the last transcript turns.
+            # A drop without ``stop`` that we did not cause may still reconnect.
+            may_reconnect = not stop_received and not (
+                playback is not None and playback.terminating
+            )
+            outcomes = self._live_calls.close(
+                live_call,
+                reconnect_seconds=self._twilio_body_grant_idle_s
+                if may_reconnect
+                else 0.0,
+            )
+            metadata.update(outcomes_metadata(outcomes))
             await self._on_call_end(
                 caller_id,
                 "twilio",
