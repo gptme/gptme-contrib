@@ -84,7 +84,7 @@ class Plan:
     @classmethod
     def from_markdown(cls, content: str) -> Plan:
         """Parse a plan from markdown format."""
-        lines = content.strip().split("\n")
+        lines = _with_checkboxes(content.strip().split("\n"))
 
         # Extract title (first heading)
         title = "Implementation Plan"
@@ -93,20 +93,12 @@ class Plan:
                 title = line.lstrip("#").strip()
                 break
 
-        # Steps are the checkbox items. Only a plan without any checkbox is read
-        # as a numbered list: otherwise a numbered note would be a step that
-        # nobody can tick.
         steps: list[PlanStep] = []
-        step_pattern = _CHECKBOX_STEP
-        if not any(step_pattern.match(line) for line in lines):
-            step_pattern = _NUMBERED_STEP
-
         for line in lines:
-            match = step_pattern.match(line)
+            match = _CHECKBOX_STEP.match(line)
             if match:
                 desc = match.group("desc").strip()
-                check = match.groupdict().get("check") or " "
-                status = "completed" if check in "xX" else "pending"
+                status = "completed" if match.group("check") in "xX" else "pending"
 
                 steps.append(
                     PlanStep(
@@ -164,12 +156,30 @@ class Plan:
                 self.current_step = len(self.steps) + 1
 
 
+def _with_checkboxes(lines: list[str]) -> list[str]:
+    """Give the steps of a plan without any checkbox one.
+
+    These are the numbered items, except sub-items and those under a "Notes"
+    heading. A plan that has checkboxes is not changed: a numbered item in it is
+    a note, and would be a step that nobody can tick.
+    """
+    if any(_CHECKBOX_STEP.match(line) for line in lines):
+        return lines
+    new = []
+    in_notes = False
+    for line in lines:
+        if line.startswith("#"):
+            in_notes = re.match(r"#+\s*notes?\b", line, re.IGNORECASE) is not None
+        if not in_notes and not line[:1].isspace():
+            line = _NUMBERED_STEP.sub(r"\g<marker> [ ] \g<desc>", line)
+        new.append(line)
+    return new
+
+
 def _add_checkboxes(plan_path: Path) -> None:
     """Give a plan that is a plain numbered list checkboxes to tick."""
     lines = plan_path.read_text(encoding="utf-8").split("\n")
-    if any(_CHECKBOX_STEP.match(line) for line in lines):
-        return
-    new = [_NUMBERED_STEP.sub(r"\g<marker> [ ] \g<desc>", line) for line in lines]
+    new = _with_checkboxes(lines)
     if new != lines:
         plan_path.write_text("\n".join(new), encoding="utf-8")
 

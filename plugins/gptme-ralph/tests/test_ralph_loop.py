@@ -269,6 +269,8 @@ class TestRunLoop:
             "# Plan\n\n1. One\n2. Two\n",
             # Nobody can tick a numbered note.
             "- [ ] One\n- [ ] Two\n\n## Notes\n\n1. Keep it short\n",
+            "1. One\n   1. Detail\n2. Two\n\n## Notes\n\n1. Keep it short\n",
+            "## Phase 1\n\n1. One\n\n## Phase 2\n\n1. Two\n",
         ],
     )
     def test_runs_every_step_once(self, workspace, plan):
