@@ -331,5 +331,13 @@ def test_list_lessons_uses_the_frontmatter_description(tmp_path, monkeypatch):
         "# Billing\n\nRun the steps below.\n"
     )
     monkeypatch.setattr("gptme_lessons_mcp.mcp_server._extra_lesson_dirs", [tmp_path])
-    found = list_lessons(search="reconcile payments")
-    assert [r["description"] for r in found] == ["Generate invoices and reconcile payments"]
+    # The opening paragraph stays searchable too.
+    for search in ("reconcile payments", "steps below"):
+        found = list_lessons(search=search)
+        assert [r["description"] for r in found] == ["Generate invoices and reconcile payments"]
+
+
+def test_list_lessons_search_survives_a_non_string_description(mock_index):
+    mock_index.lessons[0].metadata.description = 2024
+    results = list_lessons(search="git")
+    assert results and all(isinstance(r["description"], str) for r in results)

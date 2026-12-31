@@ -128,8 +128,11 @@ def _description(lesson) -> str:
 
     ``lesson.description`` is only the first paragraph of the body.
     """
-    description: str = getattr(lesson.metadata, "description", None) or lesson.description
-    return description
+    stated = getattr(lesson.metadata, "description", None)
+    if isinstance(stated, str) and stated:
+        return stated
+    first_paragraph: str = lesson.description
+    return first_paragraph
 
 
 def _lesson_to_dict(lesson, include_body: bool = True, max_body: int = 2000) -> dict:
@@ -220,6 +223,7 @@ def list_lessons(
             for lesson in lessons
             if q in lesson.title.lower()
             or q in _description(lesson).lower()
+            or q in lesson.description.lower()
             or any(q in kw.lower() for kw in lesson.metadata.keywords)
         ]
 
