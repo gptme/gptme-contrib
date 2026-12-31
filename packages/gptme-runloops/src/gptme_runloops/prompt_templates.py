@@ -1071,7 +1071,7 @@ An inter-agent message is read but unreplied. Message details: {detail}
 **CLAIM before handling to prevent duplicate replies:**
 ```bash
 cd {workspace}
-# Extract message filename from detail above
+# Extract message filename from detail or private mail metadata above
 uv run coordination work-claim "{claim_agent}" "agent-msg:reply:MSG_FILE" --ttl 30
 # If denied: skip (another session is handling it)
 ```
