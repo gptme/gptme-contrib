@@ -162,6 +162,7 @@ def _scan_fences(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
     result = []
     fence = ""
     markdown_fence = False
+    hidden_steps = False
     ambiguous = False
     for i, line in enumerate(lines):
         if fence:
@@ -170,18 +171,22 @@ def _scan_fences(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
                 fence = ""
             elif (
                 markdown_fence
+                and hidden_steps
                 and (nested := re.match(delimiter, line))
                 and (fence[0] == "~" or "`" not in line[nested.end() :])
             ):
-                # A same-length (or longer) inner opener cannot nest inside
-                # a Markdown wrapper. Its closer ends the wrapper early, even
-                # if later code samples happen to balance the fence count.
+                # A same-length (or longer) inner opener after hidden tasks
+                # cannot nest inside their Markdown wrapper. Its closer ends
+                # the wrapper early, even if later samples balance the count.
                 ambiguous = True
+            if _CHECKBOX_STEP.match(line) or _NUMBERED_STEP.match(line):
+                hidden_steps = True
             continue
         match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
         if match and (match.group(1).startswith("~") or "`" not in line[match.end() :]):
             fence = match.group(1)
             markdown_fence = line[match.end() :].strip() in ("", "md", "markdown")
+            hidden_steps = False
             continue
         result.append((i, line))
     return result, bool(fence) or ambiguous

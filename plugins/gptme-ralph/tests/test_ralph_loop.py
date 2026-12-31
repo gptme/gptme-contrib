@@ -867,10 +867,11 @@ class TestGeneratedPlan:
             assert _generate_plan_gptme("Generate a plan", None, workspace) is None
 
     @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
+    @pytest.mark.parametrize("example", ["```plan.md```", "```python"])
     def test_inline_backticks_in_markdown_example_are_preserved(
-        self, workspace, fake_cli, backend
+        self, workspace, fake_cli, backend, example
     ):
-        output = "# Plan\n- [ ] Build\n```markdown\n```plan.md```\n```"
+        output = f"# Plan\n- [ ] Build\n```markdown\n{example}\n```"
         code = (
             f"open('plan.md', 'w').write({output!r})"
             if backend == "gptme"
