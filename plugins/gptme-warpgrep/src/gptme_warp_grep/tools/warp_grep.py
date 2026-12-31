@@ -435,9 +435,11 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
             for last in range(first + 1, index + 1):
                 literal = text[tokens[first].start : tokens[last].end]
                 literal = re.split(r":\d", literal, maxsplit=1)[0]
-                literal = literal.rstrip(".;:)]'\"`")
-                if "," in literal and literal not in literals:
-                    literals.append(literal)
+                # Preserve actual filename punctuation as well as accepting
+                # punctuation appended by the model after a finish entry.
+                for candidate in (literal, literal.rstrip(".;:)]'\"`")):
+                    if "," in candidate and candidate not in literals:
+                        literals.append(candidate)
         if literals:
             ambiguities.append(
                 {
@@ -866,11 +868,16 @@ class LocalProvider:
         for number, ambiguity in enumerate(ambiguities):
             existing = []
             for literal in ambiguity["literals"]:
-                candidate = (
-                    self.repo_root / self._normalize_finish_path(literal)
-                ).resolve()
-                if candidate.is_relative_to(self.repo_root) and candidate.is_file():
-                    existing.append(literal)
+                try:
+                    candidate = (
+                        self.repo_root / self._normalize_finish_path(literal)
+                    ).resolve()
+                    if candidate.is_relative_to(self.repo_root) and candidate.is_file():
+                        existing.append(literal)
+                except (OSError, RuntimeError):
+                    # A speculative filename (e.g. a symlink loop) must not
+                    # prevent reading the explicitly requested file list.
+                    continue
             if not existing:
                 continue
             quoted = ", ".join(f"`{literal}`" for literal in existing)
