@@ -1,5 +1,9 @@
 """Tests for Claude Code plugin."""
 
+import shutil
+import subprocess
+import tempfile
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -144,3 +148,61 @@ class TestSessionManagement:
             mock_run.side_effect = CalledProcessError(1, "tmux")
             result = kill_session("nonexistent")
             assert "not found" in result
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch):
+    """A ``claude`` on PATH that answers, and a data directory and tmux server of our own."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    claude = bin_dir / "claude"
+    claude.write_text('#!/bin/sh\necho "in $(basename "$PWD"): $2"\nexit 3\n')
+    claude.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=":")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("TMUX", raising=False)
+    # Not tmp_path: on macOS that is too long for the path of a socket.
+    with tempfile.TemporaryDirectory(dir="/tmp") as socket_dir:
+        monkeypatch.setenv("TMUX_TMPDIR", socket_dir)
+        yield
+        if shutil.which("tmux"):
+            subprocess.run(["tmux", "kill-server"], capture_output=True)
+
+
+def test_analyze_works_as_documented_without_a_timeout(fake_claude):
+    """The default timeout was one that analyze itself refuses."""
+    result = analyze("Review for security vulnerabilities.")
+    assert isinstance(result, ClaudeCodeResult)
+    assert "Review for security vulnerabilities." in result.output
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_background_output_can_be_read_after_the_run_has_ended(fake_claude, tmp_path):
+    """tmux closes a session with its command, and the answer was lost with it."""
+    project = tmp_path / "it's a project"
+    project.mkdir()
+    started = analyze("What's here\\?", workspace=str(project), background=True)
+    assert isinstance(started, str)
+    session_id = started.split("session: ")[1].split()[0]
+
+    deadline = time.monotonic() + 10
+    while "has ended" not in (output := check_session(session_id)):
+        assert time.monotonic() < deadline, output
+        time.sleep(0.05)
+
+    assert "in it's a project: What's here\\?" in output
+    assert "[finished with exit code 3]" in output
+    assert not list((tmp_path / "data").rglob("*.sh"))
+
+
+@pytest.mark.parametrize(
+    "error", [subprocess.CalledProcessError(1, "tmux"), FileNotFoundError("tmux")]
+)
+def test_prompt_is_not_left_on_disk_when_tmux_fails(tmp_path, monkeypatch, error):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    with patch("gptme_claude_code.tools.claude_code.subprocess.run", side_effect=error):
+        output = analyze("secret plan", workspace=str(tmp_path), background=True)
+
+    assert "Error starting background session" in str(output)
+    assert not list((tmp_path / "data").rglob("*.sh"))
