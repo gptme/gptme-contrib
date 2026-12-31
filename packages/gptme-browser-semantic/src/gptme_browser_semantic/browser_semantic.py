@@ -339,8 +339,10 @@ def _means_otherwise(query: str, name: str) -> bool:
     q_by_word, n_by_word = _particles_by_word(q_words), _particles_by_word(n_words)
     for word in q_by_word.keys() & n_by_word.keys():
         asked, named = q_by_word[word], n_by_word[word]
-        # "log on" is "log in", so those two alone never contradict each other.
-        if not asked & named and (asked | named) - {"in", "on"}:
+        # Only login verbs use "in" and "on" interchangeably, not "turn in/on".
+        if not asked & named and (
+            (asked | named) - {"in", "on"} or word not in {"log", "sign"}
+        ):
             return True
     # Only the particle is shared: then the verbs before it must not differ.
     if not set(q_words) & set(n_words) - _FILLER_WORDS - _ROLE_WORDS - (
@@ -379,7 +381,7 @@ def _act_target_matches(
     """
     # A trailing contrast names an excluded label in full: "Save, not Save as
     # draft" must not negate every occurrence of "Save". Match the affirmative
-    # clause on its own, after refusing that excluded label. An exact affirmative
+    # clause on its own, after refusing that excluded label. A fully named affirmative
     # label distinguishes "Save as draft, not Save"; otherwise an exclusion also
     # bars longer labels containing all its words. Leave other
     # negations (including role-only exclusions) to the conservative check below.
@@ -391,7 +393,8 @@ def _act_target_matches(
             name_words = [w for w in _words(element["name"]) if w not in generic]
             affirmative = [w for w in _words(contrast[0]) if w not in generic]
             if name_words == excluded or (
-                set(excluded) <= set(name_words) and name_words != affirmative
+                set(excluded) <= set(name_words)
+                and not set(name_words) <= set(affirmative)
             ):
                 return False
             query = contrast[0]

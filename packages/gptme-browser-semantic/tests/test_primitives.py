@@ -741,6 +741,13 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Sign up" [ref=e1]\n', "sign in"),
         ('- button "Sign out" [ref=e1]\n', "sign in"),
         ('- button "Turn on notifications" [ref=e1]\n', "turn notifications off"),
+        # Only login verbs treat "in" and "on" as interchangeable.
+        ('- button "Turn in assignment" [ref=e1]\n', "turn on"),
+        ('- button "Turn on" [ref=e1]\n', "turn in assignment"),
+        ('- button "Check in" [ref=e1]\n', "check on"),
+        ('- button "Check on" [ref=e1]\n', "check in"),
+        ('- button "Put in" [ref=e1]\n', "put on"),
+        ('- button "Put on" [ref=e1]\n', "put in"),
         # A shared particle alone does not name the element.
         ('- button "Log out" [ref=e1]\n', "click check out"),
         ('- button "Check out" [ref=e1]\n', "log out"),
@@ -795,6 +802,9 @@ def test_act_string_form_refuses_unnamed_element(
         ('- button "Sign in" [ref=e1]\n', "scroll down and click sign in", "[ref=e1]"),
         ('- button "Log out" [ref=e1]\n', "click log out in the header", "[ref=e1]"),
         ('- button "Log on" [ref=e1]\n', "click log in", "[ref=e1]"),
+        ('- button "Log in" [ref=e1]\n', "click log on", "[ref=e1]"),
+        ('- button "Sign on" [ref=e1]\n', "click sign in", "[ref=e1]"),
+        ('- button "Sign in" [ref=e1]\n', "click sign on", "[ref=e1]"),
         ('- link "Open in new tab" [ref=e1]\n', "click new tab", "[ref=e1]"),
         ('- button "Move up" [ref=e1]\n', "click up", "[ref=e1]"),
         ('- button "Check out" [ref=e1]\n', "check out my cart", "[ref=e1]"),
@@ -817,6 +827,23 @@ def test_act_string_form_refuses_unnamed_element(
             "click Save as draft, not Save",
             "[ref=e2]",
         ),
+        # Descriptors and action verbs do not hide an explicitly named variant.
+        *[
+            (
+                '- button "Save" [ref=e1]\n- button "Save as draft" [ref=e2]\n',
+                instruction,
+                "[ref=e2]",
+            )
+            for instruction in (
+                "hit Save as draft, not Save",
+                "use Save as draft, not Save",
+                "submit Save as draft, not Save",
+                "click the blue Save as draft button, not Save",
+                "click the green Save as draft button, not Save",
+                "hit Save as draft; not Save",
+                "hit Save as draft but not Save",
+            )
+        ],
         ('- button "Save" [ref=e1]\n', "click Save, not Save as draft", "[ref=e1]"),
         (
             '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
