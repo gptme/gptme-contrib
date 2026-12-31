@@ -3,6 +3,7 @@
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -74,10 +75,15 @@ class UnfinishedWork:
     def __init__(self, path: Path):
         self.path = path
 
-    def begin(self, found: list[WorkItem]) -> list[WorkItem]:
+    def begin(
+        self,
+        found: list[WorkItem],
+        is_closed: Callable[[WorkItem], bool] = lambda item: False,
+    ) -> list[WorkItem]:
         """The work for this session: *found*, plus earlier items due for a retry.
 
-        Pass the returned list, which includes the retries, to :meth:`finish`.
+        An earlier item that *is_closed* meanwhile is dropped. Pass the returned
+        list, which includes the retries, to :meth:`finish`.
         """
         now = time.time()
         entries = self._load()
@@ -92,7 +98,10 @@ class UnfinishedWork:
                 logger.error("Giving up on %s after %d tries", key, entry.tries)
                 del entries[key]
             elif now >= entry.next_try:
-                retries.append(entry.item)
+                if is_closed(entry.item):
+                    del entries[key]
+                else:
+                    retries.append(entry.item)
 
         # As in discovery, existing work on a PR goes before its first review.
         targets = {(item.repo, item.number) for item in retries}

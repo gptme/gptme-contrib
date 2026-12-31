@@ -136,6 +136,25 @@ class ProjectMonitoringRun(BaseRunLoop):
         )
         return min(total, self._MAX_TIMEOUT)
 
+    def _is_closed(self, item: WorkItem) -> bool:
+        """Whether the item's issue or pull request was closed since it was found.
+
+        A notification stays: a mention on a closed issue still wants an answer.
+        So does an item whose state can't be read.
+        """
+        if item.item_type == "notification":
+            return False
+        try:
+            result = subprocess.run(
+                ["gh", "api", f"repos/{item.repo}/issues/{item.number}"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return bool(json.loads(result.stdout)["state"] == "closed")
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            return False
+
     def has_work(self) -> bool:
         """Check if there is work to do, under the run lock taken by run().
 
@@ -150,7 +169,9 @@ class ProjectMonitoringRun(BaseRunLoop):
 
         # Discover work (this is the expensive operation). Discovery marks what
         # it finds as seen, so keep the work until its session has succeeded.
-        self._discovered_work = self._unfinished.begin(self.discover_work())
+        self._discovered_work = self._unfinished.begin(
+            self.discover_work(), self._is_closed
+        )
 
         if not self._discovered_work:
             self.logger.info("No project monitoring work found")

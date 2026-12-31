@@ -42,7 +42,7 @@ def fake_gh(tmp_path, monkeypatch):
         gh.write_text(
             f"#!{sys.executable} -I\nN = {n}\n"
             + """
-import json, sys
+import json, os, sys
 args = sys.argv[1:]
 stamp = "2026-12-31T00:00:00Z"
 if args[:2] in (["issue", "list"], ["pr", "list"]):
@@ -59,6 +59,8 @@ elif args[:2] == ["api", "notifications"]:
     print(json.dumps([{"id": "1", "reason": "mention", "unread": True, "updated_at": stamp,
         "repository": {"full_name": "o/r"},
         "subject": {"title": "n", "type": "Issue", "url": "https://api/repos/o/r/issues/99"}}]))
+elif args[:1] == ["api"] and args[1] == "repos/o/r/issues/1":
+    print(json.dumps({"state": os.environ.get("FAKE_GH_STATE", "open")}))
 elif "--slurp" in args:
     print("[[]]")
 else:
@@ -190,6 +192,17 @@ def test_unreadable_file_is_ignored(tmp_path, clock):
     for text in ("{", "[]", '{"a": {"item": {}}}', '{"a": 1}'):
         path.write_text(text)
         assert _numbers(UnfinishedWork(path).begin([_item(1)])) == [1]
+
+
+def test_closed_work_is_not_tried_again(workspace, monkeypatch, fake_gh):
+    """Only the mention is left once the issue and the pull request are closed."""
+    fake_gh(1)
+    executor = _FakeExecutor(ExecutionResult(75))
+    _monitoring_run(workspace, monkeypatch, executor).run()
+    monkeypatch.setenv("FAKE_GH_STATE", "closed")
+    second = _monitoring_run(workspace, monkeypatch, executor)
+    second.run()
+    assert _items(second) == [("notification", 99)]
 
 
 def test_more_than_30_items_are_seen(workspace, monkeypatch, fake_gh):
