@@ -194,3 +194,40 @@ def test_markdown_send_echo_is_not_more_than_text() -> None:
     assert not carries_more_than_text(alternative)
     with_file = message_from_bytes(_mail("a", body="hi", attachment=b"X"), policy=policy.default)
     assert carries_more_than_text(with_file)
+
+
+@pytest.mark.parametrize("plain_body", ["", "hi"])
+@pytest.mark.parametrize("attachment_first", [False, True])
+@pytest.mark.parametrize("kind", ["attachment", "named-inline", "binary"])
+def test_single_part_attachment_dedup(
+    env: tuple[Path, Path], plain_body: str, attachment_first: bool, kind: str
+) -> None:
+    """Single-part files survive plain mail, dedup echoes, and keep new content."""
+    from email import message_from_bytes, policy
+
+    ws, maildir = env
+
+    def attached(mid: str, payload: str = "hi") -> bytes:
+        msg = message_from_bytes(_mail(mid, body=payload), policy=policy.default)
+        if kind == "attachment":
+            msg.add_header("Content-Disposition", "attachment", filename="a.txt")
+        elif kind == "named-inline":
+            msg.set_param("name", "a.txt", header="Content-Type")
+            msg.add_header("Content-Disposition", "inline")
+        else:
+            msg.set_type("application/octet-stream")
+        assert not msg.is_multipart()
+        return msg.as_bytes()
+
+    messages = [_mail("plain", body=plain_body), attached("file")]
+    if attachment_first:
+        messages.reverse()
+    kept = _import(ws, maildir, "sent", *messages)
+    assert kept == ["file", "plain"]
+
+    # Each new delivery gets a fresh AgentEmail instance. Equal-size files have
+    # identical omission notes, but different content must still survive.
+    kept = _import(
+        ws, maildir, "sent", *messages, attached("file-echo"), attached("file-changed", "ho")
+    )
+    assert kept == ["file", "file-changed", "plain"]

@@ -87,7 +87,7 @@ def body_parts(msg: Message) -> list[Message]:
 
 
 def mime_digest(msg: Message) -> str:
-    """Fingerprint multipart content independently of transport Message-ID.
+    """Fingerprint MIME content independently of transport Message-ID.
 
     Storage contains only the selected body, so preserve a local digest of all
     MIME content to distinguish deliveries with different attachments. Boundary
@@ -121,6 +121,9 @@ def mime_digest(msg: Message) -> str:
         except (LookupError, UnicodeError):  # a charset Python doesn't know
             return [[k, str(v)] for k, v in message.raw_items()], content(message)
 
-    if not msg.is_multipart():
+    # Plain/HTML text can be compared on its stored body. A single-part file
+    # cannot: storage keeps only a note, not the payload (even equal-size files
+    # can differ). Give it the same content-based protection as multipart mail.
+    if not msg.is_multipart() and not carries_more_than_text(msg):
         return ""
     return hashlib.sha256(json.dumps(content(msg), ensure_ascii=True).encode()).hexdigest()
