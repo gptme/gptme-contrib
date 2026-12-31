@@ -166,11 +166,13 @@ def _seconds_to_reset(seven_day: Mapping[str, Any], age_s: float) -> float | Non
     return None if resets is None else resets - age_s
 
 
-def _claude_reading(data: object, age_s: float, source: str) -> PoolReading:
-    """Reading of check-claude-usage JSON that is ``age_s`` seconds old."""
+def _claude_reading(
+    data: object, age_s: float, source: str, *, written_s_ago: float
+) -> PoolReading:
+    """Reading of check-claude-usage JSON; ``written_s_ago`` ages its reset time."""
     seven_day = data.get("seven_day") if isinstance(data, dict) else None
     if isinstance(data, dict) and isinstance(seven_day, dict):
-        left = _seconds_to_reset(seven_day, age_s)
+        left = _seconds_to_reset(seven_day, written_s_ago)
         if left is not None and left <= 0:
             return PoolReading(
                 age_s=age_s,
@@ -213,8 +215,10 @@ def read_claude_usage(options: Mapping[str, Any]) -> PoolReading:
         data = json.loads(proc.stdout)
         # The script serves its own cache when fresh; its mtime is the data's age.
         age = _file_age(cache)
+        # Another command may not write that file, so only ``resets_at`` can tell
+        # that its output is from before the reset.
         return _claude_reading(
-            data, 0.0 if age is None else age, "claude-usage:command"
+            data, age or 0.0, "claude-usage:command", written_s_ago=0.0
         )
     age = _file_age(cache)
     if age is None:
@@ -222,7 +226,7 @@ def read_claude_usage(options: Mapping[str, Any]) -> PoolReading:
             source="claude-usage:cache", note=f"no usage cache at {cache}"
         )
     data = json.loads(cache.read_text(encoding="utf-8"))
-    return _claude_reading(data, age, "claude-usage:cache")
+    return _claude_reading(data, age, "claude-usage:cache", written_s_ago=age)
 
 
 def _read_none(options: Mapping[str, Any]) -> PoolReading:

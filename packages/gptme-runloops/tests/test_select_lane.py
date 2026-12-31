@@ -624,22 +624,24 @@ def _iso(seconds_from_now: float) -> str:
     ).isoformat()
 
 
-@pytest.mark.parametrize("via_command", [False, True], ids=["cache", "command"])
 @pytest.mark.parametrize(
-    ("reset", "used"),
+    ("reset", "from_cache", "from_command"),
     [
-        # All read 1200 s after they were written
-        ({"resets_in_seconds": 60}, None),
-        ({"resets_in_seconds": 1260}, 0.99),
-        ({"resets_in_seconds": 60, "resets_at": _iso(-1140)}, None),
-        ({"resets_in_seconds": 60, "resets_at": _iso(3600)}, 0.99),
-        ({"resets_in_seconds": 60, "resets_at": "Fri, 9am"}, None),
-        ({"resets_in_seconds": None}, 0.99),
+        # The cache file is 1200 s old. A command need not have written it, so
+        # only ``resets_at`` can date a command's output.
+        ({"resets_in_seconds": 60}, None, 0.99),
+        ({"resets_in_seconds": 1260}, 0.99, 0.99),
+        ({"resets_in_seconds": 100000, "resets_at": _iso(-1140)}, None, None),
+        ({"resets_in_seconds": 60, "resets_at": _iso(3600)}, 0.99, 0.99),
+        ({"resets_in_seconds": 60, "resets_at": "Fri, 9am"}, None, 0.99),
+        ({"resets_in_seconds": None}, 0.99, 0.99),
     ],
 )
+@pytest.mark.parametrize("via_command", [False, True], ids=["cache", "command"])
 def test_claude_usage_from_before_the_weekly_reset_is_unknown(
-    tmp_path, reset, used, via_command
+    tmp_path, reset, from_cache, from_command, via_command
 ):
+    used = from_command if via_command else from_cache
     cache = tmp_path / "cache.json"
     cache.write_text(json.dumps({"seven_day": {"utilization": 0.99, **reset}}))
     written = time.time() - 1200
