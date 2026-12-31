@@ -128,12 +128,21 @@ def _run_background(
         f'echo; echo "[finished with exit code $code]"; }} 2>&1 | tee {shlex.quote(str(log))}'
     )
     # sh by name: tmux would use the login shell, which may not be a POSIX one.
-    command = ["sh", "-c", script]
+    # One argument: before 3.0, tmux joined several with spaces and lost the quoting.
+    command = shlex.join(["sh", "-c", script])
 
     try:
         subprocess.run(
-            ["tmux", "new-session", "-d", "-s", session_id, "-c", str(work_dir)]
-            + command,
+            [
+                "tmux",
+                "new-session",
+                "-d",
+                "-s",
+                session_id,
+                "-c",
+                str(work_dir),
+                command,
+            ],
             check=True,
         )
         return (

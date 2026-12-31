@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+import tempfile
 import time
 from unittest.mock import MagicMock, patch
 
@@ -160,11 +161,13 @@ def fake_claude(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(bin_dir), prepend=":")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path))
     monkeypatch.delenv("TMUX", raising=False)
-    yield
-    if shutil.which("tmux"):
-        subprocess.run(["tmux", "kill-server"], capture_output=True)
+    # Not tmp_path: on macOS that is too long for the path of a socket.
+    with tempfile.TemporaryDirectory(dir="/tmp") as socket_dir:
+        monkeypatch.setenv("TMUX_TMPDIR", socket_dir)
+        yield
+        if shutil.which("tmux"):
+            subprocess.run(["tmux", "kill-server"], capture_output=True)
 
 
 def test_analyze_works_as_documented_without_a_timeout(fake_claude):
