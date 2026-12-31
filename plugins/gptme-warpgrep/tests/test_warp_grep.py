@@ -561,6 +561,77 @@ class TestLocalProvider:
         assert [f.path for f in files] == ["app.py"]
 
     @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("contents", ["x\u00a0y\n", "x\u00a0y\nx y\n"])
+    @pytest.mark.parametrize(
+        "pcre_error",
+        [
+            None,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_search_reports_fallback_space_class_limitations(
+        self, tmp_path, monkeypatch, contents, pcre_error
+    ):
+        # \s is locale-dependent in ERE ([[:space:]]); a Unicode space such as
+        # NBSP may or may not match, so the result must be labelled incomplete
+        # whatever this C library does, never authoritatively "absent".
+        (tmp_path / "app.py").write_text(contents, encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+
+        if pcre_error is None:
+            probe = real_run(
+                ["git", "grep", "-P", r"^x\sy$"],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode or "x\u00a0y" not in probe.stdout:
+                pytest.skip("this git does not enable Unicode PCRE space classes")
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd and pcre_error is not None:
+                return subprocess.CompletedProcess(cmd, 128, "", pcre_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(r"^x\sy$", ".")
+        found = [line.split(":", 2)[2] for line in result["lines"]]
+        if pcre_error is None:
+            assert "warning" not in result
+            assert found == contents.splitlines()
+        else:
+            assert "incomplete" in result["warning"]
+            assert "\\s" in result["warning"]
+            # ASCII spaces always match; Unicode ones depend on the C library.
+            assert [line for line in contents.splitlines() if line.isascii()] == [
+                line for line in found if line.isascii()
+            ]
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            side_effect=[
+                r"<tool_call>grep '^x\sy$' .</tool_call>",
+                "<tool_call>finish app.py</tool_call>",
+            ],
+        ) as api:
+            files = warp_grep_search("find spaced", repo_root=tmp_path, api_key="test")
+        feedback = next(
+            m["content"]
+            for m in api.call_args_list[1].args[0]
+            if m["role"] == "user" and "<grep_output" in m["content"]
+        )
+        if pcre_error is None:
+            assert "incomplete" not in feedback
+        else:
+            assert "incomplete" in feedback
+            assert "\\s" in feedback
+        assert [f.path for f in files] == ["app.py"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
     @pytest.mark.parametrize("pattern", ["root)", "root)|original"])
     def test_grep_preserves_pcre_syntax_errors(self, tmp_path, pattern):
         (tmp_path / "app.py").write_text("root)\noriginal\n")
