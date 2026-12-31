@@ -1932,12 +1932,15 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
         self._errors_out = errors_out
         self._preserve_load_order = preserve_load_order
         self._lazy_live_dir = lazy_live_dir
+        self._live_index = (  # Exact directory stems; task metadata stays lazy.
+            {p.stem: p for p in lazy_live_dir.glob("*.md")} if lazy_live_dir is not None else {}
+        )
         self._archive_index: Optional[Dict[str, List[Path]]] = None
 
     def _live_path(self, name: str) -> Optional[Path]:
-        if self._lazy_live_dir is None or not isinstance(name, str) or Path(name).name != name:
+        if not isinstance(name, str) or name not in self._live_index:
             return None
-        p = self._lazy_live_dir / f"{name}.md"
+        p = self._live_index[name]
         try:
             return p if p.is_file() and not CONFIGS["tasks"].is_special(p) else None
         except OSError:
