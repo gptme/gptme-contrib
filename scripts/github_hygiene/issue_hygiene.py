@@ -94,7 +94,7 @@ def fetch_recent_issues(
 
 
 def check_result(raw: bytes) -> str:
-    """The model's text, if it is a warning or exactly ``NO_ISSUES``."""
+    """The model's text, if it is a warning or ``NO_ISSUES`` and nothing else."""
     if len(raw) > MAX_RESULT_BYTES:
         raise Refused(f"longer than {MAX_RESULT_BYTES} bytes")
     try:
@@ -107,7 +107,10 @@ def check_result(raw: bytes) -> str:
         raise Refused("contains control characters")
     if TOOL_CALL.search(text):
         raise Refused("contains a tool call")
-    if SKIP_TOKEN in text and text != SKIP_TOKEN:
+    # The prompt shows the token in backticks, and models copy that.
+    if text.strip("`*. \n") == SKIP_TOKEN:
+        return SKIP_TOKEN
+    if SKIP_TOKEN in text:
         raise Refused(f"mixes {SKIP_TOKEN} with other text")
     return text
 

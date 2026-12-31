@@ -182,6 +182,13 @@ def test_post_comments_once(github, tmp_path):
     assert WARNING in comment
 
 
+@pytest.mark.parametrize(
+    "raw", [b"NO_ISSUES", b"`NO_ISSUES`\n", b"**NO_ISSUES**", b"NO_ISSUES."]
+)
+def test_skip_token_may_carry_the_prompts_formatting(raw):
+    assert issue_hygiene.check_result(raw) == "NO_ISSUES"
+
+
 def test_post_says_nothing_for_no_issues(github, tmp_path):
     result = tmp_path / "result.txt"
     result.write_text("NO_ISSUES\n")
