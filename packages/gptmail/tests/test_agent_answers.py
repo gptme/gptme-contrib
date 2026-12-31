@@ -146,7 +146,9 @@ REVIEW_REPLY = "20261231-002003-056161-bob-Re--Check-PR.md"
 @pytest.mark.parametrize("to_session", ["review", None])
 @pytest.mark.parametrize("to_host", [None, "local", "other"])
 @pytest.mark.parametrize("parent", [REVIEW_ASK, "20261231-002002-877043"])
-@pytest.mark.parametrize("watch_id", [REVIEW_ASK, "20261231-002002-877043"])
+@pytest.mark.parametrize(
+    "watch_id", [REVIEW_ASK, "20261231-002002-877043", "20261231-002002-877043.md"]
+)
 def test_reply_from_another_session_of_the_same_agent(
     workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -174,7 +176,7 @@ def test_reply_from_another_session_of_the_same_agent(
     for folder in ("outbox", "inbox"):  # both sessions share this workspace
         _write_local(workspace / "messages" / folder, REVIEW_REPLY, reply)
     # Polling ourselves over SSH finds the reply in our own outbox.
-    _scripted_rows(monkeypatch, [[{**reply, "file": REVIEW_REPLY}] if to_session else []])
+    _scripted_rows(monkeypatch, [[{**reply, "file": REVIEW_REPLY}]])
 
     runner = CliRunner()
     answers = runner.invoke(agent_cli.agent, ["answers", "--json"])

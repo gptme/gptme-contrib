@@ -961,7 +961,10 @@ def retire_replaced_mail(
             except FileNotFoundError:
                 return False  # The hook took it; let the next tick settle it.
             return True
-        return any(archive.glob(f"*-{rec_id}.json"))  # Another watcher retired it.
+        return any(  # Another watcher retired it.
+            (_read_session_file(retired) or {}).get("id") == rec_id
+            for retired in archive.glob(f"*-{rec_id}.json")
+        )
 
 
 # -- Click CLI wiring --------------------------------------------------------

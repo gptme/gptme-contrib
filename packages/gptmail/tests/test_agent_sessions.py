@@ -1890,3 +1890,24 @@ def test_reassignment_and_a_final_hook_claim_the_record_once(
     )
     archive = workspace / "adapters/inbox/codex/sess-9/superseded"
     assert len(list(archive.glob("*.json"))) == (1 if winner == "watcher" else 0)
+
+
+@pytest.mark.parametrize(
+    ("archived", "retired"), [("same", True), ("other", False), ("corrupt", False)]
+)
+def test_only_an_archived_copy_of_the_same_mail_counts_as_retired(
+    workspace: Path, archived: str, retired: bool
+) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    event = _stale_event(workspace)
+    messages = workspace / "messages"
+    assert agent_sessions.queue_event_in_adapters_inbox(messages, "codex", "sess-9", event)
+    box = workspace / "adapters/inbox/codex/sess-9"
+    (queued,) = box.glob("*.json")
+    (box / "superseded").mkdir()
+    copy = queued.rename(box / "superseded" / queued.name)
+    if archived == "other":
+        copy.write_text(json.dumps({**json.loads(copy.read_text()), "id": "another"}))
+    elif archived == "corrupt":
+        copy.write_text("{")
+    assert agent_sessions.retire_replaced_mail(messages, "codex", "sess-9", event) is retired
