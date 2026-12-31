@@ -52,3 +52,28 @@ def test_skipped_exercises_section_emits_no_chunk() -> None:
     docs = parse_book_text(text, source="s", title="t", url="")
     assert not [d for d in docs if d.section == "Exercises"]
     assert any("beta0" in d.content for d in docs)
+
+
+def test_short_opening_section_is_cited_with_the_section_it_shares_a_chunk_with() -> None:
+    text = (
+        "# Sorting\n## Merge\n### Summary\nMergesort is stable.\n"
+        f"### Running time\n{_words('time', 1000)}\n### Space\n{_words('space', 200)}\n"
+    )
+    docs = parse_book_text(text, source="s", title="t", url="")
+    assert "Mergesort is stable." in docs[0].content
+    assert docs[0].section == "Summary / Running time"
+    # Later chunks no longer hold the short section's words.
+    assert {d.section for d in docs[1:]} == {"Running time", "Space"}
+
+
+def test_short_section_label_does_not_cross_a_chapter() -> None:
+    text = f"# One\n### Summary\nShort.\n# Two\n### Next\n{_words('next', 200)}\n"
+    docs = parse_book_text(text, source="s", title="t", url="")
+    assert [(d.chapter, d.section) for d in docs] == [("Two", "Next")]
+
+
+@pytest.mark.parametrize("between", ["### Exercises\nProve it.\n", "### Empty\n"])
+def test_sections_without_words_in_the_chunk_are_not_cited(between: str) -> None:
+    text = f"# One\n### Summary\nShort.\n{between}### Next\n{_words('next', 200)}\n"
+    docs = parse_book_text(text, source="s", title="t", url="")
+    assert [d.section for d in docs] == ["Summary / Next"]

@@ -2182,6 +2182,17 @@ def _terminal_at_head(path: Path) -> bool:
 SELECTABLE_STATES: tuple[str, ...] = ("backlog", "todo", "active")
 
 
+def is_selectable(task: TaskInfo) -> bool:
+    """Return True when the task's own state lets ``ready``, ``next`` and ``loop`` offer it.
+
+    A waiting task counts once its machine time gate has passed: that is how a
+    recurring task comes back.
+    """
+    return task.state in SELECTABLE_STATES or (
+        task.state == "waiting" and not task_has_waiting_blocker(task)
+    )
+
+
 def is_task_ready(
     task: TaskInfo,
     all_tasks: Dict[str, TaskInfo],
@@ -2191,7 +2202,7 @@ def is_task_ready(
 
     Only looks at blockers, waits and dependencies, not at the task's own state:
     a finished or deferred task can be "ready". Callers that select work must
-    also check ``SELECTABLE_STATES``.
+    also check ``is_selectable``.
 
     A task is ready if:
     - It has no required dependencies, OR
@@ -2725,8 +2736,8 @@ def save_cache(cache_path: Path, cache: Dict[str, Any]) -> None:
 def extract_tracking_urls(task: TaskInfo) -> List[str]:
     """Extract the external URLs a task *owns* through its ``tracking`` field.
 
-    Ownership is what ``status --github`` and ``import`` use to decide whether
-    an issue already has a task. A ``related`` or ``blocks`` URL is only a
+    ``status --github`` and ``import`` decide by ownership whether an issue
+    already has a task (see :func:`tracked_issue_keys`). A ``related`` or ``blocks`` URL is only a
     reference: a task that mentions issue #7 does not track it, so #7 still
     needs its own task.
     """
@@ -2742,9 +2753,41 @@ def extract_tracking_urls(task: TaskInfo) -> List[str]:
     return urls
 
 
+def tracking_key(ref: str) -> str:
+    """One key for every spelling of an issue: URL, ``owner/repo#7``, any case."""
+    info = parse_tracking_ref(ref)
+    if info is None:
+        return ref
+    if info["source"] == "linear":
+        return f"linear:{info['identifier']}".lower()
+    return f"{info['repo']}#{info['number']}".lower()
+
+
+def tracked_issue_keys(tasks_dirs: Iterable[Path]) -> Set[str]:
+    """Keys of all issues that a live or archived task in ``tasks_dirs`` tracks.
+
+    Archived tasks count: an issue can stay open after its task was finished
+    and archived, and it must not come back as new work.
+    """
+    keys: Set[str] = set()
+    for tasks_dir in tasks_dirs:
+        for task in load_tasks(tasks_dir, recursive=True, include_subtasks=False):
+            tracking = task.metadata.get("tracking")
+            refs = tracking if isinstance(tracking, list) else [tracking]
+            keys.update(tracking_key(ref) for ref in refs if isinstance(ref, str))
+    return keys
+
+
 def extract_external_urls(task: TaskInfo) -> List[str]:
-    """Extract external URLs from task's tracking, blocks, and related fields."""
+    """Extract external URLs from task's tracking, requires/depends, blocks and related fields."""
     urls = extract_tracking_urls(task)
+
+    # What the task waits for: ``ready --use-cache`` reads these states
+    urls.extend(
+        req
+        for req in task.requires or []
+        if isinstance(req, str) and req.startswith(("http://", "https://"))
+    )
 
     # Check blocks field
     blocks = task.metadata.get("blocks")

@@ -116,20 +116,20 @@ def _get_session_pid() -> int:
 def _get_agent_name(workspace: Path) -> str:
     """Name of the agent this workspace belongs to, as a claim-id prefix.
 
-    ``AGENT_NAME``, then ``[agent].name`` in the workspace ``gptme.toml``, then
-    the neutral ``agent``: a claim must never carry another agent's name.
+    ``[agent].name`` in the workspace ``gptme.toml``, then ``AGENT_NAME``, then
+    the neutral ``agent``. The workspace comes first because the variable can be
+    inherited from another agent's process. An inherited ``AGENT_WORKSPACE`` or
+    ``BOB_WORKSPACE`` still decides which workspace is read.
     """
-    name = os.environ.get("AGENT_NAME", "")
-    if not name.strip():
-        try:
-            import tomllib  # Python 3.11+
+    try:
+        import tomllib  # Python 3.11+
 
-            config = tomllib.loads(
-                (workspace / "gptme.toml").read_text(encoding="utf-8")
-            )
-            name = str(config["agent"]["name"])
-        except (ImportError, OSError, ValueError, KeyError, TypeError):
-            name = ""
+        config = tomllib.loads((workspace / "gptme.toml").read_text(encoding="utf-8"))
+        name = str(config["agent"]["name"])
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        name = ""
+    if not name.strip():
+        name = os.environ.get("AGENT_NAME", "")
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "agent"
 
 

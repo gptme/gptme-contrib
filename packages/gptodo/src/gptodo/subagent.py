@@ -11,6 +11,7 @@ Session data stored in state/sessions/ directory (gitignored).
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -64,6 +65,13 @@ def get_sessions_dir(workspace: Path | None = None) -> Path:
     sessions_dir = workspace / SESSIONS_DIR
     sessions_dir.mkdir(parents=True, exist_ok=True)
     return sessions_dir
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write a new file that only the current user can read."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
 def load_session(session_id: str, workspace: Path | None = None) -> AgentSession | None:
@@ -163,6 +171,51 @@ def _setup_coordination(
     return agent_id, db_path, str(system_prompt)
 
 
+AGENT_TYPE_INSTRUCTIONS: dict[str, str] = {
+    "general": "",
+    "explore": (
+        "Mode: explore (read-only). Investigate the codebase and gather information "
+        "without modifying files or committing changes. Report your findings clearly."
+    ),
+    "plan": (
+        "Mode: plan (read-only). Analyze the task and produce a concrete implementation "
+        "plan without modifying files or committing changes."
+    ),
+    "execute": (
+        "Mode: execute. Implement the requested changes, verify them with tests, "
+        "and summarize what you changed."
+    ),
+}
+
+
+#: Prompt note for read-only modes that also take part in coordination. Claude's
+#: plan mode makes the agent decline state-changing Bash commands, which would
+#: silently drop it off the coordination bus.
+_COORDINATION_READONLY_NOTE = (
+    "Read-only mode note: the `coordination` CLI is the agent bus, not a file "
+    "edit — it writes only to the coordination database. Running `coordination` "
+    "commands is allowed, including announce, claim, complete, inbox, and status; "
+    "all other work stays read-only."
+)
+
+
+def _claude_permission_args(agent_type: str, coordination: bool = False) -> list[str]:
+    """Return Claude CLI permission flags appropriate for agent_type.
+
+    Read-only modes run under plan mode instead of --dangerously-skip-permissions.
+    With coordination enabled they also need the coordination CLI allowed
+    explicitly: plan mode makes the agent decline write-looking Bash commands,
+    and `coordination announce/claim/complete` are how a spawned agent appears
+    on the bus at all.
+    """
+    if agent_type in ("plan", "explore"):
+        args = ["--permission-mode", "plan"]
+        if coordination:
+            args += ["--allowedTools", "Bash(coordination *)"]
+        return args
+    return ["--dangerously-skip-permissions"]
+
+
 def spawn_agent(
     task_id: str,
     prompt: str,
@@ -182,7 +235,10 @@ def spawn_agent(
     Args:
         task_id: The task ID being worked on
         prompt: The prompt/instructions for the agent
-        agent_type: Type of agent (general, explore, plan, execute)
+        agent_type: Type of agent (general, explore, plan, execute). plan and
+            explore are read-only: every backend except gptme launches the
+            claude CLI, so it enforces plan mode; the gptme backend only gets
+            the instruction in the prompt.
         backend: Which backend to use (gptme or claude)
         background: If True, run in tmux session
         workspace: Working directory for the agent
@@ -203,6 +259,10 @@ def spawn_agent(
     if workspace is None:
         workspace = Path.cwd()
 
+    type_instruction = AGENT_TYPE_INSTRUCTIONS.get(agent_type, "")
+    if type_instruction:
+        prompt = f"{type_instruction}\n\n{prompt}"
+
     # Handle coordination setup
     coord_db_path: str | None = None
     if coordination or coordination_db:
@@ -218,6 +278,10 @@ def spawn_agent(
             "Follow the coordination protocol in your system prompt. "
             f"Start by checking your inbox and status.\n\n{prompt}"
         )
+        if agent_type in ("plan", "explore"):
+            # Plan mode makes the agent decline write-looking Bash commands, so
+            # state it plainly or the coordination protocol dies silently.
+            prompt = f"{_COORDINATION_READONLY_NOTE}\n\n{prompt}"
         logger.info(f"Coordination enabled: agent={agent_id}, db={coord_db_path}")
 
     # Dispatch lineage: read the caller's session ID from the environment so
@@ -270,7 +334,11 @@ def spawn_agent(
                 if system_prompt_file
                 else ""
             )
-            shell_cmd = f'touch {safe_output}; tail -f {safe_output} & TAIL_PID=$!; {timeout_prefix}claude -p {model_arg} {sysprompt_arg} --dangerously-skip-permissions --tools default -- "$(cat {safe_prompt_file})" > {safe_output} 2>&1; echo "EXIT_CODE=$?" >> {safe_output}; kill $TAIL_PID 2>/dev/null'
+            perm_arg = " ".join(
+                shlex.quote(a)
+                for a in _claude_permission_args(agent_type, coordination=bool(coord_db_path))
+            )
+            shell_cmd = f'touch {safe_output}; tail -f {safe_output} & TAIL_PID=$!; {timeout_prefix}claude -p {model_arg} {sysprompt_arg} {perm_arg} --tools default -- "$(cat {safe_prompt_file})" > {safe_output} 2>&1; echo "EXIT_CODE=$?" >> {safe_output}; kill $TAIL_PID 2>/dev/null'
 
         # Build environment exports for critical API keys
         # These may not be inherited by tmux detached sessions
@@ -280,7 +348,8 @@ def spawn_agent(
         # (flat-fee) rather than API keys (metered).
         # If ANTHROPIC_API_KEY is in the env, Claude Code uses it, bypassing
         # the subscription and hitting API rate limits.
-        env_exports = []
+        env_exports: list[str] = []
+        key_exports: list[str] = []  # Secret values: never on a command line, see key_file
         env_unsets = []  # Variables to explicitly unset
 
         # Base environment variables needed by all backends
@@ -312,7 +381,8 @@ def spawn_agent(
             value = os.environ.get(key)
             if value:
                 # Export the variable inside the tmux session
-                env_exports.append(f"export {key}={shlex.quote(value)}")
+                exports = key_exports if key in api_key_vars else env_exports
+                exports.append(f"export {key}={shlex.quote(value)}")
 
         # Inject COORDINATION_DB for coordinated agents
         if coord_db_path:
@@ -346,6 +416,12 @@ def spawn_agent(
         if env_unsets:
             env_commands.append(f"unset {' '.join(env_unsets)}")
         env_commands.extend(env_exports)
+        # Every local user can read a process's arguments (ps), so the keys go
+        # through a private file that the command deletes before the agent runs.
+        key_file = sessions_dir.resolve() / f"{session_id}.env"
+        if key_exports:
+            safe_key_file = shlex.quote(str(key_file))
+            env_commands.append('eval "$GPTODO_AGENT_KEY_EXPORTS"; unset GPTODO_AGENT_KEY_EXPORTS')
         env_setup = "; ".join(env_commands) + "; " if env_commands else ""
 
         # Use bash -l to ensure login shell behavior (sources .profile/.bashrc)
@@ -353,15 +429,35 @@ def spawn_agent(
         # Note: workspace must be shell-quoted inside the command to handle paths with spaces
         safe_workspace = shlex.quote(str(workspace))
         full_cmd = f"bash -l -c {shlex.quote(f'cd {safe_workspace} && {env_setup}{shell_cmd}')}"
+        if key_exports:
+            # Capture and unlink before login initialization. Carry the quoted
+            # exports in the environment: profiles may reuse/close shell fds.
+            launcher = (
+                f"GPTODO_AGENT_KEY_EXPORTS=$(cat {safe_key_file}) && "
+                f"rm -f {safe_key_file} && export GPTODO_AGENT_KEY_EXPORTS && exec {full_cmd}"
+            )
+            full_cmd = f"bash -c {shlex.quote(launcher)}"
 
-        # Start tmux session
-        result = subprocess.run(
-            ["tmux", "new-session", "-d", "-s", tmux_name, full_cmd],
-            capture_output=True,
-            text=True,
-        )
+        # Start tmux session. With `remain-on-exit on` in the user's tmux.conf an ended
+        # agent would keep its session, and check_session would call it running for ever.
+        # Explicit window scope also works before tmux 3.0's scope inference.
+        # -c records the workspace as the session's path; cleanup_sessions relies on it.
+        start = ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd]
+        started = False
+        try:
+            if key_exports:
+                _write_private(key_file, "\n".join(key_exports) + "\n")
+            result = subprocess.run(
+                [*start, ";", "set-option", "-w", "-t", tmux_name, "remain-on-exit", "off"],
+                capture_output=True,
+                text=True,
+            )
+            started = result.returncode == 0
+        finally:
+            if not started:
+                key_file.unlink(missing_ok=True)
 
-        if result.returncode != 0:
+        if not started:
             session.status = "failed"
             session.error = f"Failed to start tmux: {result.stderr}"
 
@@ -382,7 +478,7 @@ def spawn_agent(
             cmd.extend(["--append-system-prompt-file", system_prompt_file])
         cmd.extend(
             [
-                "--dangerously-skip-permissions",
+                *_claude_permission_args(agent_type, coordination=bool(coord_db_path)),
                 "--tools",
                 "default",
                 "--",
@@ -518,6 +614,7 @@ def check_session(session_id: str, workspace: Path | None = None) -> AgentSessio
         return None
 
     if session.status != "running":
+        (get_sessions_dir(workspace) / f"{session_id}.env").unlink(missing_ok=True)
         return session
 
     if session.tmux_session:
@@ -528,19 +625,24 @@ def check_session(session_id: str, workspace: Path | None = None) -> AgentSessio
         )
 
         if result.returncode != 0:
-            # Session ended, check output for exit code
-            session.status = "completed"
+            # Session ended. The shell writes the exit code as the last thing in the
+            # output, so without one there the agent was cut off (reboot, killed tmux).
+            session.status = "failed"
+            session.error = "Ended without an exit code"
             session.completed_at = datetime.now(timezone.utc).isoformat()
 
             if session.output_file and Path(session.output_file).exists():
                 # Raw child bytes: a killed run can end inside a character
                 output = Path(session.output_file).read_text(encoding="utf-8", errors="replace")
-                if "EXIT_CODE=0" in output:
+                # Only at the end: the agent's own text can quote an exit code.
+                match = re.search(r"EXIT_CODE=(\d+)\s*\Z", output)
+                exit_code = int(match.group(1)) if match else None
+                if exit_code == 0:
                     session.status = "completed"
-                elif "EXIT_CODE=124" in output:
-                    session.status = "failed"
+                    session.error = None
+                elif exit_code == 124:
                     session.error = "Timed out"
-                elif "EXIT_CODE=" in output:
+                elif exit_code is not None:
                     # Classify: tiny claude output with auth signature →
                     # auth_failed. gptme/codex keep a plain "failed" — they
                     # are not the CC OAuth-blip this status exists for.
@@ -548,9 +650,9 @@ def check_session(session_id: str, workspace: Path | None = None) -> AgentSessio
                         session.status = "auth_failed"
                         session.error = "auth-death: transient 401"
                     else:
-                        session.status = "failed"
-                        session.error = "Non-zero exit code"
+                        session.error = f"Exit code: {exit_code}"
 
+            (get_sessions_dir(workspace) / f"{session_id}.env").unlink(missing_ok=True)
             save_session(session, workspace)
 
     return session
@@ -596,11 +698,14 @@ def kill_session(session_id: str, workspace: Path | None = None) -> bool:
             ["tmux", "kill-session", "-t", session.tmux_session],
             capture_output=True,
         )
+        if result.returncode != 0:
+            return False
 
+        (get_sessions_dir(workspace) / f"{session_id}.env").unlink(missing_ok=True)
         session.status = "killed"
         session.completed_at = datetime.now(timezone.utc).isoformat()
         save_session(session, workspace)
-        return result.returncode == 0
+        return True
 
     return False
 
@@ -633,6 +738,8 @@ def cleanup_sessions(
     # Phase 2: Remove old terminated sessions
     for session in sessions:
         if session.status in TERMINAL_SESSION_STATUSES:
+            # Keys have no retention period, unlike output and session records.
+            (sessions_dir / f"{session.session_id}.env").unlink(missing_ok=True)
             started = datetime.fromisoformat(session.started.replace("Z", "+00:00"))
             if started.timestamp() < cutoff:
                 # Remove session file
@@ -652,21 +759,46 @@ def cleanup_sessions(
                 if prompt_file.exists():
                     prompt_file.unlink()
 
-    # Phase 3: Kill orphaned tmux sessions (gptodo_ prefix, no state file)
+    # A parent can die after writing keys but before saving the session record.
+    # Match the orphaned-tmux grace period so an in-flight spawn keeps its file.
+    newest = datetime.now(timezone.utc).timestamp() - 60
+    for key_file in sessions_dir.glob("agent_*.env"):
+        if not key_file.with_suffix(".json").exists():
+            try:
+                if key_file.stat().st_mtime < newest:
+                    key_file.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass  # The child consumed it while cleanup was inspecting it.
+
+    # Phase 3: Kill this workspace's orphaned tmux sessions (gptodo_ prefix, no
+    # state file). The tmux server is shared by every repository of the user, so
+    # an agent of another one is unknown here but not an orphan.
     # Re-read sessions to avoid race: a new spawn between Phase 1 and now
-    # would create a tmux session not in our earlier snapshot.
+    # would create a tmux session not in our earlier snapshot. A spawn writes its
+    # state file only after its tmux session started, so a session younger than
+    # a minute is left for the next cleanup.
     try:
         result = subprocess.run(
-            ["tmux", "list-sessions", "-F", "#{session_name}"],
+            ["tmux", "list-sessions", "-F", "#{session_name} #{session_created} #{session_path}"],
             capture_output=True,
             text=True,
         )
         if result.returncode == 0:
             fresh_sessions = list_sessions(workspace)
             known_tmux = {s.tmux_session for s in fresh_sessions if s.tmux_session}
-            for tmux_name in result.stdout.strip().split("\n") if result.stdout.strip() else []:
-                tmux_name = tmux_name.strip()
-                if tmux_name.startswith("gptodo_") and tmux_name not in known_tmux:
+            own_path = (workspace or Path.cwd()).resolve()
+            newest = datetime.now(timezone.utc).timestamp() - 60
+            for line in result.stdout.splitlines():
+                tmux_name, _, rest = line.partition(" ")
+                created, _, session_path = rest.partition(" ")
+                if (
+                    tmux_name.startswith("gptodo_")
+                    and tmux_name not in known_tmux
+                    and created.isdigit()
+                    and int(created) < newest
+                    and session_path
+                    and Path(session_path).resolve() == own_path
+                ):
                     subprocess.run(
                         ["tmux", "kill-session", "-t", tmux_name],
                         capture_output=True,

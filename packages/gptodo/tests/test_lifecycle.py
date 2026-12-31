@@ -911,6 +911,10 @@ def test_expire_skips_candidate_that_becomes_unreadable(tmp_path, monkeypatch, u
 
     first = write_task(tmp_path, "first", created="2000-01-01", priority="low")
     second = write_task(tmp_path, "second", created="2000-01-02", priority="low")
+    import os
+
+    for path in (first, second):
+        os.utime(path, (946857600, 946857600))  # last touched in January 2000
     monkeypatch.chdir(tmp_path)
     original = lifecycle.mutate_task
     damaged = "---\nstate: todo\ncreated: 2000-01-01\n---\n# First\n"

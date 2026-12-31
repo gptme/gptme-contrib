@@ -31,6 +31,59 @@ function jsonEnd(content, start) {
     return null;
 }
 
+/** The offset just after the unsigned reasoning block that `opener` starts, or -1. */
+function thinkingEnd(text, [opener, tag, newline]) {
+    // Reasoning can quote the closing tag; gptme puts the real one on its own line.
+    // Start at the opener's newline: empty reasoning closes right on it.
+    const from = opener.length - newline.length;
+    for (const ending of newline ? [`\n</${tag}>`, `</${tag}>`] : [`</${tag}>`]) {
+        const at = text.indexOf(ending, from);
+        if (at !== -1) return at + ending.length;
+    }
+    return -1;
+}
+
+/**
+ * Drop signed (Anthropic) blocks wherever they are: a model can think again
+ * between two texts. The signature records the thought's length in characters,
+ * so the block's start is known exactly even when the thought quotes a think
+ * tag, and an example of the format in the answer, whose length won't match, is
+ * kept.
+ */
+function withoutSignedBlocks(text) {
+    const footers = /\n<!-- think-sig: [^>]* -->\n<!-- think-sig: chars=(\d+) crc32=\w+ -->\n<\/(think|thinking)>/g;
+    let result = '';
+    let cursor = 0;
+    for (const footer of text.matchAll(footers)) {
+        const before = text.slice(cursor, footer.index);
+        // gptme counts code points; a JavaScript string counts UTF-16 units.
+        const points = Array.from(before);
+        const thought = points.slice(Math.max(0, points.length - Number(footer[1]))).join('');
+        const opener = `<${footer[2]}>\n`;
+        const start = before.length - thought.length - opener.length;
+        if (start < 0 || !before.startsWith(opener, start)) continue;
+        result += before.slice(0, start);
+        cursor = footer.index + footer[0].length;
+    }
+    return result + text.slice(cursor);
+}
+
+/**
+ * Drop the model's reasoning, which gptme keeps in the message content: leading
+ * `<think>…</think>` spans, including redacted ones, and signed spans anywhere.
+ * An unsigned `<think>` later in the text is ordinary prose; an unterminated
+ * leading one is cut-off reasoning.
+ */
+function withoutThinking(content) {
+    const leading = /^\s*<(think|thinking|think redacted)>(\n?)/;
+    let text = withoutSignedBlocks(content);
+    for (let m = leading.exec(text); m; m = leading.exec(text)) {
+        const end = thinkingEnd(text, m);
+        text = end === -1 ? '' : text.slice(end);
+    }
+    return text;
+}
+
 /** Strip complete structured calls, not their argument lines or code examples. */
 function withoutToolCalls(content) {
     // Match the upstream call-id syntax, including MCP tool names. Bare @handles
@@ -79,7 +132,7 @@ export function extractReply(stdout) {
         }
         if (!event || event.type !== 'message' || event.role !== 'assistant') continue;
         if (typeof event.content !== 'string') continue;
-        const text = withoutToolCalls(event.content);
+        const text = withoutToolCalls(withoutThinking(event.content));
         if (text) return text;
     }
     return null;

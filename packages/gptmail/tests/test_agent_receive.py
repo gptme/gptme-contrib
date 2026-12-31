@@ -611,6 +611,51 @@ def test_failed_receive_only_reply_stays_pending(workspace: Path) -> None:
     )
 
 
+def test_pending_reads_the_outbox_only_for_an_ask_that_may_be_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The outbox holds thousands of files, so it is read only when the inbox leaves an ask."""
+    inbox, outbox = tmp_path / "inbox", tmp_path / "outbox"
+    inbox.mkdir()
+    outbox.mkdir()
+    question = "20260101-120000-bob-question.md"
+    (outbox / question).write_text("---\nfrom: bob\nto: alice\n---\n\nWhy?\n")
+    (outbox / "20260102-120000-bob-custom.md").write_text(
+        "---\nfrom: bob\nto: alice\nmessage_id: custom-id\n---\n\nHi\n"
+    )
+
+    def ask(name: str, extra: str = "") -> None:
+        (inbox / name).write_text(f"---\nfrom: alice\nto: bob\n{extra}---\n\nPlease do X\n")
+
+    read: list[str] = []
+    real_meta_of = agent_cli.meta_of
+
+    def spy(path: Path) -> dict | None:
+        if path.parent == outbox:
+            read.append(path.name)
+        return real_meta_of(path)
+
+    monkeypatch.setattr(agent_cli, "meta_of", spy)
+
+    def pending() -> list[str]:
+        read.clear()
+        found = agent_cli._pending_messages(
+            tmp_path, "bob", 0, agents={}, no_reply_subject_patterns=[]
+        )
+        return [m["file"] for m in found]
+
+    ask("20260103-120000-alice-done.md", "replied: true\n")
+    ask("20260103-120001-alice-answer.md", f"in_reply_to: {question}\n")
+    assert pending() == []
+    assert read == []
+
+    # Only the outbox frontmatter can tell that these two are settled or open.
+    ask("20260103-120002-alice-re-custom.md", "in_reply_to: custom-id\n")
+    ask("20260103-120003-alice-open.md")
+    assert pending() == ["20260103-120003-alice-open.md"]
+    assert len(read) == 2
+
+
 def test_receive_selects_workspace_without_git_or_login_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

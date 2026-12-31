@@ -134,6 +134,69 @@ def test_backfill_recounts_rows_of_an_older_version(
     assert backfill([record], history) == (0, 0)
 
 
+def test_backfill_counts_unknown_launches_again_once_the_parser_is_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without tree-sitter-bash the launch count is unknown; that row must not be
+    stamped final (78501ce18d51)."""
+    history = BehaviorHistory(tmp_path)
+    record = _record("a", CASES / "search-slow.jsonl")
+    with monkeypatch.context() as m:
+        m.setattr("gptme_session_records.ephemeral_launches._PARSER", None)
+        assert backfill([record], history) == (1, 0)
+        assert backfill([record], history) == (0, 0)  # still unknown: nothing new
+        held = history.current()["a"]
+        assert held.counters["ephemeral_launches"] is None
+        assert "ephemeral_launches" not in held.versions
+        # The transcript is gone: unrecountable, but not a failure to report.
+        assert backfill([_record("a", tmp_path / "missing.jsonl")], history) == (0, 0)
+    assert backfill([record], history) == (1, 0)  # parser is back
+    counted = history.current()["a"]
+    assert counted.counters["ephemeral_launches"] is not None
+    assert counted.versions == VERSIONS
+
+
+def test_backfill_does_not_recount_a_transcript_the_launch_parser_fails_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parser is there and would fail again: the row is final, without a value."""
+
+    def fail(*_: object) -> None:
+        raise RecursionError
+
+    history = BehaviorHistory(tmp_path)
+    record = _record("a", CASES / "search-slow.jsonl")
+    monkeypatch.setattr("gptme_session_records.behavior_counters.ephemeral_launches", fail)
+    assert backfill([record], history) == (1, 0)
+    held = history.current()["a"]
+    assert held.counters["ephemeral_launches"] is None
+    assert held.versions == VERSIONS
+    monkeypatch.setattr(
+        "gptme_session_records.behavior_history.count_record",
+        lambda *_: pytest.fail("counted again"),
+    )
+    assert backfill([record], history) == (0, 0)
+
+
+def test_backfill_does_not_report_pruned_transcripts_for_a_newly_added_counter(
+    tmp_path: Path,
+) -> None:
+    """A row that only lacks a counter added later cannot be recounted without its
+    transcript; that is not a failure to report on every later run."""
+    history = BehaviorHistory(tmp_path)
+    record = _record("a", CASES / "search-slow.jsonl")
+    backfill([record], history)
+    old = history.current()["a"]
+    old.versions = {k: v for k, v in old.versions.items() if k != "ephemeral_launches"}
+    old.at = "2026-01-01T00:00:00+00:00"
+    history.path.write_text(json.dumps(old.to_row()) + "\n")
+    gone = _record("a", tmp_path / "missing.jsonl")
+    assert backfill([gone], history) == (0, 0)
+    old.versions["slow_searches"] = "slow-searches-v0"
+    history.path.write_text(json.dumps(old.to_row()) + "\n")
+    assert backfill([gone], history) == (0, 1)
+
+
 @pytest.mark.parametrize(
     ("command", "in_loop"),
     [

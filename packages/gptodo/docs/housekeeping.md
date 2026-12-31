@@ -4,14 +4,14 @@ What keeps a task list of hundreds usable. Back to the [README](../README.md).
 
 ## Auto-expire
 
-Without cleanup, the queue keeps growing. `gptodo expire` finds tasks in
-`backlog`/`todo`/`someday` whose `created` date is older than `--days` (default 90, or
-`GPTODO_EXPIRE_DAYS`) and moves them to `expired`. It stamps `expired_from` and
-`expired_at` on each one.
+Without cleanup, the queue keeps growing. `gptodo expire` finds tasks in `backlog`/`todo`
+that nobody touched for `--days` days (default 90, or `GPTODO_EXPIRE_DAYS`) and moves them
+to `expired`. It stamps `expired_from` and `expired_at` on each one.
 
 ```bash
 gptodo expire --dry-run                    # preview
 gptodo expire --days 60 --state backlog    # tighter window, backlog only
+gptodo expire --state someday              # someday is only reaped when named
 gptodo edit <task> --set state backlog     # revive (no --force needed)
 ```
 
@@ -20,9 +20,18 @@ It skips:
 - live states (`active`, `waiting`, `ready_for_review`)
 - tasks with `recur:`
 - tasks with a future `wait:` date
+- tasks with `priority: high` or `urgent`, or a `value:` of any kind but `internal`
+- tasks that an unfinished task depends on, even if that one expires in the same run: a
+  quiet chain of dependencies goes one task per run, so nothing loses its prerequisite.
+  A `someday` or `draft` task counts as unfinished too. Tasks that depend on each other in
+  a circle don't keep each other: the circle expires as a whole once nothing else holds
+  one of them. If one of them is edited during the run, all of them stay
 
-Age is measured from `created`, not file mtime, so edits from lint or reformatting don't
-make a task look active.
+The clock is the latest of `created`, the task's last change (the `modified` field, file
+mtime or last git commit) and a `wait:` date that has passed, all in UTC. So a task that
+returns to the queue gets a full window, however it got there. A bulk reformat or a fresh
+clone also restarts the clock: `expire` would rather keep a task too long than reap one
+that was just touched. `--json` reports the clock as `quiet_since` and `quiet_days`.
 
 ## Archiving finished tasks
 

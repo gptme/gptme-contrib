@@ -99,6 +99,11 @@ Always pass `</dev/null` from automation to prevent stdin-read hangs.
 | 1 | Refusal or not-found (invalid value, unknown field, missing task, terminal reopen without `--force`, no mutation args) |
 | 2 | Click usage error (unknown option, missing argument, invalid option choice, or invalid `add` waiting options) |
 
+`run`, `spawn`, `output` and `kill` exit 1 when the task or session does not exist.
+`run` and `spawn` also exit 1 when the agent fails or cannot start, including when
+`spawn` hits `--max-concurrent`. `kill` on a session that has already ended exits 0
+and keeps its result.
+
 These are expected statuses for `add`, `edit`, and `show`, not a classification of
 unexpected failures: an unhandled exception can also exit 1. In particular,
 `gptodo add "Later" --state waiting </dev/null` exits 2 when `--waiting-for` is

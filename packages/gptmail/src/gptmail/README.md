@@ -6,7 +6,7 @@ source modules.
 | Module | Role |
 |---|---|
 | `cli.py` | The `gptmail` click CLI (email commands). Registers the `agent` subgroup. |
-| `agent_cli.py` | `gptmail agent …`: inter-agent messaging over SSH/SCP. Never imports the email stack. |
+| `agent_cli.py` | `gptmail agent …`: inter-agent messaging over SSH. Never imports the email stack. |
 | `lib.py` | `AgentEmail`: Markdown mail storage, compose/send (via msmtp), threading, Maildir import/export, reply tracking. |
 | `transport/` | `Transport` protocol plus `EmailTransport` (wraps `AgentEmail`) and `AgentTransport` (filesystem inbox/outbox). |
 | `watcher.py` | Experimental mbsync → import → `gptme` auto-reply loop (`python -m gptmail.watcher [once\|one]`). |

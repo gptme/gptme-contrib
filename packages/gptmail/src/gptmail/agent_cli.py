@@ -20,7 +20,7 @@ isolated LXC sessions with no email infra (Bob's hard constraint). A guard test
 Wiring:
 
 - Transport file I/O (send/list/read/reply) goes through ``AgentTransport``.
-- SSH/SCP delivery is the injected ``deliver`` hook (sync layer lives here, not
+- SSH delivery is the injected ``deliver`` hook (sync layer lives here, not
   in the transport — Q2 sync-agnostic).
 - Each sent/replied message is also stamped into the shared ``ConversationTracker``
   with ``channel="agent"`` so the unified store can answer cross-channel
@@ -58,6 +58,7 @@ from gptmail.agent_hosts import (
     entry_key,
     for_this_host,
     is_own_message,
+    named_entries,
     peer_entries,
     require_known_host,
     require_own_host,
@@ -351,7 +352,7 @@ RECEIVE_ONLY_COMMAND = "gptmail agent receive"
 def _receive_only_deliver(agent: dict[str, str], ssh_opts: list[str], ssh_target: str) -> Deliver:
     """Deliver by piping one message into the peer's receive-only endpoint.
 
-    This is a single ``ssh`` call and needs no remote path, ``mkdir``, ``scp``
+    This is a single ``ssh`` call and needs no remote path, ``mkdir``, ``cat``
     or cleanup command — the shape a forced command with ``restrict`` permits.
     """
 
@@ -386,7 +387,7 @@ def _receive_only_deliver(agent: dict[str, str], ssh_opts: list[str], ssh_target
 def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default") -> Deliver:
     """Build a ``deliver`` hook that pushes a message into a recipient's inbox.
 
-    Legacy peers get SCP plus a remote link; ``delivery: receive-only`` peers get
+    Legacy peers get an ssh copy plus a remote link; ``delivery: receive-only`` peers get
     one ``ssh`` invocation of :data:`RECEIVE_ONLY_COMMAND` with the message on
     stdin. Returns False (so the transport stamps ``delivered: false``) on an
     unknown recipient or any SSH failure — the contract agent-msg.py relies on.
@@ -456,27 +457,27 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
         else:
             remote_inbox = f"{remote_root}/mailboxes/{mailbox}/inbox/"
         # Stage under a non-message suffix in the same directory. Readers must
-        # never see parseable frontmatter before SCP has finished the body.
+        # never see parseable frontmatter before the copy has finished the body.
         remote_temp = f"{remote_inbox}.{uuid.uuid4().hex}.part"
         remote_final = f"{remote_inbox}{local_path.name}"
         try:
             subprocess.run(
                 ["ssh", *ssh_opts, ssh_target, f"mkdir -p {shlex.quote(remote_inbox)}"],
+                stdin=subprocess.DEVNULL,
                 check=True,
                 capture_output=True,
                 timeout=10,
             )
-            subprocess.run(
-                [
-                    "scp",
-                    *ssh_opts,
-                    str(local_path),
-                    f"{ssh_target}:{shlex.quote(remote_temp)}",
-                ],
-                check=True,
-                capture_output=True,
-                timeout=15,
-            )
+            # Not scp: since OpenSSH 9 it speaks SFTP, where no remote shell
+            # removes the quotes, and before that an unquoted path is unsafe.
+            with local_path.open("rb") as message:
+                subprocess.run(
+                    ["ssh", *ssh_opts, ssh_target, f"umask 077; cat > {shlex.quote(remote_temp)}"],
+                    check=True,
+                    stdin=message,
+                    capture_output=True,
+                    timeout=15,
+                )
             subprocess.run(
                 [
                     "ssh",
@@ -499,6 +500,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
                     )
                     + f" {shlex.quote(remote_temp)} {shlex.quote(remote_final)}",
                 ],
+                stdin=subprocess.DEVNULL,
                 check=True,
                 capture_output=True,
                 timeout=10,
@@ -515,6 +517,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
                         ssh_target,
                         f"rm -f -- {shlex.quote(remote_temp)}",
                     ],
+                    stdin=subprocess.DEVNULL,
                     check=True,
                     capture_output=True,
                     timeout=10,
@@ -723,36 +726,16 @@ def _pending_messages(
     if no_reply_subject_patterns is None:
         no_reply_subject_patterns = _no_reply_subject_patterns()
 
-    # (recipient, in_reply_to) pairs. in_reply_to echoes the sender-chosen
-    # message_id, so a reply only answers a message from the agent it went to:
-    # otherwise carol could name alice's inbox file as her message_id and a
-    # reply to carol would clear alice's message.
-    # The third item is the machine the reply went to ("" when it named none and
-    # answers the message whichever machine sent it).
-    replied_to: set[tuple[str, str, str]] = set()
-    my_outbox_ids: set[str] = set()
-    if outbox.exists():
-        for f in outbox.glob("*.md"):
-            m = meta_of(f)
-            if m and m.get("in_reply_to") and not m.get("receipt_for"):
-                recipient = str(m.get("to") or "")
-                delivered_ok = m.get("delivered") is not False
-                key = entry_key(agents, recipient.strip().lower(), m.get("to_host"))
-                if delivered_ok or not _is_push_reachable(key, agents):
-                    replied_to.add(
-                        (
-                            recipient.strip().lower(),
-                            str(m["in_reply_to"]),
-                            str(m.get("to_host") or "").strip().lower(),
-                        )
-                    )
-            my_outbox_ids.add(normalize_message_id(f.name))
-            if m and m.get("message_id"):
-                my_outbox_ids.add(normalize_message_id(m["message_id"]))
-
-    pending: list[dict] = []
     if not inbox.exists():
-        return pending
+        return []
+
+    # Filter by the inbox alone first: usually nothing is left, and then the
+    # outbox (thousands of files, one stat each) needs no reading at all.
+    # An outbox file name is itself a message id, so names already settle most
+    # replies to our own threads.
+    outbox_files = list(outbox.glob("*.md")) if outbox.exists() else []
+    my_outbox_ids = {normalize_message_id(f.name) for f in outbox_files}
+    candidates: list[tuple[str, dict, list[Any]]] = []
     for f in sorted(inbox.glob("*.md")):
         m = meta_of(f)
         if not m:
@@ -767,23 +750,55 @@ def _pending_messages(
             continue
         if m.get("replied"):
             continue
-        sender = str(m.get("from")).strip().lower()
-        sent_from = str(m.get("from_host") or "").strip().lower()
-        if any(
-            (sender, mid, host) in replied_to
-            for mid in (f.name, str(m.get("message_id") or ""))
-            for host in {"", sent_from}
-        ):
-            continue
-        in_reply_to = m.get("in_reply_to")
-        thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
-        if any(normalize_message_id(thread_id) in my_outbox_ids for thread_id in thread_ids):
-            continue
         if window > 0:
             age = _age_days(m, now)
             if age is not None and age > window:
                 continue
-        m["file"] = f.name
+        in_reply_to = m.get("in_reply_to")
+        thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
+        if any(normalize_message_id(thread_id) in my_outbox_ids for thread_id in thread_ids):
+            continue
+        candidates.append((f.name, m, thread_ids))
+    if not candidates:
+        return []
+
+    # (recipient, in_reply_to) pairs. in_reply_to echoes the sender-chosen
+    # message_id, so a reply only answers a message from the agent it went to:
+    # otherwise one sender could use another sender's inbox file name as its
+    # message_id, and a reply to the first would clear the second's message.
+    # The third item is the machine the reply went to ("" when it named none and
+    # answers the message whichever machine sent it).
+    replied_to: set[tuple[str, str, str]] = set()
+    for f in outbox_files:
+        m = meta_of(f)
+        if m and m.get("in_reply_to") and not m.get("receipt_for"):
+            recipient = str(m.get("to") or "")
+            delivered_ok = m.get("delivered") is not False
+            key = entry_key(agents, recipient.strip().lower(), m.get("to_host"))
+            if delivered_ok or not _is_push_reachable(key, agents):
+                replied_to.add(
+                    (
+                        recipient.strip().lower(),
+                        str(m["in_reply_to"]),
+                        str(m.get("to_host") or "").strip().lower(),
+                    )
+                )
+        if m and m.get("message_id"):
+            my_outbox_ids.add(normalize_message_id(m["message_id"]))
+
+    pending: list[dict] = []
+    for name, m, thread_ids in candidates:
+        sender = str(m.get("from")).strip().lower()
+        sent_from = str(m.get("from_host") or "").strip().lower()
+        if any(
+            (sender, mid, host) in replied_to
+            for mid in (name, str(m.get("message_id") or ""))
+            for host in {"", sent_from}
+        ):
+            continue
+        if any(normalize_message_id(thread_id) in my_outbox_ids for thread_id in thread_ids):
+            continue
+        m["file"] = name
         pending.append(m)
     return pending
 
@@ -1093,6 +1108,7 @@ def _remote_pending_rows(
                 agent["ssh"],
                 remote_cmd,
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=True,
@@ -1213,7 +1229,7 @@ def _reaches_thread(key: str, target: str, parents: dict[str, list[str]]) -> boo
     frontier = list(parents.get(key, []))
     while frontier:
         current = frontier.pop()
-        if current == target:
+        if normalize_message_id(current) == normalize_message_id(target):
             return True
         if current in seen:
             continue
@@ -1245,6 +1261,7 @@ def _local_thread_messages(
                 key = _thread_key(path.name)
                 links = _parent_keys(meta)
                 parents.setdefault(key, links)
+                parents.setdefault(normalize_message_id(key), links)
                 if meta.get("message_id"):
                     parents.setdefault(_thread_key(meta["message_id"]), links)
                 if folder == "inbox":
@@ -1255,12 +1272,29 @@ def _local_thread_messages(
 def _find_thread_root(thread: str) -> tuple[str, dict] | None:
     """Locate the watched message locally; returns ``(mailbox, meta)``."""
     filename = thread.strip().strip("<>")
-    for candidate in dict.fromkeys([filename, f"{_thread_key(filename)}.md"]):
+    key = _thread_key(filename)
+    # Generated bare receipts are an unambiguous prefix of their file;
+    # arbitrary custom IDs must still resolve exactly.
+    bare_receipt = re.fullmatch(r"\d{8}-\d{6}-\d{6}", key) is not None
+    # Only an ID without ".md" is matched as a prefix.
+    for candidate in dict.fromkeys([filename, f"{key}.md", *([key] if bare_receipt else [])]):
         for folder in ("outbox", "inbox"):
-            resolved = _resolve_message(candidate, folder=folder, allow_prefix=False)
+            resolved = _resolve_message(candidate, folder=folder, allow_prefix=bare_receipt)
             if resolved is not None:
                 return resolved[0], meta_of(resolved[1]) or {}
     return None
+
+
+def _session_send_keys(mailboxes: list[str]) -> set[str]:
+    """Session asks, indexed once per scan in the same form as ``answers``."""
+    keys = set()
+    for mailbox in mailboxes:
+        for path in (_mailbox_root(mailbox) / "outbox").glob("*.md"):
+            sent = meta_of(path) or {}
+            if sent.get("to_session"):
+                ids = (path.name, sent.get("message_id"))
+                keys.update(normalize_message_id(value) for value in ids if value)
+    return keys
 
 
 # -- CLI ---------------------------------------------------------------------
@@ -2037,19 +2071,19 @@ def _fetch_from_agent(
     all_mailboxes: bool,
     fallback_mailbox: str | None = None,
 ) -> tuple[list[Path], bool, bool]:
-    """SCP outbox messages addressed to ``self_name`` from a remote agent's outbox.
+    """Fetch, over ssh, outbox messages addressed to ``self_name`` from a remote agent's outbox.
 
     Returns ``(new_files, had_failure, was_unreachable)`` where:
     - ``new_files`` is the list of newly-written local inbox paths (skips files
       already present).
-    - ``had_failure`` is True if any error occurred (unreachable or SCP failure).
+    - ``had_failure`` is True if any error occurred (unreachable or a failed fetch).
     - ``was_unreachable`` is True if the SSH/listing step failed (agent never responded).
 
-    Distinguishing ``was_unreachable`` from SCP-only failures lets callers track
+    Distinguishing ``was_unreachable`` from fetch-only failures lets callers track
     which agents were contacted at all (``agents_polled``) vs. which had any error
     (``failed_agents``).
 
-    Logs SSH/SCP errors as warnings so one unreachable agent doesn't abort the
+    Logs SSH errors as warnings so one unreachable agent doesn't abort the
     whole pull — the caller collects partial results and reports the total.
     """
     _rows = _remote_pending_rows(
@@ -2080,7 +2114,7 @@ def _fetch_from_agent(
         "ControlPersist=60",
     ]
     new_files: list[Path] = []
-    any_scp_failure = False
+    any_fetch_failure = False
     for row in rows:
         if not for_this_host(row, self_name):
             continue
@@ -2122,17 +2156,16 @@ def _fetch_from_agent(
             fd, temp_name = tempfile.mkstemp(prefix=".delivery-", dir=dest.parent)
             temp_dest = Path(temp_name)
             os.close(fd)
-            subprocess.run(
-                [
-                    "scp",
-                    *ssh_opts,
-                    f"{ssh_target}:{shlex.quote(remote_path)}",
-                    str(temp_dest),
-                ],
-                check=True,
-                capture_output=True,
-                timeout=15,
-            )
+            # Over ssh rather than scp, for the reason given in _ssh_deliver.
+            with temp_dest.open("wb") as message:
+                subprocess.run(
+                    ["ssh", *ssh_opts, ssh_target, f"cat {shlex.quote(remote_path)}"],
+                    check=True,
+                    stdin=subprocess.DEVNULL,  # else ssh eats the caller's input
+                    stdout=message,
+                    stderr=subprocess.PIPE,
+                    timeout=15,
+                )
             refusal = _pulled_binding_error(temp_dest, peer=agent_name, recipient=self_name)
             if refusal:
                 click.echo(f"Warning: refusing {filename} from {agent_name}: {refusal}", err=True)
@@ -2146,16 +2179,18 @@ def _fetch_from_agent(
                 continue  # A concurrent pull published this message first.
             new_files.append(dest)
         except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            click.echo(f"Warning: failed to fetch {filename} from {agent_name}: {e}", err=True)
-            any_scp_failure = True
+            said = (getattr(e, "stderr", None) or b"").decode("utf-8", "replace").strip()
+            reason = f"{e}: {sanitize_single_line(said)}" if said else str(e)
+            click.echo(f"Warning: failed to fetch {filename} from {agent_name}: {reason}", err=True)
+            any_fetch_failure = True
         finally:
             if temp_dest is not None:
                 try:
                     temp_dest.unlink(missing_ok=True)
                 except OSError as e:
                     click.echo(f"Warning: failed to clean up {temp_dest}: {e}", err=True)
-                    any_scp_failure = True
-    return new_files, any_scp_failure, False
+                    any_fetch_failure = True
+    return new_files, any_fetch_failure, False
 
 
 @agent.command()
@@ -2169,7 +2204,12 @@ def _fetch_from_agent(
         "Useful for pull-only recipients (e.g. humans) checking from a different host."
     ),
 )
-@click.option("--from", "from_agent", default=None, help="Fetch only from this registered agent.")
+@click.option(
+    "--from",
+    "from_agent",
+    default=None,
+    help="Fetch only from this agent (all its machines), or one NAME@HOST.",
+)
 @click.option("--mailbox", default="default", show_default=True, help="Mailbox to fetch into.")
 @click.option(
     "--all-mailboxes",
@@ -2225,12 +2265,12 @@ def pull(
         gptmail agent pull --notify-cmd "sh -c 'notify-send gptmail \"$SUMMARY\"'"
     """
     agents = _load_agents()
+    self_name = (as_recipient or _self_name()).lower()
     if from_agent is not None:
         from_agent = from_agent.strip().lower()
-        if from_agent not in agents:
+        agents = named_entries(agents, from_agent, self_name)
+        if not agents:
             raise click.BadParameter(f"unknown agent '{from_agent}'", param_hint="--from")
-        agents = {from_agent: agents[from_agent]}
-    self_name = (as_recipient or _self_name()).lower()
     mailboxes = _selected_mailboxes(mailbox, all_mailboxes)
     remote_mailboxes = [] if all_mailboxes else mailboxes
 
@@ -2405,7 +2445,8 @@ def status(mailbox: str, all_mailboxes: bool) -> None:
     "from_agents",
     default=None,
     help=(
-        "Comma-separated list of agents to watch (default: all SSH-reachable agents; "
+        "Comma-separated list of agents to watch, each with all its machines unless given "
+        "as NAME@HOST (default: all SSH-reachable agents; "
         "with --thread, the watched message's recipient when it is in the local outbox)."
     ),
 )
@@ -2509,12 +2550,15 @@ def watch(
         mailbox = "default"
 
     # Build the set of agents to watch.
+    names: list[str] = []
     if from_agents:
         names = [a.strip().lower() for a in from_agents.split(",") if a.strip()]
-        unknown = [n for n in names if n not in agents]
-        for u in unknown:
-            click.echo(f"Warning: unknown agent '{u}' in --from, skipping.", err=True)
-        watch_agents = {n: agents[n] for n in names if n in agents}
+        watch_agents = {}
+        for name in names:
+            entries = named_entries(agents, name, recipient)
+            if not entries:
+                click.echo(f"Warning: unknown agent '{name}' in --from, skipping.", err=True)
+            watch_agents.update(entries)
     else:
         watch_agents = peer_entries(agents, recipient)
 
@@ -2590,6 +2634,16 @@ def watch(
         key = entry_key(agents, name, meta.get("from_host"))
         return key if key in watch_agents else name
 
+    def _reports_by_push(sender: str) -> bool:
+        """Whether only the local inbox shows this sender's mail. A push that names no
+        listed machine counts for the plain name if one of its machines pushes."""
+        if sender in watch_agents:
+            return sender not in ssh_agents
+        return (not names or sender in names) and any(
+            base_name(key) == sender and cfg.get("delivery") == "receive-only"
+            for key, cfg in watch_agents.items()
+        )
+
     reported: set[str] = set()
     local_baseline: set[str] = set()
 
@@ -2609,11 +2663,7 @@ def watch(
             sender = _watched_key(meta)
             # SSH-polled peers are reported by their remote baseline below,
             # even if they also SCP-push a local copy during migration.
-            if (
-                sender not in watch_agents
-                or sender in ssh_agents
-                or not _addressed_to(meta, recipient)
-            ):
+            if not _reports_by_push(sender) or not _addressed_to(meta, recipient):
                 continue
             subject = sanitize_single_line(meta.get("subject", ""))
             click.echo(f"NEW message from {sender}: {subject} ({path.name})")
@@ -2634,6 +2684,11 @@ def watch(
         parents, inbox_messages = (
             _local_thread_messages(known_mailboxes) if watch_local_inbox else ({}, [])
         )
+        session_sends = _session_send_keys(known_mailboxes) if watch_local_inbox else set()
+
+        def _answers_session_send(meta: dict) -> bool:
+            return any(normalize_message_id(key) in session_sends for key in _parent_keys(meta))
+
         candidates: list[tuple[str, dict, str, bool]] = []
         for key, meta, path in inbox_messages:
             if delivered_before is not None:
@@ -2646,21 +2701,28 @@ def watch(
             sender = _watched_key(meta)
             if (
                 path.parent in local_inboxes
-                and not is_own_message(meta, recipient)
                 and not meta.get("receipt_for")
-                and (from_agents is None or sender in watch_agents)
+                and (from_agents is None or sender in watch_agents or base_name(sender) in names)
                 and _addressed_to(meta, recipient)
-                and for_this_host(meta, recipient)
+                and (not meta.get("to_host") or for_this_host(meta, recipient))
+                and (
+                    _answers_session_send(meta)
+                    if is_own_message(meta, recipient)
+                    else for_this_host(meta, recipient)
+                )
             ):
                 candidates.append((key, meta, sender, True))
         for agent_name, rows in remote.items():
             for row in rows:
                 if not row.get("file") or row.get("receipt_for"):
                     continue
+                if is_own_message(row, recipient) and not _answers_session_send(row):
+                    continue  # As in the local inbox: mail to ourselves is no answer.
                 key = _thread_key(row["file"])
                 if sanitize_single_line(key) != key:
                     continue  # Printed below as a reply ID; a real one is a plain filename.
                 parents.setdefault(key, _parent_keys(row))
+                parents.setdefault(normalize_message_id(key), _parent_keys(row))
                 candidates.append((key, row, agent_name, False))
         for key, meta, sender, is_local in candidates:
             if delivered_before is None:

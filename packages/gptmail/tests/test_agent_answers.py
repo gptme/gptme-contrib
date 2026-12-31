@@ -9,7 +9,7 @@ from click.testing import CliRunner
 
 from gptmail import agent_cli
 
-from .test_agent_cli import _write_local
+from .test_agent_cli import _scripted_rows, _write_local
 
 ASK = "20261209-093847-779137-bob-Deployment-plan.md"
 
@@ -137,3 +137,92 @@ def test_text_output_is_read_only(workspace: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "1 unread answer(s):" in result.output
     assert "answer.md  from erbot: Approved" in result.output
+
+
+REVIEW_ASK = "20261231-002002-877043-bob-Check-PR.md"
+REVIEW_REPLY = "20261231-002003-056161-bob-Re--Check-PR.md"
+
+
+@pytest.mark.parametrize("to_session", ["review", None])
+@pytest.mark.parametrize("to_host", [None, "local", "other"])
+@pytest.mark.parametrize("parent", [REVIEW_ASK, "20261231-002002-877043"])
+@pytest.mark.parametrize(
+    "watch_id", [REVIEW_ASK, "20261231-002002-877043", "20261231-002002-877043.md"]
+)
+def test_reply_from_another_session_of_the_same_agent(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    to_session: str | None,
+    to_host: str | None,
+    parent: str,
+    watch_id: str,
+) -> None:
+    """``send bob/review`` from bob: the answer is mail from bob to bob.
+
+    Without a session in the send, mail to ourselves stays no answer.
+    """
+    monkeypatch.setenv("GPTMAIL_HOST", "local")
+    (workspace / "messages/agents.yaml").write_text("bob: {ssh: localhost, workspace: /ws}\n")
+    ask = {"from": "bob", "to": "bob", **({"to_session": to_session} if to_session else {})}
+    _write_local(workspace / "messages/outbox", REVIEW_ASK, ask)
+    reply = {
+        "from": "bob",
+        "to": "bob",
+        "subject": "Re: Check PR",
+        "in_reply_to": parent,
+        **({"to_host": to_host} if to_host else {}),
+    }
+    is_answer = bool(to_session) and to_host != "other"
+    for folder in ("outbox", "inbox"):  # both sessions share this workspace
+        _write_local(workspace / "messages" / folder, REVIEW_REPLY, reply)
+    # Polling ourselves over SSH finds the reply in our own outbox.
+    _scripted_rows(monkeypatch, [[{**reply, "file": REVIEW_REPLY}]])
+
+    runner = CliRunner()
+    answers = runner.invoke(agent_cli.agent, ["answers", "--json"])
+    assert answers.exit_code == 0, answers.output
+    assert [row["file"] for row in json.loads(answers.output)] == (
+        [REVIEW_REPLY] if is_answer else []
+    )
+    watch = runner.invoke(
+        agent_cli.agent,
+        ["watch", "--thread", watch_id, "--once", "--interval", "1", "--timeout", "1s"],
+    )
+    assert (watch.exit_code, watch.stdout.strip()) == (
+        (0, REVIEW_REPLY) if is_answer else (agent_cli.WATCH_TIMEOUT_EXIT, "")
+    ), watch.output
+    # An answer is no obligation to reply.
+    pending = runner.invoke(agent_cli.agent, ["pending"])
+    assert pending.exit_code == 0, pending.output
+    assert REVIEW_REPLY not in pending.output
+
+
+@pytest.mark.parametrize("to_host", [None, "local", "other"])
+def test_local_session_reply_watch_respects_destination_host(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, to_host: str | None
+) -> None:
+    """The local inbox path, independently of remote polling and answers."""
+    monkeypatch.setenv("GPTMAIL_HOST", "local")
+    (workspace / "messages/agents.yaml").write_text("bob: {delivery: pull-only}\n")
+    _write_local(
+        workspace / "messages/outbox",
+        REVIEW_ASK,
+        {"from": "bob", "to": "bob", "to_session": "review"},
+    )
+    _write_local(
+        workspace / "messages/inbox",
+        REVIEW_REPLY,
+        {
+            "from": "bob",
+            "to": "bob",
+            "in_reply_to": REVIEW_ASK,
+            **({"to_host": to_host} if to_host else {}),
+        },
+    )
+    result = CliRunner().invoke(
+        agent_cli.agent,
+        ["watch", "--thread", REVIEW_ASK, "--once", "--interval", "1", "--timeout", "1s"],
+    )
+    assert (result.exit_code, result.stdout.strip()) == (
+        (agent_cli.WATCH_TIMEOUT_EXIT, "") if to_host == "other" else (0, REVIEW_REPLY)
+    ), result.output

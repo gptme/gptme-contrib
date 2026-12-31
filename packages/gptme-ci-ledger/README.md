@@ -20,7 +20,7 @@ To start with history, run `collect` once with `--hours 336 --jobs 250`.
 budget = 180                  # runner minutes per merged PR, until the repo has a budget file
 guards = ["cost", "repeats"]  # guards that may raise an alert; the others are only shown
 partial_on_pr = ["test.yml"]  # workflows that run only some of the tests on a pull request
-publish_on_master = ["images.yml"]  # publish from every master commit, so never a repeat there
+publish_on_master = ["infra.yml"]  # publish from every master commit, so never a repeat there
 junit_artifacts = ["junit-*"] # artifacts with junit files, for the two test guards
 
 [limits]                      # optional, for all repositories
@@ -59,7 +59,7 @@ For each repository, over the last 7 days unless a key says otherwise:
 | `outcomes` | finished runs that were ok (also neutral), failed, cancelled (also stale) or skipped, per day too, and the minutes the cancelled ones had used |
 | `jobs` | the jobs inside the runs by how they `ended`, estimated from `read_runs` read runs; `covered` is the share of runs whose kind has at least one read run |
 | `workflows` | minutes, outcomes and minutes per pull request of the ten most expensive workflows; the rest is `(other)` |
-| `collected_at` | every run up to this time was listed. It stops at a gap (passes that failed for longer than `--hours`) until one `collect --hours N` reaches back over it |
+| `collected_at` | every run up to this time was listed. It stops at a gap (no successful pass for longer than `--hours`, because passes failed or none ran) until one `collect --hours N` reaches back over it |
 
 The averages have different denominators, so compare each one only with its own past. A
 number that could not be measured is `null`, not 0. A configured repository with no

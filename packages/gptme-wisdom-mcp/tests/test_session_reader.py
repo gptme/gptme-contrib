@@ -120,3 +120,34 @@ def test_index_all_sessions_uses_parent_view_and_persists(tmp_path: Path):
     assert len(reopened.search("parentuniquetoken")) == 1
     assert reopened.search("childuniquetoken") == []
     reopened.close()
+
+
+def test_claude_tool_results_are_bounded_and_not_user_text(tmp_path: Path):
+    def user(uuid: str, content: object) -> dict:
+        return {
+            "type": "user",
+            "uuid": uuid,
+            "timestamp": "2026-12-20T12:00:00Z",
+            "message": {"role": "user", "content": content},
+        }
+
+    output = "output " * 100 + "needle"
+    result = {"type": "tool_result", "tool_use_id": "t"}
+    rows = [
+        user("1", [{"type": "text", "text": "Fix the"}, {"type": "text", "text": "parser"}]),
+        user("2", [{**result, "content": output}]),
+        user("3", [{**result, "content": [{"type": "text", "text": output}]}]),
+        user("4", [{**result, "content": ""}]),
+        user("5", [{**result, "content": "short"}, {"type": "text", "text": "Now test it"}]),
+    ]
+    path = tmp_path / "session.jsonl"
+    path.write_text("\n".join(json.dumps(row) for row in rows))
+    doc = parse_claude_code_session(path)
+    assert doc is not None
+    assert doc.content.split("\n\n") == [
+        "[user] Fix the\nparser",
+        f"[result] {output[:300]}",
+        f"[result] {output[:300]}",
+        "[result] short",
+        "[user] Now test it",
+    ]

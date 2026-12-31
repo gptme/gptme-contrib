@@ -1,5 +1,6 @@
 """Tests for generate_queue dependency filtering and unblocking power."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -35,162 +36,85 @@ def write_task(tasks_dir: Path, name: str, **metadata: object) -> None:
     (tasks_dir / f"{name}.md").write_text("\n".join(lines))
 
 
-class TestFilterBlockedTasks:
-    def test_no_requires(self, workspace: Path) -> None:
-        """Tasks without requires should pass through."""
-        write_task(workspace / "tasks", "task-a", state="active", priority="high")
+def queued(workspace: Path) -> list[str]:
+    return sorted(task.id for task in QueueGenerator(workspace).get_file_tasks())
 
-        gen = QueueGenerator(workspace)
-        tasks = [Task(id="task-a", title="A", priority="high", state="active", source="tasks")]
-        result = gen.filter_blocked_tasks(tasks)
-        assert len(result) == 1
 
-    def test_resolved_requires(self, workspace: Path) -> None:
-        """Tasks whose requires are done should pass through."""
-        write_task(workspace / "tasks", "dep-task", state="done", priority="medium")
+class TestFileTasks:
+    """The queue offers what `gptodo ready` offers, limited to high and urgent."""
+
+    @pytest.mark.parametrize("state", ["backlog", "new", "todo", "active"])
+    def test_selectable_states_are_queued(self, workspace: Path, state: str) -> None:
+        write_task(workspace / "tasks", "task-a", state=state, priority="high")
+        assert queued(workspace) == ["task-a"]
+
+    @pytest.mark.parametrize("state", ["done", "cancelled", "someday", "draft", "waiting"])
+    def test_other_states_are_not(self, workspace: Path, state: str) -> None:
+        write_task(workspace / "tasks", "task-a", state=state, priority="high")
+        assert queued(workspace) == []
+
+    def test_recurring_task_is_queued_once_it_is_due(self, workspace: Path) -> None:
+        for name, wait in (("due", "2020-01-01"), ("later", "2999-01-01")):
+            write_task(
+                workspace / "tasks", name, state="waiting", priority="high", recur="7d", wait=wait
+            )
+        assert queued(workspace) == ["due"]
+
+    @pytest.mark.parametrize("field", ["requires", "depends"])
+    @pytest.mark.parametrize(
+        ("dep_state", "ready"), [("done", True), ("cancelled", True), ("active", False)]
+    )
+    def test_dependency_state_decides(
+        self, workspace: Path, field: str, dep_state: str, ready: bool
+    ) -> None:
+        write_task(workspace / "tasks", "dep", state=dep_state, priority="medium")
+        url = "https://github.com/org/repo/issues/1"  # unknown without a cache: not blocking
         write_task(
-            workspace / "tasks", "task-a", state="active", priority="high", requires=["dep-task"]
+            workspace / "tasks", "task-a", state="active", priority="high", **{field: ["dep", url]}
         )
+        assert queued(workspace) == (["task-a"] if ready else [])
 
-        gen = QueueGenerator(workspace)
-        tasks = [
-            Task(
-                id="task-a",
-                title="A",
-                priority="high",
-                state="active",
-                source="tasks",
-                requires=["dep-task"],
-            )
-        ]
-        result = gen.filter_blocked_tasks(tasks)
-        assert len(result) == 1
-
-    def test_unresolved_requires(self, workspace: Path) -> None:
-        """Tasks whose requires are not done should be filtered out."""
-        write_task(workspace / "tasks", "dep-task", state="active", priority="medium")
-        write_task(
-            workspace / "tasks", "task-a", state="active", priority="high", requires=["dep-task"]
-        )
-
-        gen = QueueGenerator(workspace)
-        tasks = [
-            Task(
-                id="task-a",
-                title="A",
-                priority="high",
-                state="active",
-                source="tasks",
-                requires=["dep-task"],
-            )
-        ]
-        result = gen.filter_blocked_tasks(tasks)
-        assert len(result) == 0
-
-    def test_cancelled_dep_counts_as_resolved(self, workspace: Path) -> None:
-        """Cancelled dependencies should count as resolved."""
-        write_task(workspace / "tasks", "dep-task", state="cancelled", priority="medium")
-
-        gen = QueueGenerator(workspace)
-        tasks = [
-            Task(
-                id="task-a",
-                title="A",
-                priority="high",
-                state="active",
-                source="tasks",
-                requires=["dep-task"],
-            )
-        ]
-        result = gen.filter_blocked_tasks(tasks)
-        assert len(result) == 1
-
-    def test_archived_dep_resolved(self, workspace: Path) -> None:
-        """Dependencies in archive/ should be checked."""
+    def test_archived_dependency_is_resolved(self, workspace: Path) -> None:
         archive_dir = workspace / "tasks" / "archive"
         archive_dir.mkdir()
-        write_task(archive_dir, "dep-task", state="done", priority="medium")
+        write_task(archive_dir, "dep", state="done", priority="medium")
+        write_task(workspace / "tasks", "task-a", state="active", priority="high", requires=["dep"])
+        assert queued(workspace) == ["task-a"]
 
-        gen = QueueGenerator(workspace)
-        tasks = [
-            Task(
-                id="task-a",
-                title="A",
-                priority="high",
-                state="active",
-                source="tasks",
-                requires=["dep-task"],
-            )
-        ]
-        result = gen.filter_blocked_tasks(tasks)
-        assert len(result) == 1
-
-    def test_url_requires_skipped(self, workspace: Path) -> None:
-        """URL-based requires should be skipped (no cache)."""
-        gen = QueueGenerator(workspace)
-        tasks = [
-            Task(
-                id="task-a",
-                title="A",
-                priority="high",
-                state="active",
-                source="tasks",
-                requires=["https://github.com/org/repo/issues/1"],
-            )
-        ]
-        result = gen.filter_blocked_tasks(tasks)
-        assert len(result) == 1
-
-    def test_mixed_url_and_task_requires(self, workspace: Path) -> None:
-        """Tasks with both URL and resolved task-based requires should pass through."""
-        write_task(workspace / "tasks", "dep-task", state="done", priority="medium")
-
-        gen = QueueGenerator(workspace)
-        tasks = [
-            Task(
-                id="task-a",
-                title="A",
-                priority="high",
-                state="active",
-                source="tasks",
-                requires=["dep-task", "https://github.com/org/repo/issues/1"],
-            )
-        ]
-        result = gen.filter_blocked_tasks(tasks)
-        assert len(result) == 1
-
-    def test_mixed_url_and_unresolved_task_requires(self, workspace: Path) -> None:
-        """Tasks with URL requires but unresolved task requires should be blocked."""
-        write_task(workspace / "tasks", "dep-task", state="active", priority="medium")
-
-        gen = QueueGenerator(workspace)
-        tasks = [
-            Task(
-                id="task-a",
-                title="A",
-                priority="high",
-                state="active",
-                source="tasks",
-                requires=["dep-task", "https://github.com/org/repo/issues/1"],
-            )
-        ]
-        result = gen.filter_blocked_tasks(tasks)
-        assert len(result) == 0
-
-    def test_waiting_for_filters_task_without_requires(self, workspace: Path) -> None:
-        """Tasks with waiting_for are blocked even without explicit requires."""
+    def test_waiting_for_blocks_an_active_task(self, workspace: Path) -> None:
         write_task(
-            workspace / "tasks",
-            "task-a",
-            state="active",
-            priority="high",
-            waiting_for="Erik review",
+            workspace / "tasks", "task-a", state="active", priority="high", waiting_for="Erik"
         )
+        assert queued(workspace) == []
 
-        gen = QueueGenerator(workspace)
-        tasks = [Task(id="task-a", title="A", priority="high", state="active", source="tasks")]
-        result = gen.filter_blocked_tasks(tasks)
-        assert len(result) == 0
+
+def test_a_file_that_moves_away_while_queueing_does_not_stop_the_queue(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_task(workspace / "tasks", "task-a", state="active", priority="high")
+    gen = QueueGenerator(workspace)
+    live = gen._load_live_tasks()
+    (workspace / "tasks" / "task-a.md").unlink()
+    monkeypatch.setattr(gen, "_load_live_tasks", lambda: live)
+    assert [task.title for task in gen.get_file_tasks()] == ["task-a"]
+
+
+def test_github_issues_are_asked_for_by_label(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old urgent issue counts, however many newer issues are open."""
+    labels = {"priority:urgent": [1, 7], "priority:high": [9, 7]}
+
+    def run(args: list[str]) -> str:
+        if args[1] == "repo":
+            return json.dumps({"nameWithOwner": "o/r"})
+        numbers = labels[args[args.index("--label") + 1]]
+        return json.dumps([{"number": n, "title": f"issue {n}", "assignees": []} for n in numbers])
+
+    gen = QueueGenerator(workspace)
+    monkeypatch.setattr(gen, "run_command", run)
+    found = [(task.id, task.priority) for task in gen.get_github_issues()]
+    assert found == [("issue-1", "urgent"), ("issue-7", "urgent"), ("issue-9", "high")]
 
 
 class TestComputeUnblockingPower:

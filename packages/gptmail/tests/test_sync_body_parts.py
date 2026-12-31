@@ -1,9 +1,11 @@
 """Sync stores the message's own body, not an attachment or embedded message
 (gptme/gptme-contrib#3090)."""
 
+from email import message_from_string
 from pathlib import Path
 
 import pytest
+from gptmail.body_parts import body_parts
 from gptmail.lib import AgentEmail
 
 HEADERS = (
@@ -211,3 +213,24 @@ def test_text_newlines_do_not_change_mime_digest() -> None:
     assert mime_digest(parser.parsestr(raw)) == mime_digest(
         parser.parsestr(raw.replace("\n", "\r\n"))
     )
+
+
+@pytest.mark.parametrize(
+    ("blank", "charset"),
+    [
+        ("", "utf-8"),
+        ("\n", "utf-8"),
+        (" \n\n", "utf-8"),
+        ("=C2=A0\n", "utf-8"),
+        ("=A0\n", "iso-8859-1"),
+        ("\n", "x-unknown"),
+    ],
+)
+def test_blank_plain_alternative_falls_back_to_html(blank: str, charset: str):
+    message = message_from_string(
+        'Content-Type: multipart/alternative; boundary="a"\n\n'
+        f"--a\nContent-Type: text/plain; charset={charset}\n"
+        f"Content-Transfer-Encoding: quoted-printable\n\n{blank}\n"
+        "--a\nContent-Type: text/html; charset=utf-8\n\n<p>moved to Friday</p>\n--a--\n"
+    )
+    assert ["moved to Friday" in part.get_payload() for part in body_parts(message)] == [True]

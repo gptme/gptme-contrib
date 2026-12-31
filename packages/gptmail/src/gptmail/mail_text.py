@@ -98,7 +98,15 @@ _HTML_START = re.compile(
     r"font|center|br|h[1-6]|ul|ol|a|b|img)(?=[\s>/])",
     re.IGNORECASE,
 )
-_BODY_FORMAT_HEADERS = ("mime-version:", "content-type:", "content-transfer-encoding:")
+# Written when a multipart mail is stored: the type of the text that was kept.
+BODY_TYPE_HEADER = "X-Gptmail-Body-Type"
+_BODY_FORMAT_HEADERS = (
+    "mime-version:",
+    "content-type:",
+    "content-transfer-encoding:",
+    f"{BODY_TYPE_HEADER.lower()}:",
+)
+_TEXT_TYPE = re.compile(r"[\w-]+:\s*text/(plain|html)\b", re.IGNORECASE)
 
 
 def _looks_like_html(body: str) -> bool:
@@ -135,7 +143,8 @@ def as_mime(stored: str, *, markdown_body: bool = False) -> str:
     as it came, still encoded, and such a mail is returned unchanged.
 
     A mail the original typed as one text part keeps that part's subtype: the
-    body is the same text it was. Only drafts are written by gptmail itself as
+    body is the same text it was. For a multipart mail ``BODY_TYPE_HEADER`` says
+    it; only copies stored before that header existed are judged by their text. Only drafts are written by gptmail itself as
     Markdown under ``text/html``, so ``markdown_body`` says to describe what the
     body is rather than repeat that header.
     """
@@ -156,7 +165,8 @@ def as_mime(stored: str, *, markdown_body: bool = False) -> str:
     if parsed.get_content_maintype() == "multipart" and parsed.is_multipart():
         return stored
     kept = [f for f in fields if not f.lower().startswith(_BODY_FORMAT_HEADERS)]
-    declared = re.match(r"content-type:\s*text/(plain|html)\b", ctype, re.IGNORECASE)
+    body_type = next((f for f in fields if f.lower().startswith(_BODY_FORMAT_HEADERS[-1])), "")
+    declared = _TEXT_TYPE.match(body_type) or _TEXT_TYPE.match(ctype)
     if declared and not markdown_body:
         subtype = declared[1].lower()
     else:
@@ -170,7 +180,7 @@ def as_mime(stored: str, *, markdown_body: bool = False) -> str:
     return "\n".join(kept) + "\n\n" + body
 
 
-_LIST_ITEM = re.compile(r"(?P<indent>[ \t]*)(?:[-*+]|\d+\.)[ \t]+")
+_LIST_ITEM = re.compile(r"(?P<indent>[ \t]*)(?:[-*+]|\d+\.)(?P<gap>[ \t]+)")
 _FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)$")
 
 
@@ -178,17 +188,34 @@ def widen_nested_lists(text: str) -> str:
     """Indent nested list items by 4 columns per level, as Python-Markdown needs.
 
     People and models write 2 or 3. The lines of an item move along with it.
+    After a blank line, text 4 columns past an item's own text is a code block,
+    even if it looks like a list item.
     """
     result = []
-    levels: list[tuple[int, int]] = []  # (column in text, column in result)
+    # (column in text, column in result, column of the item's own text)
+    levels: list[tuple[int, int, int]] = []
     fence = ""
+    code: tuple[int, int] | None = None  # (least column, shift) of an open code block
     after_blank = True
     for line in text.split("\n"):
         columns = line.expandtabs(4)
         indent = len(columns) - len(columns.lstrip())
         shift = levels[-1][1] - levels[-1][0] if levels else 0
         marker = _FENCE.match(line)
-        if fence:
+        if code and line.strip() and indent < code[0]:
+            code = None
+            if not after_blank:
+                result.append("")  # else Python-Markdown takes this line for code too
+                after_blank = True
+        if not code and not fence and not marker and after_blank and line.strip():
+            around = [level for level in levels if indent >= level[0] + 2]
+            if around and indent >= around[-1][2] + 4:
+                levels = around
+                shift = levels[-1][1] - levels[-1][0]
+                code = levels[-1][2] + 4, max(shift, 4 * len(levels) + 4 - indent)
+        if code:
+            shift = code[1]
+        elif fence:
             if marker and marker[1].startswith(fence) and not marker[2].strip():
                 fence = ""
         elif marker:
@@ -196,10 +223,11 @@ def widen_nested_lists(text: str) -> str:
             if not indent:
                 levels = []
                 shift = 0
-        elif _LIST_ITEM.match(line) and (levels or indent < 4):
+        elif (item := _LIST_ITEM.match(columns)) and (levels or indent < 4):
             while levels and indent < levels[-1][0] + 2:
                 levels.pop()
-            levels.append((indent, 4 * len(levels)))
+            text_column = item.end() if len(item["gap"]) <= 4 else item.start("gap") + 1
+            levels.append((indent, 4 * len(levels), text_column))
             shift = levels[-1][1] - indent
         elif line.strip() and not indent and (after_blank or line.startswith("#")):
             levels = []

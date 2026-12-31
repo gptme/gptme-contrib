@@ -383,6 +383,21 @@ def adapters_session_live(harness: str, session_id: str) -> bool:
     return rec.get("status") != "ended" and pid_is_alive(rec.get("pid"))
 
 
+def adapters_session_stopped(harness: str, session_id: str) -> bool:
+    """Prove the old process is dead before handing its mail to a replacement.
+
+    An ended process may still run a final mail hook. Missing or invalid records
+    cannot prove it stopped, so leave their queued mail with the original session.
+    """
+    if not (valid_harness(harness) and valid_session_id(session_id)):
+        return False
+    rec = _read_session_file(adapters_state_root() / "registry" / harness / f"{session_id}.json")
+    if rec is None or rec.get("version") != ADAPTERS_FORMAT_VERSION:
+        return False
+    pid = rec.get("pid")
+    return type(pid) is int and 0 < pid <= MAX_PID and not pid_is_alive(pid)
+
+
 def _adapters_allowed_senders(harness: str, session_id: str) -> set[str] | None:
     """The adapters registry's allowlist: None = unrestricted; unreadable = nobody."""
     path = adapters_state_root() / "registry" / harness / f"{session_id}.json"
@@ -922,6 +937,36 @@ def mark_settled_mail_read(
     return True
 
 
+def retire_replaced_mail(
+    messages_dir: Path, harness: str, session_id: str, event: dict[str, Any]
+) -> bool:
+    """Atomically take unread mail out of the old hook's queue before reassigning it.
+
+    The hook also claims with a rename. Whichever rename wins owns the record:
+    if the hook won, settlement on the next tick marks it read instead of moving
+    it. Preserve retired records under ``superseded/`` for history, not injection.
+    """
+    path = Path(str(event["path"]))
+    rec_id = _source_record_id(_event_source_id(event, path))
+    box = _adapters_box(harness, session_id)
+    with _session_registry_lock(messages_dir):
+        archive = box / "superseded"
+        for queued in box.glob(f"*-{rec_id}.json"):
+            record = _read_session_file(queued)
+            if record is None or record.get("id") != rec_id:
+                continue
+            archive.mkdir(mode=0o700, exist_ok=True)
+            try:
+                queued.rename(archive / queued.name)
+            except FileNotFoundError:
+                return False  # The hook took it; let the next tick settle it.
+            return True
+        return any(  # Another watcher retired it.
+            (_read_session_file(retired) or {}).get("id") == rec_id
+            for retired in archive.glob(f"*-{rec_id}.json")
+        )
+
+
 # -- Click CLI wiring --------------------------------------------------------
 
 
@@ -1313,8 +1358,18 @@ def attach_session_commands(
             return True
 
         def _settle_in_flight() -> None:
-            """Stamp mail ``read`` once the session's hook has drained its record."""
+            """Stamp mail ``read`` once the session's hook has drained its record.
+
+            Mail the session never took goes to the alias's new session once the
+            old one has stopped, as it would after a restart of this watcher. A
+            session that still runs keeps it, so no two sessions act on it.
+            """
             for msg_id, (target, event) in list(in_flight.items()):
+                # Prove the old process has stopped before checking its final
+                # read. An ended status alone does not exclude a final hook.
+                replaced = adapters_target not in (None, target) and adapters_session_stopped(
+                    *target
+                )
                 try:
                     done = mark_settled_mail_read(messages_dir, *target, event)
                 except OSError as exc:
@@ -1322,6 +1377,16 @@ def attach_session_commands(
                     continue
                 if done:
                     in_flight.pop(msg_id, None)
+                    awaiting_live.pop(msg_id, None)
+                elif replaced:
+                    try:
+                        retired = retire_replaced_mail(messages_dir, *target, event)
+                    except OSError as exc:
+                        click.echo(f"Warning: could not retire mail for {msg_id}: {exc}", err=True)
+                        continue
+                    if retired:
+                        in_flight.pop(msg_id, None)
+                        awaiting_live[msg_id] = event
 
         def _queue_pending() -> None:
             """Queue messages that arrived before the session was running.
@@ -1358,8 +1423,8 @@ def attach_session_commands(
         def _emit_events() -> bool:
             if normalized_session is not None:
                 _load_registration(startup=False)
-            _queue_pending()
             _settle_in_flight()
+            _queue_pending()
             events = scan_unread_messages(
                 inbox_dir,
                 mailbox=target_mailbox,

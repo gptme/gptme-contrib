@@ -345,6 +345,29 @@ def test_exported_mail_is_readable(
     assert len(msg.get_all("Content-Type")) == len(msg.get_all("MIME-Version")) == 1
 
 
+@pytest.mark.parametrize("how", ["sync", "import"])
+@pytest.mark.parametrize(
+    ("subtype", "body"),
+    [("html", "Hello<br>World\n"), ("plain", "<a@example.com> wrote:\n\nHello\n")],
+)
+def test_a_mail_with_an_attachment_is_exported_as_the_type_it_had(
+    mail: AgentEmail, tmp_path: Path, how: str, subtype: str, body: str
+) -> None:
+    msg = _message("typed")
+    msg.set_content(body, subtype=subtype)
+    msg.add_attachment(b"%PDF-1.4", maintype="application", subtype="pdf", filename="a.pdf")
+    stored = _imported(mail, tmp_path, msg, how)
+    mail.export_to_maildir("inbox", tmp_path / "out")
+    (exported,) = (tmp_path / "out" / "cur").iterdir()
+    parsed = message_from_bytes(exported.read_bytes(), policy=policy.default)
+    assert parsed.get_content_type() == f"text/{subtype}"
+    assert parsed.get_content().startswith(body)
+    # Reading the export back finds the stored original.
+    mail.import_from_maildir(tmp_path / "out", "archive")
+    (copy,) = (mail.email_dir / "archive").glob("*.md")
+    assert copy.read_text(encoding="utf-8") == stored
+
+
 @pytest.mark.parametrize("folder", ["sent", "archive"])
 def test_locally_sent_markdown_exports_readably_and_round_trips(
     mail: AgentEmail, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
@@ -454,3 +477,31 @@ def test_numbered_list_with_bullets_under_it() -> None:
 )
 def test_other_text_is_left_alone(text: str) -> None:
     assert widen_nested_lists(text) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [
+        ("- item\n\n        - literal\n", "- literal"),
+        ("- item\n\n      - literal\n", "- literal"),
+        (
+            "1. item\n\n       - one\n         - two\n\n       - three\n",
+            "- one\n  - two\n\n- three",
+        ),
+        ("- a\n  - b\n\n        - literal\n  - c\n", "- literal"),
+        ("- item\n\n        for x in y:\n            - x\n", "for x in y:\n    - x"),
+    ],
+)
+def test_an_indented_code_block_in_a_list_stays_code(text: str, code: str) -> None:
+    html = markdown.markdown(widen_nested_lists(text), extensions=["sane_lists"])
+    assert f"<pre><code>{code}\n</code></pre>" in html
+
+
+def test_an_item_right_after_a_code_block_is_an_item() -> None:
+    html = _html("- a\n  - b\n\n        - literal\n  - c\n- d\n")
+    assert html.count("<li>") == 4 and html.count("literal") == 1
+
+
+def test_a_loose_nested_list_is_not_code() -> None:
+    assert _html("- a\n\n  - b\n\n    - c\n").count("<ul>") == 3
+    assert _html("1. a\n\n    - b\n") == "<ol><li><p>a</p><ul><li>b</li></ul></li></ol>"
