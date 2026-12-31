@@ -872,6 +872,34 @@ class TestGeneratedPlan:
 
     @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
     @pytest.mark.parametrize("fence", ["```", "~~~"])
+    @pytest.mark.parametrize("marker", ["-", "*", "1.", "1)"])
+    def test_compact_checkbox_before_markdown_example_is_preserved(
+        self, workspace, fake_cli, backend, fence, marker
+    ):
+        generated = (
+            f"{marker}[ ] Real step\n{fence}markdown\n- [ ] Example only\n{fence}\n"
+        )
+        code = (
+            f"open('plan.md', 'w').write({generated!r})"
+            if backend == "gptme"
+            else f"print({generated!r})"
+        )
+        fake_cli(backend.split("-")[0], code)
+        if backend == "gptme-stdout":
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            saved = _generate_plan_gptme("Generate a plan", None, workspace)
+        else:
+            _, plan_path = create_project("Demo", str(workspace), backend=backend)
+            saved = Path(plan_path).read_text(encoding="utf-8")
+        assert saved is not None
+        assert saved.strip() == generated.strip()
+        assert [step.description for step in Plan.from_markdown(saved).steps] == [
+            "Real step",
+        ]
+
+    @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
     @pytest.mark.parametrize("wrapper_info", [None, "markdown", "Markdown", "MD", ""])
     def test_complete_plan_with_bare_fenced_example_is_preserved(
         self, workspace, fake_cli, backend, fence, wrapper_info

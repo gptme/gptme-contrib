@@ -209,7 +209,9 @@ def _unwrap_plan_wrapper(
                 return None
             return lines[first + 1 : closing]
         # Allow a prose introduction, not a document containing a fenced example.
-        if re.match(r"\s*(?:#|[-*+>]\s|\d+[.)]\s|`{3,}|~{3,})", line):
+        if _CHECKBOX_STEP.match(line) or re.match(
+            r"\s*(?:#|[-*+>]\s|\d+[.)]\s|`{3,}|~{3,})", line
+        ):
             break
     return lines
 
