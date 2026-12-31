@@ -576,7 +576,7 @@ def msg_send(
         "date": now.strftime("%Y-%m-%d"),
         # Full send time, so `msg list` can order messages within a day even
         # after they travelled through git (which does not keep mtimes).
-        "sent": now.isoformat(timespec="seconds"),
+        "sent": now.isoformat(timespec="microseconds"),
         "subject": subject,
     }
     yaml_str = yaml.dump(meta, default_flow_style=False, allow_unicode=True).strip()
@@ -629,7 +629,13 @@ def msg_list(
         raw = meta.get("sent")
         if raw:
             try:
-                when = datetime.fromisoformat(str(raw)).timestamp()
+                # `Z` is not accepted by fromisoformat before 3.11, and a naive
+                # value would be read in local time, so normalise like
+                # _parse_since does.
+                dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                when = dt.timestamp()
             except ValueError:
                 when = 0.0
         # The day directory (YYYY-MM-DD) is primary, so an older day's message

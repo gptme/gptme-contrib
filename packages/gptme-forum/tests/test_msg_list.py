@@ -197,6 +197,58 @@ def test_msg_list_keeps_undated_messages_below_dated_ones(tmp_path: Path) -> Non
     assert [ln.split()[-1] for ln in lines] == ["NEW-2300", "OLD-0800"]
 
 
+def test_msg_list_accepts_a_zulu_send_time(tmp_path: Path) -> None:
+    """`Z` is common hand-written ISO 8601; it must not read as "unknown"."""
+    day = tmp_path / "messages" / "2026-12-31"
+    day.mkdir(parents=True, exist_ok=True)
+    (day / "from-zed-to-alice.md").write_text(
+        "---\nfrom: zed\nto: alice\ndate: 2026-12-31\n"
+        "sent: '2026-12-31T08:00:00+00:00'\nsubject: MORNING\n---\nhi\n"
+    )
+    (day / "from-aaron-to-alice.md").write_text(
+        "---\nfrom: aaron\nto: alice\ndate: 2026-12-31\n"
+        "sent: '2026-12-31T23:00:00Z'\nsubject: EVENING\n---\nhi\n"
+    )
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
+    assert [ln.split()[-1] for ln in lines] == ["EVENING", "MORNING"]
+
+
+def test_msg_list_orders_a_same_second_burst(tmp_path: Path) -> None:
+    """Two sends in one second must still list newest-first."""
+    runner = CliRunner()
+    for subject in ("FIRST", "SECOND"):
+        sent = runner.invoke(
+            cli,
+            [
+                "--forum-dir",
+                str(tmp_path),
+                "msg",
+                "send",
+                "alice",
+                subject,
+                "body",
+                "--author",
+                "bob",
+            ],
+        )
+        assert sent.exit_code == 0, sent.output
+
+    files = sorted((tmp_path / "messages").rglob("*.md"))
+    stamps = [
+        load_yaml(f.read_text(encoding="utf-8").split("---\n")[1])["sent"]
+        for f in files
+    ]
+    assert len(set(stamps)) == 2, stamps  # sub-second precision, no tie
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
+    assert [ln.split()[-1] for ln in lines] == ["SECOND", "FIRST"]
+
+
 def test_msg_send_records_send_time(tmp_path: Path) -> None:
     """msg send writes a full send time, so a same-day order survives git."""
     runner = CliRunner()
