@@ -20,6 +20,10 @@ NOT_RUN = {
     "line-comment": f'// {CALL}\ntext("example");',
     "block-comment": f'/* it\'s\n{CALL} */ text("example");',
     "regex": f"text(/{CALL.replace('/', '.')}/.test(x));",
+    **{
+        f"regex-after-{word}": f"const r = {word} /{CALL.replace('/', '.')}/;"
+        for word in ("await", "void", "yield")
+    },
 }
 RUN = {
     "direct": f"text(await {CALL});",
@@ -30,6 +34,7 @@ RUN = {
     "after-division": f"const half = n / 2; const s = 'a/b'; await {CALL};",
     "after-increment-division": f"const k = i++ / 2; await {CALL};",
     "after-decrement-division": f"const k = i-- / 2; await {CALL};",
+    "after-keyword-property": f"const k = s.delete / 2; await {CALL}; const m = 1 / 2;",
     "after-string-division": f"const n = 'x' / 2; await {CALL}; const m = 1 / 2;",
     "in-template-expression": f"text(`got ${{(await {CALL}).output}} {{}} done`);",
     "after-template-with-braces": f"text(`${{ {{a: `}}`}}.a }} it's`); await {CALL};",
@@ -118,12 +123,12 @@ def test_several_calls_keep_their_order_and_own_arguments() -> None:
         'tools.exec_command({cmd}), tools.exec_command({cmd: "b", cmd: "c"})]);'
     )
     calls = list(exec_command_calls(source))
-    assert calls == [{"cmd": "a", "workdir": "/x"}, {}, {"cmd": "c"}]
+    assert calls == [{"cmd": "a", "workdir": "/x"}, {"cmd": None}, {"cmd": "c"}]
 
 
 def test_part_of_a_command_is_not_the_command() -> None:
     source = 'tools.exec_command({cmd: "tee /tmp/" + name, workdir: "/x" /* here */})'
-    assert list(exec_command_calls(source)) == [{"workdir": "/x"}]
+    assert list(exec_command_calls(source)) == [{"cmd": None, "workdir": "/x"}]
 
 
 @pytest.mark.parametrize(
@@ -139,8 +144,8 @@ def test_an_overridden_literal_is_not_the_command(
     literal = f"cmd: {json.dumps(command)}"
     entries = f"{override}, {literal}" if literal_last else f"{literal}, {override}"
     source = f'const cmd = "echo noop"; await tools.exec_command({{{entries}}});'
-    expected = [{"cmd": command}] if literal_last else [{}]
-    assert list(exec_command_calls(source)) == expected
+    (call,) = exec_command_calls(source)
+    assert call["cmd"] == (command if literal_last else None)
     signals = _signals(tmp_path, source)
     assert signals["gh_interactions"] == int(literal_last)
     assert signals["file_writes"] == (["/work/out.md"] if literal_last and command == CMD else [])
@@ -149,7 +154,32 @@ def test_an_overridden_literal_is_not_the_command(
 
 
 def test_a_nested_property_is_not_the_command() -> None:
-    assert list(exec_command_calls('tools.exec_command({env: {cmd: "a"}})')) == [{}]
+    assert list(exec_command_calls('tools.exec_command({env: {cmd: "a"}})')) == [{"env": None}]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "repo"),
+    [
+        ('{cmd: "gh pr view 7"}', "o/session"),
+        ('{workdir: "/a", cmd: "gh pr view 7"}', "o/a"),
+        ('{...opts, workdir: "/a", cmd: "gh pr view 7"}', "o/a"),
+        ('{workdir: "/a", ...opts, cmd: "gh pr view 7"}', None),
+        ('{...opts, cmd: "gh pr view 7"}', None),
+        ('{cmd: "gh pr view 7", workdir}', None),
+        ('{cmd: "gh pr view 7", workdir: root + "/a"}', None),
+        ('{workdir, cmd: "gh pr view 7 --repo o/named"}', "o/named"),
+    ],
+)
+def test_an_unknown_workdir_is_not_the_session_directory(arguments: str, repo: str | None) -> None:
+    message = NormalizedMessage(
+        role="assistant",
+        content="",
+        tool_name="exec",
+        tool_input={"raw": f"await tools.exec_command({arguments});"},
+        cwd="/session",
+    )
+    (event,) = extract_refs([message], repo_cache={"/session\0": "o/session", "/a\0": "o/a"})
+    assert (event.repo, event.number) == (repo, 7)
 
 
 @pytest.mark.parametrize("source", [*NOT_RUN.values(), *RUN.values(), "'", "`${", "/*", "a\\"])

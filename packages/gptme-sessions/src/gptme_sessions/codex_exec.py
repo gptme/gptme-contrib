@@ -28,7 +28,9 @@ _REGEX = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/")
 # A slash after one of these starts a regular expression; elsewhere it divides.
 # So does one after ``i++`` or ``i--``.
 _BEFORE_REGEX = re.compile(
-    r"(?:\A|[(,=:\[!&|?{};+\-*%<>~^]|\b(?:return|typeof|case|in|of))(?<!\+\+)(?<!--)\Z"
+    r"(?:\A|[(,=:\[!&|?{};+\-*%<>~^]"
+    r"|(?<![.\w$])(?:return|typeof|case|in|of|await|yield|void|delete|throw|new|instanceof|do|else))"
+    r"(?<!\+\+)(?<!--)\Z"
 )
 _BRACKET = re.compile(r"[{}()\[\],]")
 _KEY = re.compile(r"""(["']?)([A-Za-z_$][\w$]*)\1\s*:\s*""")
@@ -108,13 +110,14 @@ def mask_js(source: str) -> str:
     return "".join(out)
 
 
-def _properties(source: str, masked: str, start: int) -> dict[str, str] | None:
-    """The string-valued properties of the object literal opening at *start*.
+def _properties(source: str, masked: str, start: int) -> dict[str, str | None] | None:
+    """The properties of the object literal opening at *start*.
 
-    None if it never closes. This is a lexical reader, not JavaScript syntax
+    A property is None if its value can't be read, and missing only if it is not
+    set. The whole result is None if the object never closes. This is a lexical reader, not JavaScript syntax
     validation; it does not reject every malformed program.
     """
-    values: dict[str, str] = {}
+    values: dict[str, str | None] = {}
     depth = 0
     entry = start + 1
     for bracket in _BRACKET.finditer(masked, start):
@@ -136,7 +139,7 @@ def _properties(source: str, masked: str, start: int) -> dict[str, str] | None:
             else:
                 break
         if key := _KEY.match(source, entry, bracket.start()):
-            values.pop(key[2], None)  # as in JavaScript, the last one counts
+            values[key[2]] = None  # as in JavaScript, the last one counts
             literal = _JSON_STRING.match(source, key.end(), bracket.start())
             # ``"tee /tmp/" + name`` is not the whole value.
             if literal and not masked[literal.end() : bracket.start()].strip():
@@ -146,22 +149,22 @@ def _properties(source: str, masked: str, start: int) -> dict[str, str] | None:
                     pass
         elif unknown := masked[entry : bracket.start()].strip():
             if re.fullmatch(r"[A-Za-z_$][\w$]*", unknown):
-                values.pop(unknown, None)  # shorthand overrides only its own key
+                values[unknown] = None  # shorthand sets only its own key
             else:
-                # A spread or computed key can override any earlier literal.
-                # Forget them rather than guessing; later explicit keys count.
-                values.clear()
+                # A spread or computed key can set any argument, also one not
+                # named here. Don't guess; later explicit keys count.
+                values = dict.fromkeys([*values, "cmd", "workdir"])
         entry = bracket.end()
         if depth <= 0:
             return values
     return None
 
 
-def exec_command_calls(source: str) -> Iterator[dict[str, str]]:
-    """The literal string arguments of each ``tools.exec_command`` call.
+def exec_command_calls(source: str) -> Iterator[dict[str, str | None]]:
+    """The arguments of each ``tools.exec_command`` call.
 
-    One dict per call, in source order. A property whose value is not a
-    double-quoted literal is left out, so a dict can lack ``cmd``.
+    One dict per call, in source order. An argument whose value is not a
+    double-quoted literal is None: it is set, but not known.
     """
     masked = mask_js(source)
     for call in _CALL.finditer(masked):

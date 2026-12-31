@@ -1352,11 +1352,13 @@ def extract_refs(
                 continue
             invocations = list(exec_command_calls(raw))
             for properties in invocations:
-                if "cmd" in properties:
+                if (command := properties.get("cmd")) is not None:
+                    # A workdir that can't be read is not the session's directory.
+                    workdir = properties.get("workdir", "")
                     events.extend(
                         _extract_from_shell(
-                            properties["cmd"],
-                            cwd=properties.get("workdir") or msg.cwd or default_cwd,
+                            command,
+                            cwd=None if workdir is None else workdir or msg.cwd or default_cwd,
                             paired_result=paired if len(invocations) == 1 else None,
                             seq=seq,
                             ts=msg.timestamp,
