@@ -1411,16 +1411,34 @@ REJECTION_PHRASES = (
     "dismiss",
 )
 
+_NOT = (
+    r"\b(?:not|never|cannot"
+    r"|(?:is|are|was|were|do|does|did|ca|wo|would|could|should)n['’]?t)"
+)
+#: Whole-word match, so "unintentional" is not "intentional".
+_REJECTION_RE = re.compile(
+    r"(?<!\bun-)(?<!\bnon-)\b(?:" + "|".join(map(re.escape, REJECTION_PHRASES)) + ")"
+)
+#: The same phrases turned around: "not intentional", "don't disagree", "does
+#: not work as intended". Blanked out before matching. Only "as intended" may
+#: follow its negation at a distance: "does not retry by design" is a rejection.
+_NEGATED_REJECTION_RE = re.compile(
+    _NOT
+    + r"(?:\s+(?:\w+\s+){0,3}as intended"
+    + r"|\s+(?:(?:a|an|really|actually|entirely|quite)\s+)*(?:"
+    + r"by design|intentional|disagree|false positive|dismiss|retract))"
+)
+
 
 def is_rejection(text: str) -> bool:
     """Whether a reply rejects the finding it answers.
 
     "Good catch, fixing" is not a dismissal — that finding should keep being
     reported until the code actually changes, at which point it stops
-    reproducing on its own.
+    reproducing on its own. Neither is "that was unintentional, fixing".
     """
-    lowered = (text or "").lower()
-    return any(p in lowered for p in REJECTION_PHRASES)
+    lowered = _NEGATED_REJECTION_RE.sub(" ", (text or "").lower())
+    return bool(_REJECTION_RE.search(lowered))
 
 
 def finding_severity_from_body(body: str) -> str | None:
