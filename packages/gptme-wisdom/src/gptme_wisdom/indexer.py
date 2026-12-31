@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import sqlite3
+from collections import defaultdict
 from pathlib import Path
 from typing import Iterator
 
@@ -19,6 +21,20 @@ DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "gptme" / "wisdom.db"
 _FTS_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
 
 
+# snake_case, camelCase, file.py, a/path: names from the user's code, which no
+# book can be expected to contain.
+_IDENTIFIER_RE = re.compile(r"[^\W_]_+[^\W_]|[a-z][A-Z]|[^\W_][./:][^\W_]")
+# How much of a prompt's weight a chunk must hold to be about its topic. Set by
+# comparing prompts on and off the topic of the curated books.
+_MIN_PROMPT_SHARE = 0.4
+# A long prompt holds more than one chunk can cover. This much, in units of the
+# weight of a term found in a single chunk, is always enough.
+_ENOUGH_WEIGHT = 1.5
+# With fewer chunks than this, how rare a term is says little: accept any match.
+_MIN_CHUNKS_TO_WEIGH = 50
+_MAX_PROMPT_TERMS = 32
+
+
 def _normalize_fts_query(query: str) -> str:
     """Turn free text into an FTS5 query of quoted terms, ANDed implicitly.
 
@@ -28,8 +44,12 @@ def _normalize_fts_query(query: str) -> str:
     make the query a syntax error. Each term is double-quoted, so prompt text
     is never read as FTS5 syntax; uppercase keyword operators are dropped.
     """
-    tokens = re.findall(r"[^\W_]+", query)
-    return " ".join(f'"{t}"' for t in tokens if t not in _FTS_OPERATORS)
+    return " ".join(f'"{t}"' for t in _query_terms(query))
+
+
+def _query_terms(query: str) -> list[str]:
+    """Split like the ``unicode61`` tokenizer, without FTS5 keyword operators."""
+    return [t for t in re.findall(r"[^\W_]+", query) if t not in _FTS_OPERATORS]
 
 
 class BookIndex:
@@ -153,7 +173,76 @@ class BookIndex:
         source: str | None = None,
         limit: int = 5,
     ) -> list[dict]:
-        """Search book chunks via FTS5 BM25. Returns dicts ordered by relevance."""
+        """Search book chunks via FTS5 BM25. Returns dicts ordered by relevance.
+
+        Every term must occur in a chunk. For free-form text use
+        :meth:`search_prompt`.
+        """
+        return self._match(_normalize_fts_query(query), source=source, limit=limit)
+
+    def search_prompt(
+        self,
+        prompt: str,
+        *,
+        source: str | None = None,
+        limit: int = 5,
+    ) -> list[dict]:
+        """Find chunks about the topic of a free-form prompt.
+
+        A prompt is mostly words that say nothing about its topic, and no chunk
+        holds all of them. So any term can match and BM25 ranks the result. To
+        keep a stray word in an unrelated prompt from pulling in a passage, a
+        chunk must hold a good part of the prompt's weight, where a term weighs
+        more the rarer it is in this index. An unknown word ("Lund") counts too,
+        as a sign of another topic. The user's own identifiers do not.
+        """
+        identifiers = {
+            t.lower()
+            for word in prompt.split()
+            if _IDENTIFIER_RE.search(word)
+            for t in _query_terms(word)
+        }
+        total = self.count()
+        weights: dict[str, float] = {}
+        chunks_with: dict[str, list[int]] = {}
+        for term in dict.fromkeys(t.lower() for t in _query_terms(prompt)):
+            chunks = [
+                row[0]
+                for row in self.conn.execute(
+                    "SELECT rowid FROM books_fts WHERE books_fts MATCH ?", (f'"{term}"',)
+                )
+            ]
+            if not chunks and term in identifiers:
+                continue
+            weights[term] = (
+                math.log(1 + total / (len(chunks) + 0.5)) if len(chunks) < total / 2 else 0.0
+            )
+            if chunks:
+                chunks_with[term] = chunks
+        if not chunks_with:
+            return []
+
+        # The rarest terms decide; the cap bounds the query for long prompts.
+        terms = sorted(chunks_with, key=lambda t: -weights[t])[:_MAX_PROMPT_TERMS]
+        match = " OR ".join(f'"{t}"' for t in terms)
+        if total < _MIN_CHUNKS_TO_WEIGH:
+            return self._match(match, source=source, limit=limit)
+
+        needed = min(
+            _MIN_PROMPT_SHARE * sum(weights.values()),
+            _ENOUGH_WEIGHT * math.log(total),
+        )
+        covered: defaultdict[int, float] = defaultdict(float)
+        for term in terms:
+            for chunk in chunks_with[term]:
+                covered[chunk] += weights[term]
+        ranked = self._match(match, source=source, limit=len(covered))
+        return [r for r in ranked if covered[r["id"]] >= needed > 0][:limit]
+
+    def _match(self, match: str, *, source: str | None, limit: int) -> list[dict]:
+        """Run an FTS5 expression. An empty one matches nothing."""
+        if not match:
+            return []
         conditions = []
         params: list = []
         if source:
@@ -171,10 +260,7 @@ class BookIndex:
             ORDER BY rank
             LIMIT ?
         """
-        normalized = _normalize_fts_query(query)
-        if not normalized:
-            return []
-        rows = self.conn.execute(sql, [normalized, *params, limit]).fetchall()
+        rows = self.conn.execute(sql, [match, *params, limit]).fetchall()
 
         results = []
         for row in rows:

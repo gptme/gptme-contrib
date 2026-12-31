@@ -248,8 +248,15 @@ _FrontmatterLoader.add_constructor("tag:yaml.org,2002:timestamp", _construct_tim
 
 
 def load_yaml(raw: str) -> Any:
-    """``yaml.safe_load`` that does not reject a document over one bad date."""
-    return yaml.load(raw, Loader=_FrontmatterLoader)
+    """``yaml.safe_load`` that does not reject a document over one bad date.
+
+    A document nested too deeply for the parser is a ``YAMLError`` like any other
+    malformed one, so callers skip that file instead of crashing.
+    """
+    try:
+        return yaml.load(raw, Loader=_FrontmatterLoader)
+    except RecursionError:
+        raise yaml.YAMLError("front matter is nested too deeply") from None
 
 
 def _parse_frontmatter(text: str) -> tuple[dict, str]:

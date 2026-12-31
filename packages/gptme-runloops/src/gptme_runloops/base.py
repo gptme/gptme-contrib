@@ -29,6 +29,14 @@ BACKOFF_SCHEDULE = [
 ]
 
 
+class WorkCheckError(Exception):
+    """Raised by has_work() when it cannot tell whether there is work.
+
+    run() then logs the message and exits non-zero, instead of reporting
+    "no work" or starting a session for work that may not exist.
+    """
+
+
 class BaseRunLoop(ABC):
     """Base class for all run loop types.
 
@@ -391,6 +399,10 @@ class BaseRunLoop(ABC):
             self.post_run(result)
 
             return result.exit_code
+
+        except WorkCheckError as e:
+            self.logger.error(f"Could not check for {self.run_type} work: {e}")
+            return 1
 
         except Exception as e:
             self.logger.exception(f"Unexpected error during {self.run_type} run: {e}")

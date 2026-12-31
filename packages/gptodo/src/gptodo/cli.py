@@ -147,7 +147,8 @@ from gptodo.utils import (
     compute_effective_state,
     # URLs
     extract_external_urls,
-    extract_tracking_urls,
+    tracked_issue_keys,
+    tracking_key,
     fetch_github_issue_details,
     fetch_github_issue_state,
     fetch_linear_issue_state,
@@ -167,6 +168,7 @@ from gptodo.utils import (
     get_cache_path,
     has_new_activity,
     SELECTABLE_STATES,
+    is_selectable,
     is_task_ready,
     is_valid_recur_value,
     resets_on_done,
@@ -647,6 +649,8 @@ def explain_readiness(task_id: str) -> None:
         check("state", False, "someday — explicitly deferred, not in ready pool")
     elif state == "draft":
         check("state", False, "draft — in-progress plan, not released to the ready pool")
+    elif state == "waiting" and is_selectable(task):
+        check("state", True, "waiting, but its wait date has passed")
     elif state == "waiting":
         waiting_for = str(task.metadata.get("waiting_for") or "").strip()
         detail = f"waiting_for={waiting_for!r}" if waiting_for else "state=waiting"
@@ -1611,16 +1615,11 @@ def _show_github_issues(
     # Load existing tasks to find already-tracked issue URLs. With
     # GPTODO_TASKS_PATH, an issue tracked in any store counts (#3075).
     stores = get_task_stores_or_usage_error()
-    if stores:
-        existing_tasks = load_store_tasks(stores)
-    else:
-        tasks_dir = repo_root / "tasks"
-        existing_tasks = load_tasks(tasks_dir) if tasks_dir.exists() else []
     # Only `tracking` owns an issue; a related/blocks reference does not, so
     # status and import agree on what is untracked (gptme-contrib#3155).
-    tracked_urls: Set[str] = set()
-    for task in existing_tasks:
-        tracked_urls.update(extract_tracking_urls(task))
+    tracked = tracked_issue_keys(
+        [directory for _, directory in stores] if stores else [repo_root / "tasks"]
+    )
 
     # Fetch open issues from GitHub
     gh_issues = fetch_github_issues(
@@ -1631,7 +1630,7 @@ def _show_github_issues(
         return
 
     # Filter out already-tracked issues
-    untracked = [issue for issue in gh_issues if issue["tracking_ref"] not in tracked_urls]
+    untracked = [issue for issue in gh_issues if tracking_key(issue["tracking_ref"]) not in tracked]
 
     # Display
     tracked_count = len(gh_issues) - len(untracked)
@@ -3787,12 +3786,7 @@ def ready(
             if task.state in ["backlog", "todo", "active", "ready_for_review"]
         ]
     else:  # both
-        filtered_tasks = [
-            task
-            for task in all_tasks
-            if task.state in SELECTABLE_STATES
-            or (task.state == "waiting" and not task_has_waiting_blocker(task))
-        ]
+        filtered_tasks = [task for task in all_tasks if is_selectable(task)]
 
     # Apply pool filter (default: general only; --pool all to see every pool)
     filtered_tasks = [
@@ -4054,12 +4048,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order, skip_
         issue_cache = load_cache(cache_path)
 
     # Filter for new or active tasks; include waiting tasks whose machine time-gate has expired
-    workable_tasks = [
-        task
-        for task in all_tasks
-        if task.state in SELECTABLE_STATES
-        or (task.state == "waiting" and not task_has_waiting_blocker(task))
-    ]
+    workable_tasks = [task for task in all_tasks if is_selectable(task)]
 
     # Apply pool filter (default: general only; --pool all to see every pool)
     workable_tasks = [
@@ -4902,6 +4891,66 @@ def archive_cmd(
         raise SystemExit(1)
 
 
+def _tracked_issue_state(
+    issue_info: Dict[str, str], use_cache: bool, cache: Dict[str, Any]
+) -> str | None:
+    """Return the state of one tracked issue or PR, or None when it is unknown."""
+    # Fetch issue state (from cache or live API)
+    issue_state = None
+    source = issue_info.get("source", "github")
+
+    if source == "github":
+        if use_cache:
+            # Try to find state in cache using URL format
+            # Construct URL from parsed info
+            issue_type = "issues"  # Default to issues
+            cache_url = (
+                f"https://github.com/{issue_info['repo']}/{issue_type}/{issue_info['number']}"
+            )
+            cached = cache.get(cache_url)
+
+            # Also try pull request URL
+            if not cached:
+                cache_url = f"https://github.com/{issue_info['repo']}/pull/{issue_info['number']}"
+                cached = cache.get(cache_url)
+
+            if cached:
+                issue_state = cached.get("state")
+
+        if issue_state is None and not use_cache:
+            # Fetch from GitHub API
+            issue_state = fetch_github_issue_state(issue_info["repo"], issue_info["number"])
+
+    elif source == "linear":
+        identifier = issue_info.get("identifier", "")
+        team = issue_info.get("team", "")
+
+        if use_cache:
+            # Try to find state in cache using Linear URL format
+            cache_url = f"https://linear.app/{team}/issue/{identifier}"
+            cached = cache.get(cache_url)
+            if cached:
+                # Linear states need normalization to OPEN/CLOSED
+                raw_state = cached.get("state")
+                if raw_state in ("CLOSED", "completed", "canceled", "done"):
+                    issue_state = "CLOSED"
+                elif raw_state:
+                    issue_state = "OPEN"
+
+        if issue_state is None and not use_cache:
+            # Fetch from Linear API
+            raw_state = fetch_linear_issue_state(identifier)
+            if raw_state:
+                # Normalize Linear states to OPEN/CLOSED
+                if raw_state.lower() in ("completed", "canceled", "done"):
+                    issue_state = "CLOSED"
+                else:
+                    issue_state = "OPEN"
+
+    issue_state = issue_state.upper() if isinstance(issue_state, str) else None
+    return issue_state if issue_state in ("OPEN", "CLOSED", "MERGED") else None
+
+
 @cli.command("sync")
 @click.option(
     "--update",
@@ -4952,20 +5001,24 @@ def sync(update, output_json, use_cache, light, full, changes_only):
     Use --use-cache to check cached states (faster, run 'fetch' first).
 
     GitHub state mapping:
-    - OPEN issue -> task should be active/new
-    - CLOSED issue -> task should be done
+    - An OPEN issue -> the task is not done
+    - Every tracked issue closed, every tracked PR merged or closed -> the task is done
     """
     from .lib import extract_urls_from_notification, poll_github_notifications
 
-    console = Console()
+    # Progress goes to stderr with --json, so stdout stays parseable.
+    console = Console(stderr=output_json)
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
     cache_path = get_cache_path(repo_root)
 
     # Handle light/full sync modes (Phase 4 - bob#240)
     if light and full:
-        console.print("[red]Error: Cannot use --light and --full together[/]")
-        return
+        if output_json:
+            print(json.dumps({"error": "Cannot use --light and --full together"}, indent=2))
+        else:
+            console.print("[red]Error: Cannot use --light and --full together[/]")
+        sys.exit(1)
 
     if light:
         # Light sync: Poll notifications to invalidate stale cache entries
@@ -5055,11 +5108,19 @@ def sync(update, output_json, use_cache, light, full, changes_only):
     # Load all tasks
     all_tasks = load_tasks(tasks_dir)
     if not all_tasks:
+        if output_json:
+            print(
+                json.dumps(
+                    {"synced_tasks": [], "count": 0, "message": "No tasks found"},
+                    indent=2,
+                )
+            )
+            return
         console.print("[yellow]No tasks found![/]")
         return
 
     # Find tasks with tracking field
-    tasks_with_tracking = []
+    tasks_with_tracking: list[tuple[TaskInfo, Any]] = []
     for task in all_tasks:
         tracking = task.metadata.get("tracking")
         if tracking:
@@ -5087,11 +5148,24 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         )
         return
 
+    # Read every state first: a task follows all of its tracked issues together,
+    # so none of them may be judged alone.
+    states: Dict[str, str | None] = {}
+    for _, tracking_ref in tasks_with_tracking:
+        ref = str(tracking_ref)
+        if ref not in states:
+            info = parse_tracking_ref(ref)
+            states[ref] = _tracked_issue_state(info, use_cache, cache) if info else None
+    task_states: Dict[str, List[str | None]] = {}
+    for task, tracking_ref in tasks_with_tracking:
+        task_states.setdefault(task.name, []).append(states[str(tracking_ref)])
+
     # Check each task against GitHub
-    results = []
+    results: List[Dict[str, Any]] = []
+    updates_made: Dict[str, Dict[str, Any]] = {}  # one write per task, shown on each of its rows
     for task, tracking_ref in tasks_with_tracking:
         # Parse tracking reference (supports owner/repo#123 or full URL)
-        issue_info = parse_tracking_ref(tracking_ref)
+        issue_info = parse_tracking_ref(str(tracking_ref))
         if not issue_info:
             results.append(
                 {
@@ -5105,99 +5179,49 @@ def sync(update, output_json, use_cache, light, full, changes_only):
             )
             continue
 
-        # Fetch issue state (from cache or live API)
-        issue_state = None
         source = issue_info.get("source", "github")
+        issue_state = states[str(tracking_ref)]
 
-        if source == "github":
-            if use_cache:
-                # Try to find state in cache using URL format
-                # Construct URL from parsed info
-                issue_type = "issues"  # Default to issues
-                cache_url = (
-                    f"https://github.com/{issue_info['repo']}/{issue_type}/{issue_info['number']}"
-                )
-                cached = cache.get(cache_url)
-
-                # Also try pull request URL
-                if not cached:
-                    cache_url = (
-                        f"https://github.com/{issue_info['repo']}/pull/{issue_info['number']}"
-                    )
-                    cached = cache.get(cache_url)
-
-                if cached:
-                    issue_state = cached.get("state")
-
-            if issue_state is None and not use_cache:
-                # Fetch from GitHub API
-                issue_state = fetch_github_issue_state(issue_info["repo"], issue_info["number"])
-
-        elif source == "linear":
-            identifier = issue_info.get("identifier", "")
-            team = issue_info.get("team", "")
-
-            if use_cache:
-                # Try to find state in cache using Linear URL format
-                cache_url = f"https://linear.app/{team}/issue/{identifier}"
-                cached = cache.get(cache_url)
-                if cached:
-                    # Linear states need normalization to OPEN/CLOSED
-                    raw_state = cached.get("state")
-                    if raw_state in ("completed", "canceled"):
-                        issue_state = "CLOSED"
-                    elif raw_state:
-                        issue_state = "OPEN"
-
-            if issue_state is None and not use_cache:
-                # Fetch from Linear API
-                raw_state = fetch_linear_issue_state(identifier)
-                if raw_state:
-                    # Normalize Linear states to OPEN/CLOSED
-                    if raw_state in ("completed", "canceled"):
-                        issue_state = "CLOSED"
-                    else:
-                        issue_state = "OPEN"
-
-        if issue_state is None:
+        if None in task_states[task.name]:
             source_name = "Linear" if source == "linear" else "GitHub"
             error_msg = (
                 "Issue not in cache (run 'gptodo fetch' first)"
                 if use_cache
                 else f"Could not fetch issue state from {source_name}"
             )
+            if issue_state is not None:
+                error_msg = "Could not read every tracked issue state; task unchanged"
             results.append(
                 {
                     "task": task.name,
                     "tracking": tracking_ref,
                     "error": error_msg,
                     "task_state": task.state,
-                    "issue_state": None,
+                    "issue_state": issue_state,
                     "in_sync": False,
                 }
             )
             continue
 
-        # Determine expected task state based on issue state
-        expected_state = "done" if issue_state == "CLOSED" else (task.state or "active")
-        if issue_state == "OPEN" and task.state == "done":
+        # Finished when every tracked issue is closed; an unknown state is not closed.
+        all_closed = all(state in ("CLOSED", "MERGED") for state in task_states[task.name])
+        any_open = "OPEN" in task_states[task.name]
+
+        # Determine expected task state based on the issue states
+        expected_state = "done" if all_closed else (task.state or "active")
+        if any_open and task.state == "done":
             expected_state = "todo"  # Reopened issue: work again, but nobody is on it yet
         if task.state == "cancelled":
             expected_state = "cancelled"  # External sync never revives cancellation.
 
         recurring_closed_issue = (
-            issue_state == "CLOSED"
+            all_closed
             and task.state == "waiting"
             and bool(task.metadata.get("recur"))
             and task.wait is not None
             and not task.metadata.get("waiting_for")
         )
-        in_sync = (
-            task.state == "cancelled"
-            or recurring_closed_issue
-            or (issue_state == "CLOSED" and task.state == "done")
-            or (issue_state == "OPEN" and task.state in ["backlog", "todo", "active", "waiting"])
-        )
+        in_sync = recurring_closed_issue or task.state == expected_state
 
         # Check for new activity since waiting_since (Issue #241 feature)
         updated_at = None
@@ -5238,26 +5262,32 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         }
 
         # Update task if requested and out of sync
-        if update and not in_sync:
+        if update and not in_sync and task.name in updates_made:
+            result.update(updates_made[task.name])
+        elif update and not in_sync:
             from gptodo.lifecycle import mutate_task, TransitionError
 
-            def prepare(post):
+            def prepare(post, all_closed=all_closed, any_open=any_open):
                 fresh_state = normalize_state(post.metadata.get("state", "backlog"), warn=False)
                 if fresh_state == "cancelled":
                     return []
                 target = (
                     "done"
-                    if issue_state == "CLOSED"
-                    else ("todo" if fresh_state == "done" else fresh_state)
+                    if all_closed
+                    else ("todo" if any_open and fresh_state == "done" else fresh_state)
                 )
                 return [("set", "state", target)]
 
             try:
                 mutation = mutate_task(task.path, prepare=prepare, intent="sync_reopen")
-                result["updated"] = mutation.written
-                result["new_state"] = mutation.effective_state
+                outcome: Dict[str, Any] = {
+                    "updated": mutation.written,
+                    "new_state": mutation.effective_state,
+                }
             except (TransitionError, OSError) as exc:
-                result["error"] = f"Failed to update task file: {exc}"
+                outcome = {"error": f"Failed to update task file: {exc}"}
+            updates_made[task.name] = outcome
+            result.update(outcome)
 
         results.append(result)
 
@@ -5288,7 +5318,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
             "with_new_activity": sum(1 for r in results if r.get("new_activity", False)),
         }
         if update:
-            output["updated"] = sum(1 for r in results if r.get("updated", False))
+            output["updated"] = len({r["task"] for r in results if r.get("updated", False)})
         print(json.dumps(output, indent=2))
         return
 
@@ -5821,16 +5851,18 @@ def import_issues(
     # Capture the read overlay before routing writes to one store.
     stores = get_task_stores_or_usage_error()
     use_named_store(store_name)
-    console = Console()
+    console = Console(stderr=output_json)
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
     # Validate source-specific options
-    if source == "github" and not repo:
-        console.print("[red]Error: --repo is required for github source[/]")
-        sys.exit(1)
-    if source == "linear" and not team:
-        console.print("[red]Error: --team is required for linear source[/]")
+    missing = {"github": not repo and "--repo", "linear": not team and "--team"}[source]
+    if missing:
+        message = f"{missing} is required for {source} source"
+        if output_json:
+            print(json.dumps({"imported": [], "count": 0, "error": message}))
+        else:
+            console.print(f"[red]Error: {message}[/]")
         sys.exit(1)
 
     # Warn about ignored options
@@ -5841,10 +5873,9 @@ def import_issues(
     tasks_dir.mkdir(parents=True, exist_ok=True)
 
     # Check every configured store for duplicates, matching status --github.
-    existing_tasks = load_store_tasks(stores) if stores is not None else load_tasks(tasks_dir)
-    existing_tracking: Set[str] = set()
-    for task in existing_tasks:
-        existing_tracking.update(extract_tracking_urls(task))
+    existing_tracking = tracked_issue_keys(
+        [directory for _, directory in stores] if stores is not None else [tasks_dir]
+    )
 
     # Fetch issues based on source
     fetch_errors: list[str] = []
@@ -5877,7 +5908,7 @@ def import_issues(
         tracking_ref = issue["tracking_ref"]
 
         # Check for duplicates
-        if tracking_ref in existing_tracking:
+        if tracking_key(tracking_ref) in existing_tracking:
             skipped.append(
                 {
                     "title": issue["title"],
@@ -6626,7 +6657,7 @@ def run_cmd(
         gptodo run my-task --backend claude --type explore
         gptodo run my-task --backend claude --coordination
     """
-    _execute_task_agent(
+    ok = _execute_task_agent(
         task_id=task_id,
         prompt=prompt,
         agent_type=agent_type,
@@ -6638,6 +6669,8 @@ def run_cmd(
         coordination=coordination,
         coordination_db=coordination_db,
     )
+    if not ok:
+        sys.exit(1)
 
 
 @cli.command("spawn")
@@ -6734,7 +6767,7 @@ def spawn_cmd(
         gptodo spawn my-task --backend claude --coordination
         gptodo spawn my-task -f  # Foreground mode (prefer 'run' command)
     """
-    _execute_task_agent(
+    ok = _execute_task_agent(
         task_id=task_id,
         prompt=prompt,
         agent_type=agent_type,
@@ -6747,6 +6780,8 @@ def spawn_cmd(
         coordination=coordination,
         coordination_db=coordination_db,
     )
+    if not ok:
+        sys.exit(1)
 
 
 @cli.command("loop")
@@ -6820,9 +6855,10 @@ def loop_cmd(
 ):
     """Process ready tasks in a loop.
 
-    Finds backlog, todo and active tasks that are ready (no unmet
-    dependencies) and executes them one by one until max-tasks is reached
-    or no ready tasks remain.
+    Finds the tasks that 'gptodo ready' offers in this repository (including
+    recurring tasks that are due) and executes them one by one until max-tasks
+    is reached or no ready tasks remain. Other stores in GPTODO_TASKS_PATH are
+    not read: the agents work in this repository.
 
     This command is designed to be called by autonomous runs to churn
     through ready work without manual intervention.
@@ -6841,14 +6877,10 @@ def loop_cmd(
 
     # Find ready tasks
     all_tasks_list = load_tasks(tasks_dir)
-    # Convert to dict for is_task_ready
-    all_tasks_dict: Dict[str, TaskInfo] = {t.name: t for t in all_tasks_list if t.name}
+    # Archived tasks still resolve as dependencies, as in ready/next
+    dep_universe = build_dependency_universe({t.name: t for t in all_tasks_list}, tasks_dir)
     # is_task_ready ignores the task's own state, so filter on that first
-    ready_tasks = [
-        t
-        for t in all_tasks_list
-        if t.name and t.state in SELECTABLE_STATES and is_task_ready(t, all_tasks_dict)
-    ]
+    ready_tasks = [t for t in all_tasks_list if is_selectable(t) and is_task_ready(t, dep_universe)]
 
     # Apply pool filter (default: general only; --pool all to see every pool)
     ready_tasks = [
@@ -6883,9 +6915,10 @@ def loop_cmd(
         # Parallel execution using spawn (background)
         # All tasks run as background agents - use --max-tasks to limit total
         console.print(f"\n[cyan]Spawning {len(tasks_to_run)} parallel agents...[/]")
+        spawned = 0
         for task in tasks_to_run:
             console.print(f"\n[bold]Spawning: {task.name}[/]")
-            _execute_task_agent(
+            spawned += _execute_task_agent(
                 task_id=task.name,
                 prompt=None,
                 agent_type=agent_type,
@@ -6894,7 +6927,7 @@ def loop_cmd(
                 model=model,
                 timeout=timeout,
             )
-        console.print(f"\n[green]✓ Spawned {len(tasks_to_run)} agents[/]")
+        console.print(f"\nSpawned {spawned} of {len(tasks_to_run)} agents")
         console.print("Monitor with: [cyan]gptodo sessions[/]")
     else:
         # Sequential execution
@@ -6956,7 +6989,8 @@ def sessions_cmd(status: str | None, as_json: bool):
             }
             for s in sessions
         ]
-        console.print(json.dumps(data, indent=2))
+        # Not Rich: it wraps long lines, which breaks a JSON string.
+        print(json.dumps(data, indent=2))
         return
 
     if not sessions:
@@ -7018,15 +7052,15 @@ def output_cmd(session_id: str):
     session = check_session(session_id, repo_root)
     if session is None:
         console.print(f"[red]Session '{session_id}' not found[/]")
-        return
+        sys.exit(1)
 
     console.print(f"[cyan]Session:[/] {session.session_id}")
     console.print(f"[cyan]Task:[/] {session.task_id}")
     console.print(f"[cyan]Status:[/] {session.status}")
     console.print()
 
-    output = get_session_output(session_id, repo_root)
-    console.print(output)
+    # Not Rich: it would read brackets in the agent's text as markup.
+    click.echo(get_session_output(session_id, repo_root))
 
 
 @cli.command("kill")
@@ -7038,11 +7072,21 @@ def kill_cmd(session_id: str):
     """
     repo_root = find_repo_root(Path.cwd())
 
-    if kill_session(session_id, repo_root):
-        console.print(f"[green]✓ Killed session:[/] {session_id}")
-    else:
+    # check_session first: an agent that ended by itself keeps its own result.
+    session = check_session(session_id, repo_root)
+    if session is None:
+        console.print(f"[red]✗ Session not found:[/] {session_id}")
+        sys.exit(1)
+    if session.status == "running":
+        if kill_session(session_id, repo_root):
+            console.print(f"[green]✓ Killed session:[/] {session_id}")
+            return
+        # It may have ended by itself just now.
+        session = check_session(session_id, repo_root) or session
+    if session.status == "running":
         console.print(f"[red]✗ Could not kill session:[/] {session_id}")
-        console.print("  Session may not exist or already stopped")
+        sys.exit(1)
+    console.print(f"[dim]Session already ended:[/] {session_id} ({session.status})")
 
 
 @cli.command("cleanup-sessions")
@@ -7449,7 +7493,7 @@ def dep_tree(task_id: str, format: str, direction: str, depth: int):
 
     if format == "mermaid":
         console.print("[bold]Mermaid Graph:[/]")
-        console.print(f"```mermaid\n{tree}\n```")
+        click.echo(f"```mermaid\n{tree}\n```")
     else:
         console.print(f"[bold]Dependency Tree: {task_id}[/]\n")
         console.print(tree)
@@ -7566,7 +7610,7 @@ def dep_dag(state: tuple[str, ...], show_power: bool, fmt: str):
         if filter_states:
             title += f" ({', '.join(sorted(filter_states))})"
         console.print(f"[bold]{title}[/]\n")
-        console.print(f"```mermaid\n{dag}\n```")
+        click.echo(f"```mermaid\n{dag}\n```")
         return
 
     dag = render_full_dag_ascii(nodes, unblocking_power=power, filter_states=filter_states)
