@@ -14,8 +14,8 @@ Produce a short markdown comment (≤ 250 words) covering at most these sections
 and ONLY if each applies:
 
 1. **Likely duplicate?** — If you see one or more recent issues that look like
-   the same bug or request, list them as `- #N: <title>` with a one-line reason
-   each. Skip this section entirely if nothing matches.
+   the same bug or request, list them as `- #N` with a one-line reason in your
+   own words (do not copy the title). Skip this section entirely if nothing matches.
 
 2. **Missing info?** — If the issue's `body` lacks crucial reproduction info
    (version, OS, steps, expected vs actual), list the missing items as bullets.
@@ -32,6 +32,7 @@ and ONLY if each applies:
 - Never reformulate the issue body or paraphrase the author.
 - Never speculate about user intent or tone.
 - You have no tools. Answer in text only.
+- Use plain issue numbers (`#N`), never links, domains or HTML.
 - Do not include any preamble, sign-off, or meta commentary.
 
 Output the markdown body now, or `NO_ISSUES`.

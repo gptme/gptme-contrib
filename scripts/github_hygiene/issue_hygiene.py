@@ -48,7 +48,9 @@ TOOL_CALL = re.compile(r"^\s*@[\w.-]+\([^)\n]*\):", re.MULTILINE)
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 # The sections need nothing but "#N". A link or HTML in text that the model wrote
 # after reading a stranger's issue would stand under our bot's name.
-LINK_OR_HTML = re.compile(r"://|\]\(|www\.|<[a-z/]", re.IGNORECASE)
+LINK_OR_HTML = re.compile(
+    r"//|\]\(|^\s*\[[^\]\n]+\]:|www\.|<[a-z/]", re.IGNORECASE | re.MULTILINE
+)
 
 # Key prefix -> (gptme provider, its key variable, default model)
 PROVIDERS = {

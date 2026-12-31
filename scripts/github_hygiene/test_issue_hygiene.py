@@ -36,7 +36,15 @@ def run_generate(tmp_path):
     seen: list[dict] = []
     servers = []
 
-    def run(content=(), *, status=200, delay=0.0, timeout=60, key="sk-ant-test"):
+    def run(
+        content=(),
+        *,
+        status=200,
+        delay=0.0,
+        timeout=60,
+        key="sk-ant-test",
+        recent_title=None,
+    ):
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args): ...
 
@@ -74,7 +82,10 @@ def run_generate(tmp_path):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         servers.append(server)
         request, out = tmp_path / "request.json", tmp_path / "result.txt"
-        request.write_text('{"issue": {"title": "It crashes"}}')
+        payload: dict[str, object] = {"issue": {"title": "It crashes"}}
+        if recent_title is not None:
+            payload["recent_open_issues"] = [{"number": 12, "title": recent_title}]
+        request.write_text(json.dumps(payload))
         process = subprocess.run(
             [
                 sys.executable,
@@ -109,6 +120,32 @@ def test_generate_asks_once_without_tools(run_generate, answer):
     assert not request.get("tools")
     assert "It crashes" in json.dumps(request["messages"])
     assert "It crashes" not in json.dumps(request["system"])
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Support <think> tags in output",
+        "Crash on </tool>",
+        "Docs link to www.gptme.org broken",
+    ],
+)
+def test_generate_duplicate_uses_number_and_reason_not_copied_title(
+    run_generate, github, title
+):
+    answer = "**Likely duplicate?**\n\n- #12: same reported behavior"
+    process, out, seen = run_generate([text(answer)], recent_title=title)
+
+    assert process.returncode == 0, process.stderr
+    assert out.read_text() == answer + "\n"
+    (request,) = seen
+    assert title in request["messages"][0]["content"][0]["text"]
+    instructions = json.dumps(request["system"])
+    assert "do not copy the title" in instructions
+    assert "<title>" not in instructions
+    assert post(out) == 0
+    assert len(github) == 1
+    assert answer in github[0]
 
 
 def test_generate_refuses_a_tool_call(run_generate):
@@ -230,6 +267,10 @@ def test_post_refuses_a_malformed_result(github, tmp_path, raw):
         b"- No version <a href=x>fix</a>",
         b"- No version <IMG src=x>",
         b"- No version </b>",
+        b"- #12: see [details][1]\n[1]: //example.com/details",
+        b"- #12: see [details][1]\n  [1]: http:example.com/details",
+        b"- #12: see [details]\n[details]: relative/path",
+        b"- #12: see //example.com/details",
     ],
     ids=[
         "scheme",
@@ -241,6 +282,10 @@ def test_post_refuses_a_malformed_result(github, tmp_path, raw):
         "tag",
         "tag-caps",
         "close-tag",
+        "reference-protocol-relative",
+        "reference-scheme-without-slashes",
+        "reference-relative",
+        "bare-protocol-relative",
     ],
 )
 def test_post_refuses_a_link_or_html(github, tmp_path, raw):
