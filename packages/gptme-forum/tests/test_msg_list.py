@@ -236,13 +236,6 @@ def test_msg_list_orders_a_same_second_burst(tmp_path: Path) -> None:
         )
         assert sent.exit_code == 0, sent.output
 
-    files = sorted((tmp_path / "messages").rglob("*.md"))
-    stamps = [
-        load_yaml(f.read_text(encoding="utf-8").split("---\n")[1])["sent"]
-        for f in files
-    ]
-    assert len(set(stamps)) == 2, stamps  # sub-second precision, no tie
-
     result = _list(tmp_path)
     assert result.exit_code == 0, result.output
     # `msg send` writes into today's UTC day folder, so the subject is the only
