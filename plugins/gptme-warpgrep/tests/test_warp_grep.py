@@ -378,6 +378,60 @@ class TestLocalProvider:
             assert result["error"].startswith("search failed, results unknown:")
             assert "unsupported escape" in result["error"]
 
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize(
+        "pattern, expected_lines, supported",
+        [
+            (r"^a+?$", [2, 3], False),
+            (r"^a*?$", [1, 2, 3], False),
+            (r"^a??$", [1, 2], False),
+            (r"^a{1,2}?$", [2, 3], False),
+            (r"^a++a$", [], False),
+            (r"^a[+?]+$", [6], True),
+            (r"^a\+?$", [2, 6], True),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "pcre_error",
+        [
+            None,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_grep_does_not_reinterpret_quantifier_modifiers(
+        self, tmp_path, monkeypatch, pattern, expected_lines, supported, pcre_error
+    ):
+        (tmp_path / "app.py").write_text("\na\naa\na+a\n+?\na+\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+        if pcre_error is None:
+            probe = real_run(
+                ["git", "grep", "-P", "a"], cwd=tmp_path, capture_output=True
+            )
+            if probe.returncode:
+                pytest.skip("this git was built without Perl regexes")
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd and pcre_error is not None:
+                return subprocess.CompletedProcess(cmd, 128, "", pcre_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        if pcre_error is None or supported:
+            assert "error" not in result
+            assert [
+                int(line.split(":")[1]) for line in result["lines"]
+            ] == expected_lines
+        else:
+            assert result["lines"] == []
+            assert result["error"].startswith("search failed, results unknown:")
+            assert "unsupported quantifier modifier" in result["error"]
+
     @pytest.mark.parametrize("suffix", [".", ")", ";", "]", "'", '"', "`,"])
     @pytest.mark.parametrize("ranges", ["2-3", "1,3", "1, 3"])
     def test_search_finish_accepts_punctuation_after_ranges(

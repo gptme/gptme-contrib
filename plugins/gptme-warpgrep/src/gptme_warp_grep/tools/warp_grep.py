@@ -294,7 +294,17 @@ def _to_extended_regex(pattern: str) -> str:
     in_class = {"d": "0-9", "w": "[:alnum:]_", "s": "[:space:]"}
     out = ""
     inside = False
-    for token in re.findall(r"\\.|\[:[a-z]+:\]|\[\^?\]?|.", pattern, re.DOTALL):
+    quantified = False
+    for token in re.findall(
+        r"\\.|\[:[a-z]+:\]|\[\^?\]?|\{\d+(?:,\d*)?\}|.", pattern, re.DOTALL
+    ):
+        if not inside and token in ("?", "+", "*") and quantified:
+            raise ValueError(
+                f"unsupported quantifier modifier {token!r} in ERE fallback"
+            )
+        quantified = not inside and (
+            token in ("?", "+", "*") or bool(re.fullmatch(r"\{\d+(?:,\d*)?\}", token))
+        )
         if token.startswith("\\") and token[1:] not in in_class:
             if inside or len(token) != 2 or token[1] not in r"\.^$*+?{}[]()|-":
                 raise ValueError(f"unsupported escape {token!r} in ERE fallback")
