@@ -211,6 +211,45 @@ def test_delegate_with_named_store(
     assert (workspace / "state" / "sessions" / f"{session_id}.json").exists()
 
 
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("named_store", [False, True])
+@pytest.mark.parametrize("populated", [False, True])
+def test_numeric_prompt_delegates_the_created_file(
+    workspace, monkeypatch, request, background, named_store, populated
+):
+    if background:
+        request.getfixturevalue("isolated_tmux")
+    tasks = workspace / "tasks"
+    if populated:
+        # Positional selector 123 would point to a different, older task.
+        for i in range(123):
+            (tasks / f"decoy-{i:03}.md").write_text(
+                "---\nstate: backlog\ncreated: 2020-01-01T00:00:00+00:00\n---\n"
+            )
+    if named_store:
+        monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={tasks}")
+    output = gptodo_tool.delegate("123", background=background)
+    _session_id(output)
+    session = _finished_session()
+    assert session["status"] == "completed"
+    assert session["task_id"] == ("work:123" if named_store else "123")
+    assert "state: waiting" in (tasks / "123.md").read_text()
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_numeric_selector_still_selects_a_row_without_a_matching_file(
+    workspace, request, background
+):
+    if background:
+        request.getfixturevalue("isolated_tmux")
+    gptodo_tool.add_task("Some work")
+    output = gptodo_tool.delegate(
+        "Do the first task", task_id="1", background=background
+    )
+    _session_id(output)
+    assert _finished_session()["task_id"] == "some-work"
+
+
 @pytest.mark.parametrize("parallel", [1, 2])
 @pytest.mark.parametrize("collision", [False, True])
 def test_loop_keeps_its_local_task_with_named_stores(

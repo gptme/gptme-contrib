@@ -6483,7 +6483,7 @@ def _execute_task_agent(
     tasks = load_tasks(tasks_dir)
     task = None
 
-    if task_id.isdigit():
+    if task_id.isdigit() and not any(t.name == task_id for t in tasks):
         tasks.sort(key=lambda t: t.created)
         idx = int(task_id) - 1
         if 0 <= idx < len(tasks):
