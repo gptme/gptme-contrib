@@ -524,6 +524,41 @@ def test_a_poll_after_estimated_playout_waits_for_live_media(run, tmp_path, shor
     run(scenario)
 
 
+@pytest.mark.parametrize("settled_before_drop", [False, True])
+def test_a_confirmed_brief_stays_delivered_after_an_unclean_disconnect(
+    run, tmp_path, short_lag, settled_before_drop
+):
+    async def scenario(h):
+        async with h.call(stop=False) as client:
+            # Hand over the real HTTP request, then stop polling until after
+            # teardown unless this case explicitly settles before the drop.
+            assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            await _until(lambda: client.injected)
+            await client.speak_queued(BRIEF, seconds=3, audible=True)
+            short_lag.now += 4.5
+            await client.stream.send(
+                json.dumps({"event": "media", "media": {"payload": "/w=="}})
+            )
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            await _until(lambda: playback._last_media_at == short_lag.now)
+            if settled_before_drop:
+                assert await h.schedule() == "delivered"
+                assert (
+                    tmp_path / "state/voice-calls/delivered/standup-1.json"
+                ).is_file()
+            else:
+                _no_receipt(h, tmp_path)
+            # The caller stays silent for a minute, then the socket closes
+            # without a Twilio stop. Earlier media confirmed the brief already.
+            short_lag.now += 60
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "delivered"}
+        assert await h.schedule() == "delivered"
+        assert playback.cuts == []
+
+    run(scenario)
+    assert (tmp_path / "state/voice-calls/delivered/standup-1.json").is_file()
+
+
 @pytest.mark.parametrize("next_reply", [False, True])
 def test_a_poll_after_estimated_playout_keeps_a_dropped_brief_owed(
     run, tmp_path, short_lag, next_reply

@@ -176,12 +176,14 @@ class TwilioPlayback:
         )
 
     def cancel_hangup(self) -> None:
-        if self.is_playing() or (self.disconnected and self._run_playouts):
+        if self.is_playing() or (
+            self.disconnected and self._run_playouts and self.is_delivery_pending()
+        ):
             now = utc_now_iso()
             at = time.monotonic()
             # A dropped stream may be detected long after audio stopped reaching
-            # the caller. Even an elapsed whole reply in this run is unconfirmed;
-            # only caller speech or an explicit stop supports the time estimate.
+            # the caller. An elapsed run without post-playout media is still
+            # unconfirmed, but a later drop must not revoke a confirmed run.
             heard = (
                 0
                 if self.disconnected
