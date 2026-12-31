@@ -532,11 +532,9 @@ BACKEND="{backend}"
 MAX_ITER={max_iterations}
 TIMEOUT={step_timeout}
 
-for i in $(seq 1 $MAX_ITER); do
-    echo "=== Ralph Loop iteration $i ==="
-
-    # Use the same parser as the foreground loop, including fenced examples.
-    pending=$({shlex.quote(sys.executable)} -c '
+# Use the same parser as the foreground loop, including fenced examples.
+pending_steps() {{
+    {shlex.quote(sys.executable)} -c '
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[2])
@@ -545,7 +543,13 @@ plan = Plan.from_markdown(Path(sys.argv[1]).read_text(encoding="utf-8"))
 if not plan.steps:
     sys.exit("No steps found in " + sys.argv[1])
 print(sum(step.status == "pending" for step in plan.steps))
-' "$PLAN_FILE" {shlex.quote(str(Path(__file__).resolve().parents[2]))}) || exit 1
+' "$PLAN_FILE" {shlex.quote(str(Path(__file__).resolve().parents[2]))}
+}}
+
+for i in $(seq 1 $MAX_ITER); do
+    echo "=== Ralph Loop iteration $i ==="
+
+    pending=$(pending_steps) || exit 1
     if [ "$pending" -eq 0 ]; then
         echo "All steps completed!"
         break
@@ -584,7 +588,13 @@ CRITICAL: After completing the step, you MUST update $PLAN_FILE directly:
 - The loop detects completion by reading checkboxes from the file"
     fi
 
+    # Validate the saved plan even on the final allowed iteration.
+    pending=$(pending_steps) || exit 1
     echo "=== Iteration $i complete ==="
+    if [ "$pending" -eq 0 ]; then
+        echo "All steps completed!"
+        break
+    fi
     sleep 2
 done
 
@@ -1119,15 +1129,24 @@ def _extract_plan_from_output(output: str) -> str | None:
             if line.strip() and not is_noise_line(line)
         ]
         if len(content_lines) >= 2:
-            first, last = content_lines[0], content_lines[-1]
-            opening = re.fullmatch(r"\s*(`{3,}|~{3,})(?:markdown|md)?\s*", lines[first])
-            if opening:
-                fence = opening.group(1)
-                closing = re.fullmatch(
-                    rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*", lines[last]
-                )
-                if closing:
-                    return _extract_plan_from_output("\n".join(lines[first + 1 : last]))
+            last = content_lines[-1]
+            for first in content_lines[:-1]:
+                line = lines[first]
+                opening = re.fullmatch(r"\s*(`{3,}|~{3,})(?:markdown|md)?\s*", line)
+                if opening:
+                    fence = opening.group(1)
+                    closing = re.fullmatch(
+                        rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*", lines[last]
+                    )
+                    if closing:
+                        return _extract_plan_from_output(
+                            "\n".join(lines[first + 1 : last])
+                        )
+                    break
+                # Allow a prose introduction, not a document containing a
+                # fenced example under a heading or list item.
+                if re.match(r"\s*(?:#|[-*+>]\s|\d+[.)]\s|`{3,}|~{3,})", line):
+                    break
 
     outside_fences = dict(_unfenced_lines(lines))
     # Find the start of the plan - look for plan-specific heading patterns

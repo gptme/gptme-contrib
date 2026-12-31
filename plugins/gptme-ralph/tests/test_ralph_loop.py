@@ -379,14 +379,14 @@ class TestRunLoop:
         assert "No steps found" in result.error
         assert (workspace / "plan.md").read_text(encoding="utf-8") == content
 
-    @pytest.mark.parametrize(
-        "background,max_iterations", [(False, 1), (False, 3), (True, 3)]
-    )
+    @pytest.mark.parametrize("backend", ["claude", "gptme"])
+    @pytest.mark.parametrize("background", [False, True])
+    @pytest.mark.parametrize("max_iterations", [1, 3])
     def test_agent_erasing_plan_is_not_completion(
-        self, workspace, fake_cli, monkeypatch, background, max_iterations
+        self, workspace, fake_cli, monkeypatch, backend, background, max_iterations
     ):
         fake_cli(
-            "claude",
+            backend,
             "from pathlib import Path\nPath('plan.md').write_text('# Plan\\n')",
         )
         fake_cli(
@@ -397,9 +397,12 @@ class TestRunLoop:
             "pathlib.Path('exit-code').write_text(str(out.returncode))\n",
         )
         monkeypatch.chdir(workspace)
-        result = _run(
-            workspace,
-            "- [ ] One\n- [ ] Two\n",
+        (workspace / "plan.md").write_text("- [ ] One\n- [ ] Two\n")
+        result = run_loop(
+            "spec.md",
+            "plan.md",
+            workspace=str(workspace),
+            backend=backend,
             background=background,
             max_iterations=max_iterations,
         )
@@ -598,6 +601,34 @@ class TestGeneratedPlan:
         assert Path(plan).read_text(encoding="utf-8") == generated.replace(
             "1. Build", "1. [x] Build"
         )
+
+    @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
+    @pytest.mark.parametrize("fence", ["```markdown", "~~~md"])
+    def test_prefaced_fenced_plan_is_saved_and_executed(
+        self, workspace, fake_cli, backend, fence
+    ):
+        generated = "# Implementation Plan\n- [ ] Build\n"
+        output = f"Here is the plan:\n{fence}\n{generated}{fence[:3]}\n"
+        if backend == "claude":
+            fake_cli("claude", f"print({output!r})")
+            _, plan = create_project("Demo", str(workspace), backend="claude")
+        else:
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            fake_cli("gptme", f"print({output!r})")
+            content = _generate_plan_gptme("Generate a plan", None, workspace)
+            assert content is not None
+            plan = str(workspace / "plan.md")
+            Path(plan).write_text(content + "\n", encoding="utf-8")
+        assert Path(plan).read_text(encoding="utf-8") == generated
+        fake_cli("claude", FAKE_CLAUDE)
+        result = run_loop("spec.md", plan, workspace=str(workspace), backend="claude")
+        assert (result.status, result.completed_steps, result.total_steps) == (
+            "completed",
+            1,
+            1,
+        )
+        assert Path(plan).read_text(encoding="utf-8") == generated.replace("[ ]", "[x]")
 
     def test_fenced_example_without_actual_steps_uses_fallback(
         self, workspace, fake_cli
