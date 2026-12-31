@@ -41,11 +41,19 @@ case "$*" in
             cat "$FIXTURES/next_page.json"
         fi ;;
     "api --paginate user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100")
+        if [ "$REST_FAIL" = "authenticated" ]; then
+            echo "HTTP 503" >&2
+            exit 1
+        fi
         jq -r "$filter" "$FIXTURES/user.json"
         if [ -f "$FIXTURES/next_page.json" ]; then
             cat "$FIXTURES/next_page.json"
         fi ;;
     *users/*/repos*)
+        if [ "$REST_FAIL" = "public" ]; then
+            echo "HTTP 503" >&2
+            exit 1
+        fi
         jq -r "$filter" "$FIXTURES/other_user.json"
         if [[ "$*" == *--paginate* ]] && [ -f "$FIXTURES/other_next_page.json" ]; then
             cat "$FIXTURES/other_next_page.json"
@@ -214,3 +222,42 @@ def test_rest_fallback_finds_source_repo_after_full_page_of_ineligible_repos(
     if payload == "null-date":
         expected.add(f"{target_user}/never-pushed")
     assert checked == expected
+
+
+@pytest.mark.parametrize("auth_lookup_fail", ["", "1"])
+@pytest.mark.parametrize("failed_endpoint", ["public", "authenticated"])
+def test_rest_fallback_preserves_successful_listing_when_other_endpoint_fails(
+    tmp_path: Path, auth_lookup_fail: str, failed_endpoint: str
+) -> None:
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    (tmp_path / "org.json").write_text(json.dumps(ORG))
+    (tmp_path / "user.json").write_text(json.dumps(USER))
+    (tmp_path / "next_page.json").write_text(
+        json.dumps([_repo("alice/private-shared", private=True)])
+    )
+    (tmp_path / "other_user.json").write_text(json.dumps([_repo("alice/public")]))
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            "PATH": f"{gh.parent}:{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+            "GH_USER": "alice",
+            "AUTH_USER": "bob",
+            "FIXTURES": str(tmp_path),
+            "GRAPHQL_SPENT": "1",
+            "AUTH_LOOKUP_FAIL": auth_lookup_fail,
+            "REST_FAIL": failed_endpoint,
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    checked = {line.split()[1].rstrip(":") for line in result.stdout.splitlines()[2:]}
+    personal = "alice/private-shared" if failed_endpoint == "public" else "alice/public"
+    assert checked == {"gptme/gptme", personal}
+    assert "personal repository list may be incomplete" in result.stderr

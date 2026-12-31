@@ -448,8 +448,8 @@ check_repo() {
 
 # The user's recently pushed source repos, as [{nameWithOwner, pushedAt}].
 _personal_repos() {
-    local user="$1" repos auth_user
-    if repos=$(gh repo list "$user" --no-archived --source --json nameWithOwner,pushedAt --limit 10); then
+    local user="$1" repos auth_user public_repos
+    if repos=$(gh repo list "$user" --no-archived --source --json nameWithOwner,pushedAt --limit 10 2>/dev/null); then
         printf '%s' "$repos"
         return
     fi
@@ -461,13 +461,19 @@ _personal_repos() {
         # Keep accessible private repos even for another target or an unknown
         # identity. Paginate so unrelated collaborations cannot crowd them out.
         repos=$(gh api --paginate 'user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100' \
-            | jq -s 'add') || return
+            | jq -s 'add') || {
+            echo "Warning: authenticated listing failed; personal repository list may be incomplete" >&2
+            repos='[]'
+        }
         # The authenticated listing need not contain all of the target's public
         # repos. Merge those in, then deduplicate and filter by target ownership.
-        repos=$({
-            printf '%s\n' "$repos"
-            gh api --paginate "users/${user}/repos?type=owner&sort=pushed&per_page=100"
-        } | jq -s 'add') || return
+        # A failed source must not discard the other source's successful results.
+        if public_repos=$(gh api --paginate "users/${user}/repos?type=owner&sort=pushed&per_page=100" \
+            | jq -s 'add'); then
+            repos=$(printf '%s\n' "$repos" "$public_repos" | jq -s 'add') || return
+        else
+            echo "Warning: public listing failed for $user; personal repository list may be incomplete" >&2
+        fi
     fi
     jq --arg user "$user" '[.[]
         | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
@@ -521,7 +527,7 @@ else
     # repos, use user/repos: users/X/repos leaves out private repos.
     gh api --paginate 'orgs/gptme/repos?per_page=100' \
         --jq '.[] | select(.archived | not) | .full_name | select(test("-ghsa(-[a-z0-9]{4}){3}$") | not)' > "$TMPDIR/org_repos.txt" 2>/dev/null &
-    _personal_repos "${GH_USER:-ErikBjare}" > "$TMPDIR/personal_repos.json" 2>/dev/null &
+    _personal_repos "${GH_USER:-ErikBjare}" > "$TMPDIR/personal_repos.json" &
     wait
 
     # Get 5 most recently pushed personal repos
