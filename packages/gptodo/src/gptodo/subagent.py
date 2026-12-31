@@ -11,6 +11,7 @@ Session data stored in state/sessions/ directory (gitignored).
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -354,10 +355,13 @@ def spawn_agent(
         safe_workspace = shlex.quote(str(workspace))
         full_cmd = f"bash -l -c {shlex.quote(f'cd {safe_workspace} && {env_setup}{shell_cmd}')}"
 
-        # Start tmux session
+        # Start tmux session. With `remain-on-exit on` in the user's tmux.conf an ended
+        # agent would keep its session, and check_session would call it running for ever.
+        # Explicit window scope also works before tmux 3.0's scope inference.
+        # -c records the workspace as the session's path; cleanup_sessions relies on it.
+        start = ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd]
         result = subprocess.run(
-            # -c records the workspace as the session's path; cleanup_sessions relies on it.
-            ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd],
+            [*start, ";", "set-option", "-w", "-t", tmux_name, "remain-on-exit", "off"],
             capture_output=True,
             text=True,
         )
@@ -529,19 +533,24 @@ def check_session(session_id: str, workspace: Path | None = None) -> AgentSessio
         )
 
         if result.returncode != 0:
-            # Session ended, check output for exit code
-            session.status = "completed"
+            # Session ended. The shell writes the exit code as the last thing in the
+            # output, so without one there the agent was cut off (reboot, killed tmux).
+            session.status = "failed"
+            session.error = "Ended without an exit code"
             session.completed_at = datetime.now(timezone.utc).isoformat()
 
             if session.output_file and Path(session.output_file).exists():
                 # Raw child bytes: a killed run can end inside a character
                 output = Path(session.output_file).read_text(encoding="utf-8", errors="replace")
-                if "EXIT_CODE=0" in output:
+                # Only at the end: the agent's own text can quote an exit code.
+                match = re.search(r"EXIT_CODE=(\d+)\s*\Z", output)
+                exit_code = int(match.group(1)) if match else None
+                if exit_code == 0:
                     session.status = "completed"
-                elif "EXIT_CODE=124" in output:
-                    session.status = "failed"
+                    session.error = None
+                elif exit_code == 124:
                     session.error = "Timed out"
-                elif "EXIT_CODE=" in output:
+                elif exit_code is not None:
                     # Classify: tiny claude output with auth signature →
                     # auth_failed. gptme/codex keep a plain "failed" — they
                     # are not the CC OAuth-blip this status exists for.
@@ -549,8 +558,7 @@ def check_session(session_id: str, workspace: Path | None = None) -> AgentSessio
                         session.status = "auth_failed"
                         session.error = "auth-death: transient 401"
                     else:
-                        session.status = "failed"
-                        session.error = "Non-zero exit code"
+                        session.error = f"Exit code: {exit_code}"
 
             save_session(session, workspace)
 
@@ -597,11 +605,13 @@ def kill_session(session_id: str, workspace: Path | None = None) -> bool:
             ["tmux", "kill-session", "-t", session.tmux_session],
             capture_output=True,
         )
+        if result.returncode != 0:
+            return False
 
         session.status = "killed"
         session.completed_at = datetime.now(timezone.utc).isoformat()
         save_session(session, workspace)
-        return result.returncode == 0
+        return True
 
     return False
 

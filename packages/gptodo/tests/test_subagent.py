@@ -608,13 +608,14 @@ def test_spawn_agent_background_sets_dispatch_lineage(sessions_dir, monkeypatch)
     tmux_cmd = mock_run.call_args.args[0]
     assert tmux_cmd[:4] == ["tmux", "new-session", "-d", "-s"]
     assert tmux_cmd[4].startswith("gptodo_agent_")
-    assert "export AGENT_SESSION_ID=agent_" in tmux_cmd[-1]
-    assert "export AGENT_DISPATCH_KIND=gptodo-spawn" in tmux_cmd[-1]
-    assert "export AGENT_PARENT_SESSION_ID=cc-parent-abc123" in tmux_cmd[-1]
+    assert tmux_cmd[5:7] == ["-c", str(sessions_dir)]
+    assert "export AGENT_SESSION_ID=agent_" in tmux_cmd[7]
+    assert "export AGENT_DISPATCH_KIND=gptodo-spawn" in tmux_cmd[7]
+    assert "export AGENT_PARENT_SESSION_ID=cc-parent-abc123" in tmux_cmd[7]
     # Legacy spellings stay written alongside the neutral ones.
-    assert "export BOB_SESSION_ID=agent_" in tmux_cmd[-1]
-    assert "export BOB_DISPATCH_KIND=gptodo-spawn" in tmux_cmd[-1]
-    assert "export BOB_PARENT_SESSION_ID=cc-parent-abc123" in tmux_cmd[-1]
+    assert "export BOB_SESSION_ID=agent_" in tmux_cmd[7]
+    assert "export BOB_DISPATCH_KIND=gptodo-spawn" in tmux_cmd[7]
+    assert "export BOB_PARENT_SESSION_ID=cc-parent-abc123" in tmux_cmd[7]
 
 
 def test_spawn_agent_background_clears_inherited_parent_session_id(sessions_dir, monkeypatch):
@@ -635,10 +636,10 @@ def test_spawn_agent_background_clears_inherited_parent_session_id(sessions_dir,
         )
 
     tmux_cmd = mock_run.call_args.args[0]
-    assert "AGENT_PARENT_SESSION_ID" in tmux_cmd[-1]
-    assert "export AGENT_PARENT_SESSION_ID=" not in tmux_cmd[-1]
-    assert "BOB_PARENT_SESSION_ID" in tmux_cmd[-1]
-    assert "export BOB_PARENT_SESSION_ID=" not in tmux_cmd[-1]
+    assert "AGENT_PARENT_SESSION_ID" in tmux_cmd[7]
+    assert "export AGENT_PARENT_SESSION_ID=" not in tmux_cmd[7]
+    assert "BOB_PARENT_SESSION_ID" in tmux_cmd[7]
+    assert "export BOB_PARENT_SESSION_ID=" not in tmux_cmd[7]
 
 
 @pytest.mark.parametrize("backend", ["gptme", "claude", "codex"])

@@ -6628,7 +6628,7 @@ def run_cmd(
         gptodo run my-task --backend claude --type explore
         gptodo run my-task --backend claude --coordination
     """
-    _execute_task_agent(
+    ok = _execute_task_agent(
         task_id=task_id,
         prompt=prompt,
         agent_type=agent_type,
@@ -6640,6 +6640,8 @@ def run_cmd(
         coordination=coordination,
         coordination_db=coordination_db,
     )
+    if not ok:
+        sys.exit(1)
 
 
 @cli.command("spawn")
@@ -6736,7 +6738,7 @@ def spawn_cmd(
         gptodo spawn my-task --backend claude --coordination
         gptodo spawn my-task -f  # Foreground mode (prefer 'run' command)
     """
-    _execute_task_agent(
+    ok = _execute_task_agent(
         task_id=task_id,
         prompt=prompt,
         agent_type=agent_type,
@@ -6749,6 +6751,8 @@ def spawn_cmd(
         coordination=coordination,
         coordination_db=coordination_db,
     )
+    if not ok:
+        sys.exit(1)
 
 
 @cli.command("loop")
@@ -6882,9 +6886,10 @@ def loop_cmd(
         # Parallel execution using spawn (background)
         # All tasks run as background agents - use --max-tasks to limit total
         console.print(f"\n[cyan]Spawning {len(tasks_to_run)} parallel agents...[/]")
+        spawned = 0
         for task in tasks_to_run:
             console.print(f"\n[bold]Spawning: {task.name}[/]")
-            _execute_task_agent(
+            spawned += _execute_task_agent(
                 task_id=task.name,
                 prompt=None,
                 agent_type=agent_type,
@@ -6893,7 +6898,7 @@ def loop_cmd(
                 model=model,
                 timeout=timeout,
             )
-        console.print(f"\n[green]✓ Spawned {len(tasks_to_run)} agents[/]")
+        console.print(f"\nSpawned {spawned} of {len(tasks_to_run)} agents")
         console.print("Monitor with: [cyan]gptodo sessions[/]")
     else:
         # Sequential execution
@@ -7018,15 +7023,15 @@ def output_cmd(session_id: str):
     session = check_session(session_id, repo_root)
     if session is None:
         console.print(f"[red]Session '{session_id}' not found[/]")
-        return
+        sys.exit(1)
 
     console.print(f"[cyan]Session:[/] {session.session_id}")
     console.print(f"[cyan]Task:[/] {session.task_id}")
     console.print(f"[cyan]Status:[/] {session.status}")
     console.print()
 
-    output = get_session_output(session_id, repo_root)
-    console.print(output)
+    # Not Rich: it would read brackets in the agent's text as markup.
+    click.echo(get_session_output(session_id, repo_root))
 
 
 @cli.command("kill")
@@ -7038,11 +7043,21 @@ def kill_cmd(session_id: str):
     """
     repo_root = find_repo_root(Path.cwd())
 
-    if kill_session(session_id, repo_root):
-        console.print(f"[green]✓ Killed session:[/] {session_id}")
-    else:
+    # check_session first: an agent that ended by itself keeps its own result.
+    session = check_session(session_id, repo_root)
+    if session is None:
+        console.print(f"[red]✗ Session not found:[/] {session_id}")
+        sys.exit(1)
+    if session.status == "running":
+        if kill_session(session_id, repo_root):
+            console.print(f"[green]✓ Killed session:[/] {session_id}")
+            return
+        # It may have ended by itself just now.
+        session = check_session(session_id, repo_root) or session
+    if session.status == "running":
         console.print(f"[red]✗ Could not kill session:[/] {session_id}")
-        console.print("  Session may not exist or already stopped")
+        sys.exit(1)
+    console.print(f"[dim]Session already ended:[/] {session_id} ({session.status})")
 
 
 @cli.command("cleanup-sessions")
