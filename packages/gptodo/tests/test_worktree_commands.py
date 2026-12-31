@@ -122,6 +122,56 @@ def test_merge_says_when_the_worktree_could_not_be_removed(repo: Path, worktree:
     assert worktree.exists()
 
 
+@pytest.mark.parametrize("keep", [False, True])
+def test_merge_reports_failure_to_restore_the_original_branch(
+    repo: Path, worktree: Path, keep: bool
+) -> None:
+    _commit(worktree, "x", "x\n")
+    _git(repo, "checkout", "-b", "mine")
+    # A real checkout hook removes the branch we need to return to.
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\ngit branch -D mine >/dev/null 2>&1 || :\n")
+    hook.chmod(0o755)
+
+    result = _merge(worktree, *(["--keep"] if keep else []))
+
+    assert result.exit_code == 1, result.output
+    assert "Merged worktree into master" in result.output
+    assert "could not return to mine" in result.output
+    assert _git(repo, "branch", "--show-current") == "master"
+    assert _git(repo, "show", "master:x") == "x"
+    assert worktree.exists() == keep
+
+
+def test_merge_reports_removal_failure_even_when_the_directory_is_gone(
+    repo: Path, worktree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    _commit(worktree, "x", "x\n")
+    real_git = shutil.which("git")
+    assert real_git is not None
+    # Model git failing after deleting the directory, not just a locked tree.
+    shim = tmp_path / "bin" / "git"
+    shim.parent.mkdir()
+    shim.write_text(
+        f'#!/bin/sh\n"{real_git}" "$@"\nrc=$?\n'
+        'if [ "$1" = worktree ] && [ "$2" = remove ]; then exit 1; fi\nexit "$rc"\n'
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim.parent}{os.pathsep}{os.environ['PATH']}")
+
+    result = _merge(worktree)
+
+    assert result.exit_code == 1, result.output
+    assert "Merged worktree into master" in result.output
+    assert "could not be removed" in result.output
+    assert "Worktree removed" not in result.output
+    assert not worktree.exists()
+    assert "task-x" in _git(repo, "branch")
+    assert _git(repo, "show", "master:x") == "x"
+
+
 @pytest.mark.parametrize("own_root", [False, True])
 @pytest.mark.parametrize("branch", ["master", "mine"])
 def test_merge_from_inside_the_worktree(

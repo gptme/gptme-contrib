@@ -294,8 +294,11 @@ def merge_worktree(
         delete_after_merge: If True, remove worktree after merge
 
     Returns:
-        True if merged, False otherwise. If the worktree could not be removed
-        after the merge, it is still there.
+        True if merged, False otherwise.
+
+    Raises:
+        RuntimeError: If cleanup or restoring the original checkout fails.
+            The message states whether the merge itself succeeded.
     """
     if workspace is None:
         workspace = Path.cwd()
@@ -337,6 +340,7 @@ def merge_worktree(
         logger.error(f"Failed to checkout {target_branch}: {result.stderr}")
         return False
 
+    merged = False
     try:
         result = _run_git(
             ["merge", branch, "--no-ff", "-m", f"Merge branch '{branch}'"], cwd=workspace
@@ -347,11 +351,17 @@ def merge_worktree(
             _run_git(["merge", "--abort"], cwd=workspace)
             return False
 
+        merged = True
         logger.info(f"Merged {branch} into {target_branch}")
 
         # Optionally remove the worktree, and then its branch. While the target is
         # checked out: `branch -d` refuses a branch that HEAD does not contain.
-        if delete_after_merge and remove_worktree(worktree_path, workspace=workspace):
+        if delete_after_merge:
+            if not remove_worktree(worktree_path, workspace=workspace):
+                raise RuntimeError(
+                    f"Merged worktree into {target_branch}, but the worktree "
+                    "could not be removed (reason above). The branch was kept."
+                )
             _run_git(["branch", "-d", branch], cwd=workspace)
 
         return True
@@ -359,7 +369,10 @@ def merge_worktree(
         if original != target_branch:
             result = _run_git(["checkout", original], cwd=workspace)
             if result.returncode != 0:
-                logger.error(f"Failed to return to {original}: {result.stderr}")
+                outcome = f"Merged worktree into {target_branch}" if merged else "Not merged"
+                raise RuntimeError(
+                    f"{outcome}, but could not return to {original}: {result.stderr}"
+                )
 
 
 # FIX #3 & #4: Add base_branch parameter to get_worktree_status()

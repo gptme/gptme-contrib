@@ -8135,17 +8135,20 @@ def worktree_merge_cmd(worktree_path: str, target: str, keep: bool):
     # Resolved now: from inside the worktree, the path is gone after the merge
     path = Path(worktree_path).resolve()
 
-    if merge_worktree(
-        worktree_path=path,
-        target_branch=target,
-        workspace=repo_root,
-        delete_after_merge=not keep,
-    ):
+    try:
+        merged = merge_worktree(
+            worktree_path=path,
+            target_branch=target,
+            workspace=repo_root,
+            delete_after_merge=not keep,
+        )
+    except RuntimeError as e:
+        console.print(f"❌ {e}", style="red", markup=False)
+        raise SystemExit(1) from e
+
+    if merged:
         console.print(f"[green]✅ Merged worktree into {target}[/]")
         if not keep:
-            if path.exists():
-                console.print("[red]❌ The worktree could not be removed (reason above)[/]")
-                raise SystemExit(1)
             console.print("[dim]Worktree removed[/]")
     else:
         console.print("[red]❌ Not merged (reason above)[/]")
