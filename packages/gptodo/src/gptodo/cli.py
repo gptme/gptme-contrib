@@ -1855,8 +1855,14 @@ def status(
     help="List done tasks that still carry open or skipped checklist items "
     "(newest first) instead of running integrity checks",
 )
+@click.option(
+    "--scoped-only",
+    is_flag=True,
+    help="When task files are provided, skip eager loading of all tasks/*.md and "
+    "resolve live/archived dependencies on demand (skips out-of-scope parse warnings)",
+)
 @click.argument("task_files", nargs=-1, type=click.Path())
-def check(fix: bool, done_unresolved: bool, task_files: list[str]):
+def check(fix: bool, done_unresolved: bool, scoped_only: bool, task_files: list[str]):
     """Check task integrity and relationships.
 
     If task files are provided, only check those files.
@@ -1868,21 +1874,25 @@ def check(fix: bool, done_unresolved: bool, task_files: list[str]):
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
-    # ALWAYS load all tasks to build complete task_ids set for dependency checking.
-    # Capture per-file load errors so we can surface invisible tasks (files that
-    # fail to parse, e.g. broken YAML frontmatter, are otherwise silently dropped
-    # by load_tasks and the user sees a misleading "All N tasks verified" report).
+    use_lazy_live = bool(scoped_only and task_files and not done_unresolved)
     global_load_errors: list[tuple[Path, str]] = []
-    all_tasks = load_tasks(
-        tasks_dir,
-        errors_out=global_load_errors,
-        # Only the full check and --done-unresolved read the subtask counts of
-        # this set; a scoped check counts its own files when it loads them.
-        include_subtasks=done_unresolved or not task_files,
-    )
-    if not all_tasks and not global_load_errors:
-        console.print("[yellow]No tasks found in tasks directory![/]")
-        return
+    if use_lazy_live:
+        all_tasks: list[TaskInfo] = []
+    else:
+        # Load all tasks to build complete task_ids set for dependency checking.
+        # Capture per-file load errors so we can surface invisible tasks (files that
+        # fail to parse, e.g. broken YAML frontmatter, are otherwise silently dropped
+        # by load_tasks and the user sees a misleading "All N tasks verified" report).
+        all_tasks = load_tasks(
+            tasks_dir,
+            errors_out=global_load_errors,
+            # Only the full check and --done-unresolved read the subtask counts of
+            # this set; a scoped check counts its own files when it loads them.
+            include_subtasks=done_unresolved or not task_files,
+        )
+        if not all_tasks and not global_load_errors:
+            console.print("[yellow]No tasks found in tasks directory![/]")
+            return
 
     if done_unresolved:
         offenders = sorted(
@@ -1916,7 +1926,10 @@ def check(fix: bool, done_unresolved: bool, task_files: list[str]):
     # archive cost ~1.6s on every single-file pre-commit check, while only the
     # few names a validated task actually requires are ever looked up.
     dependency_universe = build_dependency_universe(
-        {task.id: task for task in all_tasks}, tasks_dir, preserve_load_order=True
+        {task.id: task for task in all_tasks},
+        tasks_dir,
+        preserve_load_order=True,
+        lazy_live_dir=tasks_dir if use_lazy_live else None,
     )
 
     # Determine which tasks to validate
@@ -1966,11 +1979,20 @@ def check(fix: bool, done_unresolved: bool, task_files: list[str]):
     # blocking dependency error on an otherwise valid scoped task.
     # An archived file that fails to parse still exists, for the same reason.
     task_ids = {task.id for task in all_tasks}
+    task_ids.update(task.id for task in tasks_to_validate)
     task_ids.update(path.stem for path, _ in global_load_errors)
     task_ids.update(path.stem for path, _ in scoped_load_errors)
 
+    if use_lazy_live:
+        for task in tasks_to_validate:
+            dependency_universe[task.id] = task
+
     def dependency_exists(dep: str) -> bool:
-        return dep in task_ids or dependency_universe.has_archived(dep)
+        return (
+            dep in task_ids
+            or dependency_universe.has_live(dep)
+            or dependency_universe.has_archived(dep)
+        )
 
     # Track dependencies in tasks being validated
     tasks_with_deps = [task for task in tasks_to_validate if task.requires]

@@ -1925,12 +1925,23 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
         errors_out: List[Tuple[Path, str]] | None = None,
         *,
         preserve_load_order: bool = False,
+        lazy_live_dir: Optional[Path] = None,
     ) -> None:
         super().__init__(live_tasks)
         self._archive_dir = archive_dir
         self._errors_out = errors_out
         self._preserve_load_order = preserve_load_order
+        self._lazy_live_dir = lazy_live_dir
         self._archive_index: Optional[Dict[str, List[Path]]] = None
+
+    def _live_path(self, name: str) -> Optional[Path]:
+        if self._lazy_live_dir is None or "/" in name or "\\" in name:
+            return None
+        p = self._lazy_live_dir / f"{name}.md"
+        return p if p.is_file() and not CONFIGS["tasks"].is_special(p) else None
+
+    def has_live(self, name: str) -> bool:
+        return self._live_path(name) is not None
 
     def _archived_paths(self, name: str) -> List[Path]:
         """Return archived candidates for ``name``, indexing on first use."""
@@ -1962,19 +1973,18 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
         """Whether an archived file exists for ``name``, even if it fails to parse."""
         return bool(self._archived_paths(name))
 
-    def _load_archived(self, name: str) -> Optional[TaskInfo]:
-        for path in self._archived_paths(name):
-            # Only the top-level task is looked up, so skip the body subtask scan.
+    def _load_from_paths(self, name: str, base_dir: Path, paths: List[Path]) -> Optional[TaskInfo]:
+        for path in paths:
             for task in load_tasks(
-                self._archive_dir,
-                single_file=path,
-                errors_out=self._errors_out,
-                include_subtasks=False,
+                base_dir, single_file=path, errors_out=self._errors_out, include_subtasks=False
             ):
                 if task.name == name:
                     self[name] = task
                     return task
         return None
+
+    def _load_archived(self, name: str) -> Optional[TaskInfo]:
+        return self._load_from_paths(name, self._archive_dir, self._archived_paths(name))
 
     def copy(self) -> "_LazyArchiveTasks":
         """Preserve lazy resolution through dict copies.
@@ -1992,21 +2002,30 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
             self._archive_dir,
             self._errors_out,
             preserve_load_order=self._preserve_load_order,
+            lazy_live_dir=self._lazy_live_dir,
         )
         dup._archive_index = self._archive_index
         return dup
+
+    def _load_lazy(self, name: str) -> Optional[TaskInfo]:
+        path = self._live_path(name)
+        if path is not None and self._lazy_live_dir is not None:
+            task = self._load_from_paths(name, self._lazy_live_dir, [path])
+            if task is not None:
+                return task
+        return self._load_archived(name)
 
     def get(self, name: str, default: Any = None) -> Any:
         existing = super().get(name)
         if existing is not None:
             return existing
-        return self._load_archived(name) or default
+        return self._load_lazy(name) or default
 
     def __getitem__(self, name: str) -> TaskInfo:
         try:
             return super().__getitem__(name)
         except KeyError:
-            task = self._load_archived(name)
+            task = self._load_lazy(name)
             if task is None:
                 raise
             return task
@@ -2014,7 +2033,7 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
     def __contains__(self, name: object) -> bool:
         if super().__contains__(name):
             return True
-        return isinstance(name, str) and self._load_archived(name) is not None
+        return isinstance(name, str) and self._load_lazy(name) is not None
 
 
 def build_dependency_universe(
@@ -2023,6 +2042,7 @@ def build_dependency_universe(
     errors_out: List[Tuple[Path, str]] | None = None,
     *,
     preserve_load_order: bool = False,
+    lazy_live_dir: Optional[Path] = None,
 ) -> _LazyArchiveTasks:
     """Build the dependency-lookup dict for a task tree, including archived tasks.
 
@@ -2040,7 +2060,11 @@ def build_dependency_universe(
     ``preserve_load_order`` for its former first-parseable recursive lookup.
     """
     return _LazyArchiveTasks(
-        live_tasks, tasks_dir / "archive", errors_out, preserve_load_order=preserve_load_order
+        live_tasks,
+        tasks_dir / "archive",
+        errors_out,
+        preserve_load_order=preserve_load_order,
+        lazy_live_dir=lazy_live_dir,
     )
 
 
