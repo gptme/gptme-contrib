@@ -68,6 +68,9 @@ _injected_per_conv: OrderedDict[str, set[str]] = OrderedDict()
 def _doc_key(result: dict[str, Any]) -> str:
     """Compute a stable deduplication key for a retrieved document."""
     source = result.get("source", "")
+    if result.get("excerpt"):
+        # The excerpt depends on the question, the document doesn't.
+        return str(source)
     content = result.get("content", "")
     content_hash = hashlib.sha256(content.encode()).hexdigest()[:16]
     return f"{source}#{content_hash}"
@@ -133,6 +136,11 @@ def retrieve_context(
     return results[:max_results]
 
 
+def _first(item: dict[str, Any], *keys: str, default: Any) -> Any:
+    """The first of these fields that has a value: backends and versions name them differently."""
+    return next((item[key] for key in keys if item.get(key) is not None), default)
+
+
 def _retrieve_qmd(
     query: str,
     mode: str,
@@ -158,6 +166,10 @@ def _retrieve_qmd(
             logger.debug(f"qmd returned non-zero: {result.stderr}")
             return []
 
+        # Without a match, qmd prints this instead of an empty list, even with --json
+        if result.stdout.strip() == "No results found.":
+            return []
+
         # Parse JSON output
         data = json.loads(result.stdout)
 
@@ -166,9 +178,10 @@ def _retrieve_qmd(
         for item in data:
             results.append(
                 {
-                    "content": item.get("content", ""),
-                    "source": item.get("path", item.get("source", "unknown")),
-                    "score": item.get("score", 1.0),
+                    "content": _first(item, "snippet", "body", "content", default=""),
+                    "source": _first(item, "file", "path", "source", default="unknown"),
+                    "score": _first(item, "score", default=1.0),
+                    "excerpt": "snippet" in item and "file" in item,
                 }
             )
 
@@ -208,17 +221,21 @@ def _retrieve_gptme_rag(query: str, max_results: int) -> list[dict[str, Any]]:
             logger.debug(f"gptme-rag returned non-zero: {result.stderr}")
             return []
 
-        # Parse JSON output
+        # Parse JSON output: an object with the matches under "results"
         data = json.loads(result.stdout)
+        if isinstance(data, dict):
+            data = data.get("results", [])
 
         # Normalize output format
         results = []
         for item in data:
             results.append(
                 {
-                    "content": item.get("content", item.get("text", "")),
-                    "source": item.get("path", item.get("source", "unknown")),
-                    "score": item.get("score", item.get("similarity", 1.0)),
+                    "content": _first(item, "content", "text", default=""),
+                    "source": _first(item, "source", "path", default="unknown"),
+                    "score": _first(
+                        item, "relevance", "score", "similarity", default=1.0
+                    ),
                 }
             )
 
