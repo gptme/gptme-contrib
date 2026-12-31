@@ -497,12 +497,12 @@ class LocalProvider:
                         # If both fail, "no Perl regexes" says nothing about the pattern.
                         if retry.returncode in (0, 1) or "USE_LIBPCRE" in result.stderr:
                             result = retry
-                            if extended_pattern != pattern:
-                                fallback_warning = (
-                                    "search may be incomplete: ERE character classes "
-                                    "differ from PCRE for Unicode; in particular, \\d "
-                                    "matches only ASCII digits in this fallback."
-                                )
+                            fallback_warning = (
+                                "search may be incomplete: using ERE fallback; PCRE syntax "
+                                "could not be validated and ERE semantics can differ. "
+                                "Unicode character classes differ; in particular, \\d "
+                                "matches only ASCII digits in this fallback."
+                            )
             else:
                 # Fall back to ripgrep with excludes
                 exclude_args = []

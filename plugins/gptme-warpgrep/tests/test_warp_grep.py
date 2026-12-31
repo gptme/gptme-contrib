@@ -581,6 +581,36 @@ class TestLocalProvider:
         assert primary.stderr.strip() in result["error"]
 
     @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("pattern", ["original", "root)|original"])
+    @pytest.mark.parametrize(
+        "engine_error",
+        [
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_grep_warns_when_ere_runs_an_unmodified_pattern(
+        self, tmp_path, monkeypatch, pattern, engine_error
+    ):
+        (tmp_path / "app.py").write_text("original\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, "", engine_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert result["lines"] == ["app.py:1:original"]
+        assert "PCRE syntax" in result["warning"]
+        assert "incomplete" in result["warning"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
     @pytest.mark.parametrize("pattern", ["a+{2}", "a{1,2}{2}"])
     def test_grep_rejects_stacked_interval_quantifiers(self, tmp_path, pattern):
         (tmp_path / "app.py").write_text("a\naa\naaaa\n")
