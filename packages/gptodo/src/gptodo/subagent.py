@@ -194,8 +194,8 @@ AGENT_TYPE_INSTRUCTIONS: dict[str, str] = {
 _COORDINATION_READONLY_NOTE = (
     "Read-only mode note: the `coordination` CLI is the agent bus, not a file "
     "edit — it writes only to the coordination database. Running `coordination` "
-    "commands (announce, inbox, status) is allowed; everything else stays "
-    "read-only."
+    "commands is allowed, including announce, claim, complete, inbox, and status; "
+    "all other work stays read-only."
 )
 
 

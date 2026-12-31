@@ -1203,3 +1203,41 @@ def test_spawn_agent_claude_readonly_without_coordination_has_no_allowed_tools(s
     claude_cmd = next(c for c in calls if c and c[0] == "claude")
     assert "--allowedTools" not in claude_cmd
     assert "Read-only mode note" not in claude_cmd[-1]
+
+
+@pytest.mark.parametrize("agent_type", ["plan", "explore"])
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("explicit_db", [False, True])
+def test_readonly_coordination_prompt_permits_claim_and_complete(
+    sessions_dir, agent_type, background, explicit_db
+):
+    """Both launch paths must exempt the full bus lifecycle from read-only work."""
+    workspace = _coordination_workspace(sessions_dir)
+    with patch(
+        "gptodo.subagent.subprocess.run", return_value=_make_proc(returncode=0, stdout="done")
+    ) as run:
+        session = spawn_agent(
+            task_id="t-coord-lifecycle",
+            prompt="Investigate the task without editing project files.",
+            agent_type=agent_type,
+            backend="claude",
+            background=background,
+            workspace=workspace,
+            coordination=not explicit_db,
+            coordination_db=str(workspace / "explicit.db") if explicit_db else None,
+        )
+
+    if background:
+        prompt = (workspace / "state" / "sessions" / f"{session.session_id}.prompt").read_text()
+    else:
+        claude_cmd = next(
+            call.args[0] for call in run.call_args_list if call.args[0][0] == "claude"
+        )
+        prompt = claude_cmd[-1]
+
+    note = prompt.split("\n\n", 1)[0]
+    assert "claim" in note
+    assert "complete" in note
+    assert "is allowed" in note
+    assert "read-only" in note
+    assert "without modifying files or committing changes" in prompt
