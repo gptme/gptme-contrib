@@ -1057,7 +1057,11 @@ class OpenAIRealtimeClient:
             try:
                 await asyncio.wait_for(self._response_idle.wait(), wait)
             except asyncio.TimeoutError:
-                continue
+                if wait == remaining:
+                    # That was all the time there was. The timer can fire just
+                    # before the deadline (uvloop rounds to milliseconds), and
+                    # going by the clock would then send a burst of cancels.
+                    deadline = loop.time()
         return cancelled
 
     async def wait_until_ready(self, timeout: float | None = None) -> None:

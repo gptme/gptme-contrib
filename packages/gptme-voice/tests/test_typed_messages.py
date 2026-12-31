@@ -133,6 +133,43 @@ def test_send_typed_message_reports_undelivered_if_cancel_is_never_confirmed() -
     asyncio.run(_exercise())
 
 
+def test_unconfirmed_cancel_is_sent_once_when_the_timer_fires_early() -> None:
+    """uvloop's timers can fire just before the deadline. The time left then
+    used to be filled with about a hundred more cancels."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        waits: list[float] = []
+
+        async def _fake_connect(*_args, **_kwargs):
+            return fake_ws
+
+        async def _early_timeout(awaitable, timeout):
+            awaitable.close()
+            waits.append(timeout)
+            if len(waits) > 3:
+                raise AssertionError("still waiting after the window was used up")
+            raise asyncio.TimeoutError
+
+        client = OpenAIRealtimeClient(api_key="test-key")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+            )
+            await client.connect()
+            await client._handle_event({"type": "session.updated"})
+            await client._handle_event({"type": "response.created"})
+            baseline = len(fake_ws.sent)
+            deadline = asyncio.get_running_loop().time() + 60
+            mp.setattr(asyncio, "wait_for", _early_timeout)
+            with pytest.raises(asyncio.TimeoutError):
+                await client._cancel_until_idle(deadline)
+        assert [e["type"] for e in fake_ws.sent[baseline:]] == ["response.cancel"]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
 def test_send_typed_message_rechecks_right_before_response_create() -> None:
     """A reply that starts while the typed item is being sent is cancelled
     before response.create, which would otherwise be rejected."""

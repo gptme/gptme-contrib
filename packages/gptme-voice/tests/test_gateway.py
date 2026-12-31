@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import hashlib
 import json
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -392,6 +393,37 @@ def test_report_call_end_gives_up_after_its_retry_window() -> None:
         return httpx.Response(502)
 
     assert _report_end(handler, retry_for=0) is False
+    assert len(seen) == 1
+
+
+def test_report_call_end_gives_up_when_the_loop_clock_stands_still() -> None:
+    """uvloop caches its time per tick, and importing mavsdk installs uvloop."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        # Ends the test instead of hanging it if the closed window is ignored.
+        return httpx.Response(502 if len(seen) < 5 else 200)
+
+    async def _run() -> bool:
+        running = asyncio.get_running_loop()
+        now = running.time()
+        with patch.object(running, "time", lambda: now):
+            async with _client(handler) as c:
+                return await gw.report_call_end(
+                    "http://fo/end",
+                    "svc",
+                    "call-1",
+                    client=c,
+                    retry_delay=0,
+                    retry_for=0,
+                )
+
+    loop = asyncio.SelectorEventLoop()
+    try:
+        assert loop.run_until_complete(_run()) is False
+    finally:
+        loop.close()
     assert len(seen) == 1
 
 
