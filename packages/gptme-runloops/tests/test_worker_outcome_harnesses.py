@@ -134,6 +134,12 @@ def test_codex_command_lists_are_not_reduced_to_the_last_arg(
         # A real separator outside quotes is still a command.
         ("cd /repo && gh pr create --fill", "ship"),
         ("git commit -m done && git push", "engage"),
+        # A quoted assignment value is still a value, so the command after it
+        # is seen; an empty quoted value is one too.
+        ('TOKEN="value" git push origin HEAD', "engage"),
+        ("TOKEN='a b' gh pr create --fill", "ship"),
+        ('env A="" B=1 git push', "engage"),
+        ('TOKEN="value" gh pr view 5', "observe"),
     ],
 )
 def test_separators_inside_quotes_are_not_commands(tmp_path, cmd, label) -> None:
@@ -186,6 +192,24 @@ def test_a_malformed_assistant_entry_is_observe(tmp_path) -> None:
     assert _label(tmp_path, {"type": "assistant", "message": None}) == "observe"
 
 
+@pytest.mark.parametrize(
+    ("cmd", "label"),
+    [
+        # Reading comments is a read; the same endpoint with a body is a reply.
+        ("gh api repos/o/r/pulls/5/comments --jq '.[].body'", "observe"),
+        ("gh api repos/o/r/issues/5/comments --paginate", "observe"),
+        ("gh api repos/o/r/pulls/5/comments -f body=done", "engage"),
+        # Writes made another way than `gh pr comment` or a plain `git push`.
+        ("gh api -X POST repos/o/r/pulls/5/comments/1/replies -f body=x", "engage"),
+        ("timeout 300 git push origin HEAD", "engage"),
+        ("python3 /w/reply-to-thread.py o/r 5 1 done", "engage"),
+        ("/w/safe-pr-create.sh --repo o/r --title x", "ship"),
+    ],
+)
+def test_reads_and_writes_through_other_commands(tmp_path, cmd, label) -> None:
+    assert _label(tmp_path, _claude_code(cmd)) == label
+
+
 def _codex_exec_source(source: str) -> dict:
     """Codex code mode: the raw JavaScript passed to the ``exec`` tool."""
     payload = {
@@ -230,10 +254,88 @@ def test_codex_code_mode_reads_a_quoted_cmd_key(tmp_path, source, label) -> None
     assert _label(tmp_path, _codex_exec_source(source)) == label
 
 
-def test_an_unreadable_trajectory_is_observe(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("source", "label"),
+    [
+        # The command is not written in the call: it ran, but was not read.
+        ('const a = {cmd: "git push"}; await tools.exec_command(a);', "unknown"),
+        (
+            'for (const cmd of ["gh pr create"]) await tools.exec_command({cmd});',
+            "unknown",
+        ),
+        ('await tools["exec_command"]({cmd: "git push"});', "unknown"),
+        ("await Promise.all(cmds.map(tools.exec_command));", "unknown"),
+        # A command that was read decides, whatever else is in the script.
+        (
+            'await tools.exec_command(a); await tools.exec_command({cmd: "git push"});',
+            "engage",
+        ),
+        # Template strings are read like the other quotes.
+        ("await tools.exec_command({cmd: `git push origin ${b}`});", "engage"),
+        ("await tools.exec_command({cmd: `cd x\ngh pr create`});", "ship"),
+        ("await tools.exec_command({cmd: `gh pr view ${n}`});", "observe"),
+        # JavaScript escapes are decoded, so the second line is a command.
+        (r"await tools.exec_command({cmd: 'cd x\ngh pr create'});", "ship"),
+        (r"await tools.exec_command({cmd: `cd x\ngit push`});", "engage"),
+        # Escapes that JavaScript allows and JSON does not.
+        (r"""await tools.exec_command({cmd: "echo don\'t\ngit push"});""", "observe"),
+        (r"""await tools.exec_command({cmd: "echo \'a\'\ngit push"});""", "engage"),
+        (
+            r"""await tools.exec_command({cmd: "echo \x41 \ud83d\ude00\ngit push"});""",
+            "engage",
+        ),
+        # Only a part of the command is written in the call.
+        ('await tools.exec_command({cmd: "cd x && " + push});', "unknown"),
+        ('await tools.exec_command({cmd: "git push" + flags});', "engage"),
+        ("await tools.exec_command({cmd: `${c}`});", "unknown"),
+        ("await tools.exec_command({cmd: `cd ${d} && ${c}`});", "unknown"),
+        # Only the object's own key is the command.
+        (
+            """await tools.exec_command({cmd: r, why: "run cmd: 'gh pr create'"});""",
+            "unknown",
+        ),
+        (
+            """await tools.exec_command({cmd: "ls", why: ", cmd: 'git push'"});""",
+            "observe",
+        ),
+        ('await tools.exec_command({cmd: "ls", env: {cmd: "git push"}});', "observe"),
+        ('await tools.exec_command({cmd: "ls", a: [{cmd: "git push"}]});', "observe"),
+        (
+            'await tools.exec_command({env: {A: "1"}, cmd: "git push" /* x */});',
+            "engage",
+        ),
+        ('await tools.exec_command({cmd: ok ? "ls" : "git push"});', "unknown"),
+        ('await tools.exec_command({workdir: "/x", "cmd" : "git push"});', "engage"),
+        # A quote in a regular expression opens no string; a division is no regex.
+        (
+            """const s = o.replace(/'/g, ""); await tools.exec_command({cmd: "git push"});""",
+            "engage",
+        ),
+        (
+            """const s = o.split(/["/`]/); await tools.exec_command({cmd: "git push"});""",
+            "engage",
+        ),
+        (
+            """const n = a / 2; await tools.exec_command({cmd: "git push"}); b / 2;""",
+            "engage",
+        ),
+        # Mentions that run nothing.
+        ("// tools.exec_command(a)\ntext(1);", "observe"),
+        ("text('tools.exec_command(a)');", "observe"),
+        ("text('exec_command'); my_exec_command(a);", "observe"),
+    ],
+)
+def test_a_code_mode_command_that_cannot_be_read_is_not_observe(
+    tmp_path, source, label
+) -> None:
+    assert _label(tmp_path, _codex_exec_source(source)) == label
+
+
+def test_an_unrecognised_trajectory_is_unknown(tmp_path) -> None:
+    """No agent turn was read, which is not evidence of a read-only pass."""
     path = tmp_path / "trajectory.jsonl"
     path.write_text('not json\n{"type": "something_new"}\n', encoding="utf-8")
-    assert detect_worker_outcome_subtype(path) == "observe"
+    assert detect_worker_outcome_subtype(path) == "unknown"
 
 
 @pytest.mark.parametrize("error", [ModuleNotFoundError, KeyError, AttributeError])
@@ -247,7 +349,7 @@ def test_a_failing_reader_does_not_stop_the_record(
     path = tmp_path / "trajectory.jsonl"
     path.write_text(json.dumps(_grok("git push")) + "\n", encoding="utf-8")
     record = augment_with_outcome_subtype({"outcome": "productive"}, path)
-    assert record == {"outcome": "productive", "outcome_subtype": "observe"}
+    assert record == {"outcome": "productive", "outcome_subtype": "unknown"}
 
 
 @pytest.mark.parametrize(
@@ -279,3 +381,51 @@ def test_claude_code_and_gptme_never_reach_the_fallback(
     path = tmp_path / "trajectory.jsonl"
     path.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
     assert detect_worker_outcome_subtype(path) == "observe"
+
+
+@pytest.mark.parametrize(
+    ("source", "label"),
+    [
+        # A `cmd` literal in a comment is not a call.
+        (
+            '// cmd: "gh pr create"\nawait tools.exec_command({cmd: "gh pr view 5"});',
+            "observe",
+        ),
+        (
+            '/* {cmd: "gh pr create"} */ await tools.exec_command({cmd: "gh pr view 5"});',
+            "observe",
+        ),
+        # Nor is one in a data object that no exec_command call receives.
+        (
+            'const notes = {cmd: "gh pr create"};\n'
+            'await tools.exec_command({cmd: "gh pr view 5"});',
+            "observe",
+        ),
+        # A commented-out key inside the call's own object is skipped too.
+        (
+            'await tools.exec_command({\n  // cmd: "gh pr create",\n'
+            '  cmd: "gh pr view 5",\n});',
+            "observe",
+        ),
+        # A `//` inside a string is not a comment: the real call after it counts.
+        (
+            'const u = "https://x.test"; await tools.exec_command({cmd: "git push"});',
+            "engage",
+        ),
+        # Every call in the script is read, each from its own object.
+        (
+            'await tools.exec_command({cmd: "gh pr view 5"});\n'
+            'await tools.exec_command({cmd: "gh pr create --fill", yield_time_ms: 9});',
+            "ship",
+        ),
+        # The call itself is still read when other text surrounds it.
+        (
+            '// done\nconst r = await tools.exec_command({cmd: "git push origin HEAD"});',
+            "engage",
+        ),
+    ],
+)
+def test_codex_code_mode_reads_only_the_exec_command_object(
+    tmp_path, source, label
+) -> None:
+    assert _label(tmp_path, _codex_exec_source(source)) == label
