@@ -139,6 +139,7 @@ from gptodo.stores import (
     is_claimed,
     load_store_keyed_tasks,
     owning_store_id,
+    route_task_ids,
     use_named_store,
     use_owning_store,
 )
@@ -6483,6 +6484,7 @@ def _execute_task_agent(
     system_prompt_file: str | None = None,
     coordination: bool = False,
     coordination_db: str | None = None,
+    resolve_stores: bool = False,
 ) -> bool:
     """Shared logic for run and spawn commands.
 
@@ -6493,6 +6495,17 @@ def _execute_task_agent(
     """
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
+    # Resolve the task without repointing the caller's workspace or session registry.
+    store = None
+    # run/spawn opt in; loop has already selected a repository-local task.
+    if resolve_stores and (stores := get_task_stores_or_usage_error()):
+        try:
+            (store, tasks_dir), (task_id,) = route_task_ids([task_id], stores)
+        except ValueError as e:
+            raise click.UsageError(str(e)) from e
+        # The routed id is a task name; bare digits below would be read as a row.
+        if task_id.isdigit():
+            task_id += ".md"
 
     # Check concurrency limit for background spawns
     if background and max_concurrent > 0:
@@ -6564,7 +6577,7 @@ Focus on making progress on this task. When done, summarize what you accomplishe
     from typing import Literal, cast
 
     session = spawn_agent(
-        task_id=task.name,
+        task_id=f"{store}:{task.name}" if store else task.name,
         prompt=prompt,
         agent_type=cast(Literal["general", "explore", "plan", "execute"], agent_type),
         backend=cast(Literal["gptme", "claude"], backend),
@@ -6680,6 +6693,7 @@ def run_cmd(
         agent_type=agent_type,
         backend=backend,
         background=False,
+        resolve_stores=True,
         model=model,
         timeout=timeout,
         system_prompt_file=system_prompt_file,
@@ -6791,6 +6805,7 @@ def spawn_cmd(
         agent_type=agent_type,
         backend=backend,
         background=not foreground,
+        resolve_stores=True,
         model=model,
         timeout=timeout,
         max_concurrent=max_concurrent,
@@ -6994,7 +7009,13 @@ def sessions_cmd(status: str | None, as_json: bool):
     Shows active and recent sub-agent sessions spawned via 'gptodo spawn'.
     """
     repo_root = find_repo_root(Path.cwd())
-    sessions = list_sessions(repo_root, status)
+    # The stored status stays "running" until somebody looks whether the agent ended.
+    sessions = [
+        (check_session(s.session_id, repo_root) or s) if s.status == "running" else s
+        for s in list_sessions(repo_root)
+    ]
+    if status:
+        sessions = [s for s in sessions if s.status == status]
 
     if as_json:
         data = [
