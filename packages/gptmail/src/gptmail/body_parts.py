@@ -13,7 +13,13 @@ def is_attached(part: Message) -> bool:
 
 def _has_text(part: Message) -> bool:
     payload = part.get_payload(decode=True)
-    return isinstance(payload, bytes) and bool(payload.decode("utf-8", "replace").strip())
+    if not isinstance(payload, bytes):
+        return False
+    try:
+        text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+    except LookupError:  # a charset Python doesn't know
+        text = payload.decode("utf-8", "replace")
+    return bool(text.strip())
 
 
 def body_parts(msg: Message) -> list[Message]:

@@ -1287,6 +1287,7 @@ def test_pull_fetches_any_subject(pull_workspace: Path, subject: str) -> None:
 def test_failed_fetch_says_what_the_other_machine_said(
     pull_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("LC_ALL", "C")  # cat translates its message
     monkeypatch.setattr(
         agent_cli,
         "_remote_pending_rows",

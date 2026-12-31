@@ -215,11 +215,21 @@ def test_text_newlines_do_not_change_mime_digest() -> None:
     )
 
 
-@pytest.mark.parametrize("blank", ["", "\n", " \n\n", "=C2=A0\n"])
-def test_blank_plain_alternative_falls_back_to_html(blank: str):
+@pytest.mark.parametrize(
+    ("blank", "charset"),
+    [
+        ("", "utf-8"),
+        ("\n", "utf-8"),
+        (" \n\n", "utf-8"),
+        ("=C2=A0\n", "utf-8"),
+        ("=A0\n", "iso-8859-1"),
+        ("\n", "x-unknown"),
+    ],
+)
+def test_blank_plain_alternative_falls_back_to_html(blank: str, charset: str):
     message = message_from_string(
         'Content-Type: multipart/alternative; boundary="a"\n\n'
-        "--a\nContent-Type: text/plain; charset=utf-8\n"
+        f"--a\nContent-Type: text/plain; charset={charset}\n"
         f"Content-Transfer-Encoding: quoted-printable\n\n{blank}\n"
         "--a\nContent-Type: text/html; charset=utf-8\n\n<p>moved to Friday</p>\n--a--\n"
     )
