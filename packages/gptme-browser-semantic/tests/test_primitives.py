@@ -757,6 +757,11 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "File" [ref=e1]\n', "don't delete the file"),
         ('- button "Account" [ref=e1]\n', "do not delete the account"),
         ('- button "Project" [ref=e1]\n', "never delete the project"),
+        # Every -n't contraction carries the same negation.
+        ('- button "File" [ref=e1]\n', "can't delete the file"),
+        ('- button "File" [ref=e1]\n', "won't delete the file"),
+        ('- button "Account" [ref=e1]\n', "shouldn't delete the account"),
+        ('- button "File" [ref=e1]\n', "isn’t it the file to delete"),
         # A role mentioned only in an exclusion cannot supply a fallback target.
         ('- link "Home" [ref=e1]\n', "click Save, not the link"),
         # "Check out" is not the instruction to check a box in a drawer.
