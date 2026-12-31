@@ -787,17 +787,23 @@ class ProjectMonitoringRun(BaseRunLoop):
                 "--repo",
                 repo,
                 "--json",
-                "comments,reviews",
+                "reviews",
                 "--jq",
-                "(.comments[] | {by: .author.login, body, at: .createdAt}), "
-                "(.reviews[] | {by: .author.login, body, at: .submittedAt})",
-            ) + lines(
-                "api",
-                "--paginate",
-                f"{pr}/comments?per_page=100&since={since:%Y-%m-%dT%H:%M:%SZ}",
-                "--jq",
-                ".[] | {by: .user.login, body, at: .created_at}",
+                ".reviews[] | {by: .author.login, body, at: .submittedAt}",
             )
+            # gh pr view omits comment edit times. Review summaries are edited
+            # in place, so use REST's updated_at for both kinds of comment.
+            for endpoint in (
+                f"repos/{repo}/issues/{pr_number}/comments",
+                f"{pr}/comments",
+            ):
+                said += lines(
+                    "api",
+                    "--paginate",
+                    f"{endpoint}?per_page=100&since={since:%Y-%m-%dT%H:%M:%SZ}",
+                    "--jq",
+                    ".[] | {by: .user.login, body, at: (.updated_at // .created_at)}",
+                )
             # The AI reviewer posts under the agent's login, but is inbound work.
             return all(
                 row["by"] == self.author

@@ -674,6 +674,10 @@ elif "/pulls/5/commits" in " ".join(args):
     raw = pr["commits"]
 elif "/pulls/5/comments" in " ".join(args):
     raw = pr["inline"][::-1]
+elif "/issues/5/comments" in " ".join(args):
+    raw = [{"user": r["author"], "body": r["body"],
+            "created_at": r["createdAt"],
+            "updated_at": r.get("updatedAt", r["createdAt"])} for r in pr["comments"]]
 else:
     raw = []
 print(subprocess.run([JQ, "-c", args[args.index("--jq") + 1]], input=json.dumps(raw),
@@ -770,7 +774,8 @@ def test_a_change_without_a_trace_is_only_delayed(pr, tries, clock):
 
 @_needs_jq
 @pytest.mark.parametrize(
-    "fail", ["/commits", "comments,reviews", "/comments?per_page=100"]
+    "fail",
+    ["/commits", "--json reviews", "/issues/5/comments?", "/pulls/5/comments?"],
 )
 def test_a_failed_lookup_starts_again(pr, tries, fail):
     tries()
@@ -869,3 +874,35 @@ def test_own_push_is_not_persisted(workspace, monkeypatch, pr, own_push):
     assert len(pending) == 1
     assert not pending[0].own_push
     assert pending[0]._generation == session[0]._generation
+
+
+@_needs_jq
+@pytest.mark.parametrize("inline", [False, True], ids=["summary", "inline"])
+@pytest.mark.parametrize("own_push_last", [False, True])
+def test_edited_feedback_beside_own_push_starts_again(pr, tries, inline, own_push_last):
+    """The reviewer edits an old summary, rather than creating a new comment."""
+    if inline:
+        pr.inline_comment("bot", "old finding")
+        comment = pr.inline[-1]
+        key = "updated_at"
+    else:
+        pr.comment("bot", "old summary")
+        comment = pr.comments[-1]
+        key = "updatedAt"
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    if not own_push_last:
+        pr.push("bot")
+    now = pr._now()
+    comment[key] = now
+    comment["body"] = (
+        "<!-- bob-ai-review-finding -->"
+        if inline
+        else '<!-- bob-ai-review {"sha": "new"} -->'
+    )
+    pr._save(now)
+    if own_push_last:
+        pr.push("bot")
+    assert tries() == ([1], 1)
