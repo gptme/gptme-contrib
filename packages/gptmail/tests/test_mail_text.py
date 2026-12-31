@@ -233,9 +233,33 @@ def test_exported_mail_can_be_imported_into_another_folder(
     assert mail.import_from_maildir(tmp_path / "out", "archive")["success"] == 1
     (copy,) = (mail.email_dir / "archive").glob("*.md")
     assert copy.read_text(encoding="utf-8") == stored  # the original's headers, too
-    # A changed mail under the same Message-ID is still refused.
-    exported.write_bytes(exported.read_bytes().replace(b"Hej", b"Nej"))
-    assert mail.import_from_maildir(tmp_path / "out", "sent")["skipped"] == 1
+
+    # The same export with only its body changed keeps the Message-ID. Each
+    # import must be refused and leave every stored mail byte-for-byte as it was.
+    originals = {
+        path: path.read_bytes()
+        for folder in ("inbox", "archive")
+        for path in (mail.email_dir / folder).glob("*.md")
+    }
+    assert len(originals) == 2
+    edited = exported.read_bytes().replace(b"Hej", b"Nej")
+    assert edited != exported.read_bytes()
+    _maildir(tmp_path / "edited")
+    (tmp_path / "edited" / "cur" / "0.host:2,S").write_bytes(edited)
+    # Only the body differs, so a refusal can come from nothing else.
+    before, after = (
+        message_from_bytes(raw, policy=policy.default) for raw in (exported.read_bytes(), edited)
+    )
+    assert before.items() == after.items()
+    assert before.get_payload(decode=True) != after.get_payload(decode=True)
+    # "inbox" holds the original under this very file name; "sent" has no such
+    # file, so only the comparison with the other folders' copies can refuse it.
+    for target in ("inbox", "sent"):
+        result = mail.import_from_maildir(tmp_path / "edited", target)
+        assert (result["success"], result["failed"], result["skipped"]) == (0, 0, 1), target
+        assert {path: path.read_bytes() for path in originals} == originals, target
+    assert not list((mail.email_dir / "sent").glob("*.md"))
+    assert len(list((mail.email_dir / "inbox").glob("*.md"))) == 1
 
 
 @pytest.mark.parametrize("how", ["sync", "import"])
