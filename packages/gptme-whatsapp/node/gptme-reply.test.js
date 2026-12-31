@@ -128,4 +128,7 @@ test('an example of the format in the answer is kept', () => {
     const example = 'It looks like this:\n```txt\n<think>\n…\n<!-- think-sig: SIG -->\n'
         + '<!-- think-sig: chars=123 crc32=1a2b3c4d -->\n</think>\n<think redacted>\n\n</think redacted>\n```';
     assert.equal(extractReply(msg('assistant', example)), example);
+    for (const reasoning of [signed('hm'), '<think>\nhm\n</think>\n']) {
+        assert.equal(extractReply(msg('assistant', reasoning + example)), example);
+    }
 });

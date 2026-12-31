@@ -31,28 +31,24 @@ function jsonEnd(content, start) {
     return null;
 }
 
-// gptme signs Anthropic thinking with one or two comments just before the closing tag.
-const FOOTER = String.raw`(?:<!-- think-sig: [^>]* -->\n){1,2}`;
-
-/** The offset just after the reasoning block that `opener` starts, or -1. */
+/** The offset just after the unsigned reasoning block that `opener` starts, or -1. */
 function thinkingEnd(text, [opener, tag, newline]) {
-    // Reasoning can quote the closing tag, so try the surest ending first: after
-    // the signature, then on a line of its own, then anywhere.
-    const endings = newline ? [`${FOOTER}</${tag}>`, `\n</${tag}>`, `</${tag}>`] : [`</${tag}>`];
-    for (const ending of endings) {
-        const re = new RegExp(ending, 'g');
-        // Step back over the opener's newline: empty reasoning closes right on it.
-        re.lastIndex = opener.length - newline.length;
-        if (re.exec(text)) return re.lastIndex;
+    // Reasoning can quote the closing tag; gptme puts the real one on its own line.
+    // Start at the opener's newline: empty reasoning closes right on it.
+    const from = opener.length - newline.length;
+    for (const ending of newline ? [`\n</${tag}>`, `</${tag}>`] : [`</${tag}>`]) {
+        const at = text.indexOf(ending, from);
+        if (at !== -1) return at + ending.length;
     }
     return -1;
 }
 
 /**
- * Drop signed blocks wherever they are: a model can think again between two
- * texts. The signature records the length of the thought in characters, so the
- * block's start is known exactly even when the thought quotes a think tag, and
- * an example of the format in the answer, whose length won't match, is kept.
+ * Drop signed (Anthropic) blocks wherever they are: a model can think again
+ * between two texts. The signature records the thought's length in characters,
+ * so the block's start is known exactly even when the thought quotes a think
+ * tag, and an example of the format in the answer, whose length won't match, is
+ * kept.
  */
 function withoutSignedBlocks(text) {
     const footers = /\n<!-- think-sig: [^>]* -->\n<!-- think-sig: chars=(\d+) crc32=\w+ -->\n<\/(think|thinking)>/g;
@@ -80,12 +76,12 @@ function withoutSignedBlocks(text) {
  */
 function withoutThinking(content) {
     const leading = /^\s*<(think|thinking|think redacted)>(\n?)/;
-    let text = content;
+    let text = withoutSignedBlocks(content);
     for (let m = leading.exec(text); m; m = leading.exec(text)) {
         const end = thinkingEnd(text, m);
         text = end === -1 ? '' : text.slice(end);
     }
-    return withoutSignedBlocks(text);
+    return text;
 }
 
 /** Strip complete structured calls, not their argument lines or code examples. */
