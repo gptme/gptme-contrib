@@ -4957,7 +4957,8 @@ def sync(update, output_json, use_cache, light, full, changes_only):
     """
     from .lib import extract_urls_from_notification, poll_github_notifications
 
-    console = Console()
+    # Progress goes to stderr with --json, so stdout stays parseable.
+    console = Console(stderr=output_json)
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
     cache_path = get_cache_path(repo_root)
@@ -5055,6 +5056,14 @@ def sync(update, output_json, use_cache, light, full, changes_only):
     # Load all tasks
     all_tasks = load_tasks(tasks_dir)
     if not all_tasks:
+        if output_json:
+            print(
+                json.dumps(
+                    {"synced_tasks": [], "count": 0, "message": "No tasks found"},
+                    indent=2,
+                )
+            )
+            return
         console.print("[yellow]No tasks found![/]")
         return
 
@@ -5821,7 +5830,7 @@ def import_issues(
     # Capture the read overlay before routing writes to one store.
     stores = get_task_stores_or_usage_error()
     use_named_store(store_name)
-    console = Console()
+    console = Console(stderr=output_json)
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
@@ -6956,7 +6965,8 @@ def sessions_cmd(status: str | None, as_json: bool):
             }
             for s in sessions
         ]
-        console.print(json.dumps(data, indent=2))
+        # Not Rich: it wraps long lines, which breaks a JSON string.
+        print(json.dumps(data, indent=2))
         return
 
     if not sessions:
@@ -7449,7 +7459,7 @@ def dep_tree(task_id: str, format: str, direction: str, depth: int):
 
     if format == "mermaid":
         console.print("[bold]Mermaid Graph:[/]")
-        console.print(f"```mermaid\n{tree}\n```")
+        click.echo(f"```mermaid\n{tree}\n```")
     else:
         console.print(f"[bold]Dependency Tree: {task_id}[/]\n")
         console.print(tree)
@@ -7566,7 +7576,7 @@ def dep_dag(state: tuple[str, ...], show_power: bool, fmt: str):
         if filter_states:
             title += f" ({', '.join(sorted(filter_states))})"
         console.print(f"[bold]{title}[/]\n")
-        console.print(f"```mermaid\n{dag}\n```")
+        click.echo(f"```mermaid\n{dag}\n```")
         return
 
     dag = render_full_dag_ascii(nodes, unblocking_power=power, filter_states=filter_states)
