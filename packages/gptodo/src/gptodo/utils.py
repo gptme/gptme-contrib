@@ -2725,8 +2725,8 @@ def save_cache(cache_path: Path, cache: Dict[str, Any]) -> None:
 def extract_tracking_urls(task: TaskInfo) -> List[str]:
     """Extract the external URLs a task *owns* through its ``tracking`` field.
 
-    Ownership is what ``status --github`` and ``import`` use to decide whether
-    an issue already has a task. A ``related`` or ``blocks`` URL is only a
+    ``status --github`` and ``import`` decide by ownership whether an issue
+    already has a task (see :func:`tracked_issue_keys`). A ``related`` or ``blocks`` URL is only a
     reference: a task that mentions issue #7 does not track it, so #7 still
     needs its own task.
     """
@@ -2740,6 +2740,31 @@ def extract_tracking_urls(task: TaskInfo) -> List[str]:
         elif isinstance(tracking, str) and tracking.startswith(("http://", "https://")):
             urls.append(tracking)
     return urls
+
+
+def tracking_key(ref: str) -> str:
+    """One key for every spelling of an issue: URL, ``owner/repo#7``, any case."""
+    info = parse_tracking_ref(ref)
+    if info is None:
+        return ref
+    if info["source"] == "linear":
+        return f"linear:{info['identifier']}".lower()
+    return f"{info['repo']}#{info['number']}".lower()
+
+
+def tracked_issue_keys(tasks_dirs: Iterable[Path]) -> Set[str]:
+    """Keys of all issues that a live or archived task in ``tasks_dirs`` tracks.
+
+    Archived tasks count: an issue can stay open after its task was finished
+    and archived, and it must not come back as new work.
+    """
+    keys: Set[str] = set()
+    for tasks_dir in tasks_dirs:
+        for task in load_tasks(tasks_dir, recursive=True, include_subtasks=False):
+            tracking = task.metadata.get("tracking")
+            refs = tracking if isinstance(tracking, list) else [tracking]
+            keys.update(tracking_key(ref) for ref in refs if isinstance(ref, str))
+    return keys
 
 
 def extract_external_urls(task: TaskInfo) -> List[str]:

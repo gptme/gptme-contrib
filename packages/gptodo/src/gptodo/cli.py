@@ -147,7 +147,8 @@ from gptodo.utils import (
     compute_effective_state,
     # URLs
     extract_external_urls,
-    extract_tracking_urls,
+    tracked_issue_keys,
+    tracking_key,
     fetch_github_issue_details,
     fetch_github_issue_state,
     fetch_linear_issue_state,
@@ -1611,16 +1612,11 @@ def _show_github_issues(
     # Load existing tasks to find already-tracked issue URLs. With
     # GPTODO_TASKS_PATH, an issue tracked in any store counts (#3075).
     stores = get_task_stores_or_usage_error()
-    if stores:
-        existing_tasks = load_store_tasks(stores)
-    else:
-        tasks_dir = repo_root / "tasks"
-        existing_tasks = load_tasks(tasks_dir) if tasks_dir.exists() else []
     # Only `tracking` owns an issue; a related/blocks reference does not, so
     # status and import agree on what is untracked (gptme-contrib#3155).
-    tracked_urls: Set[str] = set()
-    for task in existing_tasks:
-        tracked_urls.update(extract_tracking_urls(task))
+    tracked = tracked_issue_keys(
+        [directory for _, directory in stores] if stores else [repo_root / "tasks"]
+    )
 
     # Fetch open issues from GitHub
     gh_issues = fetch_github_issues(
@@ -1631,7 +1627,7 @@ def _show_github_issues(
         return
 
     # Filter out already-tracked issues
-    untracked = [issue for issue in gh_issues if issue["tracking_ref"] not in tracked_urls]
+    untracked = [issue for issue in gh_issues if tracking_key(issue["tracking_ref"]) not in tracked]
 
     # Display
     tracked_count = len(gh_issues) - len(untracked)
@@ -5841,10 +5837,9 @@ def import_issues(
     tasks_dir.mkdir(parents=True, exist_ok=True)
 
     # Check every configured store for duplicates, matching status --github.
-    existing_tasks = load_store_tasks(stores) if stores is not None else load_tasks(tasks_dir)
-    existing_tracking: Set[str] = set()
-    for task in existing_tasks:
-        existing_tracking.update(extract_tracking_urls(task))
+    existing_tracking = tracked_issue_keys(
+        [directory for _, directory in stores] if stores is not None else [tasks_dir]
+    )
 
     # Fetch issues based on source
     fetch_errors: list[str] = []
@@ -5877,7 +5872,7 @@ def import_issues(
         tracking_ref = issue["tracking_ref"]
 
         # Check for duplicates
-        if tracking_ref in existing_tracking:
+        if tracking_key(tracking_ref) in existing_tracking:
             skipped.append(
                 {
                     "title": issue["title"],
