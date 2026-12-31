@@ -612,7 +612,14 @@ def test_captured_reads_and_templates_remain_allowed(command: str) -> None:
 
 @pytest.fixture
 def rg_tree(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
-    for name in [".env", "sub/.env", "ign/.env", "config.local.toml"]:
+    for name in [
+        ".env",
+        "sub/.env",
+        ".dot/.env",
+        ".dot/config.local.toml",
+        "ign/.env",
+        "config.local.toml",
+    ]:
         path = tmp_path / name
         path.parent.mkdir(exist_ok=True)
         path.write_text("TOKEN=synthetic-fixture-only\n")
@@ -777,3 +784,36 @@ def test_context_around_a_harmless_match_can_print_values(
     assert decision(f"grep -r {options} '^# a comment' .", tree)
     assert decision(f"grep -r {options} 'not in any file' .", tree) is None
     assert decision("grep -r '^# a comment' .", tree) is None
+
+
+REDUCERS = [
+    "cat .env | cut -d= -f1",
+    "cat .env | cut -s -d= -f1",
+    "cat .env | sed 's/=.*//'",
+    "cat .env | grep -oE '^[A-Za-z0-9_]+'",
+    "grep -oE '^[A-Za-z0-9_]+' .env",
+    "cat .e* | cut -d= -f1",
+]
+
+
+@pytest.mark.parametrize("command", REDUCERS)
+def test_reducers_depend_on_values_that_span_lines(
+    command: str, tmp_path: Path
+) -> None:
+    env = tmp_path / ".env"
+    env.write_text("TOKEN='one line'\nOTHER=\"two\"\n")
+    assert decision(command, tmp_path) is None
+    env.write_text('TOKEN="first\nSECOND_LINE==\n"\n')
+    assert decision(command, tmp_path)
+    assert decision(f"cd {tmp_path} && {command}")
+    assert decision("cat .env | wc -l", tmp_path) is None
+    assert decision("cat .env | grep -c TOKEN", tmp_path) is None
+    assert decision("grep -l TOKEN .env", tmp_path) is None
+
+
+def test_hidden_child_directories_are_searched(tmp_path: Path) -> None:
+    (tmp_path / ".config").mkdir()
+    (tmp_path / ".config/.env").write_text("TOKEN=synthetic-fixture-only\n")
+    assert decision("grep -r TOKEN .", tmp_path)
+    assert decision("rg --hidden TOKEN", tmp_path)
+    assert decision("rg TOKEN", tmp_path) is None

@@ -60,10 +60,11 @@ def _is_cred_path(path: str) -> bool:
 
 
 def _recursive_candidates(directory: str) -> list[str]:
-    found = glob.glob(os.path.join(glob.escape(directory), ".env*"))
-    found += glob.glob(os.path.join(glob.escape(directory), "config.local.toml"))
-    found += glob.glob(os.path.join(glob.escape(directory), "*", ".env*"))
-    found += glob.glob(os.path.join(glob.escape(directory), "*", "config.local.toml"))
+    root = glob.escape(directory)
+    found: list[str] = []
+    for child in ("", "*", ".*"):
+        for name in (".env*", "config.local.toml"):
+            found += glob.glob(os.path.join(root, child, name))
     return list(
         dict.fromkeys(p for p in found if os.path.isfile(p) and _is_cred_path(p))
     )
@@ -679,8 +680,11 @@ def _dumps_environment(command: str) -> bool:
     return False
 
 
-def _grep_is_names_only(stage: str) -> bool:
-    """True when a grep/rg stage prints only names, counts, paths or nothing."""
+def _grep_is_names_only(stage: str, multiline: bool = False) -> bool:
+    """True when a grep/rg stage prints only names, counts, paths or nothing.
+
+    With ``multiline`` values a name pattern can also match part of a value.
+    """
     tokens = _command_tokens(stage)
     if not tokens or tokens[0] not in _GREP_COMMANDS:
         return False
@@ -702,7 +706,8 @@ def _grep_is_names_only(stage: str) -> bool:
     ):
         return True
     return (
-        "o" in parsed.letters
+        not multiline
+        and "o" in parsed.letters
         and not parsed.pattern_file
         and bool(parsed.patterns)
         and all(_is_name_pattern(pattern) for pattern in parsed.patterns)
@@ -766,7 +771,7 @@ def _python_regexes(pattern: str, letters: str) -> list[re.Pattern[str]] | None:
     return compiled or None
 
 
-def _value_lines(lines: list[str]) -> list[str]:
+def _value_lines(lines: list[str], continuations_only: bool = False) -> list[str]:
     """Lines grep could print value text from: NAME=value lines plus every
     continuation line of a quoted multiline value (no ``=``, may start with ``#``).
 
@@ -784,7 +789,8 @@ def _value_lines(lines: list[str]) -> list[str]:
             continue
         if "=" not in ln or ln.lstrip().startswith("#"):
             continue
-        out.append(ln)
+        if not continuations_only:
+            out.append(ln)
         value = ln.partition("=")[2].lstrip()
         if value[:1] in ("'", '"'):
             quote = value[0]
@@ -792,6 +798,25 @@ def _value_lines(lines: list[str]) -> list[str]:
             if text.count(quote) % 2 == 1:
                 open_quote = quote
     return out
+
+
+def _reads_multiline_value(args: list[str], cwd: str) -> bool:
+    """True when a credential file among ``args`` has a value that spans lines."""
+    for arg in args:
+        path = _abspath(os.path.expandvars(arg), cwd)
+        found = glob.glob(path) if _GLOB_CHARS_RE.search(arg) else [path]
+        if os.path.isdir(path):
+            found = _recursive_candidates(path)
+        for candidate in found:
+            if not _is_cred_path(candidate):
+                continue
+            try:
+                text = Path(candidate).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _value_lines(text.splitlines(), continuations_only=True):
+                return True
+    return False
 
 
 def _prints_neighbours(g: _Grep) -> bool:
@@ -1050,17 +1075,25 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
                 )
             ):
                 continue
-            if _grep_is_names_only(stage):
+            multiline = any(
+                _reads_multiline_value(tokens[1:], possible)
+                for possible in possible_cwds
+            )
+            if _grep_is_names_only(stage, multiline):
                 continue
-            if _names_only_after(stages, i):
+            if _names_only_after(stages, i, multiline):
                 continue
             return True
     return False
 
 
-def _reduces_to_names(stage: str) -> bool:
-    """True when a filter stage prints only names or counts of its input."""
-    if _grep_is_names_only(stage):
+def _reduces_to_names(stage: str, multiline: bool = False) -> bool:
+    """True when a filter stage prints only names or counts of its input.
+
+    ``cut`` and ``sed`` pass a line without ``=`` through, so they do not reduce
+    a file whose quoted values span lines.
+    """
+    if _grep_is_names_only(stage, multiline):
         return True
     tokens = _command_tokens(stage)
     if not tokens:
@@ -1068,6 +1101,8 @@ def _reduces_to_names(stage: str) -> bool:
     args = tokens[1:]
     if tokens[0] == "wc":
         return True
+    if multiline:
+        return False
     if tokens[0] == "sed":
         scripts = [a for a in args if a not in {"-E", "-r", "-e"}]
         return len(scripts) == 1 and bool(_NAMES_ONLY_SED_RE.fullmatch(scripts[0]))
@@ -1079,10 +1114,10 @@ def _reduces_to_names(stage: str) -> bool:
     return False
 
 
-def _names_only_after(stages: list[str], index: int) -> bool:
+def _names_only_after(stages: list[str], index: int, multiline: bool = False) -> bool:
     """True when what ``stages[index]`` prints is seen only as names or counts."""
     for position, stage in enumerate(stages[index:]):
-        if position and _reduces_to_names(stage):
+        if position and _reduces_to_names(stage, multiline):
             return True
         tokens = _command_tokens(stage) or [""]
         if _TO_TERMINAL_RE.search(stage) or (

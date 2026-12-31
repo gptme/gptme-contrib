@@ -514,6 +514,9 @@ It preserves supported value-free work: loading with `source`/`.`, presence
 checks, `grep`/`rg` names/counts/quiet modes, anchored name-only patterns,
 reducing pipelines and captured reads. A pattern mentioning a credential name
 while searching an ordinary source file is data, not a credential read.
+When the file being read holds a quoted value that spans lines, such as a
+private key, only counts, file names and quiet modes stay allowed: `cut`, `sed`
+and name patterns would print the later lines.
 Quoted prose and quoted heredoc file contents are data. Literal command
 substitutions passed to printing commands, and expansions in unquoted heredocs,
 are inspected with bounded nesting. Commands that share a line with a heredoc
