@@ -430,11 +430,14 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
         for first in run[:-1]:
             if first not in spec_starts:
                 continue  # inside a range list: "3,b.py" was never a name
-            literal = text[tokens[first].start : token.end]
-            literal = re.split(r":\d", literal, maxsplit=1)[0]
-            literal = literal.rstrip(".;:)]'\"`")
-            if "," in literal and literal not in literals:
-                literals.append(literal)
+            # A literal may end before the run does: a,b.py,c.py could
+            # contain a,b.py as well as a,b.py,c.py or b.py,c.py.
+            for last in range(first + 1, index + 1):
+                literal = text[tokens[first].start : tokens[last].end]
+                literal = re.split(r":\d", literal, maxsplit=1)[0]
+                literal = literal.rstrip(".;:)]'\"`")
+                if "," in literal and literal not in literals:
+                    literals.append(literal)
         if literals:
             ambiguities.append(
                 {

@@ -708,6 +708,52 @@ class TestLocalProvider:
         for leaked in ("a-list", "unrelated root b"):
             assert leaked not in files[0].content
 
+    @pytest.mark.parametrize(
+        "spec, literal",
+        [
+            ("a,b.py,c.py", "a,b.py"),
+            ("src/a,b.py,c.py:2", "src/a,b.py"),
+            ("x.py,a,b.py,c.py:2", "a,b.py"),
+            ("x.py,src/a,b.py,c.py", "src/a,b.py"),
+        ],
+    )
+    def test_search_finish_detects_literal_before_end_of_comma_run(
+        self, tmp_path, spec, literal
+    ):
+        (tmp_path / "src").mkdir()
+        (tmp_path / literal).write_text("literal content\n", encoding="utf-8")
+        for path in ("a", "src/a", "b.py", "c.py", "x.py"):
+            (tmp_path / path).write_text("list content\n", encoding="utf-8")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [f.path for f in files] == [literal]
+        assert files[0].content.startswith("# Ambiguous finish entry")
+        assert f"`{literal}`" in files[0].content
+        assert "list content" not in files[0].content
+        assert "literal content" not in files[0].content
+
+    @pytest.mark.parametrize("spec", ["src/a,b.py:1-3", "`src/a,b.py`:1-3"])
+    def test_search_finish_literal_only_requires_explicit_quoting(self, tmp_path, spec):
+        """Existence checks signal ambiguity, never change the finish grammar."""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src/a,b.py").write_text("literal content\n", encoding="utf-8")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ) as api:
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        api.assert_called_once()
+        assert [f.path for f in files] == ["src/a,b.py"]
+        if spec.startswith("`"):
+            assert files[0].content.strip() == "literal content"
+        else:
+            assert files[0].content.startswith("# Ambiguous finish entry")
+            assert "`src/a,b.py`" in files[0].content
+            assert "literal content" not in files[0].content
+
     def test_search_finish_ambiguity_leaves_other_entries_alone(self, tmp_path):
         (tmp_path / "a,b.py").write_text("literal\n")
         (tmp_path / "b.py").write_text("b1\nb2\n")
@@ -750,7 +796,7 @@ class TestLocalProvider:
         [
             ("src/a,b.py:1-3", ["src/a,b.py"]),
             ("x.py:1,src/a,b.py:1-3,c.py", ["src/a,b.py"]),
-            ("a,b,c.py", ["a,b,c.py", "b,c.py"]),
+            ("a,b,c.py", ["a,b", "a,b,c.py", "b,c.py"]),
             ("a.py:1,3,b.py", []),
             ("a.py, b.py", []),
             ("`a,b.py`", []),
