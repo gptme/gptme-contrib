@@ -3,7 +3,6 @@
 import json
 import re
 import subprocess
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -15,6 +14,7 @@ except ImportError:
 
 from gptme_runloops.base import BaseRunLoop
 from gptme_runloops.prompt_templates import ItemPromptParams, render_main_prompt
+from gptme_runloops.unfinished_work import UnfinishedWork, WorkItem
 from gptme_runloops.utils.execution import ExecutionResult
 from gptme_runloops.utils.executor import Executor
 from gptme_runloops.utils.github import CommentLoopDetector, has_unresolved_bot_reviews
@@ -28,23 +28,15 @@ _FAILED_CHECK_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE"
 _FAILED_STATUS_STATES = frozenset({"FAILURE", "ERROR"})
 
 
+# `gh pr list` and `gh issue list` stop at 30 items unless told otherwise.
+_LIST_LIMIT = "1000"
+
+
 def _is_failed_check(check: Mapping[str, Any]) -> bool:
     """True when a statusCheckRollup entry reports a CI failure."""
     conclusion = str(check.get("conclusion") or "").upper()
     state = str(check.get("state") or "").upper()
     return conclusion in _FAILED_CHECK_CONCLUSIONS or state in _FAILED_STATUS_STATES
-
-
-@dataclass
-class WorkItem:
-    """Represents a discovered work item."""
-
-    repo: str
-    item_type: str  # "pr_update", "ci_failure", "assigned_issue", "notification"
-    number: int
-    title: str
-    url: str
-    details: str
 
 
 class ProjectMonitoringRun(BaseRunLoop):
@@ -105,7 +97,10 @@ class ProjectMonitoringRun(BaseRunLoop):
 
         # Cache discovered work between has_work() and generate_prompt()
         self._discovered_work: list[WorkItem] = []
+        self._prompt_work: list[WorkItem] = []
+        self._session_work: list[WorkItem] = []
         self._final_session_result: ExecutionResult | None = None
+        self._unfinished = UnfinishedWork(self.state_dir / "unfinished-work.json")
 
     # Per-item timeout in seconds for work produced by this legacy discovery loop.
     # The slot-based executor uses run_item.timeout_tier() for dispatcher-derived
@@ -143,8 +138,74 @@ class ProjectMonitoringRun(BaseRunLoop):
         )
         return min(total, self._MAX_TIMEOUT)
 
+    def _retry_is_obsolete(self, item: WorkItem) -> bool:
+        """Drop retries whose live state no longer calls for this work.
+
+        A notification stays: a mention on a closed issue still wants an answer.
+        An unreadable state stays too, since an API failure isn't completion.
+        """
+        if item.item_type == "notification":
+            return False
+        try:
+            result = subprocess.run(
+                ["gh", "api", f"repos/{item.repo}/issues/{item.number}"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode != 0:
+                return False
+            issue = json.loads(result.stdout)
+            if issue["state"] == "closed":
+                return True
+            if item.item_type == "assigned_issue":
+                return not any(
+                    assignee["login"].casefold() == self.author.casefold()
+                    for assignee in issue["assignees"]
+                )
+            if item.item_type == "ci_failure":
+                result = subprocess.run(
+                    [
+                        "gh",
+                        "pr",
+                        "view",
+                        str(item.number),
+                        "--repo",
+                        item.repo,
+                        "--json",
+                        "isDraft,statusCheckRollup",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if result.returncode != 0:
+                    return False
+                pr = json.loads(result.stdout)
+                obsolete = bool(pr["isDraft"]) or not any(
+                    _is_failed_check(check) for check in pr["statusCheckRollup"]
+                )
+                if obsolete:
+                    # Keep a retry if discovery still sees a failure: the list
+                    # and per-PR API may disagree while a check is rerunning.
+                    state_file = (
+                        self.state_dir
+                        / f"{item.repo.replace('/', '-')}-ci-failures.state"
+                    )
+                    with locked_state_file(state_file):
+                        if state_file.exists():
+                            admitted = state_file.read_text(
+                                encoding="utf-8"
+                            ).splitlines()
+                            if str(item.number) in admitted:
+                                return False
+                return obsolete
+            return False
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            return False
+
     def has_work(self) -> bool:
-        """Check if there is work to do BEFORE acquiring lock.
+        """Check if there is work to do, under the run lock taken by run().
 
         Discovers all work items and caches them for generate_prompt().
         Only returns True if actionable work exists, preventing calendar
@@ -155,8 +216,11 @@ class ProjectMonitoringRun(BaseRunLoop):
         """
         self.logger.info("Checking for project monitoring work...")
 
-        # Discover work (this is the expensive operation)
-        self._discovered_work = self.discover_work()
+        # Discover work (this is the expensive operation). Discovery marks what
+        # it finds as seen, so keep the work until its session has succeeded.
+        self._discovered_work = self._unfinished.begin(
+            self.discover_work(), self._retry_is_obsolete
+        )
 
         if not self._discovered_work:
             self.logger.info("No project monitoring work found")
@@ -261,6 +325,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.author,
                     "--state",
                     "open",
+                    "--limit",
+                    _LIST_LIMIT,
                     "--json",
                     "number,title,updatedAt,url,headRefName,isDraft",
                 ],
@@ -348,6 +414,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.author,
                     "--state",
                     "open",
+                    "--limit",
+                    _LIST_LIMIT,
                     "--json",
                     "number,title,statusCheckRollup,url,isDraft",
                 ],
@@ -1207,6 +1275,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.author,
                     "--state",
                     "open",
+                    "--limit",
+                    _LIST_LIMIT,
                     "--json",
                     "number,title,url",
                 ],
@@ -1564,6 +1634,8 @@ class ProjectMonitoringRun(BaseRunLoop):
             if (item.repo, item.number) not in review_targets
         ]
 
+        # A later discovery must not change which items this prompt acknowledges.
+        self._prompt_work = list(work_items)
         if not work_items:
             if not self._discovered_work:
                 self.logger.warning(
@@ -1672,6 +1744,7 @@ Begin processing the work now.
         # Execute each contributor in a fresh session so no generic repair,
         # push or merge instructions can leak into its review-only context.
         original_timeout = self.timeout
+        self._session_work = []
         failure_code = 0
         timed_out = False
         last_result = None
@@ -1708,6 +1781,7 @@ Begin processing the work now.
         if prompt:
             if last_result is not None:
                 super().post_run(last_result)
+            self._session_work = list(self._prompt_work)
             last_result = super().execute(prompt)
 
         if last_result is None:
@@ -1726,4 +1800,11 @@ Begin processing the work now.
         """Record the actual final session, not an aggregate batch failure."""
         final_session = self._final_session_result
         self._final_session_result = None
-        super().post_run(final_session if final_session is not None else result)
+        session = final_session if final_session is not None else result
+        # The final session is the one that handles everything but contributor
+        # reviews, which discovery finds again by itself.
+        if self._session_work and session.success and not session.timed_out:
+            self._unfinished.finish(self._session_work)
+        self._session_work = []
+        self._prompt_work = []
+        super().post_run(session)
