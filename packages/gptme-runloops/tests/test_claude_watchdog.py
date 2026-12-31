@@ -335,6 +335,76 @@ def test_post_result_hang_after_error_result(
     assert verdict["trip"] == "post_result"
 
 
+def test_background_task_after_result_survives(
+    session_script: Path, tmp_path: Path
+) -> None:
+    # A result emitted while a background task is open uses idle_tooled, not
+    # grace, so the follow-up turn after task_notification is not killed.
+    plan = [
+        {"emit": init()},
+        {"emit": {"type": "system", "subtype": "task_started", "task_id": "b1"}},
+        {"emit": result()},
+        {"sleep": FAST.grace * 2},
+        {"emit": {"type": "system", "subtype": "task_notification", "task_id": "b1"}},
+        {"emit": text("follow-up turn")},
+        {"emit": result()},
+        {"exit": 0},
+    ]
+    code, verdict, out, _ = run(session_script, tmp_path, plan)
+    assert code == 0
+    assert verdict["outcome"] == "ok"
+    assert verdict["trip"] is None
+    assert verdict["result_seen"] is True
+    assert "follow-up turn" in out.decode()
+
+
+def test_new_turn_within_grace_clears_post_result_timer(
+    session_script: Path, tmp_path: Path
+) -> None:
+    # Even without a prior task_started, a new event arriving within grace
+    # clears the post_result timer so the follow-up turn can run.
+    config = WatchdogConfig(
+        idle_free=1.0, idle_tooled=2.0, grace=0.5, kill_after=0.5, poll=0.05
+    )
+    plan = [
+        {"emit": init()},
+        {"emit": result()},
+        {"sleep": 0.15},
+        {"emit": text("second turn")},
+        {"sleep": 0.6},
+        {"emit": result()},
+        {"exit": 0},
+    ]
+    code, verdict, out, _ = run(session_script, tmp_path, plan, config)
+    assert code == 0
+    assert verdict["outcome"] == "ok"
+    assert verdict["trip"] is None
+    assert "second turn" in out.decode()
+
+
+def test_hung_background_task_after_result_trips_tool_pending(
+    session_script: Path, tmp_path: Path
+) -> None:
+    # A background task that never finishes after a result trips tool_pending
+    # (hang, EXIT_HANG) rather than post_result (ok, exit 0).
+    config = WatchdogConfig(
+        idle_free=0.3, idle_tooled=1.0, grace=0.3, kill_after=0.5, poll=0.05
+    )
+    plan = [
+        {"emit": init()},
+        {"emit": {"type": "system", "subtype": "task_started", "task_id": "bg1"}},
+        {"emit": result()},
+        {"sleep": 30},
+    ]
+    code, verdict, _, elapsed = run(session_script, tmp_path, plan, config)
+    assert code == EXIT_HANG
+    assert verdict["outcome"] == "hang"
+    assert verdict["trip"] == "tool_pending"
+    assert [p["id"] for p in verdict["pending_tools"]] == ["bg1"]
+    assert verdict["pending_tools"][0]["name"] == "background_task"
+    assert elapsed >= config.idle_tooled
+
+
 def test_sigterm_ignored_escalates_to_sigkill(
     session_script: Path, tmp_path: Path
 ) -> None:

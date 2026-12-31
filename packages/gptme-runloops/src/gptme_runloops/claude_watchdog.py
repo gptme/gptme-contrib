@@ -100,14 +100,14 @@ class StreamState:
 
     pending_tools: dict[str, tuple[str, float]] = field(default_factory=dict)
     """Pending tool call id -> (tool name, monotonic time the call was seen)."""
+    pending_tasks: dict[str, float] = field(default_factory=dict)
+    """Pending background task id -> monotonic time the task was seen."""
     events: int = 0
     result_seen: bool = False
     result_is_error: bool = False
 
     def observe(self, line: bytes | str, now: float) -> None:
         """Update the state from one stdout line. Non-JSON lines are ignored."""
-        if self.result_seen:
-            return
         if isinstance(line, bytes):
             line = line.decode(errors="replace")
         line = line.strip()
@@ -121,7 +121,19 @@ class StreamState:
             return
         self.events += 1
         ev_type = ev.get("type")
-        if ev_type == "assistant":
+        if ev_type != "result" and self.result_seen:
+            # A non-final result was followed by more stream activity (for
+            # example a background task finishing and starting a new turn).
+            self.result_seen = False
+            self.result_is_error = False
+        if ev_type == "system":
+            subtype = ev.get("subtype")
+            tid = ev.get("task_id")
+            if subtype == "task_started" and isinstance(tid, str) and tid:
+                self.pending_tasks[tid] = now
+            elif subtype == "task_notification" and isinstance(tid, str):
+                self.pending_tasks.pop(tid, None)
+        elif ev_type == "assistant":
             for block in _content_blocks(ev):
                 if block.get("type") == "tool_use":
                     uid = block.get("id")
@@ -143,12 +155,23 @@ class StreamState:
                 ev.get("subtype") not in (None, "success")
             )
 
+    def has_pending(self) -> bool:
+        """True while any tool call or background task is still open."""
+        return bool(self.pending_tools or self.pending_tasks)
+
     def pending_summary(self, now: float) -> list[dict[str, Any]]:
-        """Pending tool calls, oldest first, for the verdict."""
-        items = sorted(self.pending_tools.items(), key=lambda kv: kv[1][1])
+        """Pending tool calls and background tasks, oldest first, for the verdict."""
+        items: list[tuple[str, str, float]] = [
+            (uid, name, started) for uid, (name, started) in self.pending_tools.items()
+        ]
+        items.extend(
+            (tid, "background_task", started)
+            for tid, started in self.pending_tasks.items()
+        )
+        items.sort(key=lambda item: item[2])
         return [
             {"id": uid, "name": name, "age_seconds": round(now - started, 1)}
-            for uid, (name, started) in items
+            for uid, name, started in items
         ]
 
 
@@ -376,7 +399,7 @@ def run_watchdog(
                 # After a result the earlier result deadline still applies.
                 since = result_at if result_at is not None else eof_at
                 if now - since >= config.grace:
-                    trip = "post_result" if state.result_seen else "eof_no_exit"
+                    trip = "post_result" if result_at is not None else "eof_no_exit"
                     what = (
                         "'result' event seen"
                         if result_at is not None
@@ -391,7 +414,7 @@ def run_watchdog(
                 reason = f"'result' event seen but process still running after {config.grace:g}s"
                 break
             idle_seconds = now - last_line
-            pending = bool(state.pending_tools)
+            pending = state.has_pending()
             limit = config.idle_tooled if pending else config.idle_free
             # Output already buffered but not yet consumed is not silence:
             # relay it first instead of tripping on a stale last_line.
@@ -428,10 +451,13 @@ def run_watchdog(
                 continue
             last_line = time.monotonic()
             writer.put(raw)
-            was_result = state.result_seen
+            was_result = result_at is not None
             state.observe(raw, last_line)
-            if state.result_seen and not was_result:
-                result_at = last_line
+            if state.result_seen and not state.pending_tasks:
+                if not was_result:
+                    result_at = last_line
+            else:
+                result_at = None
 
         if trip is not None:
             _log(f"{reason}; terminating session process group", err)
