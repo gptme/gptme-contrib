@@ -798,6 +798,7 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Do not submit" [ref=e1]\n', "click the submit button"),
         ('- button "Do not archive (yet)" [ref=e1]\n', "archive"),
         ('- button "(Don\'t archive)" [ref=e1]\n', "archive"),
+        ('- button "Account (sign out)" [ref=e1]\n', "sign in"),
         ('- link "Don\'t open" [ref=e1]\n', "open the link"),
         ('- button "Don\'t save" [ref=e1]\n', "click save"),
         ('- button "Submit" [ref=e1]\n', "please do not submit"),
@@ -882,6 +883,7 @@ def test_browser_act_says_that_an_exclusion_is_not_supported(
         ('- button "Don\'t save" [ref=e1]\n', "press the button", "[ref=e1]"),
         # A note in brackets does not negate the label.
         ('- button "Archive (not recommended)" [ref=e1]\n', "archive", "[ref=e1]"),
+        ('- button "Continue (opens pop-up)" [ref=e1]\n', "continue", "[ref=e1]"),
         ('- link "Sign up" [ref=e1]\n', "open the link", "[ref=e1]"),
         ('- link "Open pop-up" [ref=e1]\n', "open the link", "[ref=e1]"),
         # The action word is itself the label.

@@ -321,8 +321,15 @@ def _means_otherwise(query: str, name: str) -> bool:
     This does not parse sentences. An exclusion ("Save, not the link"), or an
     "out", "off", "up" or "down" the name lacks, is refused, never guessed at.
     """
-    q_words, n_words = _words(query), _words(name)
+    q_words = _words(query)
     generic = _FILLER_WORDS | _ROLE_WORDS
+
+    def unasked(note: re.Match[str]) -> str:
+        return note[0] if set(_words(note[0])) & set(q_words) - generic else " "
+
+    # A note in brackets that the request doesn't mention says nothing about the
+    # action: "Email (not required)", "Continue (opens pop-up)".
+    n_words = _words(re.sub(r"\([^()]*\)", unasked, name)) or _words(name)
     same = set(q_words) & set(n_words) - generic
     # In "click the submit button", "submit" is the label; in "open the link",
     # "open" is not, unless the name negates it.
@@ -338,9 +345,7 @@ def _means_otherwise(query: str, name: str) -> bool:
     # "sign in" for "Sign in or sign up": the label holds the whole request.
     quoted = _contains(n_words, label)
 
-    # A note in brackets says nothing about the action: "Email (not required)".
-    unnoted = _words(re.sub(r"\([^()]*\)", " ", name)) or n_words
-    if not _NEGATIONS.isdisjoint(q_words + unnoted):
+    if not _NEGATIONS.isdisjoint(q_words + n_words):
         # A negation is only ever part of a label ("click don't save"), which
         # may be followed by where it is ("click not now in the header").
         rest = label[len(n_words) :]
