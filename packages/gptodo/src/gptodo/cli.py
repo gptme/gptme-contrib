@@ -138,6 +138,7 @@ from gptodo.stores import (
     is_claimed,
     load_store_keyed_tasks,
     owning_store_id,
+    route_task_ids,
     use_named_store,
     use_owning_store,
 )
@@ -6447,6 +6448,13 @@ def _execute_task_agent(
     """
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
+    # Resolve the task without repointing the caller's workspace or session registry.
+    store = None
+    if stores := get_task_stores_or_usage_error():
+        try:
+            (store, tasks_dir), (task_id,) = route_task_ids([task_id], stores)
+        except ValueError as e:
+            raise click.UsageError(str(e)) from e
 
     # Check concurrency limit for background spawns
     if background and max_concurrent > 0:
@@ -6518,7 +6526,7 @@ Focus on making progress on this task. When done, summarize what you accomplishe
     from typing import Literal, cast
 
     session = spawn_agent(
-        task_id=task.name,
+        task_id=f"{store}:{task.name}" if store else task.name,
         prompt=prompt,
         agent_type=cast(Literal["general", "explore", "plan", "execute"], agent_type),
         backend=cast(Literal["gptme", "claude"], backend),

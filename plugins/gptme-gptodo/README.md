@@ -26,6 +26,11 @@ tool:
 The tool also gives the model instructions for working as a coordinator: break the work
 down, delegate focused sub-tasks, monitor them, then synthesize the results.
 
+With named task stores (`GPTODO_TASKS_PATH`), filtered listings and delegated
+sessions retain `store:task-id` identities. Delegation resolves the task in its
+owning store but runs the agent and keeps its session in the caller's workspace,
+so `list_agents()` and `check_agent()` still find it there.
+
 ## Requirements
 
 - gptme

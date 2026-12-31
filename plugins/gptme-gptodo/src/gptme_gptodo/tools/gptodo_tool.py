@@ -261,7 +261,11 @@ def list_tasks(state: str = "active") -> str:
     if not ok:
         return output
     tasks = [t for t in json.loads(output)["tasks"] if t["state"] == wanted]
-    lines = [f"{t['name']} ({t['priority'] or 'no priority'})" for t in tasks]
+    lines = [
+        f"{t['store'] + ':' if t.get('store') else ''}{t['name']} "
+        f"({t['priority'] or 'no priority'})"
+        for t in tasks
+    ]
     return "\n".join([f"{len(tasks)} {wanted} tasks", *lines])
 
 

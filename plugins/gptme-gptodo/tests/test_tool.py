@@ -118,8 +118,9 @@ def test_delegate_without_a_task_creates_one_and_runs_it(workspace):
     assert (session["session_id"], session["status"]) == (session_id, "completed")
 
 
-def test_failed_background_agent_is_visible_and_can_be_retried(workspace):
-    """Use a real, isolated tmux; the agent is a deterministic stand-in."""
+@pytest.fixture
+def isolated_tmux(workspace):
+    """Route real tmux calls to a private socket, and always clean it up."""
     tmux = shutil.which("tmux")
     if not tmux:
         pytest.skip("tmux is required for background delegation")
@@ -131,41 +132,108 @@ def test_failed_background_agent_is_visible_and_can_be_retried(workspace):
         f'#!/bin/sh\nexec {shlex.quote(tmux)} -L {socket} -f /dev/null "$@"\n'
     )
     tmux_shim.chmod(0o755)
-    agent = bin_dir / "gptme"
-    agent.write_text("#!/bin/sh\necho 'agent failed after starting'\nexit 1\n")
     try:
-        output = gptodo_tool.delegate("Inspect the failed run")
-        session_id = _session_id(output)
-        deadline = time.monotonic() + 10
-        while True:
-            (session,) = json.loads(gptodo_tool.list_agents())
-            if session["status"] != "running":
-                break
-            assert time.monotonic() < deadline, session
-            time.sleep(0.1)
-
-        assert session["status"] == "failed"
-        assert session["task_id"] == "inspect-the-failed-run"
-        status = gptodo_tool.check_agent(session_id)
-        assert "Status: failed" in status
-        assert "agent failed after starting" in status
-        assert "inspect-the-failed-run" in gptodo_tool.list_tasks("waiting")
-        task = workspace / "tasks" / "inspect-the-failed-run.md"
-        assert "state: waiting" in task.read_text()
-
-        # The coordinator explicitly retries the same task, without making a duplicate.
-        agent.write_text("#!/bin/sh\necho 'retry succeeded'\n")
-        retry = gptodo_tool.delegate(
-            "Retry after checking the partial work",
-            task_id=session["task_id"],
-            background=False,
-        )
-        assert "Status: completed" in gptodo_tool.check_agent(_session_id(retry))
-        assert len(list((workspace / "tasks").glob("*.md"))) == 1
+        yield
     finally:
         subprocess.run(
             [tmux, "-L", socket, "kill-server"], capture_output=True, check=False
         )
+
+
+def _finished_session():
+    deadline = time.monotonic() + 10
+    while True:
+        (session,) = json.loads(gptodo_tool.list_agents())
+        if session["status"] != "running":
+            return session
+        assert time.monotonic() < deadline, session
+        time.sleep(0.1)
+
+
+def test_failed_background_agent_is_visible_and_can_be_retried(
+    workspace, isolated_tmux
+):
+    """Use a real, isolated tmux; the agent is a deterministic stand-in."""
+    agent = workspace.parent / "bin" / "gptme"
+    agent.write_text("#!/bin/sh\necho 'agent failed after starting'\nexit 1\n")
+    output = gptodo_tool.delegate("Inspect the failed run")
+    session_id = _session_id(output)
+    session = _finished_session()
+    assert session["status"] == "failed"
+    assert session["task_id"] == "inspect-the-failed-run"
+    status = gptodo_tool.check_agent(session_id)
+    assert "Status: failed" in status
+    assert "agent failed after starting" in status
+    assert "inspect-the-failed-run" in gptodo_tool.list_tasks("waiting")
+    task = workspace / "tasks" / "inspect-the-failed-run.md"
+    assert "state: waiting" in task.read_text()
+
+    # The coordinator explicitly retries the same task, without making a duplicate.
+    agent.write_text("#!/bin/sh\necho 'retry succeeded'\n")
+    retry = gptodo_tool.delegate(
+        "Retry after checking the partial work",
+        task_id=session["task_id"],
+        background=False,
+    )
+    assert "Status: completed" in gptodo_tool.check_agent(_session_id(retry))
+    assert len(list((workspace / "tasks").glob("*.md"))) == 1
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("external_store", [False, True])
+@pytest.mark.parametrize("selector", [None, "work:some-work", "some-work"])
+def test_delegate_with_named_store(
+    workspace, monkeypatch, request, background, external_store, selector
+):
+    if background:
+        request.getfixturevalue("isolated_tmux")
+    root = workspace.parent / "external" if external_store else workspace
+    tasks = root / "tasks"
+    tasks.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={tasks}")
+    agent = workspace.parent / "bin" / "gptme"
+    agent.write_text('#!/bin/sh\nprintf "agent cwd: %s\\n" "$PWD"\n')
+    if selector:
+        assert gptodo_tool.add_task("Some work") == "Created task: work:some-work"
+
+    output = gptodo_tool.delegate("Some work", task_id=selector, background=background)
+    session_id = _session_id(output)
+    session = _finished_session()
+    assert session["task_id"] == "work:some-work"
+    assert session["status"] == "completed"
+    status = gptodo_tool.check_agent(session_id)
+    assert f"agent cwd: {workspace}" in status
+    assert (tasks / "some-work.md").exists()
+    assert (workspace / "state" / "sessions" / f"{session_id}.json").exists()
+
+
+def test_filtered_tasks_preserve_store_identity(workspace, monkeypatch):
+    local = workspace / "tasks"
+    team = workspace.parent / "team" / "tasks"
+    team.mkdir(parents=True)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={local}{os.pathsep}team={team}")
+    for store in ("work", "team"):
+        subprocess.run(
+            [
+                "gptodo",
+                "add",
+                "--store",
+                store,
+                "--state",
+                "waiting",
+                "--waiting-for",
+                "fixture",
+                "--",
+                "Some work",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    output = gptodo_tool.list_tasks("waiting")
+    assert "2 waiting tasks" in output
+    assert "work:some-work (medium)" in output
+    assert "team:some-work (medium)" in output
 
 
 def test_delegate_for_an_existing_task(workspace):
