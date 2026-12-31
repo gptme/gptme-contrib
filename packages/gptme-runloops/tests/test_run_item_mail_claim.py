@@ -293,6 +293,7 @@ def test_the_prompt_names_mail_about_a_pull_request(tmp_path) -> None:
     assert '"file": "20261230-m1.md"' in plan.prompt
     assert '"subject": "redo the parser"' in plan.prompt
     assert '"reply_expected": false' in plan.prompt
+    assert "each `file` as MSG_FILE below" in plan.prompt
 
 
 def test_a_prompt_without_mail_has_no_mail_block(tmp_path) -> None:
