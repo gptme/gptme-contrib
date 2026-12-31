@@ -800,6 +800,20 @@ def test_own_push_without_a_failed_try_is_found(pr, tries):
 
 
 @_needs_jq
+def test_push_of_a_commit_created_in_an_earlier_try_starts_again(pr, tries):
+    """Documented limit: commit dates cannot identify a later push of old work."""
+    tries()
+    pr.push("bot")
+    old_commit_date = pr.commits[-1]["commit"]["committer"]["date"]
+    tries()
+    # The next attempt pushes an existing commit with its original timestamp.
+    pr.push("bot")
+    pr.commits[-1]["commit"]["committer"]["date"] = old_commit_date
+    pr._save(pr._now())
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
 def test_own_push_with_unreadable_retry_state_is_still_discovered(
     workspace, monkeypatch, pr
 ):

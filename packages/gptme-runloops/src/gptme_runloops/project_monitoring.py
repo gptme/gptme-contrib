@@ -738,7 +738,9 @@ class ProjectMonitoringRun(BaseRunLoop):
         Such an update must not start the item's retry count again. False if
         there was no failed try, or if a lookup fails. Changes that leave no
         comment, review or commit (a label, the description) aren't looked for:
-        the item keeps its count then, and the next try sees them.
+        the item keeps its count then, and the next try sees them. A commit
+        created in an earlier try and pushed in this one starts the count again:
+        commit dates cannot prove when an existing commit was pushed.
         """
         began = self._unfinished.last_try("pr_update", repo, pr_number)
         if began is None or not last_seen:
