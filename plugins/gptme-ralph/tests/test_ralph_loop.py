@@ -369,6 +369,50 @@ class TestRunLoop:
         assert result.status == "failed"
         assert "No steps found" in result.error
 
+    @pytest.mark.parametrize("background", [False, True])
+    def test_indented_numbered_plan_is_not_virtually_converted(
+        self, workspace, background
+    ):
+        content = "  1. Build\n  2. Test\n"
+        result = _run(workspace, content, background=background)
+        assert result.status == "failed"
+        assert "No steps found" in result.error
+        assert (workspace / "plan.md").read_text(encoding="utf-8") == content
+
+    @pytest.mark.parametrize(
+        "background,max_iterations", [(False, 1), (False, 3), (True, 3)]
+    )
+    def test_agent_erasing_plan_is_not_completion(
+        self, workspace, fake_cli, monkeypatch, background, max_iterations
+    ):
+        fake_cli(
+            "claude",
+            "from pathlib import Path\nPath('plan.md').write_text('# Plan\\n')",
+        )
+        fake_cli(
+            "tmux",
+            "import pathlib, subprocess, sys\n"
+            "out = subprocess.run([sys.argv[-1]], capture_output=True, text=True)\n"
+            "pathlib.Path('log').write_text(out.stdout + out.stderr)\n"
+            "pathlib.Path('exit-code').write_text(str(out.returncode))\n",
+        )
+        monkeypatch.chdir(workspace)
+        result = _run(
+            workspace,
+            "- [ ] One\n- [ ] Two\n",
+            background=background,
+            max_iterations=max_iterations,
+        )
+        if background:
+            assert "Background Ralph Loop started" in result
+            log = (workspace / "log").read_text(encoding="utf-8")
+            assert "All steps completed!" not in log
+            assert "No steps found" in log
+            assert (workspace / "exit-code").read_text(encoding="utf-8") == "1"
+        else:
+            assert result.status == "failed"
+            assert "No steps found" in result.error
+
     def test_background_loop_runs_every_step(self, workspace, fake_cli, monkeypatch):
         # Runs the script right away instead of in a session.
         fake_cli(
@@ -554,6 +598,16 @@ class TestGeneratedPlan:
         assert Path(plan).read_text(encoding="utf-8") == generated.replace(
             "1. Build", "1. [x] Build"
         )
+
+    def test_fenced_example_without_actual_steps_uses_fallback(
+        self, workspace, fake_cli
+    ):
+        output = "# Demo\n\n## Notes\n```markdown\n- [ ] Example\n```"
+        fake_cli("claude", f"print({output!r})")
+        _, plan = create_project("Demo", str(workspace), backend="claude")
+        saved = Path(plan).read_text(encoding="utf-8")
+        assert "Example" not in saved
+        assert len(Plan.from_markdown(saved).steps) == 5
 
     def test_identical_regenerated_plan_is_kept(self, workspace, fake_cli):
         generated = "# Plan\n\n- [ ] Add endpoint\n- [ ] Add tests\n"

@@ -85,7 +85,7 @@ class Plan:
     @classmethod
     def from_markdown(cls, content: str) -> Plan:
         """Parse a plan from markdown format."""
-        lines = _with_checkboxes(content.strip().split("\n"))
+        lines = _with_checkboxes(content.split("\n"))
 
         # Extract title (first heading)
         title = "Implementation Plan"
@@ -465,7 +465,7 @@ def _run_sync_loop(
         plan_content = plan_path.read_text(encoding="utf-8")
         plan = Plan.from_markdown(plan_content)
 
-        if not success:
+        if not success or not plan.steps:
             return LoopResult(
                 spec_file=str(spec_path),
                 plan_file=str(plan_path),
@@ -476,7 +476,11 @@ def _run_sync_loop(
                 backend=backend,
                 status="failed",
                 output="\n\n".join(outputs),
-                error=f"Step {step.number} failed",
+                error=(
+                    f"No steps found in {plan_path} after step {step.number}"
+                    if not plan.steps
+                    else f"Step {step.number} failed"
+                ),
             )
 
     completed_after = sum(1 for s in plan.steps if s.status == "completed")
@@ -538,6 +542,8 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[2])
 from gptme_ralph.tools.ralph_loop import Plan
 plan = Plan.from_markdown(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not plan.steps:
+    sys.exit("No steps found in " + sys.argv[1])
 print(sum(step.status == "pending" for step in plan.steps))
 ' "$PLAN_FILE" {shlex.quote(str(Path(__file__).resolve().parents[2]))}) || exit 1
     if [ "$pending" -eq 0 ]; then
@@ -1107,19 +1113,21 @@ def _extract_plan_from_output(output: str) -> str | None:
     # when there is no executable plan outside fences; inner examples in a
     # real plan must keep their delimiters and remain non-executable.
     if not Plan.from_markdown(output).steps:
-        for i, line in enumerate(lines):
-            opening = re.fullmatch(r"\s*(`{3,}|~{3,})(?:markdown|md)?\s*", line)
-            if not opening:
-                continue
-            fence = opening.group(1)
-            for j in range(i + 1, len(lines)):
-                if re.fullmatch(
-                    rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*", lines[j]
-                ):
-                    plan = _extract_plan_from_output("\n".join(lines[i + 1 : j]))
-                    if plan:
-                        return plan
-                    break
+        content_lines = [
+            i
+            for i, line in enumerate(lines)
+            if line.strip() and not is_noise_line(line)
+        ]
+        if len(content_lines) >= 2:
+            first, last = content_lines[0], content_lines[-1]
+            opening = re.fullmatch(r"\s*(`{3,}|~{3,})(?:markdown|md)?\s*", lines[first])
+            if opening:
+                fence = opening.group(1)
+                closing = re.fullmatch(
+                    rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*", lines[last]
+                )
+                if closing:
+                    return _extract_plan_from_output("\n".join(lines[first + 1 : last]))
 
     outside_fences = dict(_unfenced_lines(lines))
     # Find the start of the plan - look for plan-specific heading patterns
