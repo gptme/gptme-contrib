@@ -78,12 +78,13 @@ class UnfinishedWork:
         """The work for this session: *found*, plus earlier items due for a retry."""
         now = time.time()
         entries = self._load()
-        new = {_key(item): item for item in found if item.item_type not in _FOUND_AGAIN}
+        # Discovery finds a stored item again only when something new happened to
+        # it, so it counts as new work with all its tries.
+        for item in found:
+            entries.pop(_key(item), None)
 
         retries = []
         for key, entry in list(entries.items()):
-            if key in new:
-                continue
             if now - entry.first_try > _GIVE_UP_AFTER:
                 logger.error("Giving up on %s after %d tries", key, entry.tries)
                 del entries[key]

@@ -166,6 +166,15 @@ def test_item_is_given_up_after_a_week(tmp_path, clock):
     assert _numbers(work.begin([_item(1)])) == [1]
 
 
+def test_new_activity_starts_the_tries_again(tmp_path, clock):
+    work = UnfinishedWork(tmp_path / "work.json")
+    work.begin([_item(1)])
+    clock[0] += 6 * 24 * 3600
+    assert work.begin([_item(1)]) == [_item(1)]
+    clock[0] += 2 * 24 * 3600
+    assert _numbers(work.begin([])) == [1]
+
+
 def test_work_found_by_discovery_itself_is_not_kept(tmp_path, clock):
     work = UnfinishedWork(tmp_path / "work.json")
     review = _item(7, "contributor_unreviewed")
