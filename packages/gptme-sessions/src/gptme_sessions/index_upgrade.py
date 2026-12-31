@@ -169,25 +169,29 @@ def begin(conn: sqlite3.Connection) -> None:
         return
     harnesses = _steps(version, target)
     assert harnesses is not None, "the caller checked needs_rebuild()"
-    if current >= 21:
-        _ensure_turn_meta(conn)
-    conn.execute(_DUE_TABLE)
-    where, params = _touched(harnesses)
-    conn.execute(
-        "INSERT OR IGNORE INTO upgrade_due SELECT f.path FROM files f"  # noqa: S608
-        f" LEFT JOIN sessions s ON s.path = f.path WHERE {where}",
-        params,
-    )
-    # Keep work for the named harnesses visible even if a fingerprint was lost.
-    # Unnamed harnesses do not need this parser change. Without the fingerprint
-    # reparse cannot identify a bundle, so touched archived rows remain pending.
-    conn.execute(
-        "INSERT OR IGNORE INTO upgrade_due SELECT s.path FROM sessions s"  # noqa: S608
-        f" LEFT JOIN files f ON f.path = s.path WHERE f.path IS NULL AND {where}",
-        params,
-    )
-    conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (_TARGET, str(current)))
-    conn.commit()
+    # Legacy sqlite3 transaction control does not begin a transaction for DDL.
+    # Commit the schema, backfill and target together, or leave none on failure.
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        if current >= 21:
+            _ensure_turn_meta(conn)
+        conn.execute(_DUE_TABLE)
+        where, params = _touched(harnesses)
+        conn.execute(
+            "INSERT OR IGNORE INTO upgrade_due SELECT f.path FROM files f"  # noqa: S608
+            f" LEFT JOIN sessions s ON s.path = f.path WHERE {where}",
+            params,
+        )
+        # Keep work for the named harnesses visible even if a fingerprint was lost.
+        # Unnamed harnesses do not need this parser change. Without the fingerprint
+        # reparse cannot identify a bundle, so touched archived rows remain pending.
+        conn.execute(
+            "INSERT OR IGNORE INTO upgrade_due SELECT s.path FROM sessions s"  # noqa: S608
+            f" LEFT JOIN files f ON f.path = s.path WHERE f.path IS NULL AND {where}",
+            params,
+        )
+        conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (_TARGET, str(current)))
 
 
 def due(conn: sqlite3.Connection) -> set[str]:

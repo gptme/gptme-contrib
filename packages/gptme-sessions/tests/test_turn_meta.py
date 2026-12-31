@@ -184,3 +184,108 @@ def test_search_matches_with_and_without_turn_meta_and_upgrades_in_place(
 
     after_upgrade = [session_index.search_index(path=index_path, **q) for q in queries]
     assert after_upgrade == with_meta
+
+
+@pytest.mark.parametrize("failure", ["trigger", "backfill", "interrupt"])
+@pytest.mark.parametrize("already_in_transaction", [False, True])
+def test_failed_upgrade_keeps_old_search_and_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    already_in_transaction: bool,
+) -> None:
+    index_path = tmp_path / "index.db"
+    source = _write_gptme_session(
+        tmp_path / "logs",
+        "2026-12-30-alpha",
+        [
+            {"role": "user", "content": "Investigate perf bottleneck"},
+            {"role": "assistant", "content": "Found perf issue"},
+        ],
+    )
+    session_index.build_index(index_path, paths=[source])
+    before = session_index.search_index("perf", path=index_path)
+    assert before.results
+    with sqlite3.connect(index_path) as conn:
+        for name in ("turn_meta_ai", "turn_meta_ad", "turn_meta_au"):
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.execute("DROP TABLE turn_meta")
+        conn.execute("UPDATE meta SET value = '20' WHERE key = 'version'")
+    conn.close()
+
+    connect = session_index._connect_writer
+    opened: list[sqlite3.Connection] = []
+
+    def failing_writer(
+        path: Path, fresh: bool, carry: Path, *, stage: bool = False
+    ) -> tuple[sqlite3.Connection, int]:
+        writer, carried = connect(path, fresh, carry, stage=stage)
+        opened.append(writer)
+        if already_in_transaction:
+            writer.execute("INSERT INTO meta VALUES ('test_pending', '1')")
+        assert writer.in_transaction == already_in_transaction
+
+        def authorize(
+            action: int,
+            arg1: str | None,
+            arg2: str | None,
+            db: str | None,
+            trigger: str | None,
+        ) -> int:
+            denied = (
+                failure == "trigger"
+                and action == sqlite3.SQLITE_CREATE_TRIGGER
+                and arg1 == "turn_meta_ad"
+            ) or (
+                failure == "backfill"
+                and action == sqlite3.SQLITE_INSERT
+                and arg1 == "turn_meta"
+                and trigger is None
+            )
+            return sqlite3.SQLITE_DENY if denied else sqlite3.SQLITE_OK
+
+        def trace(sql: str) -> None:
+            if failure == "interrupt" and sql.startswith("INSERT OR IGNORE INTO turn_meta"):
+                writer.set_progress_handler(lambda: 1, 1)
+
+        writer.set_authorizer(authorize)
+        writer.set_trace_callback(trace)
+        return writer, carried
+
+    try:
+        with monkeypatch.context() as failing:
+            failing.setattr(session_index, "_connect_writer", failing_writer)
+            with pytest.raises(sqlite3.DatabaseError):
+                session_index.build_index(index_path, paths=[source])
+            assert not opened[-1].in_transaction
+    finally:
+        for writer in opened:
+            writer.close()
+
+    with sqlite3.connect(index_path) as conn:
+        assert session_index._stored_version(conn) == 20
+        assert (
+            conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'turn_meta%'").fetchall()
+            == []
+        )
+        assert (
+            conn.execute(
+                "SELECT value FROM meta WHERE key IN ('upgrading_to', 'test_pending')"
+            ).fetchall()
+            == []
+        )
+    conn.close()
+    assert session_index.search_index("perf", path=index_path, allow_older=True) == before
+
+    stats = session_index.build_index(index_path, paths=[source])
+    assert stats.indexed == 0  # retry backfills metadata without rereading transcripts
+    with sqlite3.connect(index_path) as conn:
+        assert session_index._stored_version(conn) == session_index.INDEX_VERSION
+        assert (
+            conn.execute("SELECT id, session_key, seq, role FROM turn_meta ORDER BY id").fetchall()
+            == conn.execute(
+                "SELECT id, session_key, seq, role FROM turn_rows ORDER BY id"
+            ).fetchall()
+        )
+    conn.close()
+    assert session_index.search_index("perf", path=index_path).results == before.results
