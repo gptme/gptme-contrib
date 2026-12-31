@@ -277,6 +277,18 @@ def test_codex_code_mode_reads_a_quoted_cmd_key(tmp_path, source, label) -> None
         # JavaScript escapes are decoded, so the second line is a command.
         (r"await tools.exec_command({cmd: 'cd x\ngh pr create'});", "ship"),
         (r"await tools.exec_command({cmd: `cd x\ngit push`});", "engage"),
+        # Escapes that JavaScript allows and JSON does not.
+        (r"""await tools.exec_command({cmd: "echo don\'t\ngit push"});""", "observe"),
+        (r"""await tools.exec_command({cmd: "echo \'a\'\ngit push"});""", "engage"),
+        (
+            r"""await tools.exec_command({cmd: "echo \x41 \ud83d\ude00\ngit push"});""",
+            "engage",
+        ),
+        # Only a part of the command is written in the call.
+        ('await tools.exec_command({cmd: "cd x && " + push});', "unknown"),
+        ('await tools.exec_command({cmd: "git push" + flags});', "engage"),
+        ("await tools.exec_command({cmd: `${c}`});", "unknown"),
+        ("await tools.exec_command({cmd: `cd ${d} && ${c}`});", "unknown"),
         # Mentions that run nothing.
         ("// tools.exec_command(a)\ntext(1);", "observe"),
         ("text('tools.exec_command(a)');", "observe"),

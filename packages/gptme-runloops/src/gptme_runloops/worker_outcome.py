@@ -127,10 +127,14 @@ def _iter_bash_commands(lines: Iterable[str]) -> Iterator[str]:
 
 # Models write the code-mode object key either bare (``{cmd: ...}``) or
 # JSON-style (``{"cmd": ...}``), and the value in any of the three quotes.
+# Group 2 is empty when more follows (``"cd x && " + push``), so the literal is
+# only a part of the command.
 _CODEX_CMD_RE = re.compile(
-    r"""\bcmd["']?\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)""",
+    r"""\bcmd["']?\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)(\s*[,}])?""",
     re.DOTALL,
 )
+# ``${...}`` in a template string where the shell expects a command to start.
+_TEMPLATE_COMMAND_RE = re.compile(r"(?:^|[;&|(\n])\s*\$\{")
 
 # The call whose argument object holds the command that runs. A ``cmd`` key
 # anywhere else in the script (a comment, a data object) runs nothing.
@@ -142,27 +146,26 @@ _SHELL_WRAPPERS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 _SHELL_INLINE_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 
 
-_JS_ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))", re.DOTALL)
+_JS_ESCAPE_RE = re.compile(
+    r"\\(?:u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\}|x([0-9a-fA-F]{2})|(.))", re.DOTALL
+)
 _JS_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
 
 
 def _js_escape(match: re.Match[str]) -> str:
-    code = match[1] or match[2]
+    code = match[1] or match[2] or match[3]
     if code:
-        return chr(int(code, 16))
-    if match[3] == "\n":  # a line continuation
+        value = int(code, 16)
+        # Half of a surrogate pair can't be encoded; no command name needs one.
+        return "?" if 0xD800 <= value <= 0xDFFF or value > 0x10FFFF else chr(value)
+    if match[4] == "\n":  # a line continuation
         return ""
-    return _JS_ESCAPES.get(match[3], match[3])
+    return _JS_ESCAPES.get(match[4], match[4])
 
 
 def _codex_cmd_string(literal: str) -> str:
     """Decode the quoted ``cmd`` value found in code-mode JavaScript."""
-    if literal[0] in "'`":
-        return _JS_ESCAPE_RE.sub(_js_escape, literal[1:-1])
-    try:
-        return json.loads(literal)
-    except json.JSONDecodeError:
-        return literal[1:-1]
+    return _JS_ESCAPE_RE.sub(_js_escape, literal[1:-1])
 
 
 def _codex_cmd_literals(source: str) -> Iterator[str | None]:
@@ -198,8 +201,13 @@ def _codex_cmd_literals(source: str) -> Iterator[str | None]:
                 continue
             i, obj = _js_object_end(source, call.end() - 1)  # from the brace
             literals = _CODEX_CMD_RE.findall(obj)
-            for literal in literals:
-                yield _codex_cmd_string(literal)
+            for literal, end_of_value in literals:
+                command = _codex_cmd_string(literal)
+                yield command
+                if not end_of_value or (
+                    literal[0] == "`" and _TEMPLATE_COMMAND_RE.search(command)
+                ):
+                    yield None  # part of the command is not in the literal
             if not literals:
                 yield None
         else:
