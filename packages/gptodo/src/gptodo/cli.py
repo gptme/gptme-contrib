@@ -7058,11 +7058,19 @@ def kill_cmd(session_id: str):
     """
     repo_root = find_repo_root(Path.cwd())
 
+    # check_session first: an agent that ended by itself keeps its own result.
+    session = check_session(session_id, repo_root)
+    if session is None:
+        console.print(f"[red]✗ Session not found:[/] {session_id}")
+        sys.exit(1)
+    if session.status != "running":
+        console.print(f"[dim]Session already ended:[/] {session_id} ({session.status})")
+        return
+
     if kill_session(session_id, repo_root):
         console.print(f"[green]✓ Killed session:[/] {session_id}")
     else:
         console.print(f"[red]✗ Could not kill session:[/] {session_id}")
-        console.print("  Session may not exist or already stopped")
         sys.exit(1)
 
 

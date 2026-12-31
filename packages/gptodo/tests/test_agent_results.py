@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner, Result
 
 from gptodo.cli import cli
-from gptodo.subagent import AgentSession, check_session, save_session
+from gptodo.subagent import AgentSession, check_session, load_session, save_session
 
 
 @pytest.fixture
@@ -95,3 +95,28 @@ def test_parallel_loop_counts_the_agents_that_started(
     monkeypatch.setattr("gptodo.cli.spawn_agent", lambda **kwargs: session)
     result = _run("loop", "--parallel", "2")
     assert "Spawned 0 of 1 agents" in result.output
+
+
+@pytest.mark.parametrize(("status", "stored"), [("running", "completed"), ("failed", "failed")])
+def test_kill_leaves_an_ended_session_as_it_is(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, status: str, stored: str
+) -> None:
+    _session(repo, "done\nEXIT_CODE=0\n", status=status)
+    monkeypatch.setattr("gptodo.subagent.subprocess.run", lambda *a, **k: MagicMock(returncode=1))
+    result = _run("kill", "agent_1")
+    assert result.exit_code == 0, result.output
+    session = load_session("agent_1", repo)
+    assert session is not None and session.status == stored
+
+
+def test_kill_that_fails_exits_1_and_keeps_the_session_running(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _session(repo, "working")
+    monkeypatch.setattr(
+        "gptodo.subagent.subprocess.run",
+        lambda cmd, **k: MagicMock(returncode=1 if "kill-session" in cmd else 0),
+    )
+    assert _run("kill", "agent_1").exit_code == 1
+    session = load_session("agent_1", repo)
+    assert session is not None and session.status == "running"

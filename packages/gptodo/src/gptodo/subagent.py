@@ -602,11 +602,13 @@ def kill_session(session_id: str, workspace: Path | None = None) -> bool:
             ["tmux", "kill-session", "-t", session.tmux_session],
             capture_output=True,
         )
+        if result.returncode != 0:
+            return False
 
         session.status = "killed"
         session.completed_at = datetime.now(timezone.utc).isoformat()
         save_session(session, workspace)
-        return result.returncode == 0
+        return True
 
     return False
 

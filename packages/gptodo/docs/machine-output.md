@@ -100,7 +100,7 @@ Always pass `</dev/null` from automation to prevent stdin-read hangs.
 | 2 | Click usage error (unknown option, missing argument, invalid option choice, or invalid `add` waiting options) |
 
 `run`, `spawn`, `output` and `kill` exit 1 when the task or session does not exist, and `run`
-when the agent fails.
+when the agent fails. `kill` on a session that has already ended exits 0 and keeps its result.
 
 These are expected statuses for `add`, `edit`, and `show`, not a classification of
 unexpected failures: an unhandled exception can also exit 1. In particular,
