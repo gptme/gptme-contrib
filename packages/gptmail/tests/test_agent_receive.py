@@ -757,6 +757,7 @@ def test_first_pull_reads_each_inbox_file_once_and_sees_a_push_meanwhile(
     inbox = workspace / "messages" / "inbox"
     for i in range(20):
         publish_message(_message(subject=f"Older {i}"), inbox)
+    (inbox / "note.md").write_text("no frontmatter\n", encoding="utf-8")
     names = [f"new-{i}.md" for i in range(10)]
     rows = [{"file": n, "from": "alice", "to": "bob", "mailbox": "default"} for n in names]
     monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **kw: rows)

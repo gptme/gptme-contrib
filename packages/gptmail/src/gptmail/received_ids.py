@@ -34,8 +34,9 @@ class ReceivedIds:
         for name in names:
             if name in self._read or not name.endswith(".md"):
                 continue
-            if meta := meta_of(self._inbox / name):
-                self._read.add(name)
+            meta = meta_of(self._inbox / name)
+            self._read.add(name)  # also without frontmatter: files land here whole
+            if meta:
                 self._ids.add(
                     (
                         str(meta.get("message_id") or ""),
