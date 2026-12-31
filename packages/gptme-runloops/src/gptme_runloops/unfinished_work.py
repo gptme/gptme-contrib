@@ -4,9 +4,10 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from gptme_runloops.utils.state import atomic_write_text
 
@@ -34,6 +35,9 @@ class WorkItem:
     title: str
     url: str
     details: str
+    # Receipt for this activity cycle, carried through retries but not compared
+    # as part of the user-visible work description. Older state defaults to empty.
+    _generation: str = field(default="", compare=False, repr=False)
 
 
 @dataclass
@@ -128,6 +132,10 @@ class UnfinishedWork:
             key = _key(item)
             earlier = entries.get(key)
             tries = earlier.tries if earlier else 0
+            item = replace(
+                item,
+                _generation=earlier.item._generation if earlier else uuid4().hex,
+            )
             session.append(_with_note(item, tries))
             entries[key] = _Entry(
                 item=item,
@@ -142,7 +150,10 @@ class UnfinishedWork:
         """Forget *items*: their session succeeded."""
         entries = self._load()
         for item in items:
-            entries.pop(_key(item), None)
+            key = _key(item)
+            entry = entries.get(key)
+            if entry is not None and entry.item._generation == item._generation:
+                del entries[key]
         self._save(entries)
 
     def _load(self) -> dict[str, _Entry]:

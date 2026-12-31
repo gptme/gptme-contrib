@@ -47,7 +47,7 @@ def fake_gh(tmp_path, monkeypatch):
 import json, os, sys
 args = sys.argv[1:]
 N = int(os.environ.get("FAKE_GH_COUNT", N))
-stamp = "2026-12-31T00:00:00Z"
+stamp = os.environ.get("FAKE_GH_STAMP", "2026-12-31T00:00:00Z")
 if args[:2] in (["issue", "list"], ["pr", "list"]):
     limit = int(args[args.index("--limit") + 1]) if "--limit" in args else 30
     rows = [
@@ -61,7 +61,7 @@ elif args[:2] == ["pr", "view"]:
         "isDraft": os.environ.get("FAKE_GH_DRAFT") == "1",
         "statusCheckRollup": [{"conclusion": os.environ.get("FAKE_GH_CI", "FAILURE")}]}))
 elif args[:2] == ["api", "notifications"]:
-    print(json.dumps([{"id": "1", "reason": "mention", "unread": True, "updated_at": stamp,
+    print(json.dumps([{"id": "1", "reason": "mention", "unread": True, "updated_at": "2026-12-31T00:00:00Z",
         "repository": {"full_name": "o/r"},
         "subject": {"title": "n", "type": "Issue", "url": "https://api/repos/o/r/issues/99"}}]))
 elif args[:1] == ["api"] and args[1] == "repos/o/r/issues/1":
@@ -119,8 +119,15 @@ def test_failed_session_keeps_its_work(workspace, monkeypatch, fake_gh, failure)
     assert executor.calls == 2
 
 
+@pytest.mark.parametrize(
+    "variable,value,pending_numbers",
+    [
+        ("FAKE_GH_COUNT", "2", {2}),
+        ("FAKE_GH_STAMP", "2026-12-31T00:05:00Z", {1}),
+    ],
+)
 def test_success_acknowledges_only_the_items_in_its_prompt(
-    workspace, monkeypatch, fake_gh
+    workspace, monkeypatch, fake_gh, variable, value, pending_numbers
 ):
     fake_gh(1)
 
@@ -129,7 +136,7 @@ def test_success_acknowledges_only_the_items_in_its_prompt(
             # A second discovery under the same run lock must not let the first
             # session acknowledge work that arrived after its prompt was built.
             assert "t2" not in prompt
-            monkeypatch.setenv("FAKE_GH_COUNT", "2")
+            monkeypatch.setenv(variable, value)
             assert run.has_work()
             return ExecutionResult(0)
 
@@ -137,7 +144,7 @@ def test_success_acknowledges_only_the_items_in_its_prompt(
     assert run.run() == 0
     pending = run._unfinished.begin([])
     assert pending
-    assert {item.number for item in pending} == {2}
+    assert {item.number for item in pending} == pending_numbers
 
 
 def test_killed_run_keeps_its_work(workspace, monkeypatch, fake_gh):
@@ -284,8 +291,9 @@ def test_other_event_type_does_not_reset_a_retry(tmp_path, clock, item_type):
     assert "**Earlier tries**: 1" in work.begin([])[0].details
     assert "**Earlier tries**: 2" in work.begin([])[0].details
     mention = _item(7, "notification")
-    assert work.begin([mention]) == [mention]
-    work.finish([mention])
+    notification = work.begin([mention])
+    assert notification == [mention]
+    work.finish(notification)
     assert work.begin([]) == []
     clock[0] += 2 * 3600
     retried = work.begin([])
