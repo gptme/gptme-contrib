@@ -464,13 +464,15 @@ _personal_repos() {
             | jq -s 'add') || return
         # The authenticated listing need not contain all of the target's public
         # repos. Merge those in, then deduplicate and filter by target ownership.
-        repos=$(gh api --paginate "users/${user}/repos?type=owner&sort=pushed&per_page=100" \
-            | jq -s --argjson accessible "$repos" '$accessible + add') || return
+        repos=$({
+            printf '%s\n' "$repos"
+            gh api --paginate "users/${user}/repos?type=owner&sort=pushed&per_page=100"
+        } | jq -s 'add') || return
     fi
     jq --arg user "$user" '[.[]
         | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
         | select((.archived or .fork) | not)
-        | {nameWithOwner: .full_name, pushedAt: .pushed_at}]
+        | {nameWithOwner: .full_name, pushedAt: (.pushed_at // "")}]
         | unique_by(.nameWithOwner)' <<< "$repos"
 }
 

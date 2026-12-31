@@ -159,8 +159,9 @@ def test_rest_fallback_queries_target_user_endpoint_when_gh_user_differs(
 
 @pytest.mark.parametrize("target_user", ["bob", "alice"])
 @pytest.mark.parametrize("auth_lookup_fail", ["", "1"])
+@pytest.mark.parametrize("payload", ["normal", "large-response", "null-date"])
 def test_rest_fallback_finds_source_repo_after_full_page_of_ineligible_repos(
-    tmp_path: Path, target_user: str, auth_lookup_fail: str
+    tmp_path: Path, target_user: str, auth_lookup_fail: str, payload: str
 ) -> None:
     gh = tmp_path / "bin" / "gh"
     gh.parent.mkdir()
@@ -171,11 +172,19 @@ def test_rest_fallback_finds_source_repo_after_full_page_of_ineligible_repos(
         _repo(f"{target_user}/archived-{i}", archived=True) for i in range(50)
     ]
     eligible = [_repo(f"{target_user}/source-on-page-two")]
+    if payload == "null-date":
+        never_pushed = _repo(f"{target_user}/never-pushed")
+        never_pushed["pushed_at"] = None
+        eligible.append(never_pushed)
+    authenticated = (
+        ineligible if target_user == "bob" else [dict(repo) for repo in USER]
+    )
+    if payload == "large-response":
+        # REST metadata must travel through stdin, not a Linux-limited argv item.
+        authenticated[0]["description"] = "x" * (200 * 1024)
     # Another user's public source is not in the authenticated collaborations.
     # For our own account, the private source is only on authenticated page two.
-    (tmp_path / "user.json").write_text(
-        json.dumps(ineligible if target_user == "bob" else USER)
-    )
+    (tmp_path / "user.json").write_text(json.dumps(authenticated))
     (tmp_path / "other_user.json").write_text(
         json.dumps(ineligible if target_user == "alice" else [])
     )
@@ -201,4 +210,7 @@ def test_rest_fallback_finds_source_repo_after_full_page_of_ineligible_repos(
     )
     assert result.returncode == 0, result.stderr
     checked = {line.split()[1].rstrip(":") for line in result.stdout.splitlines()[2:]}
-    assert checked == {"gptme/gptme", f"{target_user}/source-on-page-two"}
+    expected = {"gptme/gptme", f"{target_user}/source-on-page-two"}
+    if payload == "null-date":
+        expected.add(f"{target_user}/never-pushed")
+    assert checked == expected
