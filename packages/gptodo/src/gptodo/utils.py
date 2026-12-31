@@ -1935,7 +1935,7 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
         self._archive_index: Optional[Dict[str, List[Path]]] = None
 
     def _live_path(self, name: str) -> Optional[Path]:
-        if self._lazy_live_dir is None or not isinstance(name, str) or "/" in name or "\\" in name:
+        if self._lazy_live_dir is None or not isinstance(name, str) or Path(name).name != name:
             return None
         p = self._lazy_live_dir / f"{name}.md"
         try:

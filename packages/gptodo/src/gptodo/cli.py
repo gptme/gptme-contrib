@@ -1983,7 +1983,6 @@ def check(fix: bool, done_unresolved: bool, scoped_only: bool, task_files: list[
     task_ids.update(path.stem for path, _ in scoped_load_errors)
 
     if use_lazy_live:
-        task_ids.update(task.id for task in tasks_to_validate)
         for task in tasks_to_validate:
             # Only seed live files: explicit archives must not shadow live IDs.
             if task.path.parent == tasks_dir:

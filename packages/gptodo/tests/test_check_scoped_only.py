@@ -136,7 +136,41 @@ def test_default_check_keeps_top_level_dependency_ids(
     assert default.exit_code == (0 if location == "tasks" else 1), default.output
     if location != "tasks":
         assert "Dependency 'b' not found" in default.output
-    assert scoped.exit_code == 0, scoped.output
+    assert scoped.exit_code == default.exit_code, scoped.output
+    assert scoped.output == default.output
+
+
+@pytest.mark.parametrize("location", ["tasks/sub", "elsewhere"])
+def test_noncanonical_scoped_dependencies_stay_missing(
+    tmp_path: Path, monkeypatch, location: str
+) -> None:
+    _write_task(tmp_path / "tasks" / "a.md", extra="requires: [b]\n")
+    dependency_path = tmp_path / location / "b.md"
+    _write_task(dependency_path, extra="requires: [a]\n")
+    monkeypatch.chdir(tmp_path)
+
+    runner = CliRunner()
+    files = ["tasks/a.md", str(dependency_path)]
+    default = runner.invoke(cli, ["check", *files])
+    scoped = runner.invoke(cli, ["check", "--scoped-only", *files])
+    assert default.exit_code == 1, default.output
+    assert "Dependency 'b' not found" in default.output
+    assert scoped.exit_code == default.exit_code, scoped.output
+    assert scoped.output == default.output
+
+
+@pytest.mark.skipif(len(Path(r"b\c").parts) != 1, reason="Backslash is a path separator")
+def test_scoped_only_resolves_posix_backslash_filename(tmp_path: Path, monkeypatch) -> None:
+    _write_task(tmp_path / "tasks" / "a.md", extra="requires: [b\\c]\n")
+    _write_task(tmp_path / "tasks" / r"b\c.md")
+    monkeypatch.chdir(tmp_path)
+
+    runner = CliRunner()
+    default = runner.invoke(cli, ["check", "tasks/a.md"])
+    scoped = runner.invoke(cli, ["check", "--scoped-only", "tasks/a.md"])
+    assert default.exit_code == 0, default.output
+    assert scoped.exit_code == default.exit_code, scoped.output
+    assert scoped.output == default.output
 
 
 @pytest.mark.parametrize("archive_first", [False, True])
