@@ -412,7 +412,7 @@ def pr_gh(tmp_path, monkeypatch):
     pr_file = tmp_path / "pr.json"
     gh = bin_dir / "gh"
     gh.write_text(
-        f"#!{sys.executable} -I\n"
+        f"#!{sys.executable} -I\nJQ = {_JQ!r}\n"
         + """
 import json, os, subprocess, sys
 args = sys.argv[1:]
@@ -421,12 +421,16 @@ if args[:2] == ["pr", "list"]:
     print(json.dumps([{"number": 5, "title": "t", "url": "u", "headRefName": "b",
                        "isDraft": False, "updatedAt": pr["updatedAt"]}]))
 elif args[:2] == ["pr", "view"]:
-    out = subprocess.run(["jq", "-c", args[args.index("--jq") + 1]],
+    out = subprocess.run([JQ, "-c", args[args.index("--jq") + 1]],
                          input=json.dumps(pr), capture_output=True, text=True, check=True)
     print(out.stdout)
 elif args[:1] == ["api"] and "/pulls/5/comments" in args[1]:
     inline = pr.get("inline")
     print(json.dumps(inline) if inline else "null")
+elif args[:1] == ["api"] and "/commits/" in args[1]:
+    out = subprocess.run([JQ, "-r", args[args.index("--jq") + 1]],
+                         input=json.dumps(pr["headCommit"]), capture_output=True, text=True, check=True)
+    print(out.stdout)
 else:
     print("[]")
 """
@@ -437,10 +441,12 @@ else:
 
     def push(by, at=_PUSH, pushed=None, **extra):
         """The PR as GitHub reports it after a push by `by` (a reviewer asked first)."""
+        committer = extra.pop("committer", by)
         pr_file.write_text(
             json.dumps(
                 {
                     "updatedAt": at,
+                    "headCommit": {"committer": {"login": committer}},
                     "headRefOid": "new",
                     "comments": [
                         {
@@ -468,6 +474,119 @@ else:
         )
 
     return push
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+@pytest.mark.parametrize(
+    "standing_marker", [False, True], ids=["review-output", "standing-findings"]
+)
+def test_own_push_does_not_hide_ai_review(
+    workspace, monkeypatch, pr_gh, standing_marker
+):
+    """The summary may be edited in place, older than the push in createdAt order."""
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE)
+    assert len(run.check_pr_updates("o/r")) == 1
+    marker = '<!-- bob-ai-review {"sha": "new", "findings": [{"fp": "p1"}]} -->'
+    comments = [{"author": {"login": "bot"}, "body": marker, "createdAt": _BASE}]
+    if standing_marker:
+        comments.append(
+            {
+                "author": {"login": "bot"},
+                "body": "earlier response",
+                "createdAt": "2026-12-31T08:30:00Z",
+            }
+        )
+    pr_gh(
+        "bot",
+        at=_LATER,
+        pushed=_PUSH,
+        comments=comments,
+        reviews=[{"author": {"login": "bot"}, "submittedAt": _LATER}],
+    )
+    assert len(run.check_pr_updates("o/r")) == 1
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+@pytest.mark.parametrize("committer", ["maintainer", "web-flow", None])
+def test_maintainer_rebase_of_own_commit_stays_inbound(
+    workspace, monkeypatch, pr_gh, committer
+):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE)
+    assert len(run.check_pr_updates("o/r")) == 1
+    pr_gh("bot", at=_LATER, pushed=_PUSH, committer=committer)
+    assert len(run.check_pr_updates("o/r")) == 1
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+@pytest.mark.parametrize("activity", ["comment", "review", "inline"])
+def test_offset_commit_time_does_not_hide_newer_activity(
+    workspace, monkeypatch, pr_gh, activity
+):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE)
+    assert len(run.check_pr_updates("o/r")) == 1
+    extra = {}
+    if activity == "comment":
+        extra["comments"] = [
+            {"author": {"login": "reviewer"}, "body": "please fix", "createdAt": _LATER}
+        ]
+    elif activity == "review":
+        extra["reviews"] = [{"author": {"login": "reviewer"}, "submittedAt": _LATER}]
+    else:
+        extra["inline"] = {
+            "login": "reviewer",
+            "body": "please fix",
+            "createdAt": _LATER,
+        }
+    pr_gh("bot", at=_LATER, pushed="2026-12-31T11:00:00+02:00", **extra)
+    assert len(run.check_pr_updates("o/r")) == 1
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+@pytest.mark.parametrize(
+    "pushed", ["2026-12-31T11:00:00Z", "not-a-date", "2026-12-31T09:00:00"]
+)
+def test_uncertain_commit_clock_stays_inbound(workspace, monkeypatch, pr_gh, pushed):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE)
+    assert len(run.check_pr_updates("o/r")) == 1
+    pr_gh("bot", at=_LATER, pushed=pushed)
+    assert len(run.check_pr_updates("o/r")) == 1
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+def test_own_push_with_offset_still_keeps_its_count(workspace, monkeypatch, pr_gh):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE)
+    assert len(run.check_pr_updates("o/r")) == 1
+    pr_gh("bot", at=_LATER, pushed="2026-12-31T11:00:00+02:00")
+    assert run.check_pr_updates("o/r") == []
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+def test_pr_gh_uses_jq_resolved_outside_system_path(
+    workspace, monkeypatch, tmp_path, request
+):
+    """The fixture must use the discovered executable, not rediscover it on its reduced PATH."""
+    custom = tmp_path / "custom-jq"
+    used = tmp_path / "used-custom-jq"
+    custom.write_text(
+        f"#!{sys.executable} -I\n"
+        "import pathlib, subprocess, sys\n"
+        f"pathlib.Path({str(used)!r}).touch()\n"
+        f"sys.exit(subprocess.call([{_JQ!r}, *sys.argv[1:]]))\n"
+    )
+    custom.chmod(0o755)
+    monkeypatch.setitem(globals(), "_JQ", str(custom))
+    pr_gh = request.getfixturevalue("pr_gh")
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE)
+    assert len(run.check_pr_updates("o/r")) == 1
+    pr_gh("bot", at=_LATER, pushed=_PUSH)
+    assert run.check_pr_updates("o/r") == []
+    assert used.exists()
 
 
 def _tries(tmp_path_state):

@@ -649,13 +649,14 @@ class ProjectMonitoringRun(BaseRunLoop):
         return True
 
     def _head_is_own_latest_activity(
-        self, repo: str, pr_number: int, last_comment_at: str
+        self, repo: str, pr_number: int, last_comment_at: str, updated_at: str
     ) -> bool:
         """Is the PR's head commit the agent's own and newer than all else?
 
-        True only when every author of the head commit is the agent and no
-        comment, review or inline review comment is newer than it. Anything
-        unclear (gh failing, head commit not in the 100 gh lists, no
+        True only when every author and the committer of the head commit is
+        the agent and no comment, review or inline comment is newer than it.
+        This is commit identity, not proof of who transported an unchanged commit.
+        Anything unclear (gh failing, head commit not in the 100 gh lists, no
         timestamps) is False, so an update stays inbound work.
         """
         if not self.author:
@@ -675,7 +676,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                     '{"head": (.headRefOid as $head | '
                     "[.commits[] | select(.oid == $head)] | last | "
                     "if . == null then null else "
-                    '{authors: [.authors[].login], at: (.committedDate // "")} end), '
+                    '{oid: .oid, authors: [.authors[].login], at: (.committedDate // "")} end), '
                     '"reviews": [.reviews[] | '
                     '{login: (.author.login // ""), at: (.submittedAt // "")}]}',
                 ],
@@ -693,16 +694,43 @@ class ProjectMonitoringRun(BaseRunLoop):
             pushed_at = head.get("at") or ""
             if not pushed_at or not authors or any(a != self.author for a in authors):
                 return False
-            # ISO-8601 UTC "Z" timestamps compare correctly as strings.
-            if last_comment_at > pushed_at:
+            # Rebase/amend preserves authors, but changes the committer. gh's
+            # `commits` field omits that identity; ask for the exact head OID.
+            committer = subprocess.run(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{repo}/commits/{head['oid']}",
+                    "--jq",
+                    '.committer.login // ""',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if committer.returncode != 0 or committer.stdout.strip() != self.author:
+                return False
+
+            def timestamp(value: str) -> datetime:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    raise ValueError("activity timestamp has no timezone")
+                return parsed
+
+            # GitTimestamp can retain an offset. Also leave a commit whose
+            # client clock is ahead of GitHub's updatedAt as inbound work.
+            committed_at = timestamp(pushed_at)
+            if committed_at > timestamp(updated_at):
+                return False
+            if last_comment_at and timestamp(last_comment_at) > committed_at:
                 return False
             for review in info.get("reviews") or []:
-                if (review.get("at") or "") > pushed_at and review.get(
-                    "login"
-                ) != self.author:
+                if review.get("login") != self.author and (
+                    not review.get("at") or timestamp(review["at"]) > committed_at
+                ):
                     return False
             inline = self._latest_inline_review_comment(repo, pr_number)
-            return not (inline and inline["createdAt"] > pushed_at)
+            return not (inline and timestamp(inline["createdAt"]) > committed_at)
         except Exception as e:
             self.logger.warning(f"Error checking who pushed {repo}#{pr_number}: {e}")
             return False
@@ -1000,8 +1028,15 @@ class ProjectMonitoringRun(BaseRunLoop):
             if (
                 comment_type == "update"
                 and not last_activity_by_self
+                and not self._is_ai_reviewer_output(last_comment.get("body"))
+                and not self._marker_has_standing_findings(
+                    pr_info.get("aiReviewMarker") or "", pr_info.get("headSha") or ""
+                )
                 and self._head_is_own_latest_activity(
-                    repo, pr_number, last_comment.get("createdAt") or ""
+                    repo,
+                    pr_number,
+                    last_comment.get("createdAt") or "",
+                    current_updated,
                 )
             ):
                 last_activity_by_self = True
