@@ -683,6 +683,11 @@ elif "/issues/5/comments" in " ".join(args):
             "updated_at": r.get("updatedAt", r["createdAt"])} for r in pr["comments"]]
 else:
     raw = []
+# REST's since is strict: include only comments updated after the supplied second.
+url = next((arg for arg in args if "&since=" in arg), "")
+if url:
+    since = url.split("&since=", 1)[1]
+    raw = [r for r in raw if (r.get("updated_at") or r["created_at"]) > since]
 print(subprocess.run([JQ, "-c", args[args.index("--jq") + 1]], input=json.dumps(raw),
                      capture_output=True, text=True, check=True).stdout)
 """
@@ -941,5 +946,43 @@ def test_edited_submitted_review_starts_again(pr, tries):
     now = pr._now()
     pr.reviews[-1].update(body="this still fails", lastEditedAt=now)
     pr._save(now)
+    pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_pending_review_does_not_restart_the_count(pr, tries):
+    pr.reviews.append(
+        {
+            "author": {"login": "reviewer"},
+            "body": "draft",
+            "submittedAt": None,
+            "lastEditedAt": None,
+        }
+    )
+    pr._save(pr._now())
+    counts = []
+    for _ in range(4):
+        counts.append(tries()[0][0])
+        pr.push("bot")
+    assert counts == [1, 2, 3, 3]
+
+
+@_needs_jq
+@pytest.mark.parametrize("inline", [False, True])
+def test_rest_keeps_feedback_in_the_observation_and_attempt_second(
+    workspace, monkeypatch, pr, tries, clock, inline
+):
+    for _ in range(2):
+        tries()
+        pr.push("bot")
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    # The observation and begin have the same timestamp as the last own push.
+    assert len(run._unfinished.begin(run.check_pr_updates("o/r"))) == 1
+    clock[0] -= 59.5
+    if inline:
+        pr.inline_comment("reviewer")
+    else:
+        pr.comment("reviewer")
     pr.push("bot")
     assert tries() == ([1], 1)

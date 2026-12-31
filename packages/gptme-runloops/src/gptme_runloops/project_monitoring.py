@@ -750,7 +750,8 @@ class ProjectMonitoringRun(BaseRunLoop):
             observed = datetime.fromisoformat(last_seen.replace("Z", "+00:00"))
         except ValueError:
             return False
-        since = min(attempted, observed)
+        # REST's since is exclusive, while the attempt boundary is inclusive.
+        since = min(attempted, observed) - timedelta(seconds=1)
         pr = f"repos/{repo}/pulls/{pr_number}"
 
         def lines(*args: str) -> list[dict]:
@@ -799,6 +800,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                 "pageInfo { hasNextPage endCursor } } } } }",
                 "--jq",
                 ".data.repository.pullRequest.reviews.nodes[] | "
+                "select(.submittedAt != null) | "
                 "{by: .author.login, body, at: (.lastEditedAt // .submittedAt)}",
             )
             # gh pr view omits comment edit times. Review summaries are edited
