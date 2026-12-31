@@ -168,7 +168,7 @@ def _event(
         if (
             not isinstance(status, str)
             or status not in _END_STATUSES
-            or not (code is None or (isinstance(code, int) and not isinstance(code, bool)))
+            or not (code is None or (type(code) is int and -(2**63) <= code < 2**63))
             or not (error is None or (isinstance(error, str) and len(error) <= 64))
         ):
             return None

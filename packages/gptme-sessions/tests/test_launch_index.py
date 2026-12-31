@@ -318,6 +318,28 @@ def test_invalid_end_status_is_skipped_without_aborting_index(home: Path, status
     assert _rows("SELECT count(*) FROM launches") == [(2,)]
 
 
+@pytest.mark.parametrize("code", [-(2**63) - 1, 2**63, 10**100])
+def test_out_of_range_exit_code_is_skipped(home: Path, code: int) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    _write(ledger, start, {**end, "exit_code": code})
+    stats = _index(home)
+    assert (stats["launches"], stats["launches_skipped"]) == (1, 1)
+    assert _launches(home)[0]["state"] == "running"
+
+
+@pytest.mark.parametrize("code", [-(2**63), 2**63 - 1])
+def test_signed_64_bit_exit_code_is_retained(home: Path, code: int) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    _write(ledger, start, {**end, "exit_code": code})
+    stats = _index(home)
+    assert (stats["launches"], stats["launches_skipped"]) == (1, 0)
+    assert _launches(home)[0]["exit_code"] == code
+
+
 def test_explicit_empty_options_are_unknown_not_invalid(home: Path) -> None:
     _launch(
         home, _stub(home / "bin", "claude"), "-p", "x", caller_session_id="", child_session_id=""
