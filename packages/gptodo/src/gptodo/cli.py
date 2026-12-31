@@ -8039,7 +8039,8 @@ def worktree_status_cmd(worktree_path: str, output_json: bool):
         if status["uncommitted_changes"]:
             console.print("  [yellow]⚠️ Uncommitted changes:[/]")
             for f in status["files_changed"][:10]:
-                console.print(f"    - {f}")
+                # A name like pages/[id].tsx is not markup
+                console.print(f"    - {f}", markup=False)
             if len(status["files_changed"]) > 10:
                 console.print(f"    [dim]... and {len(status['files_changed']) - 10} more[/]")
         else:
@@ -8131,17 +8132,23 @@ def worktree_merge_cmd(worktree_path: str, target: str, keep: bool):
     console = Console()
     repo_root = find_repo_root(Path.cwd())
 
+    # Resolved now: from inside the worktree, the path is gone after the merge
+    path = Path(worktree_path).resolve()
+
     if merge_worktree(
-        worktree_path=Path(worktree_path),
+        worktree_path=path,
         target_branch=target,
         workspace=repo_root,
         delete_after_merge=not keep,
     ):
         console.print(f"[green]✅ Merged worktree into {target}[/]")
         if not keep:
+            if path.exists():
+                console.print("[red]❌ The worktree could not be removed (reason above)[/]")
+                raise SystemExit(1)
             console.print("[dim]Worktree removed[/]")
     else:
-        console.print("[red]❌ Merge failed (conflict?)[/]")
+        console.print("[red]❌ Not merged (reason above)[/]")
         raise SystemExit(1)
 
 
