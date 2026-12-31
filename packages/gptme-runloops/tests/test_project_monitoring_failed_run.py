@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from gptme_runloops.project_monitoring import ProjectMonitoringRun
@@ -316,11 +317,72 @@ def test_other_event_type_does_not_reset_a_retry(tmp_path, clock, item_type):
     assert "**Earlier tries**: 3" in retried[0].details
 
 
-def test_unreadable_file_is_ignored(tmp_path, clock):
+@pytest.mark.parametrize(
+    "payload",
+    [b"{", b"[]", b'{"a": {"item": {}}}', b'{"a": 1}', b"\xff", b'{"a": "\xe2\x82'],
+)
+@pytest.mark.parametrize("operation", ["begin", "finish"])
+def test_damaged_file_is_kept_aside_not_erased(
+    tmp_path, clock, payload, operation, caplog
+):
     path = tmp_path / "work.json"
-    for text in ("{", "[]", '{"a": {"item": {}}}', '{"a": 1}'):
-        path.write_text(text)
-        assert _numbers(UnfinishedWork(path).begin([_item(1)])) == [1]
+    path.write_bytes(payload)
+    work = UnfinishedWork(path)
+    if operation == "begin":
+        assert _numbers(work.begin([_item(1)])) == [1]
+    else:
+        work.finish([_item(1)])
+        assert work.begin([]) == []
+        work.begin([_item(1)])
+    aside = list(tmp_path.glob("work.json.corrupt-*"))
+    assert [p.read_bytes() for p in aside] == [payload]
+    assert str(aside[0]) in caplog.text
+    # The new state starts fresh and tracks item 1.
+    assert _numbers(UnfinishedWork(path).begin([])) == [1]
+
+
+@pytest.mark.parametrize("payload", [b"{", b"\xff", b'{"a": "\xe2\x82'])
+def test_damaged_file_that_cannot_be_moved_is_left_alone(
+    tmp_path, clock, monkeypatch, payload
+):
+    path = tmp_path / "work.json"
+    path.write_bytes(payload)
+
+    def refuse(src, dst):
+        raise PermissionError("no")
+
+    monkeypatch.setattr("gptme_runloops.unfinished_work.os.replace", refuse)
+    work = UnfinishedWork(path)
+    assert _numbers(work.begin([_item(1)])) == [1]
+    work.finish([_item(1)])
+    assert path.read_bytes() == payload
+    assert list(tmp_path.glob("work.json.corrupt-*")) == []
+
+
+def test_failed_read_keeps_pending_work_and_recovers(tmp_path, clock, monkeypatch):
+    path = tmp_path / "work.json"
+    work = UnfinishedWork(path)
+    work.begin([_item(1)])
+    before = path.read_bytes()
+
+    real = Path.read_text
+    failing = [True]
+
+    def flaky(self, *args, **kwargs):
+        if self == path and failing[0]:
+            raise OSError("transient")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky)
+    # Work still goes ahead, but the stored state is not touched.
+    session = work.begin([_item(2)])
+    assert _numbers(session) == [2]
+    work.finish(session)
+    assert path.read_bytes() == before
+    assert list(tmp_path.glob("work.json.corrupt-*")) == []
+
+    failing[0] = False
+    assert _numbers(work.begin([])) == [1]
 
 
 def test_closed_work_is_not_tried_again(workspace, monkeypatch, fake_gh):
@@ -722,3 +784,27 @@ def test_a_failed_lookup_starts_again(pr, tries, fail):
 def test_own_push_without_a_failed_try_is_found(pr, tries):
     pr.push("bot")
     assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_own_push_with_unreadable_retry_state_is_still_discovered(
+    workspace, monkeypatch, pr
+):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    run._unfinished.begin(run.check_pr_updates("o/r"))
+    path = run._unfinished.path
+    before = path.read_bytes()
+    pr.push("bot")
+    read_text = Path.read_text
+
+    def unreadable(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("retry state is unreadable")
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    found = run.check_pr_updates("o/r")
+    assert len(found) == 1
+    assert not found[0].own_push
+    assert len(run._unfinished.begin(found)) == 1
+    assert path.read_bytes() == before

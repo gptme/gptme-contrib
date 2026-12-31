@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -92,7 +93,12 @@ class UnfinishedWork:
         list, which includes the retries, to :meth:`finish`.
         """
         now = time.time()
-        entries = self._load()
+        loaded = self._load()
+        # None: the stored state could not be read and is still on disk. Work
+        # for this session goes ahead untracked, and nothing is written, so the
+        # file is not replaced by a registry that lacks its items.
+        readable = loaded is not None
+        entries = loaded if loaded is not None else {}
         # Discovery finds a stored item again only when something new happened to
         # it, so it counts as new work with all its tries. The last try's own
         # push is nothing new: the item is updated, but keeps count and wait.
@@ -153,17 +159,23 @@ class UnfinishedWork:
                 first_try=earlier.first_try if earlier else now,
                 next_try=now + _wait(tries + 1),
             )
-        self._save(entries)
+        if readable:
+            self._save(entries)
         return session
 
     def last_try(self, item_type: str, repo: str, number: int) -> float | None:
         """When the last try of an unfinished item began, None if there is none."""
-        entry = self._load().get(f"{item_type}:{repo}#{number}")
+        entries = self._load()
+        entry = (
+            entries.get(f"{item_type}:{repo}#{number}") if entries is not None else None
+        )
         return entry.next_try - _wait(entry.tries) if entry else None
 
     def finish(self, items: list[WorkItem]) -> None:
         """Forget *items*: their session succeeded."""
         entries = self._load()
+        if entries is None:
+            return
         for item in items:
             key = _key(item)
             entry = entries.get(key)
@@ -171,18 +183,57 @@ class UnfinishedWork:
                 del entries[key]
         self._save(entries)
 
-    def _load(self) -> dict[str, _Entry]:
+    def _load(self) -> dict[str, _Entry] | None:
+        """The stored entries, or None if they exist but could not be read.
+
+        None means the file must not be written over. A file whose content is
+        damaged is moved aside byte for byte, then reads as empty; a file that
+        could not be read at all stays where it is, and a later read may succeed.
+        """
         try:
-            data: Any = json.loads(self.path.read_text(encoding="utf-8"))
+            text = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except UnicodeDecodeError as e:
+            return {} if self._set_aside(e) else None
+        except OSError as e:
+            logger.error(
+                "Could not read %s; leaving it untouched and not tracking "
+                "unfinished work this session: %s",
+                self.path,
+                e,
+            )
+            return None
+        try:
+            data: Any = json.loads(text)
             return {
                 key: _Entry(**{**value, "item": WorkItem(**value["item"])})
                 for key, value in data.items()
             }
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
-            logger.error("Could not read %s, starting without it: %s", self.path, e)
-            return {}
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            return {} if self._set_aside(e) else None
+
+    def _set_aside(self, error: Exception) -> bool:
+        aside = self.path.with_name(f"{self.path.name}.corrupt-{time.time_ns()}")
+        try:
+            os.replace(self.path, aside)
+        except OSError as e:
+            logger.error(
+                "%s is damaged (%s) and could not be moved aside (%s); leaving "
+                "it untouched and not tracking unfinished work this session",
+                self.path,
+                error,
+                e,
+            )
+            return False
+        logger.error(
+            "%s is damaged (%s). Its pending work was kept in %s; inspect or "
+            "repair that file and merge it back by hand. Starting empty.",
+            self.path,
+            error,
+            aside,
+        )
+        return True
 
     def _save(self, entries: dict[str, _Entry]) -> None:
         if entries or self.path.exists():
