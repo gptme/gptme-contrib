@@ -1,0 +1,97 @@
+"""What an agent did is reported as it was: status, exit code and text."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from click.testing import CliRunner, Result
+
+from gptodo.cli import cli
+from gptodo.subagent import AgentSession, check_session, save_session
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / "tasks/t1.md").write_text("---\nstate: todo\ncreated: 2026-12-01\n---\n# T1\n")
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def _run(*args: str) -> Result:
+    return CliRunner().invoke(cli, list(args))
+
+
+def _session(repo: Path, output: str | None, status: str = "running") -> None:
+    path = repo / "agent.output"
+    if output is not None:
+        path.write_text(output)
+    session = AgentSession(
+        session_id="agent_1",
+        task_id="t1",
+        agent_type="general",
+        backend="gptme",
+        started="2026-12-30T00:00:00+00:00",
+        status=status,  # type: ignore[arg-type]
+        tmux_session="gptodo_agent_1",
+        output_file=str(path),
+    )
+    save_session(session, repo)
+
+
+@pytest.mark.parametrize(
+    ("output", "status", "error"),
+    [
+        ("done\nEXIT_CODE=0\n", "completed", None),
+        ("no newline at the endEXIT_CODE=0\n", "completed", None),
+        ("make said EXIT_CODE=1, fixed it\nEXIT_CODE=0\n", "completed", None),
+        ("I ran make: EXIT_CODE=0\nthen crashed\nEXIT_CODE=1\n", "failed", "Exit code: 1"),
+        ("EXIT_CODE=124\n", "failed", "Timed out"),
+        ("I ran make: EXIT_CODE=0\nthen", "failed", "Ended without an exit code"),
+        ("partial work\n", "failed", "Ended without an exit code"),
+        (None, "failed", "Ended without an exit code"),
+    ],
+)
+def test_status_of_an_ended_session(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, output: str | None, status: str, error: str | None
+) -> None:
+    _session(repo, output)
+    gone = MagicMock(returncode=1)
+    monkeypatch.setattr("gptodo.subagent.subprocess.run", lambda *a, **k: gone)
+    session = check_session("agent_1", repo)
+    assert session is not None
+    assert (session.status, session.error) == (status, error)
+
+
+def test_output_shows_brackets_as_they_are(repo: Path) -> None:
+    text = "wrote [bold] and the report [/home/me/out.txt]"
+    _session(repo, text, status="completed")
+    result = _run("output", "agent_1")
+    assert result.exit_code == 0, result.output
+    assert text in result.output
+
+
+@pytest.mark.parametrize("command", ["run", "spawn", "kill", "output"])
+def test_unknown_task_or_session_exits_1(repo: Path, command: str) -> None:
+    assert _run(command, "nope").exit_code == 1
+
+
+@pytest.mark.parametrize(("status", "code"), [("completed", 0), ("failed", 1), ("auth_failed", 1)])
+def test_run_exits_with_the_result_of_the_agent(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, status: str, code: int
+) -> None:
+    session = MagicMock(status=status, session_id="agent_1", error="x")
+    monkeypatch.setattr("gptodo.cli.spawn_agent", lambda **kwargs: session)
+    assert _run("run", "t1").exit_code == code
+
+
+def test_parallel_loop_counts_the_agents_that_started(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = MagicMock(status="failed", session_id="agent_1", error="no tmux")
+    monkeypatch.setattr("gptodo.cli.spawn_agent", lambda **kwargs: session)
+    result = _run("loop", "--parallel", "2")
+    assert "Spawned 0 of 1 agents" in result.output
