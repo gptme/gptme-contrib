@@ -231,3 +231,28 @@ def test_single_part_attachment_dedup(
         ws, maildir, "sent", *messages, attached("file-echo"), attached("file-changed", "ho")
     )
     assert kept == ["file", "file-changed", "plain"]
+
+
+@pytest.mark.parametrize("kind", ["attachment", "named", "named-inline"])
+def test_attached_multipart_is_not_a_text_only_echo(env: tuple[Path, Path], kind: str) -> None:
+    """An attached MIME document is content even when its leaves are all text."""
+    from email import message_from_bytes, policy
+
+    from gptmail.body_parts import carries_more_than_text
+
+    ws, maildir = env
+    document = EmailMessage()
+    document.set_content("report")
+    document.add_alternative("<p>report</p>", subtype="html")
+    if kind == "attachment":
+        document.add_header("Content-Disposition", "attachment")
+    else:
+        document.set_param("name", "report.mime", header="Content-Type")
+        if kind == "named-inline":
+            document.add_header("Content-Disposition", "inline")
+    msg = message_from_bytes(_mail("document", D_NEAR), policy=policy.default)
+    msg.make_mixed()
+    msg.attach(document)
+
+    assert _import(ws, maildir, "sent", _mail("plain"), msg.as_bytes()) == ["document", "plain"]
+    assert carries_more_than_text(msg)

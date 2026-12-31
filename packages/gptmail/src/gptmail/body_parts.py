@@ -20,11 +20,11 @@ def carries_more_than_text(msg: Message) -> bool:
     """
     for part in msg.walk():
         ctype = part.get_content_type()
-        if ctype.startswith("message/"):
+        if ctype.startswith("message/") or is_attached(part):
             return True
         if part.is_multipart():
             continue
-        if is_attached(part) or ctype not in ("text/plain", "text/html"):
+        if ctype not in ("text/plain", "text/html"):
             return True
     return False
 
