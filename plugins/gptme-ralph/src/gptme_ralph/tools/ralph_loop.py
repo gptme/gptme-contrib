@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -530,8 +531,15 @@ TIMEOUT={step_timeout}
 for i in $(seq 1 $MAX_ITER); do
     echo "=== Ralph Loop iteration $i ==="
 
-    # Check if all steps are done (no unchecked boxes)
-    if ! grep -qE '^\\s*([-*]|[0-9]+[.)])\\s*\\[ \\]' "$PLAN_FILE" 2>/dev/null; then
+    # Use the same parser as the foreground loop, including fenced examples.
+    pending=$({shlex.quote(sys.executable)} -c '
+import sys
+from pathlib import Path
+from gptme_ralph.tools.ralph_loop import Plan
+plan = Plan.from_markdown(Path(sys.argv[1]).read_text(encoding="utf-8"))
+print(sum(step.status == "pending" for step in plan.steps))
+' "$PLAN_FILE") || exit 1
+    if [ "$pending" -eq 0 ]; then
         echo "All steps completed!"
         break
     fi
@@ -945,6 +953,7 @@ Use the save tool to write the plan. Do not just output it - save it to the file
 
     # A plan of an earlier project may still be there.
     old_plan = read_plan()
+    old_stat = output_file.stat() if output_file.exists() else None
 
     cmd = ["gptme", "-n", "-y", "--tools", "save"]
 
@@ -969,7 +978,13 @@ Use the save tool to write the plan. Do not just output it - save it to the file
 
         # Check if the file was created
         new_plan = read_plan()
-        if new_plan is not None and new_plan != old_plan:
+        new_stat = output_file.stat() if output_file.exists() else None
+        rewritten = old_stat is None or (
+            new_stat is not None
+            and (new_stat.st_ino, new_stat.st_mtime_ns, new_stat.st_ctime_ns)
+            != (old_stat.st_ino, old_stat.st_mtime_ns, old_stat.st_ctime_ns)
+        )
+        if new_plan is not None and (new_plan != old_plan or rewritten):
             content = new_plan.strip()
             # Accept exactly the step formats that run_loop can execute.
             if Plan.from_markdown(content).steps:
@@ -1111,9 +1126,12 @@ def _extract_plan_from_output(output: str) -> str | None:
             plan_start = i
             break
 
-        # Fallback: first step line (but only if we haven't found heading)
+        # Preserve section headings before the first step: dropping "Context"
+        # would turn its numbered prose into bare implementation steps.
         if plan_start is None and (
-            _CHECKBOX_STEP.match(line) or _NUMBERED_STEP.match(line)
+            re.match(r"^#{1,6}\s+", line)
+            or _CHECKBOX_STEP.match(line)
+            or _NUMBERED_STEP.match(line)
         ):
             plan_start = i
             # Don't break - keep looking for a proper heading

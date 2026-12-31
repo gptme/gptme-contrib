@@ -327,6 +327,29 @@ class TestRunLoop:
         saved = (workspace / "plan.md").read_text(encoding="utf-8")
         assert saved == context + "## Steps\n\n1. [x] Add endpoint\n2. [x] Add tests\n"
 
+    @pytest.mark.parametrize("background", [False, True])
+    def test_completed_plan_with_fenced_example_never_runs_agent(
+        self, workspace, fake_cli, monkeypatch, background
+    ):
+        fake_cli("claude", "raise RuntimeError('No step should execute')")
+        fake_cli(
+            "tmux",
+            "import pathlib, subprocess, sys\n"
+            "out = subprocess.run([sys.argv[-1]], capture_output=True, text=True, check=True)\n"
+            "pathlib.Path('log').write_text(out.stdout + out.stderr)\n",
+        )
+        monkeypatch.chdir(workspace)
+        plan = "- [x] Actual\n\n```markdown\n- [ ] Example\n```\n"
+        result = _run(workspace, plan, background=background, max_iterations=2)
+        if background:
+            log = (workspace / "log").read_text(encoding="utf-8")
+            assert "All steps completed!" in log
+            assert "No step should execute" not in log
+        else:
+            assert result.status == "completed"
+            assert result.output == ""
+        assert (workspace / "plan.md").read_text(encoding="utf-8") == plan
+
     def test_step_added_by_the_agent_counts(self, workspace):
         (workspace / "spec.md").write_text("ADD A STEP")
         result = _run(workspace, "- [ ] One\n")
@@ -420,6 +443,27 @@ class TestGeneratedPlan:
             2,
             2,
         )
+
+    def test_generated_context_is_not_truncated(self, workspace, fake_cli):
+        generated = "# Demo\n\n## Context\n1. API is REST\n\n## Steps\n1. Build\n"
+        fake_cli("claude", f"print({generated!r})")
+        _, plan = create_project("Demo", str(workspace), backend="claude")
+        assert Path(plan).read_text(encoding="utf-8").strip() == generated.strip()
+        fake_cli("claude", FAKE_CLAUDE)
+        result = run_loop("spec.md", plan, workspace=str(workspace), backend="claude")
+        assert (result.status, result.completed_steps, result.total_steps) == (
+            "completed",
+            1,
+            1,
+        )
+        assert "1. API is REST" in Path(plan).read_text(encoding="utf-8")
+
+    def test_identical_regenerated_plan_is_kept(self, workspace, fake_cli):
+        generated = "# Plan\n\n- [ ] Add endpoint\n- [ ] Add tests\n"
+        (workspace / "plan.md").write_text(generated, encoding="utf-8")
+        fake_cli("gptme", f"open('plan.md', 'w').write({generated!r})")
+        _, plan = create_project("Demo", str(workspace), backend="gptme")
+        assert Path(plan).read_text(encoding="utf-8") == generated
 
     def test_plan_of_an_earlier_project_is_not_reused(self, workspace, fake_cli):
         fake_cli("gptme", "raise SystemExit(1)")
