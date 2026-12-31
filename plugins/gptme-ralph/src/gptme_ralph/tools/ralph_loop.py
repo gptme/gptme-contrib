@@ -162,16 +162,15 @@ def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
     result = []
     fence = ""
     for i, line in enumerate(lines):
-        stripped = line.lstrip()
         if fence:
-            if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", stripped):
+            if re.fullmatch(
+                rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}\s*", line
+            ):
                 fence = ""
             continue
-        match = re.match(r"(`{3,}|~{3,})", stripped)
-        if match and (
-            match.group().startswith("~") or "`" not in stripped[match.end() :]
-        ):
-            fence = match.group()
+        match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if match and (match.group(1).startswith("~") or "`" not in line[match.end() :]):
+            fence = match.group(1)
             continue
         result.append((i, line))
     return result
@@ -191,7 +190,7 @@ def _with_checkboxes(lines: list[str]) -> list[str]:
     in_steps = True
     seen_heading = False
     for i, line in prose:
-        heading = re.match(r"^(#{1,6})\s+(.+)", line)
+        heading = re.match(r"^ {0,3}(#{1,6})\s+(.+)", line)
         if heading:
             title = heading.group(2).strip()
             in_steps = (not seen_heading and len(heading.group(1)) == 1) or re.match(

@@ -80,6 +80,17 @@ class TestPlan:
         assert plan.current_step == 3  # Beyond the last step
         assert plan.get_current_step() is None
 
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    @pytest.mark.parametrize("indent", ["", " ", "  ", "   "])
+    def test_fence_indentation_limits(self, fence, indent):
+        content = (
+            f"# Plan\n{indent}{fence}\n- [ ] Example\n"
+            f"    {fence}\n- [ ] Still an example\n"
+            f"{indent}{fence}\n- [ ] Build\n"
+        )
+        plan = Plan.from_markdown(content)
+        assert [step.description for step in plan.steps] == ["Build"]
+
     def test_to_markdown_roundtrip(self):
         """Test that to_markdown produces valid markdown."""
         original = """# Test Plan
@@ -358,6 +369,66 @@ class TestRunLoop:
             )
         assert (workspace / "plan.md").read_text(encoding="utf-8") == plan.replace(
             "1. Build\n2. Test", "1. [x] Build\n2. [x] Test"
+        )
+
+    @pytest.mark.parametrize("background", [False, True])
+    @pytest.mark.parametrize("indent", ["    ", "\t"])
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_indented_code_fence_does_not_hide_real_step(
+        self, workspace, fake_cli, monkeypatch, background, indent, fence
+    ):
+        plan = f"# Plan\n\n{indent}{fence}\n{indent}example\n\n- [ ] Build\n"
+        if background:
+            fake_cli(
+                "tmux",
+                "import pathlib, subprocess, sys\n"
+                "out = subprocess.run([sys.argv[-1]], capture_output=True, text=True, check=True).stdout\n"
+                "pathlib.Path('log').write_text(out)\n",
+            )
+            monkeypatch.chdir(workspace)
+        result = _run(workspace, plan, background=background, max_iterations=1)
+        if background:
+            assert isinstance(result, str)
+            log = (workspace / "log").read_text(encoding="utf-8")
+            assert log.count("did a step") == 1
+            assert "All steps completed!" in log
+        else:
+            assert (result.status, result.completed_steps, result.total_steps) == (
+                "completed",
+                1,
+                1,
+            )
+        assert (workspace / "plan.md").read_text(encoding="utf-8") == plan.replace(
+            "- [ ] Build", "- [x] Build"
+        )
+
+    @pytest.mark.parametrize("background", [False, True])
+    @pytest.mark.parametrize("indent", [" ", "  ", "   "])
+    def test_indented_notes_heading_is_not_an_executable_step(
+        self, workspace, fake_cli, monkeypatch, background, indent
+    ):
+        plan = f"# Plan\n1. Build\n\n{indent}## Notes\n1. Keep the existing API\n"
+        if background:
+            fake_cli(
+                "tmux",
+                "import pathlib, subprocess, sys\n"
+                "out = subprocess.run([sys.argv[-1]], capture_output=True, text=True, check=True).stdout\n"
+                "pathlib.Path('log').write_text(out)\n",
+            )
+            monkeypatch.chdir(workspace)
+        result = _run(workspace, plan, background=background, max_iterations=3)
+        if background:
+            log = (workspace / "log").read_text(encoding="utf-8")
+            assert log.count("did a step") == 1
+            assert "All steps completed!" in log
+        else:
+            assert (result.status, result.completed_steps, result.total_steps) == (
+                "completed",
+                1,
+                1,
+            )
+        assert (workspace / "plan.md").read_text(encoding="utf-8") == plan.replace(
+            "1. Build", "1. [x] Build"
         )
 
     @pytest.mark.parametrize("background", [False, True])
