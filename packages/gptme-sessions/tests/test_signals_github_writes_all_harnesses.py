@@ -53,12 +53,6 @@ def _codex_exec(command: str) -> list[dict]:
     return _codex({"type": "custom_tool_call", "name": "exec", "input": source})
 
 
-def _codex_write_stdin(command: str) -> list[dict]:
-    """A command typed into a shell Codex already started with exec_command."""
-    arguments = json.dumps({"session_id": 1, "chars": command + "\n"})
-    return _codex({"type": "function_call", "name": "write_stdin", "arguments": arguments})
-
-
 def _grok(command: str) -> list[dict]:
     return [
         {"type": "available_commands", "sessionId": "s1", "commands": []},
@@ -91,7 +85,6 @@ def _copilot(command: str) -> list[dict]:
         (_agy, "agy"),
         (_codex_function, "codex"),
         (_codex_exec, "codex"),
-        (_codex_write_stdin, "codex"),
         (_copilot, "copilot"),
         (_grok, "grok"),
     ],
@@ -106,3 +99,48 @@ def test_only_an_executed_github_write_counts(
     assert signals["format"] == fmt
     assert signals["gh_interactions"] == writes
     assert signals["productive"] is bool(writes)
+
+
+@pytest.mark.parametrize(
+    ("receiver", "chars"),
+    [
+        ("cat", "gh pr comment 7 --body test\n"),
+        ("python3 -q", "gh pr comment 7 --body test\n"),
+        ("bash", "gh pr comment 7 --body test"),
+        ("bash", "gh pr comment 7 --body test\n"),
+    ],
+)
+def test_codex_stdin_is_not_evidence_of_a_github_command(
+    tmp_path: Path, receiver: str, chars: str
+) -> None:
+    # exec_command starts a long-lived process; write_stdin can feed any
+    # process, or just edit a shell's input buffer without submitting it.
+    records = _codex_function(receiver)
+    records.extend(
+        [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": "Process running with session ID 1\nOriginal token count: 0\nOutput:\n",
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c2",
+                    "name": "write_stdin",
+                    "arguments": json.dumps({"session_id": 1, "chars": chars}),
+                },
+            },
+        ]
+    )
+    path = tmp_path / "session.jsonl"
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    signals = extract_from_path(path)
+    assert signals["format"] == "codex"
+    assert signals["tool_calls"]["write_stdin"] == 1
+    assert signals["gh_interactions"] == 0
+    assert signals["productive"] is False

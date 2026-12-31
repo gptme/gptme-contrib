@@ -2641,11 +2641,10 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                             args = {}
                     pr_tracker.call(call_id, tool, args)
 
-                    # Detect file writes from exec_command arguments. A command
-                    # typed into an already-running shell arrives as
-                    # write_stdin "chars" instead, so the same matcher reads
-                    # both (empty polls and Ctrl-C carry nothing to count).
-                    if tool in ("exec_command", "write_stdin"):
+                    # Detect writes from shell commands, not write_stdin chars:
+                    # stdin may feed any process (e.g. cat), or edit an
+                    # unsubmitted shell input buffer without running anything.
+                    if tool == "exec_command":
                         args = payload.get("arguments", "")
                         if isinstance(args, str):
                             try:
@@ -2653,19 +2652,18 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                             except (json.JSONDecodeError, ValueError):
                                 pass
                         if isinstance(args, dict):
-                            cmd = args.get("cmd") or args.get("chars") or ""
+                            cmd = args.get("cmd") or ""
                             if isinstance(cmd, str) and _github_side_write(cmd):
                                 gh_interactions += 1
-                            if tool == "exec_command":
-                                _detect_codex_shell_file_writes(
-                                    cmd,
-                                    tool_name="exec_command",
-                                    journal_paths=journal_paths,
-                                    file_writes=file_writes,
-                                    detail_by_value=detail_by_value,
-                                    recent_sigs=recent_sigs,
-                                    retry_candidates=retry_candidates,
-                                )
+                            _detect_codex_shell_file_writes(
+                                cmd,
+                                tool_name="exec_command",
+                                journal_paths=journal_paths,
+                                file_writes=file_writes,
+                                detail_by_value=detail_by_value,
+                                recent_sigs=recent_sigs,
+                                retry_candidates=retry_candidates,
+                            )
 
             # Newer Codex CLI sessions wrap shell execution in a JS-source
             # "exec" custom_tool_call instead of the plain "exec_command"
