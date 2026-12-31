@@ -299,7 +299,9 @@ _PCRE_VALIDATORS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
     ),
     (
         ("pcre2grep", "-e"),
-        re.compile(r"^(?:pcre2grep: )?Failed to compile regex: .+$", re.M),
+        re.compile(
+            r"^(?:pcre2grep: )?Error in command-line regex at offset \d+: .+$", re.M
+        ),
     ),
 )
 

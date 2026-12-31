@@ -714,7 +714,7 @@ class TestLocalProvider:
     @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
     @pytest.mark.skipif(
         _check_pcre_syntax("a") != ("valid", ""),
-        reason="needs ripgrep built with PCRE2",
+        reason="needs ripgrep built with PCRE2, or pcre2grep",
     )
     @pytest.mark.parametrize(
         "engine_error",
@@ -755,7 +755,7 @@ class TestLocalProvider:
     @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
     @pytest.mark.skipif(
         _check_pcre_syntax("a") != ("valid", ""),
-        reason="needs ripgrep built with PCRE2",
+        reason="needs ripgrep built with PCRE2, or pcre2grep",
     )
     def test_search_loop_reports_invalid_pcre_without_pcre_git(
         self, tmp_path, monkeypatch
@@ -821,8 +821,9 @@ class TestLocalProvider:
                 "rg": (2, "PCRE2 is not available in this build of ripgrep"),
                 "pcre2grep": (
                     2,
-                    "pcre2grep: Failed to compile regex: "
-                    "unmatched closing parenthesis at offset 4",
+                    # verbatim from pcre2grep 10.42
+                    "pcre2grep: Error in command-line regex at offset 4: "
+                    "unmatched closing parenthesis",
                 ),
             },
         )
@@ -831,10 +832,9 @@ class TestLocalProvider:
         assert "invalid PCRE pattern" in result["error"]
         assert "unmatched closing parenthesis" in result["error"]
 
-    @pytest.mark.skipif(not shutil.which("rg"), reason="needs ripgrep")
     @pytest.mark.skipif(
         _check_pcre_syntax("a") != ("valid", ""),
-        reason="needs ripgrep built with PCRE2",
+        reason="needs ripgrep built with PCRE2, or pcre2grep",
     )
     @pytest.mark.parametrize(
         "pattern, status",
