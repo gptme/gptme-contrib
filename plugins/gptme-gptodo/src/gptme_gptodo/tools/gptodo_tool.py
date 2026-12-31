@@ -159,7 +159,7 @@ def delegate(
         task_id = output
         created = f"Created task: {task_id}\n"
 
-    return created + _run_gptodo(
+    ok, output = _call_gptodo(
         "spawn" if background else "run",
         f"--prompt={prompt}",
         "--backend",
@@ -172,6 +172,13 @@ def delegate(
         task_id,
         timeout=timeout + 30,
     )
+    if created and not ok:
+        # No agent works on it, so it must not stay hidden as waiting.
+        _call_gptodo(
+            "edit", task_id, "--set", "state", "backlog", "--set", "waiting_for", "none"
+        )
+        output += f"\nThe task is in the backlog. To retry, pass task_id={task_id!r}."
+    return created + output
 
 
 def check_agent(session_id: str) -> str:

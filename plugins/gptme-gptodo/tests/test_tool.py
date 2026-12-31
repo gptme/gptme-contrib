@@ -128,7 +128,14 @@ def test_delegate_for_an_existing_task(workspace):
 def test_delegate_reports_what_went_wrong(workspace):
     assert "empty" in gptodo_tool.delegate("  \n ")
     assert "not found" in gptodo_tool.delegate("x", task_id="nope", background=False)
-    assert "Error" in gptodo_tool.delegate("x", agent_type="nope", background=False)
+
+    # The task made for it is not left waiting for an agent that never started.
+    output = gptodo_tool.delegate("Some work", agent_type="nope", background=False)
+    assert "Error" in output
+    assert "task_id='some-work'" in output
+    task = (workspace / "tasks" / "some-work.md").read_text()
+    assert "state: backlog" in task
+    assert "waiting_for" not in task
 
 
 def test_add_task_stores_the_description(workspace):
