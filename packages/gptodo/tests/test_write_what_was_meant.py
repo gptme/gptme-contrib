@@ -1,0 +1,83 @@
+"""gptodo refuses or repairs values that it used to store as written, unusable."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import frontmatter
+import pytest
+from click.testing import CliRunner, Result
+
+from gptodo.cli import cli
+
+
+@pytest.fixture
+def tasks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    tasks = tmp_path / "tasks"
+    (tasks / "archive" / "2026").mkdir(parents=True)
+    for file in ("alpha.md", "beta.md", "archive/2026/old.md"):
+        (tasks / file).write_text("---\nstate: todo\ncreated: 2026-12-01\n---\n# T\n")
+    monkeypatch.chdir(tmp_path)
+    return tasks
+
+
+def edit(*args: str) -> Result:
+    return CliRunner().invoke(cli, ["edit", "alpha", *args])
+
+
+def depends(tasks: Path) -> object:
+    return frontmatter.load(tasks / "alpha.md").metadata.get("depends")
+
+
+@pytest.mark.parametrize("title", ["", "  ", "\n"])
+def test_add_refuses_an_empty_title(tasks: Path, title: str) -> None:
+    before = sorted(tasks.iterdir())
+    result = CliRunner().invoke(cli, ["add", title], input="")
+    assert result.exit_code == 2
+    assert "must not be empty" in result.output
+    assert sorted(tasks.iterdir()) == before
+
+
+@pytest.mark.parametrize("given", ["beta", "beta.md", "tasks/beta.md", "./tasks/beta", "ABS"])
+def test_a_dependency_given_as_a_file_is_stored_as_its_id(tasks: Path, given: str) -> None:
+    given = str(tasks / "beta.md") if given == "ABS" else given
+    result = edit("--add", "depends", given)
+    assert result.exit_code == 0, result.output
+    assert depends(tasks) == ["beta"]
+    assert "does not exist" not in result.output
+
+
+def test_a_dependency_on_an_archived_task_file(tasks: Path) -> None:
+    edit("--add", "depends", "old.md")
+    assert depends(tasks) == ["old"]
+
+
+@pytest.mark.parametrize(
+    "given", ["nope.md", "https://example.com/tasks/beta.md", "../other/tasks/beta.md", "s:beta"]
+)
+def test_other_dependencies_are_stored_as_given(tasks: Path, given: str) -> None:
+    edit("--add", "depends", given)
+    assert depends(tasks) == [given]
+
+
+@pytest.mark.parametrize("stored", ["beta", "tasks/beta.md"])
+def test_remove_takes_the_file_form_of_either_spelling(tasks: Path, stored: str) -> None:
+    (tasks / "alpha.md").write_text(
+        f"---\nstate: todo\ncreated: 2026-12-01\ndepends: [{stored}]\n---\n# T\n"
+    )
+    result = edit("--remove", "depends", "tasks/beta.md")
+    assert result.exit_code == 0, result.output
+    assert not depends(tasks)
+
+
+@pytest.mark.parametrize("field", ["tags", "depends", "related"])
+def test_an_empty_list_item_is_refused_but_can_be_removed(tasks: Path, field: str) -> None:
+    before = (tasks / "alpha.md").read_text()
+    result = edit("--add", field, " ")
+    assert result.exit_code == 1
+    assert "empty value" in result.output
+    assert (tasks / "alpha.md").read_text() == before
+
+    (tasks / "alpha.md").write_text(before.replace("state:", f"{field}: ['', x]\nstate:"))
+    assert edit("--remove", field, "").exit_code == 0
+    assert frontmatter.load(tasks / "alpha.md").metadata[field] == ["x"]

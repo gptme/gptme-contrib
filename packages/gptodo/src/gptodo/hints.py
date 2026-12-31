@@ -104,6 +104,23 @@ def _missing_dependency(dep: str, tasks_dir: Path) -> str:
     return f"{dep} does not exist (renamed or deleted?)"
 
 
+def dependency_id(value: str, tasks_dir: Path) -> str:
+    """The id for a dependency given as a file, like task arguments may be.
+
+    ``beta.md`` and ``tasks/beta.md`` become ``beta`` when that task exists.
+    Dependencies match by id only, so stored as written they block forever.
+    URLs, ids of another store and unknown names are returned unchanged.
+    """
+    path = Path(value)
+    if path.parent not in (Path(), Path("tasks"), tasks_dir) or value == path.stem:
+        return value
+    name = path.name.removesuffix(".md")
+    file = f"{glob.escape(name)}.md"
+    if any(tasks_dir.glob(file)) or any(tasks_dir.glob(f"archive/**/{file}")):
+        return name
+    return value
+
+
 # Latin letters that Unicode does not split into a base letter and an accent.
 _UNSPLIT_LETTERS = str.maketrans(
     {

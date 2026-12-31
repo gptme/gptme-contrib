@@ -65,6 +65,7 @@ from gptodo.checker import (
 from gptodo import __version__
 from gptodo.hints import (
     dependency_chain,
+    dependency_id,
     dependency_warnings,
     has_task_files,
     not_found_detail,
@@ -170,6 +171,7 @@ from gptodo.utils import (
     load_store_tasks,
     task_store_key,
     get_blocking_reasons,
+    _as_list,
     _terminal_at_head,
     # Cache
     get_cache_path,
@@ -3034,6 +3036,13 @@ def edit(
                 )
 
             field = FIELD_ALIASES.get(field, field)
+            # `--remove tags ""` stays possible, to clean up an older empty item.
+            if op == "add" and not value.strip():
+                refuse(f"Cannot add an empty value to {field}")
+            if field in ("depends", "requires") and not any(
+                value in _as_list(task.metadata.get(field)) for task in target_tasks
+            ):
+                value = dependency_id(value, tasks_dir)
             changes.append((op, field, value))
 
     if not changes:
@@ -6128,6 +6137,10 @@ def add(
     import re
 
     from gptodo.lifecycle import probe_releases_wait
+
+    title = title.strip()
+    if not title:
+        raise click.UsageError("TITLE must not be empty (is a variable unset?)")
 
     store = use_named_store(store_name)
 
