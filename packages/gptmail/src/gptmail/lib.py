@@ -88,6 +88,7 @@ from gptmail.mail_text import (
     as_mime,
     not_stored_notes,
     widen_nested_lists,
+    without_notes,
 )
 from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
 from gptmail.message_ids import bare_message_id, header_message_ids
@@ -637,6 +638,12 @@ def _body_text(msg: Message) -> str | None:
     return "\n".join(_decoded_text(part) for part in parts)
 
 
+def _body_type(msg: Message) -> str:
+    """Type of the text ``_body_text`` keeps; empty when there is none."""
+    types = {part.get_content_type() for part in body_parts(msg)}
+    return "text/html" if "text/html" in types else "text/plain" if types else ""
+
+
 def _stored_body(email_msg: EmailMessage, *, include_notes: bool = True) -> str:
     """The text to store for a mail: its body, and a line for each part left out."""
     if email_msg.is_multipart():
@@ -651,7 +658,12 @@ def _stored_body(email_msg: EmailMessage, *, include_notes: bool = True) -> str:
         # The whole mail is one file, such as a PDF from a scanner or a named log
         # sent as the mail itself; it is a part left out, never the body.
         body = ""
-    return add_notes(body, not_stored_notes(email_msg)) if include_notes else body
+    if not include_notes:
+        return body
+    notes = not_stored_notes(email_msg)
+    if _body_type(email_msg) == "text/html":
+        notes = [html.escape(note, quote=False) for note in notes]
+    return add_notes(body, notes)
 
 
 def _stored_form(email_msg: EmailMessage, *, include_notes: bool = True) -> str:
@@ -679,9 +691,8 @@ def _stored_form(email_msg: EmailMessage, *, include_notes: bool = True) -> str:
     if digest := mime_digest(email_msg):
         headers.append(f"X-Gptmail-Mime-Digest: {digest}")
         # The Content-Type above is the container's; say what the stored text is.
-        if parts := body_parts(email_msg):
-            is_html = any(part.get_content_type() == "text/html" for part in parts)
-            headers.append(f"{BODY_TYPE_HEADER}: text/{'html' if is_html else 'plain'}")
+        if body_type := _body_type(email_msg):
+            headers.append(f"{BODY_TYPE_HEADER}: {body_type}")
     body = (
         _stored_body(email_msg, include_notes=include_notes).replace("\0", "").replace("\r\n", "\n")
     )
@@ -1221,6 +1232,8 @@ class AgentEmail:
         # An answer or a forward is a person's, whatever its subject quotes.
         if not _REPLY_PREFIX.match(subject) and _NOTIFICATION_SUBJECT.search(subject):
             return True
+        # Our own lines about parts left out repeat file names and forwarded subjects.
+        body = without_notes(body)
         # Quoted text is somebody else's: lines starting with ">", and everything
         # below an attribution line or a quoted header block.
         quote = _QUOTE_START.search(body)

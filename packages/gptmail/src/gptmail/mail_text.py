@@ -159,10 +159,13 @@ def as_mime(stored: str, *, markdown_body: bool = False) -> str:
     if any(field.lower().startswith("content-transfer-encoding:") for field in fields):
         return stored
     ctype = next((f for f in fields if f.lower().startswith("content-type:")), "")
+    # The digest is written only when a multipart mail is stored decoded. Such text
+    # can quote its own boundary and still has no parts.
+    decoded = any(f.lower().startswith("x-gptmail-mime-digest:") for f in fields)
     # Let the MIME parser recognize complete delimiter lines and actual parts;
     # a line such as --bogus is not a delimiter for boundary="b".
     parsed = message_from_string(stored)
-    if parsed.get_content_maintype() == "multipart" and parsed.is_multipart():
+    if not decoded and parsed.get_content_maintype() == "multipart" and parsed.is_multipart():
         return stored
     kept = [f for f in fields if not f.lower().startswith(_BODY_FORMAT_HEADERS)]
     body_type = next((f for f in fields if f.lower().startswith(_BODY_FORMAT_HEADERS[-1])), "")

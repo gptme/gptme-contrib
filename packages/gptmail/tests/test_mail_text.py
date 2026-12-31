@@ -345,6 +345,45 @@ def test_exported_mail_is_readable(
     assert len(msg.get_all("Content-Type")) == len(msg.get_all("MIME-Version")) == 1
 
 
+def test_the_title_of_a_forwarded_mail_does_not_make_a_person_a_robot(
+    mail: AgentEmail, tmp_path: Path
+) -> None:
+    msg = _message("asks", "Please investigate this.\n", subject="Strange mail")
+    msg.add_attachment(_message("inner", "text\n", subject="Do not reply to this email"))
+    body = _imported(mail, tmp_path, msg, "sync").partition("\n\n")[2]
+    assert "Do not reply to this email" in body
+    assert not mail._is_notification_email("Strange mail", body, "erik@example.com")
+    robot = "This is an automated message.\n\n[attachment not stored: a.pdf, application/pdf]\n"
+    assert mail._is_notification_email("Report", robot, "erik@example.com")
+
+
+@pytest.mark.parametrize("subtype", ["html", "plain"])
+def test_a_file_name_is_text_in_an_html_mail(
+    mail: AgentEmail, tmp_path: Path, subtype: str
+) -> None:
+    msg = _message("markup")
+    msg.set_content("Hello<br>World\n", subtype=subtype)
+    msg.add_attachment(PDF, maintype="application", subtype="pdf", filename="<b>a&b</b>.pdf")
+    body = _imported(mail, tmp_path, msg, "sync").partition("\n\n")[2]
+    name = "&lt;b&gt;a&amp;b&lt;/b&gt;.pdf" if subtype == "html" else "<b>a&b</b>.pdf"
+    assert f"[attachment not stored: {name}, application/pdf" in body
+
+
+def test_text_that_quotes_its_own_boundary_is_exported_whole(
+    mail: AgentEmail, tmp_path: Path
+) -> None:
+    text = "Intro\n--b\nContent-Type: text/plain\n\nHidden\n--b--\n"
+    msg = _message("quotes")
+    msg.set_content(text, cte="base64")
+    msg.make_mixed(boundary="b")
+    _imported(mail, tmp_path, msg, "sync")
+    mail.export_to_maildir("inbox", tmp_path / "out")
+    (exported,) = (tmp_path / "out" / "cur").iterdir()
+    parsed = message_from_bytes(exported.read_bytes(), policy=policy.default)
+    assert parsed.get_content_type() == "text/plain"
+    assert parsed.get_content() == text
+
+
 @pytest.mark.parametrize("how", ["sync", "import"])
 @pytest.mark.parametrize(
     ("subtype", "body"),
