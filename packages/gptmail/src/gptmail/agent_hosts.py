@@ -75,8 +75,7 @@ def named_entries(agents: Agents, name: str, self_name: str) -> Agents:
     machines = {key: cfg for key, cfg in peer_entries(agents, self_name).items() if key in listed}
     if machines and is_self_entry(name, self_name):
         # Our plain entry adds nothing if it is one of the machines, or this one.
-        if any(_same_workspace(entries.get(name, {}), cfg) for cfg in listed.values()):
-            return machines
+        return machines
     return entries | machines
 
 

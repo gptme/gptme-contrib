@@ -2605,7 +2605,7 @@ def watch(
         listed machine counts for the plain name if one of its machines pushes."""
         if sender in watch_agents:
             return sender not in ssh_agents
-        return sender in names and any(
+        return (not names or sender in names) and any(
             base_name(key) == sender and cfg.get("delivery") == "receive-only"
             for key, cfg in watch_agents.items()
         )

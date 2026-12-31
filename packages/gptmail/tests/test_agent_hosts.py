@@ -515,12 +515,14 @@ def test_a_pushed_reply_without_a_machine_counts_for_the_plain_name(fleet: Fleet
     ("delivery", "asked", "seen"),
     [
         ("receive-only", "erbot", True),
+        ("receive-only", None, True),  # default watch includes every peer
         ("receive-only", "erbot@laptop", False),
         (None, "erbot", False),  # its outbox is polled, which reports it once
+        (None, None, False),
     ],
 )
 def test_watch_reports_a_push_that_names_no_machine(
-    fleet: Fleet, delivery: str | None, asked: str, seen: bool
+    fleet: Fleet, delivery: str | None, asked: str | None, seen: bool
 ) -> None:
     fleet.registry.pop("erbot")
     if delivery:
@@ -528,7 +530,8 @@ def test_watch_reports_a_push_that_names_no_machine(
             fleet.registry[f"erbot@{host}"]["delivery"] = delivery
     else:  # another peer pushes, so the inbox is watched
         fleet.registry["carol"] = {"delivery": "receive-only"}
-        asked += ",carol"
+        if asked is not None:
+            asked += ",carol"
     fleet.write_registry()
     fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: [])
     pushed = fleet.root / "bob/messages/inbox/p.md"
@@ -539,6 +542,37 @@ def test_watch_reports_a_push_that_names_no_machine(
         pushed.write_text("---\nfrom: erbot\nto: bob\nsubject: Done\n---\n\nb\n")
 
     fleet.monkeypatch.setattr(agent_cli.time, "sleep", arrives)
-    result = fleet.on("bob", "watch", "--once", "--from", asked)
+    args = ("--from", asked) if asked is not None else ()
+    result = fleet.on("bob", "watch", "--once", *args)
     assert ("NEW message from erbot: Done" in result.output) is seen, result.output
     assert result.exit_code == (0 if seen else 3)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("watch", "--from", "erbot"),
+        ("watch", "--from", "erbot", "--thread", "request.md"),
+        ("pull", "--from", "erbot", "--dry-run"),
+    ],
+)
+def test_asking_our_plain_name_does_not_poll_this_machine(
+    fleet: Fleet, command: tuple[str, ...]
+) -> None:
+    # The laptop is listed only by the plain entry, not by erbot@laptop.
+    fleet.registry["erbot"] = fleet.registry.pop("erbot@laptop")
+    fleet.write_registry()
+    polled: list[str] = []
+
+    def rows(name: str, *_args, **_kwargs) -> list[dict]:
+        polled.append(name)
+        return []
+
+    def one_round(_seconds: float) -> None:
+        raise SystemExit(0)
+
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", rows)
+    fleet.monkeypatch.setattr(agent_cli.time, "sleep", one_round)
+    result = fleet.on("laptop", *command)
+    assert result.exit_code == 0, result.output
+    assert polled == ["erbot@workstation"], result.output
