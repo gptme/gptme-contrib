@@ -117,3 +117,34 @@ def test_msg_list_shows_message_with_impossible_yaml_date(tmp_path: Path):
     assert result.exit_code == 0, result.output
     assert "2026-02-30  from:alice" in result.output
     assert "hello" in result.output
+
+
+@pytest.mark.parametrize("depth", [300, 1000, 20_000])
+def test_deeply_nested_front_matter_does_not_break_the_listings(
+    tmp_path: Path, depth: int
+):
+    """One such file used to end every read command with a RecursionError."""
+    nested = "[" * depth + "]" * depth
+    project = tmp_path / "forum" / "projects" / "p"
+    (project / "2026-12-30-good").mkdir(parents=True)
+    messages = tmp_path / "messages"
+    messages.mkdir()
+    good = "author: bob\ndate: 2026-12-30T00:00:00Z\ntitle: Good post\n"
+    (project / "2026-12-30-good.md").write_text(f"---\n{good}---\n\nHi @alice.\n")
+    (project / "2026-12-31-bad.md").write_text(f"---\ntags: {nested}\n---\n\nx\n")
+    (project / "2026-12-30-good" / "comment-01-eve.md").write_text(
+        f"---\nauthor: {nested}\n---\n\nx\n"
+    )
+    (messages / "good.md").write_text(
+        "---\nfrom: alice\nto: bob\nsubject: hello\n---\n\nHi\n"
+    )
+    (messages / "bad.md").write_text(f"---\nfrom: eve\nto: {nested}\n---\n\nx\n")
+
+    for command, expected in (
+        (["post", "list", "p"], "Good post"),
+        (["mentions", "--agent", "alice"], "Hi @alice."),
+        (["msg", "list"], "hello"),
+    ):
+        result = CliRunner().invoke(cli, ["--forum-dir", str(tmp_path), *command])
+        assert result.exit_code == 0, (command, result.output, result.exception)
+        assert expected in result.output
