@@ -289,6 +289,23 @@ def test_codex_code_mode_reads_a_quoted_cmd_key(tmp_path, source, label) -> None
         ('await tools.exec_command({cmd: "git push" + flags});', "engage"),
         ("await tools.exec_command({cmd: `${c}`});", "unknown"),
         ("await tools.exec_command({cmd: `cd ${d} && ${c}`});", "unknown"),
+        # Only the object's own key is the command.
+        (
+            """await tools.exec_command({cmd: r, why: "run cmd: 'gh pr create'"});""",
+            "unknown",
+        ),
+        (
+            """await tools.exec_command({cmd: "ls", why: ", cmd: 'git push'"});""",
+            "observe",
+        ),
+        ('await tools.exec_command({cmd: "ls", env: {cmd: "git push"}});', "observe"),
+        ('await tools.exec_command({cmd: "ls", a: [{cmd: "git push"}]});', "observe"),
+        (
+            'await tools.exec_command({env: {A: "1"}, cmd: "git push" /* x */});',
+            "engage",
+        ),
+        ('await tools.exec_command({cmd: ok ? "ls" : "git push"});', "unknown"),
+        ('await tools.exec_command({workdir: "/x", "cmd" : "git push"});', "engage"),
         # Mentions that run nothing.
         ("// tools.exec_command(a)\ntext(1);", "observe"),
         ("text('tools.exec_command(a)');", "observe"),

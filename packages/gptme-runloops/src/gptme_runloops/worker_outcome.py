@@ -126,13 +126,8 @@ def _iter_bash_commands(lines: Iterable[str]) -> Iterator[str]:
 
 
 # Models write the code-mode object key either bare (``{cmd: ...}``) or
-# JSON-style (``{"cmd": ...}``), and the value in any of the three quotes.
-# Group 2 is empty when more follows (``"cd x && " + push``), so the literal is
-# only a part of the command.
-_CODEX_CMD_RE = re.compile(
-    r"""\bcmd["']?\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)(\s*[,}])?""",
-    re.DOTALL,
-)
+# JSON-style (``{"cmd": ...}``).
+_CODEX_CMD_KEY_RE = re.compile(r"""(["']?)cmd\1\s*:\s*""")
 # ``${...}`` in a template string where the shell expects a command to start.
 _TEMPLATE_COMMAND_RE = re.compile(r"(?:^|[;&|(\n])\s*\$\{")
 
@@ -199,17 +194,14 @@ def _codex_cmd_literals(source: str) -> Iterator[str | None]:
                 yield None
                 i = name.end()
                 continue
-            i, obj = _js_object_end(source, call.end() - 1)  # from the brace
-            literals = _CODEX_CMD_RE.findall(obj)
-            for literal, end_of_value in literals:
-                command = _codex_cmd_string(literal)
+            i, literal, is_whole = _js_cmd_value(source, call.end() - 1)
+            command = _codex_cmd_string(literal) if literal else ""
+            if command:
                 yield command
-                if not end_of_value or (
-                    literal[0] == "`" and _TEMPLATE_COMMAND_RE.search(command)
-                ):
-                    yield None  # part of the command is not in the literal
-            if not literals:
-                yield None
+            if not is_whole or (
+                literal.startswith("`") and _TEMPLATE_COMMAND_RE.search(command)
+            ):
+                yield None  # the command, or a part of it, is not written here
         else:
             i += 1
 
@@ -228,41 +220,57 @@ def _js_string_end(source: str, start: int) -> int:
     return len(source)
 
 
-def _js_object_end(source: str, start: int) -> tuple[int, str]:
-    """Return the index past the object literal at ``start`` and its text.
+def _js_cmd_value(source: str, start: int) -> tuple[int, str, bool]:
+    """Read the ``cmd`` key of the object literal that opens at ``start``.
 
-    The returned text has comments blanked, so a commented-out ``cmd`` key is
-    not read. An unterminated object runs to the end of the source.
+    Returns the index past the object, the quoted literal the value starts with
+    (or ``""``), and whether that literal is the whole value. Only a key of the
+    object itself counts, not one in a comment, a string or a nested object. An
+    unterminated object runs to the end of the source.
     """
-    parts: list[str] = []
+    literal, is_whole = "", False
     depth = 0
+    last = ""  # the last character that is neither a space nor in a comment
+    after_literal = False
     i, n = start, len(source)
     while i < n:
         ch = source[i]
         if source.startswith("//", i):
             end = source.find("\n", i)
             i = n if end < 0 else end
-            parts.append(" ")
             continue
         if source.startswith("/*", i):
             end = source.find("*/", i + 2)
             i = n if end < 0 else end + 2
-            parts.append(" ")
             continue
+        if ch.isspace():
+            i += 1
+            continue
+        if after_literal:
+            is_whole = ch in ",}"
+            after_literal = False
+        if depth == 1 and last in ("{", ","):
+            key = _CODEX_CMD_KEY_RE.match(source, i)
+            if key:
+                i, last = key.end(), ":"
+                literal, is_whole = "", False  # a repeated key replaces the first
+                if source[i : i + 1] in ("'", '"', "`"):
+                    end = _js_string_end(source, i)
+                    literal, after_literal = source[i:end], True
+                    i, last = end, "'"
+                continue
+        last = ch
         if ch in "'\"`":
-            end = _js_string_end(source, i)
-            parts.append(source[i:end])
-            i = end
+            i = _js_string_end(source, i)
             continue
-        parts.append(ch)
         i += 1
-        if ch == "{":
+        if ch in "{[(":
             depth += 1
-        elif ch == "}":
+        elif ch in "}])":
             depth -= 1
             if depth == 0:
                 break
-    return i, "".join(parts)
+    return i, literal, is_whole
 
 
 def _command_from_arg(cmd: object) -> str | None:
