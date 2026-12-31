@@ -126,6 +126,11 @@ def test_codex_command_lists_are_not_reduced_to_the_last_arg(
         ('git commit -m "fix; gh pr create"', "observe"),
         ('echo "a; git push"', "observe"),
         ("echo 'a && gh pr create'", "observe"),
+        # An escaped quote opens no span, so the push after it is still seen.
+        ("printf don\\'t; git push origin HEAD", "engage"),
+        ("echo a\\;b && gh pr create --fill", "ship"),
+        # An escaped separator is data.
+        ("echo a\\; git push", "observe"),
         # A real separator outside quotes is still a command.
         ("cd /repo && gh pr create --fill", "ship"),
         ("git commit -m done && git push", "engage"),

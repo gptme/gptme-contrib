@@ -177,9 +177,17 @@ def _without_quoted(text: str) -> str:
     escaped = False
     for ch in text:
         if quote is None:
-            out.append(" " if ch in "'\"" else ch)
-            if ch in "'\"":
-                quote = ch
+            if escaped:
+                # `don\'t` and `a\;b`: the shell reads the character as data.
+                escaped = False
+                out.append(" ")
+            elif ch == "\\":
+                escaped = True
+                out.append(" ")
+            else:
+                out.append(" " if ch in "'\"" else ch)
+                if ch in "'\"":
+                    quote = ch
         elif escaped:
             escaped = False
         elif ch == "\\" and quote == '"':
