@@ -24,7 +24,7 @@ import yaml
 from click.testing import CliRunner
 
 from gptmail.transport.agent import AgentTransport
-from gptmail import agent_cli
+from gptmail import agent_cli, received_ids
 from gptmail.agent_cli import agent
 
 # ---------------------------------------------------------------------------
@@ -1165,7 +1165,7 @@ def test_pull_preserves_deliveries_across_local_row_errors(
         # Seed a file so the de-duplication scan reads metadata for every row.
         inbox = pull_workspace / "erik" / "messages" / "inbox"
         (inbox / "seed.md").write_text(_PULLED_MSG.format(body="already here"))
-        original_meta = agent_cli.meta_of
+        original_meta = received_ids.meta_of
 
         def fail_next_scan(path):
             nonlocal calls
@@ -1174,7 +1174,7 @@ def test_pull_preserves_deliveries_across_local_row_errors(
                 raise OSError("local row failure")
             return original_meta(path)
 
-        monkeypatch.setattr(agent_cli, "meta_of", fail_next_scan)
+        monkeypatch.setattr(received_ids, "meta_of", fail_next_scan)
     elif failure == "mkdir":
         monkeypatch.setattr(Path, "mkdir", fail_second(Path.mkdir))
     elif failure == "mkstemp":

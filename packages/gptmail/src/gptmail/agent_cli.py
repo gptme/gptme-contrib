@@ -72,6 +72,7 @@ from gptmail.agent_sessions import (
     split_session_address,
 )
 from gptmail.pull_validation import safe_pull_filename
+from gptmail.received_ids import ReceivedIds
 from gptmail.communication_utils.state.locks import FileLock
 from gptmail.communication_utils.state.tracking import (
     ConversationTracker,
@@ -2115,6 +2116,7 @@ def _fetch_from_agent(
     ]
     new_files: list[Path] = []
     any_fetch_failure = False
+    received: dict[Path, ReceivedIds] = {}
     for row in rows:
         if not for_this_host(row, self_name):
             continue
@@ -2133,15 +2135,17 @@ def _fetch_from_agent(
             continue
         temp_dest = None
         try:
-            already_received = any(
-                meta.get("message_id") == filename
-                and str(meta.get("from", "")).lower() == base_name(agent_name.lower())
-                and str(meta.get("from_host") or "").strip().lower()
-                == str(row.get("from_host") or "").strip().lower()
-                for path in dest.parent.glob("*.md")
-                if (meta := meta_of(path))
-            )
-            if dest.exists() or already_received:
+            # Cheap check first: the peer lists every message it ever sent us, and
+            # nearly all of them are here already.
+            already_received = dest.exists()
+            if not already_received:
+                key = (
+                    filename,
+                    base_name(agent_name.lower()),
+                    str(row.get("from_host") or "").strip().lower(),
+                )
+                already_received = key in received.setdefault(dest.parent, ReceivedIds(dest.parent))
+            if already_received:
                 # Skip-if-exists is load-bearing: local inbox copies carry
                 # read/replied stamps that the sender's outbox never has.
                 # Recopying would silently reset tracking (gptme/gptme-contrib#1476).
