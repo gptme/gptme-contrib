@@ -1112,3 +1112,94 @@ def test_spawn_agent_claude_write_types_keep_skip_permissions(sessions_dir, agen
 
     assert "--dangerously-skip-permissions" in captured_fg
     assert "--permission-mode" not in captured_fg
+
+
+def _coordination_workspace(sessions_dir):
+    """Create the coordination system prompt a coordinated spawn requires."""
+    coord_prompt = sessions_dir / "packages" / "coordination" / "agent-system-prompt.md"
+    coord_prompt.parent.mkdir(parents=True, exist_ok=True)
+    coord_prompt.write_text("coordination protocol")
+    return sessions_dir
+
+
+def test_spawn_agent_claude_readonly_coordination_allows_coordination_cli(sessions_dir):
+    """plan/explore under plan mode keep the coordination CLI: announce/claim/complete
+    are the agent bus, and plan mode otherwise makes the agent decline them."""
+    workspace = _coordination_workspace(sessions_dir)
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return _make_proc(returncode=0, stdout="done")
+
+    with patch("gptodo.subagent.subprocess.run", side_effect=_fake_run):
+        spawn_agent(
+            task_id="t-coord",
+            prompt="analyze",
+            agent_type="plan",
+            backend="claude",
+            background=False,
+            workspace=workspace,
+            coordination=True,
+        )
+
+    claude_cmd = next(c for c in calls if c and c[0] == "claude")
+    assert "--permission-mode" in claude_cmd
+    assert claude_cmd[claude_cmd.index("--permission-mode") + 1] == "plan"
+    assert "--allowedTools" in claude_cmd
+    assert claude_cmd[claude_cmd.index("--allowedTools") + 1] == "Bash(coordination *)"
+
+    prompt = claude_cmd[-1]
+    assert "coordination protocol" in prompt
+    assert "Read-only mode note" in prompt
+
+
+def test_spawn_agent_claude_readonly_coordination_background_allows_coordination_cli(
+    sessions_dir,
+):
+    """The tmux background launch carries the same coordination allowance."""
+    workspace = _coordination_workspace(sessions_dir)
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return _make_proc(returncode=0, stdout="")
+
+    with patch("gptodo.subagent.subprocess.run", side_effect=_fake_run):
+        spawn_agent(
+            task_id="t-coord-bg",
+            prompt="analyze",
+            agent_type="explore",
+            backend="claude",
+            background=True,
+            workspace=workspace,
+            coordination=True,
+        )
+
+    tmux_cmd = next(c for c in calls if c and c[0] == "tmux")
+    shell_cmd = tmux_cmd[-1]
+    assert "--permission-mode plan" in shell_cmd
+    assert "Bash(coordination *)" in shell_cmd
+
+
+def test_spawn_agent_claude_readonly_without_coordination_has_no_allowed_tools(sessions_dir):
+    """Read-only without coordination stays strictly plan mode."""
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return _make_proc(returncode=0, stdout="done")
+
+    with patch("gptodo.subagent.subprocess.run", side_effect=_fake_run):
+        spawn_agent(
+            task_id="t-ro-only",
+            prompt="analyze",
+            agent_type="plan",
+            backend="claude",
+            background=False,
+            workspace=sessions_dir,
+        )
+
+    claude_cmd = next(c for c in calls if c and c[0] == "claude")
+    assert "--allowedTools" not in claude_cmd
+    assert "Read-only mode note" not in claude_cmd[-1]

@@ -6593,7 +6593,8 @@ Focus on making progress on this task. When done, summarize what you accomplishe
     "agent_type",
     type=click.Choice(["general", "explore", "plan", "execute"]),
     default="general",
-    help="Type of agent behavior",
+    help="Type of agent behavior. plan/explore are read-only: enforced with "
+    "Claude plan mode on --backend claude, instruction-only on gptme.",
 )
 @click.option(
     "--backend",
@@ -6686,7 +6687,8 @@ def run_cmd(
     "agent_type",
     type=click.Choice(["general", "explore", "plan", "execute"]),
     default="general",
-    help="Type of agent to spawn",
+    help="Type of agent to spawn. plan/explore are read-only: enforced with "
+    "Claude plan mode on --backend claude, instruction-only on gptme.",
 )
 @click.option(
     "--backend",
@@ -6797,7 +6799,8 @@ def spawn_cmd(
     "agent_type",
     type=click.Choice(["general", "explore", "plan", "execute"]),
     default="execute",
-    help="Type of agent to spawn for each task",
+    help="Type of agent to spawn for each task. plan/explore are read-only: "
+    "enforced with Claude plan mode on --backend claude, instruction-only on gptme.",
 )
 @click.option(
     "--backend",
