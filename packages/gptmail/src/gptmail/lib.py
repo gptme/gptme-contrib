@@ -525,11 +525,11 @@ _NOTIFICATION_SENDER = re.compile(
     re.IGNORECASE,
 )
 _NOTIFICATION_SUBJECT = re.compile(
-    r"^\W*new login to|accepted your.*invite"
-    # Only as the whole subject: "Password reset page is broken" is a person's.
+    r"^\W*new login to .*(?:\bfrom\b|\baccount\W*$)|\baccepted your .*\binvit(?:e|ation)\W*$"
+    # These only as the whole subject: "Password reset page is broken" is a person's.
     r"|^\W*(?:your )?(?:\w+ ){0,2}(?:security alert|verification code|password reset|account activity"
     r"|github notifications?)(?: request(?:s|ed)?| is| for your account)?[^a-z]*$"
-    r"|^\W*automat(?:ed|ic) (?:e-?mail|message|notification)\b",
+    r"|^\W*automat(?:ed|ic) (?:e-?mail|message|notification)(?:$|[^\w\s])",
     re.IGNORECASE,
 )
 _REPLY_PREFIX = re.compile(r"\s*(?:re|fwd?|aw|wg|sv|vs)\s*:", re.IGNORECASE)

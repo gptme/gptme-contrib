@@ -159,6 +159,9 @@ def test_reply_or_forward_about_a_notification_is_a_persons(agent: AgentEmail, s
         "Question about the security alert on our repo",
         "GitHub sends me every notification twice",
         "Anyone else see a new login to the server?",
+        "New login to the VPN is ready",
+        "Has Bob accepted your invite yet?",
+        "Automatic email backups failed",
     ],
 )
 def test_subject_about_automated_mail_is_a_persons(agent: AgentEmail, subject: str):
@@ -172,6 +175,9 @@ def test_subject_about_automated_mail_is_a_persons(agent: AgentEmail, subject: s
         "Security alert",
         "Your Example verification code is 123456",
         "Password reset request",
+        "New login to your Example account",
+        "Alice accepted your invite",
+        "Automated message: disk full",
     ],
 )
 def test_subject_a_machine_writes_is_detected(agent: AgentEmail, subject: str):
