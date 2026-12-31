@@ -26,6 +26,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -146,6 +147,41 @@ def _file_age(path: Path) -> float | None:
         return None
 
 
+def _seconds_to_reset(seven_day: Mapping[str, Any], age_s: float) -> float | None:
+    """Seconds from now to the weekly reset, negative once it has passed.
+
+    ``resets_in_seconds`` counts from when the data was written, so its age
+    comes off. The absolute ``resets_at`` needs no correction and wins.
+    """
+    resets_at = seven_day.get("resets_at")
+    if isinstance(resets_at, str):
+        try:
+            reset = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+        except ValueError:
+            pass
+        else:
+            if reset.tzinfo is not None:
+                return reset.timestamp() - time.time()
+    resets = _number(seven_day.get("resets_in_seconds"))
+    return None if resets is None else resets - age_s
+
+
+def _claude_reading(data: object, age_s: float, source: str) -> PoolReading:
+    """Reading of check-claude-usage JSON that is ``age_s`` seconds old."""
+    seven_day = data.get("seven_day") if isinstance(data, dict) else None
+    if isinstance(data, dict) and isinstance(seven_day, dict):
+        left = _seconds_to_reset(seven_day, age_s)
+        if left is not None and left <= 0:
+            return PoolReading(
+                age_s=age_s,
+                source=source,
+                note="usage is from before the weekly reset",
+            )
+        data = {**data, "seven_day": {**seven_day, "resets_in_seconds": left}}
+    used, gap = parse_claude_usage(data)
+    return PoolReading(used, gap, age_s, source, elapsed=week_elapsed(data))
+
+
 def read_claude_usage(options: Mapping[str, Any]) -> PoolReading:
     """Claude subscription weekly usage, as read by ``check-claude-usage.sh``.
 
@@ -175,15 +211,10 @@ def read_claude_usage(options: Mapping[str, Any]) -> PoolReading:
                 note=f"usage command exited {proc.returncode}",
             )
         data = json.loads(proc.stdout)
-        used, gap = parse_claude_usage(data)
         # The script serves its own cache when fresh; its mtime is the data's age.
         age = _file_age(cache)
-        return PoolReading(
-            used,
-            gap,
-            0.0 if age is None else age,
-            "claude-usage:command",
-            elapsed=week_elapsed(data),
+        return _claude_reading(
+            data, 0.0 if age is None else age, "claude-usage:command"
         )
     age = _file_age(cache)
     if age is None:
@@ -191,8 +222,7 @@ def read_claude_usage(options: Mapping[str, Any]) -> PoolReading:
             source="claude-usage:cache", note=f"no usage cache at {cache}"
         )
     data = json.loads(cache.read_text(encoding="utf-8"))
-    used, gap = parse_claude_usage(data)
-    return PoolReading(used, gap, age, "claude-usage:cache", elapsed=week_elapsed(data))
+    return _claude_reading(data, age, "claude-usage:cache")
 
 
 def _read_none(options: Mapping[str, Any]) -> PoolReading:
