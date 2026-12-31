@@ -171,13 +171,24 @@ class StreamState:
         return bool(self.pending_tools or self.pending_tasks)
 
     def pending_summary(self, now: float) -> list[dict[str, Any]]:
-        """Pending tool calls and background tasks, oldest first, for the reason."""
-        merged: dict[str, tuple[str, float]] = dict(self.pending_tools)
-        merged.update(
-            (tid, ("background_task", started))
-            for tid, started in self.pending_tasks.items()
+        """Pending tool calls and background tasks, oldest first, for the reason.
+
+        The two kinds stay separate until sorting: tool_use ids and task ids come
+        from different namespaces and can collide.
+        """
+        items = _summarize(self.pending_tools, now) + self.task_summary(now)
+        items.sort(key=lambda item: item["age_seconds"])
+        return items
+
+    def task_summary(self, now: float) -> list[dict[str, Any]]:
+        """Pending background tasks, oldest first."""
+        return _summarize(
+            {
+                tid: ("background_task", started)
+                for tid, started in self.pending_tasks.items()
+            },
+            now,
         )
-        return _summarize(merged, now)
 
 
 def _summarize(items: dict[str, tuple[str, float]], now: float) -> list[dict[str, Any]]:
@@ -437,13 +448,7 @@ def run_watchdog(
             if result_at is None and idle_seconds >= limit and lines.empty():
                 pending_at_trip = state.pending_summary(now)
                 pending_tools_at_trip = _summarize(state.pending_tools, now)
-                pending_tasks_at_trip = _summarize(
-                    {
-                        tid: ("background_task", started)
-                        for tid, started in state.pending_tasks.items()
-                    },
-                    now,
-                )
+                pending_tasks_at_trip = state.task_summary(now)
                 if pending:
                     trip = "tool_pending"
                     names = ", ".join(
@@ -487,7 +492,7 @@ def run_watchdog(
             last_line = time.monotonic()
             writer.put(raw)
             state.observe(raw, last_line)
-            if state.result_seen and not state.pending_tasks:
+            if state.result_seen and not state.has_pending():
                 # The result is the last word so far and nothing is open: the
                 # session should exit. Arm the deadline once, at the moment the
                 # stream first satisfies both conditions (normally the result

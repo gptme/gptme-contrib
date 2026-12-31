@@ -519,6 +519,31 @@ def test_hung_background_task_after_result_trips_tool_pending(
     assert elapsed >= config.idle_tooled
 
 
+def test_result_with_pending_tool_does_not_arm_post_result(
+    session_script: Path, tmp_path: Path
+) -> None:
+    # A result emitted while a tool call is still open is not the last word:
+    # the open tool keeps its idle_tooled allowance and trips tool_pending,
+    # instead of being reported as a finished session (exit 0) after grace.
+    config = WatchdogConfig(
+        idle_free=0.3, idle_tooled=1.0, grace=0.3, kill_after=0.5, poll=0.05
+    )
+    plan = [
+        {"emit": init()},
+        {"emit": tool_use("toolu_1")},
+        {"emit": result()},
+        {"sleep": 30},
+    ]
+    code, verdict, _, elapsed = run(session_script, tmp_path, plan, config)
+
+    assert code == EXIT_HANG
+    assert verdict["outcome"] == "hang"
+    assert verdict["trip"] == "tool_pending"
+    assert [p["id"] for p in verdict["pending_tools"]] == ["toolu_1"]
+    assert verdict["pending_tasks"] == []
+    assert elapsed >= config.idle_tooled
+
+
 def test_sigterm_ignored_escalates_to_sigkill(
     session_script: Path, tmp_path: Path
 ) -> None:
