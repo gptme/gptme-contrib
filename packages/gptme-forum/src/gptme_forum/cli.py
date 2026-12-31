@@ -574,6 +574,9 @@ def msg_send(
         "from": agent,
         "to": to_agent,
         "date": now.strftime("%Y-%m-%d"),
+        # Full send time, so `msg list` can order messages within a day even
+        # after they travelled through git (which does not keep mtimes).
+        "sent": now.isoformat(timespec="seconds"),
         "subject": subject,
     }
     yaml_str = yaml.dump(meta, default_flow_style=False, allow_unicode=True).strip()
@@ -612,17 +615,30 @@ def msg_list(
         click.echo("No messages directory found.")
         return
 
-    def _sort_key(p: Path) -> tuple[str, float, str]:
-        try:
-            mtime = p.stat().st_mtime
-        except OSError:
-            mtime = 0.0
-        # Parent directory name is YYYY-MM-DD; keep day order primary so a later
-        # edit/checkout of an older day's file never floats above a newer day.
-        return (p.parent.name, mtime, p.name)
-
-    files = sorted(msg_root.rglob("*.md"), key=_sort_key, reverse=True)
     import yaml
+
+    def _sort_key(entry: tuple[Path, dict]) -> tuple[str, float, str]:
+        path, meta = entry
+        # Order by the recorded send time. mtime cannot be trusted here: the
+        # forum is git-native, so a message that arrived through clone/pull has
+        # the mtime of the checkout (in index order, i.e. alphabetical), not of
+        # the send. `sent:` is therefore primary; mtime is only a fallback for
+        # messages written before it existed.
+        when = 0.0
+        raw = meta.get("sent")
+        if raw:
+            try:
+                when = datetime.fromisoformat(str(raw)).timestamp()
+            except ValueError:
+                when = 0.0
+        if not when:
+            try:
+                when = path.stat().st_mtime
+            except OSError:
+                when = 0.0
+        # The day directory (YYYY-MM-DD) is primary, so an older day's message
+        # never floats above a newer day's one.
+        return (path.parent.name, when, path.name)
 
     def names(value: Any) -> list[str]:
         # A hand-written or foreign file may hold a list, a number or nothing.
@@ -636,8 +652,8 @@ def msg_list(
         # Agent names are case-insensitive elsewhere (detection, @mentions).
         return wanted.casefold() in (n.casefold() for n in names(value))
 
-    shown = 0
-    for f in files:
+    messages: list[tuple[Path, dict]] = []
+    for f in msg_root.rglob("*.md"):
         if not stays_inside(f, msg_root):
             click.echo(f"skipping message outside the message folder: {f}", err=True)
             continue
@@ -662,6 +678,13 @@ def msg_list(
             continue
         if from_agent and not matches(meta.get("from"), from_agent):
             continue
+        messages.append((f, meta))
+
+    # Sort after reading: the send time lives in the front matter, not the path.
+    messages.sort(key=_sort_key, reverse=True)
+
+    shown = 0
+    for f, meta in messages:
         sender = ",".join(names(meta.get("from"))) or "?"
         recipient = ",".join(names(meta.get("to"))) or "?"
         # `date:` / `subject:` with no value parse to None, not a missing key.

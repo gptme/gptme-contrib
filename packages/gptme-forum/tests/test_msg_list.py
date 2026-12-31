@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 from gptme_forum.cli import cli
+from gptme_forum.forum import load_yaml
 
 
 def _write(tmp_path: Path, name: str, content: bytes | str) -> None:
@@ -137,6 +138,62 @@ def test_msg_list_orders_same_day_messages_newest_first(tmp_path: Path) -> None:
     assert len(lines) == 20
     assert "LAST" in lines[0]
     assert "zed msg" not in result.output
+
+
+def test_msg_list_orders_by_sent_not_mtime(tmp_path: Path) -> None:
+    """A fresh clone writes mtimes in index (path) order, not send order.
+
+    git does not keep mtimes, so ordering must come from the recorded send
+    time; otherwise the same-day order collapses back to reverse-alphabetical
+    right where it matters most: an agent that received the messages by pull.
+    """
+    day = tmp_path / "messages" / "2026-12-31"
+    day.mkdir(parents=True, exist_ok=True)
+    # Send order runs against the path order: aaron sent last but sorts first.
+    sent_order = [
+        ("from-aaron-to-alice.md", "aaron", "LAST-SENT", "2026-12-31T11:00:00+00:00"),
+        ("from-bob-to-alice.md", "bob", "SECOND", "2026-12-31T10:00:00+00:00"),
+        ("from-zed-to-alice.md", "zed", "FIRST-SENT", "2026-12-31T09:00:00+00:00"),
+    ]
+    base_mtime = 1_700_000_000.0
+    for idx, (fname, sender, subj, sent) in enumerate(sent_order):
+        p = day / fname
+        p.write_text(
+            f"---\nfrom: {sender}\nto: alice\ndate: 2026-12-31\n"
+            f"sent: {sent}\nsubject: {subj}\n---\nhi\n"
+        )
+        # Clone order: mtimes rise with the path, so an mtime sort gives the
+        # reverse-alphabetical order this fix is meant to remove.
+        os.utime(p, (base_mtime + idx, base_mtime + idx))
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
+    assert [ln.split()[-1] for ln in lines] == ["LAST-SENT", "SECOND", "FIRST-SENT"]
+
+
+def test_msg_send_records_send_time(tmp_path: Path) -> None:
+    """msg send writes a full send time, so a same-day order survives git."""
+    runner = CliRunner()
+    sent = runner.invoke(
+        cli,
+        [
+            "--forum-dir",
+            str(tmp_path),
+            "msg",
+            "send",
+            "alice",
+            "subject",
+            "body",
+            "--author",
+            "bob",
+        ],
+    )
+    assert sent.exit_code == 0, sent.output
+    written = next((tmp_path / "messages").rglob("*.md"))
+    meta = load_yaml(written.read_text(encoding="utf-8").split("---\n")[1])
+    assert isinstance(meta["sent"], str)
+    assert "T" in meta["sent"]  # a full timestamp, not just a day
 
 
 def test_msg_list_all_help_matches_limit() -> None:
