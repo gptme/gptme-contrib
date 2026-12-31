@@ -28,8 +28,10 @@ for ((i = 1; i <= $#; i++)); do
     [ "${!i}" = "--jq" ] && { next=$((i + 1)); filter="${!next}"; }
 done
 case "$*" in
+    "api user -q .login") echo "${AUTH_USER:-bob}" ;;
     *orgs/gptme/repos*) jq -r "$filter" "$FIXTURES/org.json" ;;
-    *user/repos*) jq -r "$filter" "$FIXTURES/user.json" ;;
+    *"user/repos?affiliation=owner&"*) jq -r "$filter" "$FIXTURES/user.json" ;;
+    *users/*/repos*) jq -r "$filter" "$FIXTURES/other_user.json" ;;
     *) echo master ;;
 esac
 """
@@ -88,3 +90,33 @@ def test_lists_repos_whether_or_not_graphql_has_quota(
     assert result.returncode == 0, result.stderr
     checked = {line.split()[1].rstrip(":") for line in result.stdout.splitlines()[2:]}
     assert checked == {"gptme/gptme", personal}
+
+
+def test_rest_fallback_queries_target_user_endpoint_when_gh_user_differs(
+    tmp_path: Path,
+) -> None:
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    (tmp_path / "org.json").write_text(json.dumps(ORG))
+    (tmp_path / "user.json").write_text(json.dumps(USER))
+    (tmp_path / "other_user.json").write_text(json.dumps([_repo("alice/own-repo")]))
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            "PATH": f"{gh.parent}:{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+            "GH_USER": "alice",
+            "AUTH_USER": "bob",
+            "FIXTURES": str(tmp_path),
+            "GRAPHQL_SPENT": "1",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    checked = {line.split()[1].rstrip(":") for line in result.stdout.splitlines()[2:]}
+    assert checked == {"gptme/gptme", "alice/own-repo"}

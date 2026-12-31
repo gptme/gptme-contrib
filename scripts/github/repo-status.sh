@@ -448,12 +448,18 @@ check_repo() {
 
 # The user's recently pushed source repos, as [{nameWithOwner, pushedAt}].
 _personal_repos() {
-    local user="$1" repos
+    local user="$1" repos auth_user endpoint
     if repos=$(gh repo list "$user" --no-archived --source --json nameWithOwner,pushedAt --limit 10); then
         printf '%s' "$repos"
         return
     fi
-    gh api 'user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100' \
+    auth_user=$(gh api user -q .login 2>/dev/null || true)
+    if [ -n "$auth_user" ] && [ "${auth_user,,}" = "${user,,}" ]; then
+        endpoint='user/repos?affiliation=owner&sort=pushed&per_page=100'
+    else
+        endpoint="users/${user}/repos?type=owner&sort=pushed&per_page=100"
+    fi
+    gh api "$endpoint" \
         | jq --arg user "$user" '[.[]
             | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
             | select((.archived or .fork) | not)
