@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import cli
-from gptodo.utils import load_tasks
+from gptodo.utils import fetch_github_issue_details as _GH_DETAILS, load_tasks
 
 U = "https://github.com/o/r"
 STATES = {"1": "CLOSED", "2": "OPEN", "3": "MERGED", "4": "CLOSED"}  # 9 can't be read
@@ -94,3 +94,72 @@ def test_fetch_reads_the_issues_a_task_waits_for(
     assert "No external URLs" not in fetched.output
     result = CliRunner().invoke(cli, ["ready", "--use-cache", "--json"])
     assert ('"id": "t"' in result.stdout) is ready
+
+
+@pytest.mark.parametrize("before", ["active", "done"])
+@pytest.mark.parametrize(
+    "refs", [["issues/1", "issues/9"], ["issues/9", "issues/1"], ["issues/1", "bad-ref"]]
+)
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_unreadable_tracking_is_not_reported_in_sync(
+    repo: Path, before: str, refs: list[str], use_cache: bool
+) -> None:
+    tracking = [f"{U}/{ref}" if ref != "bad-ref" else ref for ref in refs]
+    _task(repo, before, f"tracking: [{', '.join(tracking)}]")
+    if use_cache:
+        fetched = CliRunner().invoke(cli, ["fetch"])
+        assert fetched.exit_code == 0, fetched.output
+    result = _sync("--update", *(["--use-cache"] if use_cache else []))
+    assert _state(repo) == before  # An unreadable issue is not evidence to close or reopen.
+    assert result["updated"] == 0
+    assert result["in_sync"] == 0
+    assert all(row.get("error") for row in result["synced_tasks"])
+
+
+@pytest.mark.parametrize(
+    "raw_state", ["MERGED", "merged", "CLOSED", "closed", "OPEN", "open", "unexpected"]
+)
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_sync_uses_gh_payload_through_fetch_and_cache(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, raw_state: str, use_cache: bool
+) -> None:
+    import subprocess
+
+    from gptodo import utils
+
+    # Exercise the actual gh decoder and cache writer, not the fixture's details stub.
+    monkeypatch.setattr("gptodo.utils.fetch_github_issue_details", _GH_DETAILS)
+    monkeypatch.setattr("gptodo.cli.fetch_github_issue_details", _GH_DETAILS)
+    calls: list[list[str]] = []
+
+    def gh(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+        calls.append(args)
+        assert args in [
+            ["gh", kind, "view", "3", "--repo", "o/r", "--json", "state,updatedAt"]
+            for kind in ("issue", "pr")
+        ]
+        if args[1] == "issue":
+            return subprocess.CompletedProcess(args, 1, "", "not an issue")
+        return subprocess.CompletedProcess(
+            args, 0, json.dumps({"state": raw_state, "updatedAt": "2026-12-12T10:30:00Z"})
+        )
+
+    monkeypatch.setattr(utils.subprocess, "run", gh)
+    _task(repo, "active", f"tracking: {U}/pull/3")
+    if use_cache:
+        fetched = CliRunner().invoke(cli, ["fetch"])
+        assert fetched.exit_code == 0, fetched.output
+        cache = utils.load_cache(utils.get_cache_path(repo))
+        assert cache[f"{U}/pull/3"]["state"] == raw_state
+        calls.clear()
+    result = _sync("--update", *(["--use-cache"] if use_cache else []))
+    closed = raw_state.upper() in ("CLOSED", "MERGED")
+    assert _state(repo) == ("done" if closed else "active")
+    assert result["updated"] == int(closed)
+    if raw_state == "unexpected":
+        assert result["in_sync"] == 0
+        assert result["synced_tasks"][0].get("error")
+    if use_cache:
+        assert calls == []
+    else:
+        assert calls

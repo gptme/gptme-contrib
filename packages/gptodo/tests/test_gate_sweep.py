@@ -1147,15 +1147,19 @@ def test_edit_can_repair_a_state_with_markup(tmp_path: Path, monkeypatch) -> Non
     assert _meta(path)["state"] == "todo"
 
 
-@pytest.mark.parametrize("tracking", ["ref[/]x", "o/r#1"], ids=["bad-ref", "open-issue"])
+@pytest.mark.parametrize(
+    ("tracking", "issue_state"),
+    [("ref[/]x", "OPEN"), ("o/r#1", "OPEN"), ("o/r#1", "CLOSED")],
+    ids=["bad-ref", "open-issue", "out-of-sync"],
+)
 def test_sync_table_keeps_markup_from_task_files(
-    tmp_path: Path, monkeypatch, tracking: str
+    tmp_path: Path, monkeypatch, tracking: str, issue_state: str
 ) -> None:
     (tmp_path / ".git").mkdir()
     _write(tmp_path / "tasks", "t", state="st[/]x", tracking=tracking, waiting_since="on[/]x")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("COLUMNS", "400")
-    monkeypatch.setattr("gptodo.cli.fetch_github_issue_state", lambda *a, **k: "OPEN")
+    monkeypatch.setattr("gptodo.cli.fetch_github_issue_state", lambda *a, **k: issue_state)
     monkeypatch.setattr("gptodo.cli.fetch_github_issue_details", lambda *a, **k: {})
 
     result = CliRunner().invoke(cli, ["sync"])
@@ -1164,6 +1168,8 @@ def test_sync_table_keeps_markup_from_task_files(
     assert "st[/]x" in result.output
     if tracking == "o/r#1":
         assert "since on[/]x" in result.output
+    if issue_state == "CLOSED":
+        assert "expected: done" in result.output
 
 
 @pytest.mark.parametrize(

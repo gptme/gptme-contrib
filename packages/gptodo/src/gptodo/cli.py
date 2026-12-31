@@ -4958,7 +4958,8 @@ def _tracked_issue_state(
                 else:
                     issue_state = "OPEN"
 
-    return issue_state
+    issue_state = issue_state.upper() if isinstance(issue_state, str) else None
+    return issue_state if issue_state in ("OPEN", "CLOSED", "MERGED") else None
 
 
 @cli.command("sync")
@@ -5180,20 +5181,22 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         source = issue_info.get("source", "github")
         issue_state = states[str(tracking_ref)]
 
-        if issue_state is None:
+        if None in task_states[task.name]:
             source_name = "Linear" if source == "linear" else "GitHub"
             error_msg = (
                 "Issue not in cache (run 'gptodo fetch' first)"
                 if use_cache
                 else f"Could not fetch issue state from {source_name}"
             )
+            if issue_state is not None:
+                error_msg = "Could not read every tracked issue state; task unchanged"
             results.append(
                 {
                     "task": task.name,
                     "tracking": tracking_ref,
                     "error": error_msg,
                     "task_state": task.state,
-                    "issue_state": None,
+                    "issue_state": issue_state,
                     "in_sync": False,
                 }
             )
