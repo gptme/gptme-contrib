@@ -657,10 +657,12 @@ def cleanup_sessions(
     # state file). The tmux server is shared by every repository of the user, so
     # an agent of another one is unknown here but not an orphan.
     # Re-read sessions to avoid race: a new spawn between Phase 1 and now
-    # would create a tmux session not in our earlier snapshot.
+    # would create a tmux session not in our earlier snapshot. A spawn writes its
+    # state file only after its tmux session started, so a session younger than
+    # a minute is left for the next cleanup.
     try:
         result = subprocess.run(
-            ["tmux", "list-sessions", "-F", "#{session_name} #{session_path}"],
+            ["tmux", "list-sessions", "-F", "#{session_name} #{session_created} #{session_path}"],
             capture_output=True,
             text=True,
         )
@@ -668,11 +670,15 @@ def cleanup_sessions(
             fresh_sessions = list_sessions(workspace)
             known_tmux = {s.tmux_session for s in fresh_sessions if s.tmux_session}
             own_path = (workspace or Path.cwd()).resolve()
+            newest = datetime.now(timezone.utc).timestamp() - 60
             for line in result.stdout.splitlines():
-                tmux_name, _, session_path = line.partition(" ")
+                tmux_name, _, rest = line.partition(" ")
+                created, _, session_path = rest.partition(" ")
                 if (
                     tmux_name.startswith("gptodo_")
                     and tmux_name not in known_tmux
+                    and created.isdigit()
+                    and int(created) < newest
                     and session_path
                     and Path(session_path).resolve() == own_path
                 ):

@@ -831,12 +831,15 @@ def test_check_session_reads_output_cut_inside_a_character(sessions_dir):
 def test_cleanup_sessions_kills_only_orphans_of_this_workspace(sessions_dir, tmp_path):
     """The tmux server is shared: other repositories' agents must survive."""
     other = tmp_path / "other repo"
+    now = int(datetime.now(timezone.utc).timestamp())
+    old = now - 3600
     listing = (
-        f"gptodo_agent_orphan {sessions_dir}\n"
-        f"gptodo_agent_other {other}\n"
-        f"gptodo_agent_nested {sessions_dir}/.worktrees/x\n"
-        "gptodo_agent_unknown \n"
-        f"editor {sessions_dir}\n"
+        f"gptodo_agent_orphan {old} {sessions_dir}\n"
+        f"gptodo_agent_starting {now} {sessions_dir}\n"
+        f"gptodo_agent_other {old} {other}\n"
+        f"gptodo_agent_nested {old} {sessions_dir}/.worktrees/x\n"
+        f"gptodo_agent_unknown {old} \n"
+        f"editor {old} {sessions_dir}\n"
     )
     killed = []
 
