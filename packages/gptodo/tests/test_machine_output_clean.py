@@ -81,3 +81,17 @@ def test_linear_import_warning_is_not_in_the_json(
     monkeypatch.setattr("gptodo.cli.fetch_linear_issues", lambda *a, **k: [])
     args = ["import", "--source", "linear", "--team", "ENG", "--label", "bug", "--json"]
     assert json.loads(_stdout(*args))["count"] == 0
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["sync", "--light", "--full"],
+        ["import", "--source", "github"],
+        ["import", "--source", "linear"],
+    ],
+)
+def test_usage_errors_are_json_too(repo: Path, args: list[str]) -> None:
+    result = CliRunner().invoke(cli, [*args, "--json"])
+    assert result.exit_code == 1
+    assert "--" in json.loads(result.stdout)["error"]

@@ -4965,8 +4965,11 @@ def sync(update, output_json, use_cache, light, full, changes_only):
 
     # Handle light/full sync modes (Phase 4 - bob#240)
     if light and full:
-        console.print("[red]Error: Cannot use --light and --full together[/]")
-        return
+        if output_json:
+            print(json.dumps({"error": "Cannot use --light and --full together"}, indent=2))
+        else:
+            console.print("[red]Error: Cannot use --light and --full together[/]")
+        sys.exit(1)
 
     if light:
         # Light sync: Poll notifications to invalidate stale cache entries
@@ -5835,11 +5838,13 @@ def import_issues(
     tasks_dir = repo_root / "tasks"
 
     # Validate source-specific options
-    if source == "github" and not repo:
-        console.print("[red]Error: --repo is required for github source[/]")
-        sys.exit(1)
-    if source == "linear" and not team:
-        console.print("[red]Error: --team is required for linear source[/]")
+    missing = {"github": not repo and "--repo", "linear": not team and "--team"}[source]
+    if missing:
+        message = f"{missing} is required for {source} source"
+        if output_json:
+            print(json.dumps({"imported": [], "count": 0, "error": message}))
+        else:
+            console.print(f"[red]Error: {message}[/]")
         sys.exit(1)
 
     # Warn about ignored options
