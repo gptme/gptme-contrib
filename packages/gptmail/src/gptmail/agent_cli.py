@@ -761,8 +761,8 @@ def _pending_messages(
 
     # (recipient, in_reply_to) pairs. in_reply_to echoes the sender-chosen
     # message_id, so a reply only answers a message from the agent it went to:
-    # otherwise carol could name alice's inbox file as her message_id and a
-    # reply to carol would clear alice's message.
+    # otherwise one sender could use another sender's inbox file name as its
+    # message_id, and a reply to the first would clear the second's message.
     # The third item is the machine the reply went to ("" when it named none and
     # answers the message whichever machine sent it).
     replied_to: set[tuple[str, str, str]] = set()
