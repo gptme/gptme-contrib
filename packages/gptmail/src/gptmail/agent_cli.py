@@ -463,6 +463,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
         try:
             subprocess.run(
                 ["ssh", *ssh_opts, ssh_target, f"mkdir -p {shlex.quote(remote_inbox)}"],
+                stdin=subprocess.DEVNULL,
                 check=True,
                 capture_output=True,
                 timeout=10,
@@ -499,6 +500,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
                     )
                     + f" {shlex.quote(remote_temp)} {shlex.quote(remote_final)}",
                 ],
+                stdin=subprocess.DEVNULL,
                 check=True,
                 capture_output=True,
                 timeout=10,
@@ -515,6 +517,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
                         ssh_target,
                         f"rm -f -- {shlex.quote(remote_temp)}",
                     ],
+                    stdin=subprocess.DEVNULL,
                     check=True,
                     capture_output=True,
                     timeout=10,

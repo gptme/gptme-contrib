@@ -19,7 +19,7 @@ def test_ssh_push_keeps_private_message_private(tmp_path, monkeypatch, remote_um
     def run_ssh(cmd, **kwargs):
         assert cmd[0] == "ssh"
         result = real_run(["sh", "-c", f"umask {remote_umask}; {cmd[-1]}"], **kwargs)
-        if "stdin" in kwargs:
+        if cmd[-1].startswith("umask 077; cat > "):
             staged = list((remote / "messages" / "inbox").glob(".*.part"))
             assert len(staged) == 1
             staged_modes.append(staged[0].stat().st_mode & 0o777)
