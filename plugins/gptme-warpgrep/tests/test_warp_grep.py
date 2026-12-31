@@ -63,6 +63,17 @@ class TestParseToolCalls:
         assert files[0] == {"path": "src/auth.py", "lines": [[1, 15], [25, 50]]}
         assert files[1] == {"path": "src/types.py", "lines": [[1, 30]]}
 
+    def test_parse_finish_with_whole_files(self):
+        """The prompt says small files can be returned in full."""
+        calls = parse_tool_calls(
+            "<tool_call>finish src/a.py src/b.py:3 c.md</tool_call>"
+        )
+        assert calls[0].arguments["files"] == [
+            {"path": "src/a.py", "lines": []},
+            {"path": "src/b.py", "lines": [[3, 3]]},
+            {"path": "c.md", "lines": []},
+        ]
+
     def test_parse_multiple_calls(self):
         text = """<think>
 This is my reasoning.
@@ -256,6 +267,63 @@ class TestLocalProvider:
         result = git_provider.grep("-> Result", ".")
         assert result.get("error") is None
         assert result["lines"] == ["app.py:1:def f() -> Result:"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize(
+        "pattern, lines",
+        [
+            ("def load|def save", [1, 2]),
+            ("def (load|save)", [1, 2]),
+            (r"def \w+_all", [3]),
+            (r"v\d+", [1]),
+            (r"load\(", [1]),
+            ("load(", None),
+        ],
+    )
+    @pytest.mark.parametrize("perl_regexes", [True, False])
+    def test_grep_in_git_reads_ripgrep_patterns(
+        self, tmp_path, monkeypatch, pattern, lines, perl_regexes
+    ):
+        (tmp_path / "app.py").write_text(
+            "def load(): 'v12'\ndef save(): ...\ndef drop_all(): ...\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+
+        if not perl_regexes:
+            if r"\d" in pattern:
+                pytest.skip("extended regexes have no \\d")
+            real_run = subprocess.run
+
+            def without_pcre(cmd, **kwargs):
+                if "-P" in cmd:
+                    error = (
+                        "fatal: cannot use Perl-compatible regexes "
+                        "when not compiled with USE_LIBPCRE"
+                    )
+                    return subprocess.CompletedProcess(cmd, 128, "", error)
+                return real_run(cmd, **kwargs)
+
+            monkeypatch.setattr(
+                "gptme_warp_grep.tools.warp_grep.subprocess.run", without_pcre
+            )
+
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        if lines is None:
+            assert result["error"].startswith("search failed")
+        else:
+            assert "error" not in result
+            assert [int(line.split(":")[1]) for line in result["lines"]] == lines
+
+    def test_finish_returns_a_whole_file(self, tmp_path):
+        (tmp_path / "small.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+        (tmp_path / "big.py").write_text("x\n" * 600, encoding="utf-8")
+        small, big = LocalProvider(tmp_path).resolve_finish_files(
+            [{"path": "small.py", "lines": []}, {"path": "big.py", "lines": []}]
+        )
+        assert small.content == "a = 1\nb = 2"
+        assert big.content.endswith("x\n... (100 more lines)")
 
     def test_read_file(self, tmp_path):
         # Create a test file

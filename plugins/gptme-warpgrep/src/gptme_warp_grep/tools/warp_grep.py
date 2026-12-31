@@ -277,7 +277,7 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
         return ToolCall(name="analyse", arguments=args)
 
     # Parse finish: finish file1:ranges file2:ranges ...
-    if text.startswith("finish"):
+    if re.match(r"finish(\s|$)", text):
         files_text = text[6:].strip()
         files = _parse_finish_files(files_text)
         return ToolCall(name="finish", arguments={"files": files})
@@ -286,18 +286,19 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
 
 
 def _parse_finish_files(text: str) -> list[dict]:
-    """Parse finish command file specifications."""
-    files = []
-    # Match file:ranges patterns
-    for match in re.finditer(r"(\S+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)", text):
-        path = match.group(1)
-        ranges_text = match.group(2)
+    """Parse finish command file specifications. A file without ranges is whole."""
+    files: list[dict] = []
+    for spec in text.split():
+        match = re.fullmatch(r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*),?", spec)
+        if not match:
+            files.append({"path": spec, "lines": []})
+            continue
         ranges = []
-        for range_match in re.finditer(r"(\d+)(?:-(\d+))?", ranges_text):
+        for range_match in re.finditer(r"(\d+)(?:-(\d+))?", match.group(2)):
             start = int(range_match.group(1))
             end = int(range_match.group(2)) if range_match.group(2) else start
             ranges.append([start, end])
-        files.append({"path": path, "lines": ranges})
+        files.append({"path": match.group(1), "lines": ranges})
     return files
 
 
@@ -389,22 +390,32 @@ class LocalProvider:
                     if search_path != self.repo_root
                     else Path(".")
                 )
-                result = subprocess.run(
-                    [
-                        "git",
-                        "grep",
-                        "-n",
-                        "--no-color",
-                        "-e",
-                        pattern,
-                        "--",
-                        str(rel_path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    cwd=self.repo_root,
-                    timeout=30,
-                )
+
+                def git_grep(regex_type: str) -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
+                        [
+                            "git",
+                            "grep",
+                            "-n",
+                            "--no-color",
+                            regex_type,
+                            "-e",
+                            pattern,
+                            "--",
+                            str(rel_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        cwd=self.repo_root,
+                        timeout=30,
+                    )
+
+                # The model writes ripgrep patterns. In git's default basic
+                # regexes, "a|b" and "(a)" are literal text and match nothing.
+                result = git_grep("-P")
+                if result.returncode > 1 and "USE_LIBPCRE" in result.stderr:
+                    # This git was built without Perl regexes.
+                    result = git_grep("-E")
             else:
                 # Fall back to ripgrep with excludes
                 exclude_args = []
@@ -695,6 +706,11 @@ class LocalProvider:
                     for line in all_lines[start_idx:end_idx]:
                         content_lines.append(line.rstrip())
                     content_lines.append("")  # Separator between ranges
+                if not ranges:
+                    # The whole file, with the same limit as read()
+                    content_lines = [line.rstrip() for line in all_lines[:500]]
+                    if len(all_lines) > 500:
+                        content_lines.append(f"... ({len(all_lines) - 500} more lines)")
 
                 resolved.append(
                     ResolvedFile(path=path, content="\n".join(content_lines))
