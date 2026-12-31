@@ -81,12 +81,11 @@ from gptme_sessions.pi import (
     pi_usage_sources as pi_usage_sources,
     reject_nonfinite_json as reject_nonfinite_json,
 )
+from gptme_sessions.shell_dirs import command_repo_dir, shell_cwd_at
 from gptme_sessions.shell_parse import (
     _strip_heredoc_bodies,
-    command_repo_dir,
     has_git_commit_command,
     heredoc_write_offset,
-    shell_cwd_at,
 )
 from gptme_sessions.shell_parse import _gh_api_parse as _gh_api_parse
 from gptme_sessions.shell_parse import _command_words as _command_words

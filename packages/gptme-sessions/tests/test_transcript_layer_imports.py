@@ -49,6 +49,7 @@ TRANSCRIPT_LAYER = {
     "search",
     "session_index",
     "session_tree",
+    "shell_dirs",
     "shell_parse",
     "shell_readers",
     "shell_substitutions",

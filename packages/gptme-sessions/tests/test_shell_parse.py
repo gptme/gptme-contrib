@@ -3,11 +3,11 @@
 import pytest
 
 from gptme_sessions import shell_parse
+from gptme_sessions.shell_dirs import command_repo_dir, shell_cwd_at
 from gptme_sessions.shell_parse import (
     bash_heredoc_write_paths,
     has_git_commit_command,
     has_git_push_command,
-    shell_cwd_at,
 )
 
 # ---------------------------------------------------------------------------
@@ -244,6 +244,12 @@ class TestHasGitPushCommand:
 
 
 class TestCommandRepoDir:
+    @pytest.fixture(autouse=True, params=[True, False], ids=["tree-sitter", "regex"])
+    def parser(self, request, monkeypatch):
+        if request.param and not shell_parse._TREE_SITTER_AVAILABLE:
+            pytest.skip("tree-sitter-bash not installed")
+        monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", request.param)
+
     """Which directory a commit/push command runs in."""
 
     @pytest.mark.parametrize(
@@ -268,12 +274,97 @@ class TestCommandRepoDir:
             ("cd $WT && git -C sub commit -m x", None, None),
             ('git -C "$REPO" commit -m x', None, None),
             ("git -C sub commit -m x", None, "sub"),
+            # an unquoted substitution is split into words: the directory is unknown
+            ("git -C $(cat dir) commit -m x", "/w", None),
+            ("git -C $(cat dir) push origin HEAD", "/w", None),
+            ("git -c a=b -C $(cat dir) commit -m x", "/w", None),
+            ("git -C `cat dir` commit -m x", "/w", None),
+            ("git --git-dir=$(cat dir) commit -m x", "/w", None),
+            ("git --git-dir $(cat dir) push", "/w", None),
+            ("git -c a=$(cat dir) commit -m x", "/w", None),
+            ("timeout 60 git -C $(cat dir) commit -m x", "/w", None),
+            ('git -c "a=$(pwd)" commit -m x', "/w", None),
+            ("git -c 'a=$(pwd)' commit -m x", "/w", "/w"),
+            ('git -C "$(cat dir)" push', "/w", None),
+            ("git -C $(cat dir) status", "/w", "/w"),
+            ("git -C $(cat dir) commit --dry-run", "/w", "/w"),
         ],
     )
     def test_command_repo_dir(self, cmd, cwd, expected):
-        from gptme_sessions.shell_parse import command_repo_dir
-
         assert command_repo_dir(cmd, cwd) == expected
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            # A mention in a comment or a quoted string is not the call that runs;
+            # the real commit is after the ``cd``.
+            "# then git commit\ncd /b\ngit commit -am x",
+            'echo "next: git commit"; cd /b && git commit -am x',
+            # A line continuation or a preceding option before ``-C`` still applies.
+            "git \\\n  -C /b commit -am x",
+            "git -c commit.gpgsign=false -C /b commit -m x",
+            "git -c a='b c' -C /b commit -m x",
+            "git -C / -C b commit -m x",
+            "git -C /b commit -C HEAD~1",
+            # Every spelling of a cd that moves the shell.
+            "cd -P /b && git commit -m x",
+            "cd -- /b && git commit -m x",
+            "builtin cd /b; git commit -m x",
+            "{ cd /b; git commit -m x; }",
+            "if true; then cd /b; git commit -m x; fi",
+            "cd /b && timeout 60 git commit -m x",
+            "env X=1 git -C /b commit -m x",
+            # Text that looks like a cd moves nothing.
+            "cd /b; echo 'then; cd /a'; git commit -m x",
+            "cd /b # don't; cd /a\ngit commit -m x",
+            "cd /b\ncat > n <<'EOF'\ncd /a\nEOF\ngit commit -m x",
+            # A preview lands nothing, so its directory does not count.
+            "git commit --dry-run; cd /b; git commit -m x",
+            # Neither does a question about the git directory, or clearing it.
+            "cd /b && git rev-parse --git-dir >/dev/null && git commit -m x",
+            "unset GIT_DIR GIT_WORK_TREE; cd /b; git commit -m x",
+        ],
+    )
+    def test_repo_dir_is_where_the_commit_runs(self, cmd):
+        assert command_repo_dir(cmd, "/a") == "/b"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "pushd /b && git commit -m x",
+            "cd - && git commit -m x",
+            "GIT_DIR=/b/.git git commit -m x",
+            "unset GIT_DIR; GIT_DIR=/b/.git git commit -m x",
+            "unset X\nGIT_DIR=/b/.git git commit -m x",
+            "git --work-tree /b -C /c push",
+            "git --git-dir=/b/.git --work-tree=/b commit -m x",
+            "env -C /b git commit -m x",
+            "bash -c 'cd /b && git commit -m x'",
+            'sh -c "git -C /b push"',
+            "GIT_DIR=/b/.git git -c k='v w' -C /c commit -m x",
+            "nohup git -C /b push",
+            "bash -c 'cd /b && git commit -m x'; git commit -m y",
+            "bash <<'EOF'\ncd $X\ngit commit -m x\nEOF",
+        ],
+    )
+    def test_repo_dir_is_unknown_rather_than_guessed(self, cmd):
+        assert command_repo_dir(cmd, "/a") is None
+
+    def test_bare_cd_goes_home(self, monkeypatch):
+        monkeypatch.setenv("HOME", "/home/u")
+        assert command_repo_dir("cd && git commit -m x", "/a") == "/home/u"
+
+    def test_repo_dir_unknown_with_two_candidate_dirs(self):
+        # Two commits that run in different repositories: never guess one.
+        assert command_repo_dir("cd /b && git commit -m x; cd /c && git commit -m y", "/a") is None
+        # Two commits in the same repository resolve to that one directory.
+        assert command_repo_dir("cd /b && git commit -m x; git commit -m y", "/a") == "/b"
+
+
+def test_moved_names_still_import_from_shell_parse():
+    assert shell_parse.command_repo_dir is command_repo_dir
+    assert shell_parse.shell_cwd_at is shell_cwd_at
+    assert not hasattr(shell_parse, "no_such_name")
 
 
 class TestShellCwdAt:
@@ -404,8 +495,6 @@ class TestQuotedAndSubshellForms:
         ],
     )
     def test_subshell_cd_scope(self, cmd, cwd, expected):
-        from gptme_sessions.shell_parse import command_repo_dir
-
         assert command_repo_dir(cmd, cwd) == expected
 
 
