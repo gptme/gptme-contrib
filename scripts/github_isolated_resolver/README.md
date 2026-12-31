@@ -60,7 +60,9 @@ tree. This lets a small task run on a repository whose full tree exceeds the
 sandbox's limits or includes unavailable links outside the selected paths.
 The selected files keep the normal extraction checks. Files outside the export
 are also absent from the generation baseline, so publication preserves them.
-The agent may still create other files under the normal patch rules.
+The agent may create files outside the selection at paths absent from the base
+commit, under the normal patch rules. Writing an existing tracked path outside
+the selection produces an add-patch that publication refuses.
 
 The reusable workflow does not yet expose this CLI option; callers need a tools
 pin containing it before adding the flag to their generation step.

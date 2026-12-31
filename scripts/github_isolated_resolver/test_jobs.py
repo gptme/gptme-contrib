@@ -330,7 +330,11 @@ def test_export_selected_paths(world, tmp_path):
     jobs.export_tree(repo, sha, dest, home, paths=["src", "README.md"])
     assert sorted(p.name for p in dest.iterdir()) == ["README.md", "src"]
     assert (dest / "src/a.py").read_text() == (repo / "src/a.py").read_text()
-    assert (repo / "external-service").is_symlink()
+    assert not (dest / "external-service").is_symlink()
+    full = tmp_path / "full-export"
+    full.mkdir()
+    with pytest.raises(jobs.JobError, match="export refused"):
+        jobs.export_tree(repo, sha, full, home)
 
 
 @NEEDS_BWRAP
