@@ -1985,7 +1985,9 @@ def check(fix: bool, done_unresolved: bool, scoped_only: bool, task_files: list[
     if use_lazy_live:
         task_ids.update(task.id for task in tasks_to_validate)
         for task in tasks_to_validate:
-            dependency_universe[task.id] = task
+            # Only seed live files: explicit archives must not shadow live IDs.
+            if task.path.parent == tasks_dir:
+                dependency_universe[task.id] = task
 
     def dependency_exists(dep: str) -> bool:
         return (

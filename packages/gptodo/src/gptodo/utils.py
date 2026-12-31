@@ -1938,7 +1938,10 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
         if self._lazy_live_dir is None or not isinstance(name, str) or "/" in name or "\\" in name:
             return None
         p = self._lazy_live_dir / f"{name}.md"
-        return p if p.is_file() and not CONFIGS["tasks"].is_special(p) else None
+        try:
+            return p if p.is_file() and not CONFIGS["tasks"].is_special(p) else None
+        except OSError:
+            return None
 
     def has_live(self, name: str) -> bool:
         return self._live_path(name) is not None

@@ -96,9 +96,9 @@ def test_scoped_only_malformed_live_dep_exists_and_malformed_target_fails(
     assert "Unloadable Task Files" in bad.output
 
 
-@pytest.mark.parametrize("dependency", ["123", "2026-01-01", "null", "true", "1.5"])
+@pytest.mark.parametrize("dependency", ["123", "2026-01-01", "null", "true", "1.5", "a" * 300])
 @pytest.mark.parametrize("transitive", [False, True])
-def test_non_string_dependencies_match_default_report(
+def test_malformed_dependencies_match_default_report(
     tmp_path: Path, monkeypatch, dependency: str, transitive: bool
 ) -> None:
     tasks_dir = tmp_path / "tasks"
@@ -117,7 +117,7 @@ def test_non_string_dependencies_match_default_report(
     assert scoped.exit_code == default.exit_code, repr(scoped.exception)
     assert scoped.output == default.output
     if not transitive:
-        assert "Dependency '" in scoped.output
+        assert "Dependency Issues:" in scoped.output
         assert "not found" in scoped.output
 
 
@@ -137,3 +137,25 @@ def test_default_check_keeps_top_level_dependency_ids(
     if location != "tasks":
         assert "Dependency 'b' not found" in default.output
     assert scoped.exit_code == 0, scoped.output
+
+
+@pytest.mark.parametrize("archive_first", [False, True])
+def test_scoped_archive_cannot_shadow_live_cycle(
+    tmp_path: Path, monkeypatch, archive_first: bool
+) -> None:
+    tasks_dir = tmp_path / "tasks"
+    _write_task(tasks_dir / "a.md", extra="requires: [b]\n")
+    _write_task(tasks_dir / "b.md", extra="requires: [a]\n")
+    _write_task(tasks_dir / "archive" / "b.md")
+    monkeypatch.chdir(tmp_path)
+    files = ["tasks/a.md", "tasks/archive/b.md"]
+    if archive_first:
+        files.reverse()
+
+    runner = CliRunner()
+    default = runner.invoke(cli, ["check", *files])
+    scoped = runner.invoke(cli, ["check", "--scoped-only", *files])
+    assert default.exit_code == 1, default.output
+    assert "Circular dependency detected involving task a" in default.output
+    assert scoped.exit_code == default.exit_code, scoped.output
+    assert scoped.output == default.output
