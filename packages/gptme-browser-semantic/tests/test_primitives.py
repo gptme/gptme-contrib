@@ -762,6 +762,8 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Put on" [ref=e1]\n', "put in"),
         ('- button "Put on jacket" [ref=e1]\n', "put jacket in the box"),
         ('- button "Put on jacket" [ref=e1]\n', "put the jacket into the box"),
+        ('- button "Put it on" [ref=e1]\n', "put it in"),
+        ('- button "Check it on" [ref=e1]\n', "check it in button"),
         ('- button "Turn in lamp" [ref=e1]\n', "turn on the lamp in this room"),
         # A shared particle alone does not name the element.
         ('- button "Log out" [ref=e1]\n', "click check out"),
@@ -868,6 +870,7 @@ def test_browser_act_says_that_an_exclusion_is_not_supported(
         ('- button "Sign up" [ref=e1]\n', "click the button on this page", "[ref=e1]"),
         ('- button "Don\'t save" [ref=e1]\n', "press the button", "[ref=e1]"),
         ('- link "Sign up" [ref=e1]\n', "open the link", "[ref=e1]"),
+        ('- link "Open pop-up" [ref=e1]\n', "open the link", "[ref=e1]"),
         # The action word is itself the label.
         ('- button "Submit" [ref=e1]\n', "submit", "[ref=e1]"),
         # The requested action is there, next to its opposite (#4300).
@@ -899,6 +902,7 @@ def test_browser_act_says_that_an_exclusion_is_not_supported(
         # The request is one whole part of a longer label.
         ('- link "Sign in or sign up" [ref=e1]\n', "click sign in", "[ref=e1]"),
         ('- link "Sign up for free" [ref=e1]\n', "click sign up", "[ref=e1]"),
+        ('- link "Sign in to work on it" [ref=e1]\n', "sign in to work", "[ref=e1]"),
         (
             '- button "Turn on notifications" [ref=e1]\n',
             "turn notifications on in the settings",

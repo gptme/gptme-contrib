@@ -317,8 +317,9 @@ def _means_otherwise(query: str, name: str) -> bool:
     """
     q_words, n_words = _words(query), _words(name)
     generic = _FILLER_WORDS | _ROLE_WORDS
-    if set(q_words) <= generic | _ACTION_WORDS and not (
-        set(q_words) & set(n_words) - generic
+    if set(q_words) <= generic | _ACTION_WORDS and (
+        not set(q_words) & set(n_words) - generic
+        or (set(q_words) & _ROLE_WORDS and not {"in", "on"} & set(q_words))
     ):
         return False  # "open the link" names no part of a label to contradict
     label = _requested_label(q_words)
@@ -348,18 +349,23 @@ def _means_otherwise(query: str, name: str) -> bool:
         if first and set(n_words[:first]).isdisjoint(q_words):
             return True
 
-    # "in" and "on" mostly say where, so they only count after a shared verb:
+    # "in" and "on" mostly say where, so they only count after a shared word:
     # neither "turn on" nor "turn it on" is "Turn in assignment". For logins they
     # are the same.
+    if quoted:
+        return False
     q_words = [{"into": "in", "onto": "on"}.get(w, w) for w in q_words]
-    for verb, after in zip(n_words, n_words[1:]):
-        if after not in ("in", "on") or verb in {"log", "sign"} | _FILLER_WORDS:
+    verb = ""
+    for word in n_words:
+        if word not in ("in", "on"):
+            verb = verb if word in _FILLER_WORDS else word
             continue
-        other = "on" if after == "in" else "in"
-        if _contains(q_words, [verb, other]) or (
-            verb in q_words and other in q_words and after not in q_words
-        ):
-            return True
+        other = "on" if word == "in" else "in"
+        if verb in q_words and verb not in {"log", "sign"}:
+            if _contains(q_words, [verb, other]):
+                return True
+            if other in q_words and word not in q_words:
+                return True
     return False
 
 
