@@ -109,11 +109,17 @@ def mime_digest(msg: Message) -> str:
         if isinstance(payload, list):
             if part.get_content_type() in ("message/rfc822", "message/global"):
                 return metadata, [
-                    child.as_string() for child in payload if isinstance(child, Message)
+                    embedded(child) for child in payload if isinstance(child, Message)
                 ]
             return metadata, [content(child) for child in payload if isinstance(child, Message)]
         decoded = part.get_payload(decode=True)
         return metadata, decoded.hex() if isinstance(decoded, bytes) else str(payload or "")
+
+    def embedded(message: Message) -> object:
+        try:
+            return message.as_string()
+        except (LookupError, UnicodeError):  # a charset Python doesn't know
+            return [[k, str(v)] for k, v in message.raw_items()], content(message)
 
     if not msg.is_multipart():
         return ""
