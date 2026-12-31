@@ -278,3 +278,81 @@ def test_msg_list_all_help_matches_limit() -> None:
     assert result.exit_code == 0, result.output
     assert "7 days" not in result.output
     assert "20" in result.output
+
+
+def test_msg_list_keeps_a_nested_message_in_its_day(tmp_path: Path) -> None:
+    """A file one level below the day folder must stay in that day's group.
+
+    The scan is recursive, so a nested file's parent is a thread folder rather
+    than the YYYY-MM-DD dir. Ordering on the parent name would sort that folder
+    above every dated one (a letter beats a digit), lifting an old nested
+    message over today's and pushing real recent ones past the 20-item cut-off.
+    """
+    day = tmp_path / "messages" / "2026-12-31"
+    nested = day / "thread"
+    nested.mkdir(parents=True, exist_ok=True)
+    (nested / "from-zed-to-alice.md").write_text(
+        "---\nfrom: zed\nto: alice\ndate: 2026-12-31\n"
+        "sent: '2026-12-31T08:00:00+00:00'\nsubject: NESTED-OLD\n---\nhi\n"
+    )
+    (day / "from-aaron-to-alice.md").write_text(
+        "---\nfrom: aaron\nto: alice\ndate: 2026-12-31\n"
+        "sent: '2026-12-31T23:00:00+00:00'\nsubject: TODAY-NEW\n---\nhi\n"
+    )
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
+    assert [ln.split()[-1] for ln in lines] == ["TODAY-NEW", "NESTED-OLD"]
+
+
+def test_msg_list_places_a_message_outside_a_day_folder_by_its_date(
+    tmp_path: Path,
+) -> None:
+    """A message written straight under messages/ keeps its declared day.
+
+    `messages` sorts above `2026-12-31` in the reverse sort, so an undated-dir
+    file would otherwise jump ahead of every day folder, however old it is.
+    """
+    root = tmp_path / "messages"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "from-zed-to-alice.md").write_text(
+        "---\nfrom: zed\nto: alice\ndate: 2026-12-30\n"
+        "sent: '2026-12-30T22:00:00+00:00'\nsubject: FLAT-OLD\n---\nhi\n"
+    )
+    day = root / "2026-12-31"
+    day.mkdir(parents=True, exist_ok=True)
+    (day / "from-aaron-to-alice.md").write_text(
+        "---\nfrom: aaron\nto: alice\ndate: 2026-12-31\n"
+        "sent: '2026-12-31T09:00:00+00:00'\nsubject: DAY-NEW\n---\nhi\n"
+    )
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    lines = [ln.split()[-1] for ln in result.output.splitlines()]
+    assert lines.index("DAY-NEW") < lines.index("FLAT-OLD")
+
+
+def test_msg_list_orders_a_tied_timestamp_burst_by_counter(tmp_path: Path) -> None:
+    """Equal `sent` values fall back to write_exclusive's counter, numerically.
+
+    The suffixes are creation order (base, -1, -2, ...), which reverse
+    lexicographic order scrambles: `-2` lands between the base and `-19`.
+    """
+    day = tmp_path / "messages" / "2026-12-31"
+    day.mkdir(parents=True, exist_ok=True)
+    stamp = "2026-12-31T10:00:00.000000+00:00"
+    for name, subject in (
+        ("from-bob-to-alice.md", "FIRST"),
+        ("from-bob-to-alice-1.md", "SECOND"),
+        ("from-bob-to-alice-2.md", "THIRD"),
+    ):
+        (day / name).write_text(
+            f"---\nfrom: bob\nto: alice\ndate: 2026-12-31\n"
+            f"sent: '{stamp}'\nsubject: {subject}\n---\nhi\n"
+        )
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
+    assert [ln.split()[-1] for ln in lines] == ["THIRD", "SECOND", "FIRST"]
