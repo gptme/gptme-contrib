@@ -286,6 +286,7 @@ class TestLocalProvider:
             (r"v\d+", [1]),
             (r"v[\d.]+'", [1]),
             (r"def [\w]+_all\(\)[\s:]", [3]),
+            (r"def [[:alpha:]\d]+_all", [3]),
             (r"load\(", [1]),
             ("load(", None),
         ],
@@ -378,16 +379,19 @@ class TestLocalProvider:
             assert "unsupported escape" in result["error"]
 
     @pytest.mark.parametrize("suffix", [".", ")", ";", "]", "'", '"', "`,"])
-    def test_search_finish_accepts_punctuation_after_ranges(self, tmp_path, suffix):
+    @pytest.mark.parametrize("ranges", ["2-3", "1,3", "1, 3"])
+    def test_search_finish_accepts_punctuation_after_ranges(
+        self, tmp_path, suffix, ranges
+    ):
         (tmp_path / "a.py").write_text("a1\na2\na3\n")
         (tmp_path / "b.py").write_text("b1\nb2\nb3\n")
         with patch(
             "gptme_warp_grep.tools.warp_grep._call_morph_api",
-            return_value=f"<tool_call>finish a.py:1-2 and b.py:2-3{suffix}</tool_call>",
+            return_value=f"<tool_call>finish a.py:1-2 and b.py:{ranges}{suffix}</tool_call>",
         ):
             files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
         assert [f.path for f in files] == ["a.py", "b.py"]
-        assert files[1].content.strip() == "b2\nb3"
+        assert files[1].content.strip() == ("b2\nb3" if ranges == "2-3" else "b1\n\nb3")
 
     def test_finish_with_only_commas_between_files(self):
         calls = parse_tool_calls(

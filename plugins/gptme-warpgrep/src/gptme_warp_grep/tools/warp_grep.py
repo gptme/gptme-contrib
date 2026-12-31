@@ -294,7 +294,7 @@ def _to_extended_regex(pattern: str) -> str:
     in_class = {"d": "0-9", "w": "[:alnum:]_", "s": "[:space:]"}
     out = ""
     inside = False
-    for token in re.findall(r"\\.|\[\^?\]?|.", pattern, re.DOTALL):
+    for token in re.findall(r"\\.|\[:[a-z]+:\]|\[\^?\]?|.", pattern, re.DOTALL):
         if token.startswith("\\") and token[1:] not in in_class:
             if inside or len(token) != 2 or token[1] not in r"\.^$*+?{}[]()|-":
                 raise ValueError(f"unsupported escape {token!r} in ERE fallback")
@@ -315,13 +315,16 @@ def _parse_finish_files(text: str) -> list[dict]:
     files: list[dict] = []
     # "a.py:1-15, 25-50" is one file with two ranges
     text = re.sub(
-        r":\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)+(?=[,\s`]|$)",
+        r":\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)+(?=[,\s`.;:)\]'\"]|$)",
         lambda m: re.sub(r"\s+", "", m[0]),
         text,
     )
     # "a.py:1-10,b.py:5-20" is two files
     text = re.sub(
-        r"(:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*`?),(?=[^\s,]*[^\s,\d`-])", r"\1 ", text
+        r"(:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*`?),"
+        r"(?!\d+(?:-\d+)?[.;:)\]'\"`]*(?:[,\s]|$))(?=\S)",
+        r"\1 ",
+        text,
     )
     for spec in text.split():
         spec = spec.strip("`,")
@@ -458,8 +461,8 @@ class LocalProvider:
                     # stops at invalid UTF-8).
                     try:
                         extended_pattern = _to_extended_regex(pattern)
-                    except ValueError as exc:
-                        result.stderr += f"\n{exc}"
+                    except ValueError as translation_error:
+                        result.stderr += f"\n{translation_error}"
                     else:
                         retry = git_grep("-E", extended_pattern)
                         # If both fail, "no Perl regexes" says nothing about the pattern.
