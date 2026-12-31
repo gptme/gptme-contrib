@@ -182,7 +182,7 @@ def test_background_output_can_be_read_after_the_run_has_ended(fake_claude, tmp_
     """tmux closes a session with its command, and the answer was lost with it."""
     project = tmp_path / "it's a project"
     project.mkdir()
-    started = analyze("What's here?", workspace=str(project), background=True)
+    started = analyze("What's here\\?", workspace=str(project), background=True)
     assert isinstance(started, str)
     session_id = started.split("session: ")[1].split()[0]
 
@@ -191,5 +191,6 @@ def test_background_output_can_be_read_after_the_run_has_ended(fake_claude, tmp_
         assert time.monotonic() < deadline, output
         time.sleep(0.05)
 
-    assert "in it's a project: What's here?" in output
+    assert "in it's a project: What's here\\?" in output
     assert "[finished with exit code 3]" in output
+    assert not list((tmp_path / "data").rglob("*.sh"))

@@ -123,13 +123,17 @@ def _run_background(
     # tmux drops a session's output when its command ends, so keep it in a file.
     log = _session_log(session_id)
     log.parent.mkdir(parents=True, exist_ok=True)
-    script = (
+    script = log.with_suffix(".sh")
+    script.touch(mode=0o600)
+    script.write_text(
+        'rm -f "$0"\n'
         f"{{ timeout {timeout} claude -p {shlex.quote(prompt)}; code=$?; "
-        f'echo; echo "[finished with exit code $code]"; }} 2>&1 | tee {shlex.quote(str(log))}'
+        f'echo; echo "[finished with exit code $code]"; }} 2>&1 | tee {shlex.quote(str(log))}\n',
+        encoding="utf-8",
     )
-    # sh by name: tmux would use the login shell, which may not be a POSIX one.
-    # One argument: before 3.0, tmux joined several with spaces and lost the quoting.
-    command = shlex.join(["sh", "-c", script])
+    # tmux gives this to the login shell. That may be fish, which reads quotes in
+    # its own way, so the prompt is in the file and not in the command.
+    command = shlex.join(["sh", str(script)])
 
     try:
         subprocess.run(
