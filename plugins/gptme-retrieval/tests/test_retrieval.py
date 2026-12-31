@@ -445,3 +445,13 @@ def test_gptme_rag_result_without_a_relevance_is_kept():
     )
     with patch("subprocess.run", return_value=_backend_prints(stdout)):
         assert len(retrieve_context("sampling", backend="gptme-rag")) == 1
+
+
+def test_qmd_document_has_one_key_for_every_question():
+    """qmd's excerpt changes with the question; the document must not come twice."""
+    keys = set()
+    for excerpt in ("Thompson sampling", "Bayesian bandits"):
+        stdout = json.dumps([{"file": "qmd://n/a.md", "snippet": excerpt, "score": 1}])
+        with patch("subprocess.run", return_value=_backend_prints(stdout)):
+            keys |= {_doc_key(r) for r in retrieve_context(excerpt, backend="qmd")}
+    assert keys == {"qmd://n/a.md"}

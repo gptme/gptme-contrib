@@ -68,6 +68,9 @@ _injected_per_conv: OrderedDict[str, set[str]] = OrderedDict()
 def _doc_key(result: dict[str, Any]) -> str:
     """Compute a stable deduplication key for a retrieved document."""
     source = result.get("source", "")
+    if result.get("excerpt"):
+        # The excerpt depends on the question, the document doesn't.
+        return str(source)
     content = result.get("content", "")
     content_hash = hashlib.sha256(content.encode()).hexdigest()[:16]
     return f"{source}#{content_hash}"
@@ -178,6 +181,7 @@ def _retrieve_qmd(
                     "content": _first(item, "snippet", "body", "content", default=""),
                     "source": _first(item, "file", "path", "source", default="unknown"),
                     "score": _first(item, "score", default=1.0),
+                    "excerpt": "snippet" in item and "file" in item,
                 }
             )
 
