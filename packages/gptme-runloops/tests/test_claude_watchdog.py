@@ -544,6 +544,31 @@ def test_result_with_pending_tool_does_not_arm_post_result(
     assert elapsed >= config.idle_tooled
 
 
+def test_eof_with_open_task_after_result_is_a_hang(
+    session_script: Path, tmp_path: Path
+) -> None:
+    # A result emitted while a background task is still open is not the
+    # session's last word, so a closed stdout there is a hang: the task never
+    # reported and the follow-up turn never came.
+    config = WatchdogConfig(
+        idle_free=0.4, idle_tooled=2.0, grace=0.3, kill_after=0.5, poll=0.05
+    )
+    plan = [
+        {"emit": init()},
+        {"emit": {"type": "system", "subtype": "task_started", "task_id": "b1"}},
+        {"emit": result()},
+        {"close_stdout": True},
+        {"sleep": 30},
+    ]
+    code, verdict, _, _ = run(session_script, tmp_path, plan, config)
+
+    assert code == EXIT_HANG
+    assert verdict["outcome"] == "hang"
+    assert verdict["trip"] == "eof_no_exit"
+    assert verdict["result_seen"] is True
+    assert [p["id"] for p in verdict["pending_tasks"]] == ["b1"]
+
+
 def test_sigterm_ignored_escalates_to_sigkill(
     session_script: Path, tmp_path: Path
 ) -> None:

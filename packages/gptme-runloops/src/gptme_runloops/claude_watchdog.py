@@ -414,6 +414,14 @@ def run_watchdog(
     pending_tools_at_trip: list[dict[str, Any]] = []
     pending_tasks_at_trip: list[dict[str, Any]] = []
 
+    def snapshot_pending() -> None:
+        """Record what was still open at the trip, for the verdict."""
+        nonlocal pending_at_trip, pending_tools_at_trip, pending_tasks_at_trip
+        at = time.monotonic()
+        pending_at_trip = state.pending_summary(at)
+        pending_tools_at_trip = _summarize(state.pending_tools, at)
+        pending_tasks_at_trip = state.task_summary(at)
+
     try:
         while True:
             now = time.monotonic()
@@ -427,6 +435,7 @@ def run_watchdog(
                 since = result_at if result_at is not None else eof_at
                 if now - since >= config.grace:
                     trip = "post_result" if result_at is not None else "eof_no_exit"
+                    snapshot_pending()
                     what = (
                         "'result' event seen"
                         if result_at is not None
@@ -446,9 +455,7 @@ def run_watchdog(
             # Output already buffered but not yet consumed is not silence:
             # relay it first instead of tripping on a stale last_line.
             if result_at is None and idle_seconds >= limit and lines.empty():
-                pending_at_trip = state.pending_summary(now)
-                pending_tools_at_trip = _summarize(state.pending_tools, now)
-                pending_tasks_at_trip = state.task_summary(now)
+                snapshot_pending()
                 if pending:
                     trip = "tool_pending"
                     names = ", ".join(
