@@ -63,6 +63,25 @@ class TestParseToolCalls:
         assert files[0] == {"path": "src/auth.py", "lines": [[1, 15], [25, 50]]}
         assert files[1] == {"path": "src/types.py", "lines": [[1, 30]]}
 
+    def test_parse_finish_with_whole_files(self):
+        """The prompt says small files can be returned in full."""
+        calls = parse_tool_calls(
+            "<tool_call>finish src/a.py src/b.py:3 c.md</tool_call>"
+        )
+        assert calls[0].arguments["files"] == [
+            {"path": "src/a.py", "lines": []},
+            {"path": "src/b.py", "lines": [[3, 3]]},
+            {"path": "c.md", "lines": []},
+        ]
+
+    def test_parse_finish_with_spaces_after_commas(self):
+        text = "<tool_call>finish a.py:1-15, 25-50, 60 b.py, 3d.py:7</tool_call>"
+        assert parse_tool_calls(text)[0].arguments["files"] == [
+            {"path": "a.py", "lines": [[1, 15], [25, 50], [60, 60]]},
+            {"path": "b.py", "lines": []},
+            {"path": "3d.py", "lines": [[7, 7]]},
+        ]
+
     def test_parse_multiple_calls(self):
         text = """<think>
 This is my reasoning.
@@ -256,6 +275,458 @@ class TestLocalProvider:
         result = git_provider.grep("-> Result", ".")
         assert result.get("error") is None
         assert result["lines"] == ["app.py:1:def f() -> Result:"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize(
+        "pattern, lines",
+        [
+            ("def load|def save", [1, 2]),
+            ("def (load|save)", [1, 2]),
+            (r"def \w+_all", [3]),
+            (r"v\d+", [1]),
+            (r"v[\d.]+'", [1]),
+            (r"def [\w]+_all\(\)[\s:]", [3]),
+            (r"def [[:alpha:]\d]+_all", [3]),
+            (r"load\(", [1]),
+            ("load(", None),
+        ],
+    )
+    @pytest.mark.parametrize("perl_regexes", [True, False])
+    def test_grep_in_git_reads_ripgrep_patterns(
+        self, tmp_path, monkeypatch, pattern, lines, perl_regexes
+    ):
+        (tmp_path / "app.py").write_text(
+            "def load(): 'v12'\ndef save(): ...\ndef drop_all(): ...\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+
+        if perl_regexes:
+            probe = subprocess.run(
+                ["git", "grep", "-P", "def"], cwd=tmp_path, capture_output=True
+            )
+            if probe.returncode:
+                pytest.skip("this git was built without Perl regexes")
+        else:
+            real_run = subprocess.run
+
+            def without_pcre(cmd, **kwargs):
+                if "-P" in cmd:
+                    error = (
+                        "fatal: cannot use Perl-compatible regexes "
+                        "when not compiled with USE_LIBPCRE"
+                    )
+                    return subprocess.CompletedProcess(cmd, 128, "", error)
+                return real_run(cmd, **kwargs)
+
+            monkeypatch.setattr(
+                "gptme_warp_grep.tools.warp_grep.subprocess.run", without_pcre
+            )
+
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        if lines is None:
+            assert result["error"].startswith("search failed")
+            assert "USE_LIBPCRE" not in result["error"]
+        else:
+            assert "error" not in result
+            assert [int(line.split(":")[1]) for line in result["lines"]] == lines
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize(
+        "pattern, expected_lines",
+        [(r"foo\D", [1, 2]), (r"^\t", [4]), (r"[\S]", [1, 2, 3, 4, 5])],
+    )
+    @pytest.mark.parametrize(
+        "pcre_error",
+        [
+            None,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_grep_does_not_silently_change_unsupported_escapes(
+        self, tmp_path, monkeypatch, pattern, expected_lines, pcre_error
+    ):
+        (tmp_path / "app.py").write_text("fooD\nfoo!\ntab\n\tindented\nS\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+        if pcre_error is None:
+            probe = real_run(
+                ["git", "grep", "-P", "foo"], cwd=tmp_path, capture_output=True
+            )
+            if probe.returncode:
+                pytest.skip("this git was built without Perl regexes")
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd and pcre_error is not None:
+                return subprocess.CompletedProcess(cmd, 128, "", pcre_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        if pcre_error is None:
+            assert "error" not in result
+            assert [
+                int(line.split(":")[1]) for line in result["lines"]
+            ] == expected_lines
+        else:
+            assert result["lines"] == []
+            assert result["error"].startswith("search failed, results unknown:")
+            assert "unsupported escape" in result["error"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize(
+        "pattern, expected_lines, supported",
+        [
+            (r"^a+?$", [2, 3], False),
+            (r"^a*?$", [1, 2, 3], False),
+            (r"^a??$", [1, 2], False),
+            (r"^a{1,2}?$", [2, 3], False),
+            (r"^a++a$", [], False),
+            (r"^a[+?]+$", [6], True),
+            (r"^a\+?$", [2, 6], True),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "pcre_error",
+        [
+            None,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_grep_does_not_reinterpret_quantifier_modifiers(
+        self, tmp_path, monkeypatch, pattern, expected_lines, supported, pcre_error
+    ):
+        (tmp_path / "app.py").write_text("\na\naa\na+a\n+?\na+\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+        if pcre_error is None:
+            probe = real_run(
+                ["git", "grep", "-P", "a"], cwd=tmp_path, capture_output=True
+            )
+            if probe.returncode:
+                pytest.skip("this git was built without Perl regexes")
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd and pcre_error is not None:
+                return subprocess.CompletedProcess(cmd, 128, "", pcre_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        if pcre_error is None or supported:
+            assert "error" not in result
+            assert [
+                int(line.split(":")[1]) for line in result["lines"]
+            ] == expected_lines
+        else:
+            assert result["lines"] == []
+            assert result["error"].startswith("search failed, results unknown:")
+            assert "unsupported quantifier modifier" in result["error"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize(
+        "pattern, expected_lines",
+        [
+            (r"^[[]\d$", [1]),
+            (r"^[[]\w$", [1, 3]),
+            (r"^[[]\s$", [4]),
+            (r"^[[^]\d$", [1, 5]),
+            (r"^[]\d]\w$", [6, 7]),
+            (r"^[^][]\d$", [5, 8]),
+            (r"^[[[:alpha:]]\d$", [1, 8]),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "pcre_error",
+        [
+            None,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_grep_preserves_class_boundaries(
+        self, tmp_path, monkeypatch, pattern, expected_lines, pcre_error
+    ):
+        (tmp_path / "app.py").write_text("[5\n[0-9\n[a\n[ \n^5\n]a\n5a\na5\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+        if pcre_error is None:
+            probe = real_run(
+                ["git", "grep", "-P", "5"], cwd=tmp_path, capture_output=True
+            )
+            if probe.returncode:
+                pytest.skip("this git was built without Perl regexes")
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd and pcre_error is not None:
+                return subprocess.CompletedProcess(cmd, 128, "", pcre_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert "error" not in result
+        assert [int(line.split(":")[1]) for line in result["lines"]] == expected_lines
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("pattern", [r"^[[.r.]]", r"^[[=a=]]"])
+    def test_grep_rejects_posix_collation(self, tmp_path, pattern):
+        (tmp_path / "app.py").write_text("root\naaa\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert result["lines"] == []
+        assert result["error"].startswith("search failed, results unknown:")
+        assert "collating" in result["error"] or "collation" in result["error"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("contents", ["v١٢\n", "v١٢\nv12\n"])
+    @pytest.mark.parametrize(
+        "pcre_error",
+        [
+            None,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_search_reports_fallback_class_limitations(
+        self, tmp_path, monkeypatch, contents, pcre_error
+    ):
+        (tmp_path / "app.py").write_text(contents)
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+
+        if pcre_error is None:
+            probe = real_run(
+                ["git", "grep", "-P", r"^v\d+$"],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode or "v١٢" not in probe.stdout:
+                pytest.skip("this git does not enable Unicode PCRE digit classes")
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd and pcre_error is not None:
+                return subprocess.CompletedProcess(cmd, 128, "", pcre_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(r"^v\d+$", ".")
+        if pcre_error is None:
+            assert "warning" not in result
+            assert [
+                line.split(":", 2)[2] for line in result["lines"]
+            ] == contents.splitlines()
+        else:
+            assert "Unicode" in result["warning"]
+            assert "incomplete" in result["warning"]
+            assert [line.split(":", 2)[2] for line in result["lines"]] == [
+                line for line in contents.splitlines() if line.isascii()
+            ]
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            side_effect=[
+                r"<tool_call>grep '^v\d+$' .</tool_call>",
+                "<tool_call>finish app.py</tool_call>",
+            ],
+        ) as api:
+            files = warp_grep_search(
+                "find versions", repo_root=tmp_path, api_key="test"
+            )
+        feedback = next(
+            m["content"]
+            for m in api.call_args_list[1].args[0]
+            if m["role"] == "user" and "<grep_output" in m["content"]
+        )
+        if pcre_error is None:
+            assert "incomplete" not in feedback
+        else:
+            assert "Unicode" in feedback
+            assert "incomplete" in feedback
+        assert [f.path for f in files] == ["app.py"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("pattern", ["root)", "root)|original"])
+    def test_grep_preserves_pcre_syntax_errors(self, tmp_path, pattern):
+        (tmp_path / "app.py").write_text("root)\noriginal\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        primary = subprocess.run(
+            ["git", "grep", "-P", "-e", pattern, "--", "."],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        if "USE_LIBPCRE" in primary.stderr:
+            pytest.skip("this git was built without Perl regexes")
+        assert primary.returncode > 1
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert result["lines"] == []
+        assert result["error"].startswith("search failed, results unknown:")
+        assert primary.stderr.strip() in result["error"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("pattern", ["original", "root)|original"])
+    @pytest.mark.parametrize(
+        "engine_error",
+        [
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_grep_warns_when_ere_runs_an_unmodified_pattern(
+        self, tmp_path, monkeypatch, pattern, engine_error
+    ):
+        (tmp_path / "app.py").write_text("original\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, "", engine_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert result["lines"] == ["app.py:1:original"]
+        assert "PCRE syntax" in result["warning"]
+        assert "incomplete" in result["warning"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("pattern", ["a+{2}", "a{1,2}{2}"])
+    def test_grep_rejects_stacked_interval_quantifiers(self, tmp_path, pattern):
+        (tmp_path / "app.py").write_text("a\naa\naaaa\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert result["lines"] == []
+        assert result["error"].startswith("search failed, results unknown:")
+        assert "quantifier" in result["error"]
+
+    @pytest.mark.parametrize("suffix", [".", ")", ";", "]", "'", '"', "`,"])
+    @pytest.mark.parametrize("ranges", ["2-3", "1,3", "1, 3"])
+    def test_search_finish_accepts_punctuation_after_ranges(
+        self, tmp_path, suffix, ranges
+    ):
+        (tmp_path / "a.py").write_text("a1\na2\na3\n")
+        (tmp_path / "b.py").write_text("b1\nb2\nb3\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish a.py:1-2 and b.py:{ranges}{suffix}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [f.path for f in files] == ["a.py", "b.py"]
+        assert files[1].content.strip() == ("b2\nb3" if ranges == "2-3" else "b1\n\nb3")
+
+    def test_finish_with_only_commas_between_files(self):
+        calls = parse_tool_calls(
+            "<tool_call>finish a.py:1-10,25,b.py:5-20,3d.py:7</tool_call>"
+        )
+        assert calls[0].arguments["files"] == [
+            {"path": "a.py", "lines": [[1, 10], [25, 25]]},
+            {"path": "b.py", "lines": [[5, 20]]},
+            {"path": "3d.py", "lines": [[7, 7]]},
+        ]
+
+    @pytest.mark.parametrize(
+        "spec, expected",
+        [
+            ("a.py,b.py:3", [("a.py", "a1\na2\na3"), ("b.py", "b3")]),
+            ("a.py,b.py", [("a.py", "a1\na2\na3"), ("b.py", "b1\nb2\nb3")]),
+            ("`a.py`,`b.py`:3", [("a.py", "a1\na2\na3"), ("b.py", "b3")]),
+            ("a.py,2024", [("a.py", "a1\na2\na3"), ("2024", "year")]),
+            ("a.py:1, 3,b.py", [("a.py", "a1\n\na3"), ("b.py", "b1\nb2\nb3")]),
+            ("a.py:1 2024", [("a.py", "a1"), ("2024", "year")]),
+        ],
+    )
+    def test_search_finish_with_whole_files_in_comma_lists(
+        self, tmp_path, spec, expected
+    ):
+        (tmp_path / "a.py").write_text("a1\na2\na3\n")
+        (tmp_path / "b.py").write_text("b1\nb2\nb3\n")
+        (tmp_path / "2024").write_text("year\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [(f.path, f.content.strip()) for f in files] == expected
+
+    @pytest.mark.parametrize(
+        "spec", ["`src/a,b.py`:1-3", "`src/a,b.py:1-3`", "`src/a,b.py`"]
+    )
+    def test_search_finish_with_quoted_comma_filename(self, tmp_path, spec):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src/a,b.py").write_text("a1\na2\na3\n")
+        (tmp_path / "b.py").write_text("wrong file\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [(f.path, f.content.strip()) for f in files] == [
+            ("src/a,b.py", "a1\na2\na3")
+        ]
+
+    @pytest.mark.parametrize(
+        "spec", ["a.py:1, `2024`", "a.py:1,`2024`", "a.py:1, `2024`:2"]
+    )
+    def test_search_finish_keeps_quoted_numeric_files_after_ranges(
+        self, tmp_path, spec
+    ):
+        (tmp_path / "a.py").write_text("a1\na2\n")
+        (tmp_path / "2024").write_text("year1\nyear2\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [(f.path, f.content.strip()) for f in files] == [
+            ("a.py", "a1"),
+            ("2024", "year2" if spec.endswith(":2") else "year1\nyear2"),
+        ]
+
+    def test_finish_with_a_number_as_file_name(self):
+        calls = parse_tool_calls("<tool_call>finish a.py, 2024</tool_call>")
+        assert calls[0].arguments["files"] == [
+            {"path": "a.py", "lines": []},
+            {"path": "2024", "lines": []},
+        ]
+
+    def test_finish_returns_a_whole_file(self, tmp_path):
+        (tmp_path / "small.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+        (tmp_path / "big.py").write_text("x\n" * 600, encoding="utf-8")
+        small, big = LocalProvider(tmp_path).resolve_finish_files(
+            [{"path": "small.py", "lines": []}, {"path": "big.py", "lines": []}]
+        )
+        assert small.content == "a = 1\nb = 2"
+
+        calls = parse_tool_calls(
+            "<tool_call>finish `small.py` (the whole file)</tool_call>"
+        )
+        files = LocalProvider(tmp_path).resolve_finish_files(
+            calls[0].arguments["files"]
+        )
+        assert [f.path for f in files] == ["small.py"]
+        assert big.content.endswith("x\n... (100 more lines)")
 
     def test_read_file(self, tmp_path):
         # Create a test file

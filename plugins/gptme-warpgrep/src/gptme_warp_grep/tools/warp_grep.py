@@ -141,6 +141,7 @@ grep 'TODO' .
 Submit final answer with all relevant code locations.
 - Include generous line ranges—don't be stingy with context
 - Ranges are comma-separated: `file.py:10-30,50-60`
+- Separate files with spaces or commas. Backtick-quote filenames containing commas: `src/a,b.py`:1-3
 - ALWAYS include import statements at the top of files (usually lines 1-20)
 - If code spans multiple files, include ALL of them
 - Small files can be returned in full
@@ -277,7 +278,7 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
         return ToolCall(name="analyse", arguments=args)
 
     # Parse finish: finish file1:ranges file2:ranges ...
-    if text.startswith("finish"):
+    if re.match(r"finish(\s|$)", text):
         files_text = text[6:].strip()
         files = _parse_finish_files(files_text)
         return ToolCall(name="finish", arguments={"files": files})
@@ -285,19 +286,83 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
     return None
 
 
+def _to_extended_regex(pattern: str) -> str:
+    """Translate common character classes, rejecting unsupported escapes.
+
+    POSIX extended regexes don't have PCRE escapes; in brackets a backslash
+    is itself. Never silently turn an unsupported escape into a literal letter.
+    """
+    in_class = {"d": "0-9", "w": "[:alnum:]_", "s": "[:space:]"}
+    out = ""
+    inside = False
+    quantified = False
+    outside_token = re.compile(r"\\.|\[\^?\]?|\{\d+(?:,\d*)?\}|.", re.DOTALL)
+    inside_token = re.compile(r"\\.|\[:[a-z]+:\]|.", re.DOTALL)
+    pos = 0
+    while pos < len(pattern):
+        if inside and pattern.startswith(("[.", "[="), pos):
+            raise ValueError("unsupported POSIX collation in ERE fallback")
+        # Only a class opener can consume an initial literal ']'. Inside a
+        # class, '[' is literal unless it starts a POSIX character class.
+        match = (inside_token if inside else outside_token).match(pattern, pos)
+        assert match is not None  # The final '.' matches any remaining character.
+        token = match[0]
+        pos = match.end()
+        is_quantifier = not inside and (
+            token in ("?", "+", "*") or bool(re.fullmatch(r"\{\d+(?:,\d*)?\}", token))
+        )
+        if is_quantifier and quantified:
+            raise ValueError(
+                f"unsupported quantifier modifier {token!r} in ERE fallback"
+            )
+        quantified = is_quantifier
+        if token.startswith("\\") and token[1:] not in in_class:
+            if inside or len(token) != 2 or token[1] not in r"\.^$*+?{}[]()|-":
+                raise ValueError(f"unsupported escape {token!r} in ERE fallback")
+        if inside:
+            if token[0] == "\\" and token[1:] in in_class:
+                token = in_class[token[1:]]
+            inside = token != "]"
+        elif token.startswith("\\") and token[1:] in in_class:
+            token = f"[{in_class[token[1:]]}]"
+        else:
+            inside = token[0] == "["
+        out += token
+    return out
+
+
 def _parse_finish_files(text: str) -> list[dict]:
-    """Parse finish command file specifications."""
-    files = []
-    # Match file:ranges patterns
-    for match in re.finditer(r"(\S+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)", text):
-        path = match.group(1)
-        ranges_text = match.group(2)
+    """Parse finish command file specifications. A file without ranges is whole."""
+    files: list[dict] = []
+    specs: list[str] = []
+    separator = ""
+    # A comma separates files unless it continues an existing numeric range list.
+    for token in re.finditer(r"(`[^`]+`[^,\s]*|[^,\s]+)([,\s]*)", text):
+        spec = token[1].strip("`")
+        if (
+            "," in separator
+            and not token[1].startswith("`")
+            and specs
+            and re.fullmatch(r".+?:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", specs[-1])
+            and re.fullmatch(r"\d+(?:-\d+)?[.;:)\]'\"`]*", spec)
+        ):
+            specs[-1] += "," + spec
+        else:
+            specs.append(spec)
+        separator = token[2]
+    for spec in specs:
+        match = re.fullmatch(
+            r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)[.;:)\]'\"`]*", spec
+        )
+        if not match:
+            files.append({"path": spec, "lines": []})
+            continue
         ranges = []
-        for range_match in re.finditer(r"(\d+)(?:-(\d+))?", ranges_text):
+        for range_match in re.finditer(r"(\d+)(?:-(\d+))?", match.group(2)):
             start = int(range_match.group(1))
             end = int(range_match.group(2)) if range_match.group(2) else start
             ranges.append([start, end])
-        files.append({"path": path, "lines": ranges})
+        files.append({"path": match.group(1).strip("`"), "lines": ranges})
     return files
 
 
@@ -381,6 +446,7 @@ class LocalProvider:
             return {"lines": [], "error": f"Path not found: {path}"}
 
         try:
+            fallback_warning = ""
             # Use git grep for git repos (respects .gitignore automatically)
             if self._is_git_repo:
                 # git grep searches from repo root
@@ -389,22 +455,54 @@ class LocalProvider:
                     if search_path != self.repo_root
                     else Path(".")
                 )
-                result = subprocess.run(
-                    [
-                        "git",
-                        "grep",
-                        "-n",
-                        "--no-color",
-                        "-e",
-                        pattern,
-                        "--",
-                        str(rel_path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    cwd=self.repo_root,
-                    timeout=30,
-                )
+
+                def git_grep(
+                    regex_type: str, pattern: str
+                ) -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
+                        [
+                            "git",
+                            "grep",
+                            "-n",
+                            "--no-color",
+                            regex_type,
+                            "-e",
+                            pattern,
+                            "--",
+                            str(rel_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        cwd=self.repo_root,
+                        timeout=30,
+                    )
+
+                # The model writes ripgrep patterns. In git's default basic
+                # regexes, "a|b" and "(a)" are literal text and match nothing.
+                result = git_grep("-P", pattern)
+                # ERE can accept invalid PCRE with a different meaning. Retry
+                # only an unavailable or runtime-failed engine, not syntax errors.
+                if result.returncode > 1 and (
+                    "USE_LIBPCRE" in result.stderr
+                    or "pcre2_match failed" in result.stderr
+                ):
+                    # Git without Perl regexes, or a file they can't read (older git
+                    # stops at invalid UTF-8).
+                    try:
+                        extended_pattern = _to_extended_regex(pattern)
+                    except ValueError as translation_error:
+                        result.stderr += f"\n{translation_error}"
+                    else:
+                        retry = git_grep("-E", extended_pattern)
+                        # If both fail, "no Perl regexes" says nothing about the pattern.
+                        if retry.returncode in (0, 1) or "USE_LIBPCRE" in result.stderr:
+                            result = retry
+                            fallback_warning = (
+                                "search may be incomplete: using ERE fallback; PCRE syntax "
+                                "could not be validated and ERE semantics can differ. "
+                                "Unicode character classes differ; in particular, \\d "
+                                "matches only ASCII digits in this fallback."
+                            )
             else:
                 # Fall back to ripgrep with excludes
                 exclude_args = []
@@ -449,6 +547,8 @@ class LocalProvider:
                 # Keep the matches, but say the search did not complete: an
                 # unreadable path or a killed child means some hits are missing.
                 return {"lines": lines, "error": f"search incomplete: {detail}"}
+            if fallback_warning:
+                return {"lines": lines, "warning": fallback_warning}
             return {"lines": lines}
         except subprocess.TimeoutExpired:
             return {"lines": [], "error": "Search timed out"}
@@ -677,6 +777,8 @@ class LocalProvider:
                     )
                 )
                 continue
+            if not ranges and not file_path.is_file():
+                continue  # a stray word after "finish", not a file
             if not file_path.exists():
                 resolved.append(
                     ResolvedFile(path=path, content=f"# File not found: {path}")
@@ -695,6 +797,11 @@ class LocalProvider:
                     for line in all_lines[start_idx:end_idx]:
                         content_lines.append(line.rstrip())
                     content_lines.append("")  # Separator between ranges
+                if not ranges:
+                    # The whole file, with the same limit as read()
+                    content_lines = [line.rstrip() for line in all_lines[:500]]
+                    if len(all_lines) > 500:
+                        content_lines.append(f"... ({len(all_lines) - 500} more lines)")
 
                 resolved.append(
                     ResolvedFile(path=path, content="\n".join(content_lines))
@@ -802,6 +909,8 @@ def warp_grep_search(
                     output = "\n".join(r["lines"]) + "\n\n" + r["error"]
                 else:
                     output = r.get("error") or "\n".join(r["lines"]) or "no matches"
+                if r.get("warning"):
+                    output += "\n\n" + r["warning"]
             elif call.name == "read":
                 r = provider.read(
                     call.arguments["path"],
