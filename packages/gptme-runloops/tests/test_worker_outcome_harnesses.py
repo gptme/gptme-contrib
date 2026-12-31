@@ -9,7 +9,10 @@ import json
 from pathlib import Path
 
 import pytest
-from gptme_runloops.worker_records import detect_worker_outcome_subtype
+from gptme_runloops.worker_records import (
+    augment_with_outcome_subtype,
+    detect_worker_outcome_subtype,
+)
 
 
 def _claude_code(cmd: str) -> dict:
@@ -89,3 +92,17 @@ def test_an_unreadable_trajectory_is_observe(tmp_path) -> None:
     path = tmp_path / "trajectory.jsonl"
     path.write_text('not json\n{"type": "something_new"}\n', encoding="utf-8")
     assert detect_worker_outcome_subtype(path) == "observe"
+
+
+@pytest.mark.parametrize("error", [ModuleNotFoundError, KeyError, AttributeError])
+def test_a_failing_reader_does_not_stop_the_record(
+    tmp_path, monkeypatch, error
+) -> None:
+    def fail(path):
+        raise error("reader")
+
+    monkeypatch.setattr("gptme_sessions.transcript.read_transcript", fail)
+    path = tmp_path / "trajectory.jsonl"
+    path.write_text(json.dumps(_grok("git push")) + "\n", encoding="utf-8")
+    record = augment_with_outcome_subtype({"outcome": "productive"}, path)
+    assert record == {"outcome": "productive", "outcome_subtype": "observe"}

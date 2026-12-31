@@ -52,7 +52,9 @@ Design rules (same as steps 1-2):
   (``post_session``, ``make_record``, ``build_worker_result``,
   ``append_latency_records``, the gh snapshot fetcher) are injected — the
   agent-side packages they come from (``gptme_sessions``, brain-side
-  ``metaproductivity``/``agent_events``) are NOT imported here.
+  ``metaproductivity``/``agent_events``) are NOT imported here. One exception:
+  the outcome label reads transcripts through ``gptme_sessions`` (a declared
+  dependency), lazily, and falls back to ``observe`` when that fails.
 - Bob-specific paths/config are parameters with defaults; nothing points at
   ``/home/bob``.
 - The bash heredocs receive values via ``${var@Q}`` string interpolation
@@ -74,6 +76,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -95,6 +98,8 @@ COMMIT_OID_RE = re.compile(r"\b[0-9a-f]{7,40}\b", re.IGNORECASE)
 KNOWN_DELIVERY_OUTCOMES: frozenset[str] = frozenset(
     {"handled", "orphan_no_delivery", "no_action_needed", "failed"}
 )
+
+logger = logging.getLogger(__name__)
 
 # --- PM worker outcome subtype detection ---
 #
@@ -243,7 +248,15 @@ def _iter_transcript_commands(trajectory: Path) -> Iterator[str]:
 def _worker_commands(trajectory: Path) -> list[str]:
     with trajectory.open(encoding="utf-8", errors="replace") as fh:
         commands = list(_iter_bash_commands(fh))
-    return commands or list(_iter_transcript_commands(trajectory))
+    if commands:
+        return commands
+    try:
+        return list(_iter_transcript_commands(trajectory))
+    except Exception:  # noqa: BLE001
+        # The label is an extra: neither a missing gptme-sessions nor an odd
+        # transcript may stop the caller from writing the session record.
+        logger.warning("could not read commands from %s", trajectory, exc_info=True)
+        return []
 
 
 def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
@@ -267,7 +280,7 @@ def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
                 return "ship"
             if _WORKER_ENGAGE_CMD_RE.search(cmd):
                 has_engage = True
-    except (OSError, ValueError):
+    except OSError:
         return "observe"
     return "engage" if has_engage else "observe"
 
