@@ -424,10 +424,10 @@ green verification, actionable changes requested for defects, or a comment
 review for infrastructure/verification limits. It never edits or pushes the
 contributor branch, opens a parallel fix, or merges.
 
-When a `monitoring` session fails, times out or crashes, its work is not marked as
-seen, so the next run finds it again. After three failures in a row on the same
-work, runs are skipped at random, more often the longer it keeps failing. The count
-is in `state/project-monitoring-backoff.json`.
+When a `monitoring` session fails, times out or is killed, its items go into the next
+run again. After three tries an item waits two hours, then longer each time up to a
+day, and it is given up after a week. The list is in
+`logs/.project-monitoring-state/unfinished-work.json`.
 
 The legacy `ProjectMonitoringRun` discovery loop also uses this shared review-only
 prompt. It executes each contributor review in a separate session, excludes those

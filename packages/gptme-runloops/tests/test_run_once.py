@@ -680,6 +680,14 @@ def test_codex_timeout_keeps_the_thread_id(resume):
     with patch.object(ro, "run_captured", side_effect=timeout):
         r = ro.codex_run_once("hi", WS, 5, resume=resume)
     assert (r.session_id, r.exit_code, r.timed_out) == ("THREAD-1", 124, True)
+    assert not r.agent_output
+
+
+def test_codex_timeout_after_a_command_counts_as_agent_output():
+    partial = json.dumps({"type": "item.completed", "item": {"type": "command"}})
+    timeout = subprocess.TimeoutExpired("codex", 5, output=partial)
+    with patch.object(ro, "run_captured", side_effect=timeout):
+        assert ro.codex_run_once("hi", WS, 5, resume=SID).agent_output
 
 
 def test_codex_timeout_without_output_keeps_the_resumed_id():

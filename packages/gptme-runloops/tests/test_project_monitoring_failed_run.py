@@ -4,6 +4,7 @@ import sys
 
 import pytest
 from gptme_runloops.project_monitoring import ProjectMonitoringRun
+from gptme_runloops.unfinished_work import UnfinishedWork, WorkItem
 from gptme_runloops.utils.execution import ExecutionResult
 from gptme_runloops.utils.executor import GptmeExecutor
 
@@ -110,32 +111,76 @@ def test_failed_session_keeps_its_work(workspace, monkeypatch, fake_gh, failure)
     assert executor.calls == 2
 
 
-def test_failed_session_keeps_earlier_marks(workspace, monkeypatch, fake_gh):
-    """Only the failed run's marks are taken back."""
-    fake_gh(2)
-    marks = workspace / "logs/.project-monitoring-state/o-r-assigned-issues.state"
-    marks.parent.mkdir(parents=True, exist_ok=True)
-    marks.write_text("1")
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    run.run()
-    assert marks.read_text() == "1"
-
-
-def test_repeatedly_failing_work_backs_off(workspace, monkeypatch, fake_gh):
-    """Work that fails every time is tried less often, and is not lost."""
+def test_killed_run_keeps_its_work(workspace, monkeypatch, fake_gh):
+    """A run that never gets to its end has already saved its work."""
     fake_gh(1)
-    executor = _FakeExecutor(ExecutionResult(124, timed_out=True))
-    for _ in range(3):
-        _monitoring_run(workspace, monkeypatch, executor).run()
-    assert executor.calls == 3
+    executor = _FakeExecutor(ExecutionResult(0))
+    first = _monitoring_run(workspace, monkeypatch, executor)
+    assert first.has_work()
 
-    monkeypatch.setattr("gptme_runloops.base.random.randint", lambda a, b: a)
-    assert _monitoring_run(workspace, monkeypatch, executor).run() == 0
-    assert executor.calls == 3
+    second = _monitoring_run(workspace, monkeypatch, executor)
+    assert second.run() == 0
+    assert _items(second) == _items(first)
+    assert "Earlier tries" in second.generate_prompt()
 
-    monkeypatch.setattr("gptme_runloops.base.random.randint", lambda a, b: b)
-    assert _monitoring_run(workspace, monkeypatch, executor).run() == 124
-    assert executor.calls == 4
+
+def _item(number, item_type="assigned_issue"):
+    return WorkItem("o/r", item_type, number, f"t{number}", "u", "d")
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr("gptme_runloops.unfinished_work.time.time", lambda: now[0])
+    return now
+
+
+def _numbers(items):
+    return [item.number for item in items]
+
+
+def test_item_that_always_fails_leaves_new_items_alone(tmp_path, clock):
+    work = UnfinishedWork(tmp_path / "work.json")
+    assert _numbers(work.begin([_item(1)])) == [1]
+    assert _numbers(work.begin([])) == [1]
+    # A new item shares the third failing session, then gets one of its own.
+    assert _numbers(work.begin([_item(2)])) == [2, 1]
+    clock[0] += 3600  # as long as a session can last
+    alone = work.begin([])
+    assert _numbers(alone) == [2]
+    work.finish(alone)
+    assert work.begin([]) == []
+
+    clock[0] += 3600
+    assert _numbers(work.begin([])) == [1]
+    clock[0] += 2 * 3600
+    assert work.begin([]) == []
+
+
+def test_item_is_given_up_after_a_week(tmp_path, clock):
+    work = UnfinishedWork(tmp_path / "work.json")
+    work.begin([_item(1)])
+    clock[0] += 7 * 24 * 3600 + 1
+    assert work.begin([]) == []
+    # New activity on it counts as new work.
+    assert _numbers(work.begin([_item(1)])) == [1]
+
+
+def test_work_found_by_discovery_itself_is_not_kept(tmp_path, clock):
+    work = UnfinishedWork(tmp_path / "work.json")
+    review = _item(7, "contributor_unreviewed")
+    assert work.begin([review, _item(0, "linear_notification_retry")])
+    assert work.begin([]) == []
+    # A retry on a pull request goes before its first review.
+    work.begin([_item(7, "notification")])
+    assert [i.item_type for i in work.begin([review])] == ["notification"]
+
+
+def test_unreadable_file_is_ignored(tmp_path, clock):
+    path = tmp_path / "work.json"
+    for text in ("{", "[]", '{"a": {"item": {}}}', '{"a": 1}'):
+        path.write_text(text)
+        assert _numbers(UnfinishedWork(path).begin([_item(1)])) == [1]
 
 
 def test_more_than_30_items_are_seen(workspace, monkeypatch, fake_gh):

@@ -131,6 +131,7 @@ def _timeout_result(
     session: str | None,
     resume: str | None,
     timeout: int,
+    agent_output: bool = False,
 ) -> RunOnceResult:
     return RunOnceResult(
         backend=backend,
@@ -140,7 +141,7 @@ def _timeout_result(
         exit_code=124,
         resumed=bool(resume),
         timed_out=True,
-        agent_output=False,
+        agent_output=agent_output,
     )
 
 
@@ -316,7 +317,7 @@ def codex_run_once(
             elif ev.get("type") in ("error", "turn.failed"):
                 err = json.dumps(ev.get("error") or ev.get("message") or ev)[:2000]
         if r is None:
-            return _timeout_result("codex", model, session, resume, timeout)
+            return _timeout_result("codex", model, session, resume, timeout, ran)
         text = last.read_text(encoding="utf-8").strip() if last.exists() else ""
     failed = r.returncode != 0 or not text
     return RunOnceResult(

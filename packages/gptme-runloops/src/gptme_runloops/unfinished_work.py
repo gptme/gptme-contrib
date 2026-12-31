@@ -1,0 +1,143 @@
+"""Monitoring work whose session has not succeeded yet."""
+
+import json
+import logging
+import time
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from gptme_runloops.utils.state import atomic_write_text
+
+logger = logging.getLogger(__name__)
+
+# Discovery finds these again by itself for as long as they need work.
+_FOUND_AGAIN = frozenset({"contributor_unreviewed", "linear_notification_retry"})
+
+# The first tries follow each other at once. After that an item waits longer than
+# a session can last, so that one which always fails doesn't take new work down
+# with it, and it is given up after a week.
+_QUICK_TRIES = 3
+_FIRST_WAIT = 2 * 3600
+_MAX_WAIT = 24 * 3600
+_GIVE_UP_AFTER = 7 * 24 * 3600
+
+
+@dataclass
+class WorkItem:
+    """Represents a discovered work item."""
+
+    repo: str
+    item_type: str  # "pr_update", "ci_failure", "assigned_issue", "notification"
+    number: int
+    title: str
+    url: str
+    details: str
+
+
+@dataclass
+class _Entry:
+    item: WorkItem
+    tries: int
+    first_try: float
+    next_try: float
+
+
+def _key(item: WorkItem) -> str:
+    return f"{item.item_type}:{item.repo}#{item.number}"
+
+
+def _wait(tries: int) -> int:
+    if tries < _QUICK_TRIES:
+        return 0
+    return int(min(_FIRST_WAIT * 2 ** (tries - _QUICK_TRIES), _MAX_WAIT))
+
+
+def _with_note(item: WorkItem, tries: int) -> WorkItem:
+    if not tries:
+        return item
+    note = (
+        f"\n  - **Earlier tries**: {tries}, none finished. "
+        "Check what they already did before you act."
+    )
+    return replace(item, details=item.details + note)
+
+
+class UnfinishedWork:
+    """Items handed to a session, kept on disk until a session succeeds.
+
+    Discovery marks an item as seen when it finds it, so without this an item
+    whose session fails, times out or is killed is never found again. Callers
+    hold the run lock.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def begin(self, found: list[WorkItem]) -> list[WorkItem]:
+        """The work for this session: *found*, plus earlier items due for a retry."""
+        now = time.time()
+        entries = self._load()
+        new = {_key(item): item for item in found if item.item_type not in _FOUND_AGAIN}
+
+        retries = []
+        for key, entry in list(entries.items()):
+            if key in new:
+                continue
+            if now - entry.first_try > _GIVE_UP_AFTER:
+                logger.error("Giving up on %s after %d tries", key, entry.tries)
+                del entries[key]
+            elif now >= entry.next_try:
+                retries.append(entry.item)
+
+        # As in discovery, existing work on a PR goes before its first review.
+        targets = {(item.repo, item.number) for item in retries}
+        work = [
+            item
+            for item in found
+            if item.item_type != "contributor_unreviewed"
+            or (item.repo, item.number) not in targets
+        ] + retries
+
+        session = []
+        for item in work:
+            if item.item_type in _FOUND_AGAIN:
+                session.append(item)
+                continue
+            key = _key(item)
+            earlier = entries.get(key)
+            tries = earlier.tries if earlier else 0
+            session.append(_with_note(item, tries))
+            entries[key] = _Entry(
+                item=item,
+                tries=tries + 1,
+                first_try=earlier.first_try if earlier else now,
+                next_try=now + _wait(tries + 1),
+            )
+        self._save(entries)
+        return session
+
+    def finish(self, items: list[WorkItem]) -> None:
+        """Forget *items*: their session succeeded."""
+        entries = self._load()
+        for item in items:
+            entries.pop(_key(item), None)
+        self._save(entries)
+
+    def _load(self) -> dict[str, _Entry]:
+        try:
+            data: Any = json.loads(self.path.read_text(encoding="utf-8"))
+            return {
+                key: _Entry(**{**value, "item": WorkItem(**value["item"])})
+                for key, value in data.items()
+            }
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            logger.error("Could not read %s, starting without it: %s", self.path, e)
+            return {}
+
+    def _save(self, entries: dict[str, _Entry]) -> None:
+        if entries or self.path.exists():
+            data = {key: asdict(entry) for key, entry in entries.items()}
+            atomic_write_text(self.path, json.dumps(data, indent=1))
