@@ -317,7 +317,7 @@ def _negated_words(text: str) -> set[str]:
         named = [w for w in labels if w not in _ACTION_WORDS]
         if labels:
             found.add((named or labels)[0])
-        elif set(_words(text[: m.start()])) <= _FILLER_WORDS:
+        elif set(_words(text[: m.start()])) <= _FILLER_WORDS | {"do"}:
             found.add("")
     return found
 
