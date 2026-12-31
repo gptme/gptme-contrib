@@ -1941,7 +1941,6 @@ def _context_bytes(matches: list[dict], event_type: str) -> int:
 
 def mark_oversized_lessons(matches: list[dict], budget: int) -> list[dict]:
     """Flag lessons and skills whose body never fits, even in a fresh session.
-
     Only lessons with a Rule and skills have a fallback pointer. Measure the
     prompt body even on tool events, so an oversized skill's pointer is final.
     """
@@ -1949,6 +1948,7 @@ def mark_oversized_lessons(matches: list[dict], budget: int) -> list[dict]:
     return [
         {**m, "oversized": True}
         if _context_bytes([m], full) > budget
+        and not m.get("is_memory")
         and _renders_as_pointer({**m, "oversized": True}, full)
         else m
         for m in matches

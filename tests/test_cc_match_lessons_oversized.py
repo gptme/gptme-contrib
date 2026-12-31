@@ -133,6 +133,20 @@ def test_transcript_recovers_final_pointer_after_state_loss(
         assert recovered == ""
 
 
+@pytest.mark.parametrize("filename", ["SKILL.md", "fact.md"])
+def test_oversized_memory_is_dropped_even_with_a_skill_filename(
+    hook, tmp_path, monkeypatch, capsys, filename
+):
+    memory = _budget_lesson(0, 9000) | {
+        "path": str(tmp_path / "memory" / filename),
+        "is_memory": True,
+    }
+    _patch_main_for_budget(hook, tmp_path, monkeypatch, [])
+    monkeypatch.setattr(hook, "score_memories", lambda *_a, **_kw: [memory])
+    assert _run_prompt(hook, monkeypatch, capsys, "memory", "k0") == ""
+    assert _receipts(tmp_path, "memory")[-1]["reason"] == "byte_budget"
+
+
 def test_main_oversized_without_a_rule_is_still_dropped(
     hook, tmp_path, monkeypatch, capsys
 ):
