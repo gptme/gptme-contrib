@@ -342,12 +342,16 @@ def merge_worktree(
 
     merged = False
     restore_checkout = True
+    failure = None
     try:
         result = _run_git(
             ["merge", branch, "--no-ff", "-m", f"Merge branch '{branch}'"], cwd=workspace
         )
         if result.returncode != 0:
             logger.error(f"Merge failed (conflict?): {result.stderr}{result.stdout}")
+            # Refusals before a merge starts have nothing to abort.
+            if _operation_in_progress(workspace) != "merge":
+                return False
             # If abort fails, leave the checkout untouched for manual recovery.
             result = _run_git(["merge", "--abort"], cwd=workspace)
             if result.returncode != 0:
@@ -377,13 +381,17 @@ def merge_worktree(
                 )
 
         return True
+    except RuntimeError as error:
+        failure = str(error)
+        raise
     finally:
         if restore_checkout and original != target_branch:
             result = _run_git(["checkout", original], cwd=workspace)
             if result.returncode != 0:
                 outcome = f"Merged worktree into {target_branch}" if merged else "Not merged"
+                detail = f"could not return to {original}: {result.stderr}"
                 raise RuntimeError(
-                    f"{outcome}, but could not return to {original}: {result.stderr}"
+                    f"{failure}\nAdditionally, {detail}" if failure else f"{outcome}, but {detail}"
                 )
 
 

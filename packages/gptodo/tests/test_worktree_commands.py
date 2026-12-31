@@ -174,6 +174,74 @@ def test_merge_leaves_failed_abort_for_recovery(
     assert worktree.exists()
 
 
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("refusal", ["detached-worktree", "modified", "untracked", "hook"])
+def test_failed_merge_returns_to_original_checkout(
+    repo: Path,
+    worktree: Path,
+    detached: bool,
+    refusal: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _commit(worktree, "x", "committed\n")
+    if refusal == "detached-worktree":
+        _git(worktree, "checkout", "--detach")
+    _git(repo, "checkout", *(["--detach"] if detached else ["-b", "mine"]))
+    head = _git(repo, "rev-parse", "HEAD")
+    if refusal == "modified":
+        _commit(worktree, "f", "theirs\n")
+        (repo / "f").write_text("local edit\n")
+    elif refusal == "untracked":
+        (repo / "x").write_text("untracked work\n")
+    elif refusal == "hook":
+        hook = repo / ".git" / "hooks" / "pre-merge-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    before = _git(repo, "status", "--porcelain")
+
+    result = _merge(worktree)
+
+    assert result.exit_code == 1, result.output
+    assert _git(repo, "branch", "--show-current") == ("" if detached else "mine")
+    assert _git(repo, "rev-parse", "HEAD") == head
+    assert _git(repo, "status", "--porcelain") == before
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+    assert "could not abort" not in result.output
+    assert "left on master for recovery" not in result.output
+    assert "Merge failed" in caplog.text
+    assert worktree.exists()
+    assert _git(repo, "rev-parse", "master") == head
+    if refusal == "modified":
+        assert (repo / "f").read_text() == "local edit\n"
+    elif refusal == "untracked":
+        assert (repo / "x").read_text() == "untracked work\n"
+
+
+def test_merge_reports_both_cleanup_and_restore_failures(
+    repo: Path, worktree: Path, tmp_path: Path
+) -> None:
+    _commit(worktree, "x", "x\n")
+    other = tmp_path / "other-checkout"
+    _git(repo, "worktree", "add", "--force", str(other), "task-x")
+    _git(repo, "checkout", "-b", "mine")
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\ngit branch -D mine >/dev/null 2>&1 || :\n")
+    hook.chmod(0o755)
+
+    result = _merge(worktree)
+
+    assert result.exit_code == 1, result.output
+    assert "Merged worktree into master" in result.output
+    assert "branch task-x could not be deleted" in result.output
+    assert "could not return to mine" in result.output
+    assert _git(repo, "branch", "--show-current") == "master"
+    assert not worktree.exists()
+    assert other.exists()
+    assert "task-x" in _git(repo, "branch")
+    assert _git(repo, "show", "master:x") == "x"
+    _git(repo, "merge-base", "--is-ancestor", "task-x", "master")
+
+
 @pytest.mark.parametrize("keep", [False, True])
 def test_merge_reports_failure_to_restore_the_original_branch(
     repo: Path, worktree: Path, keep: bool
