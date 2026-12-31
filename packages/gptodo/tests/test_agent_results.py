@@ -142,6 +142,36 @@ def test_kill_that_fails_exits_1_and_keeps_the_session_running(
     assert session is not None and session.status == "running"
 
 
+@pytest.mark.parametrize("backend", ["gptme", "claude"])
+def test_spawn_uses_window_scope_for_remain_on_exit(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    # tmux <3.0 cannot infer a window option's scope from set-option alone.
+    # Reproduce its command-list failure after new-session already succeeded.
+    calls: list[list[str]] = []
+
+    def old_tmux(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        option_cmd = cmd[cmd.index(";") + 1 :]
+        if "-w" not in option_cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "unknown option: remain-on-exit")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("gptodo.subagent.subprocess.run", old_tmux)
+    started = spawn_agent("t1", "go", backend=backend, background=True, workspace=repo)
+    assert started.status == "running", started.error
+    saved = load_session(started.session_id, repo)
+    assert saved is not None and saved.status == "running"
+    assert calls[0][calls[0].index(";") + 1 :] == [
+        "set-option",
+        "-w",
+        "-t",
+        started.tmux_session,
+        "remain-on-exit",
+        "off",
+    ]
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
 def test_an_ended_agent_is_not_running_when_tmux_keeps_dead_panes(
     repo: Path, monkeypatch: pytest.MonkeyPatch

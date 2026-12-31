@@ -357,10 +357,11 @@ def spawn_agent(
 
         # Start tmux session. With `remain-on-exit on` in the user's tmux.conf an ended
         # agent would keep its session, and check_session would call it running for ever.
+        # Explicit window scope also works before tmux 3.0's scope inference.
         # -c records the workspace as the session's path; cleanup_sessions relies on it.
         start = ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd]
         result = subprocess.run(
-            [*start, ";", "set-option", "-t", tmux_name, "remain-on-exit", "off"],
+            [*start, ";", "set-option", "-w", "-t", tmux_name, "remain-on-exit", "off"],
             capture_output=True,
             text=True,
         )
