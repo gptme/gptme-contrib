@@ -396,9 +396,10 @@ def _parse_finish_files(text: str) -> list[dict]:
     return _parse_finish(text)[0]
 
 
-# Most literal file names checked per comma run, so that a long run of commas
-# cannot cause unbounded candidate generation and filesystem probes. The limit
-# of 32 files per run produces at most 1,056 candidates without trailing commas.
+# Most literal file names checked per segment of a comma run (see _parse_finish),
+# so that a long run of commas cannot cause unbounded candidate generation and
+# filesystem probes. The limit of 32 files per segment produces at most 1,056
+# candidates without trailing commas.
 _FINISH_LITERAL_LIMIT = 2048
 
 
@@ -508,110 +509,133 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
         starts = [i for i in run if i in spec_starts]
         if not starts or (len(starts) < 2 and not any(trailing.values())):
             continue  # only a numeric range list, not alternative filenames
-        run_text = text[tokens[run[0]].start : token.end + trailing[index]]
-        # A leading ranged file ends before its first comma and cannot be
-        # part of a literal span; preserve it even when the remaining run is large.
-        ambiguous_starts = starts[1:] if starts[0] in range_ends else starts
-        overflow = None
-        if len(ambiguous_starts) > 32:
-            overflow = "too many unquoted comma-separated files (limit 32 per run)"
-        literal_entries: dict[str, set[int]] = {}
+        # A ranged entry's name ends before its range, so a literal name can
+        # begin only at an unranged entry and ends, at the latest, with the
+        # name of the next ranged entry. Literals therefore never cross a
+        # ranged entry: split the run into segments that each end with one,
+        # and bound each segment instead of the whole run. Range continuations
+        # ("3" in a.py:1,3) follow a ranged entry and belong to no segment.
+        segments: list[list[int]] = [[]]
+        for i in starts:
+            segments[-1].append(i)
+            if i in range_ends:
+                segments.append([])
+        run_literals: dict[str, set[int]] = {}
         range_owned: dict[int, int] = {}  # range token -> token after its continuations
-        for first in run if overflow is None else ():
-            if first not in spec_starts:
-                continue  # inside a range list: "3,b.py" was never a name
-            # A literal may end before the run does: a,b.py,c.py could
-            # contain a,b.py as well as a,b.py,c.py or b.py,c.py.
-            range_end = range_ends.get(first)
-            for last in range(first, index + 1):
-                if range_end is None:
+        for segment in segments:
+            if not segment or segment[0] in range_ends:
+                continue  # a lone ranged entry: its name holds no unquoted comma
+            overflow = None
+            if len(segment) > 32:
+                overflow = (
+                    "too many unquoted comma-separated files that could form one "
+                    "file name (limit 32 without a range between them)"
+                )
+            literal_entries: dict[str, set[int]] = {}
+            for position, first in enumerate(segment if overflow is None else ()):
+                # A literal may end before the segment does: a,b.py,c.py could
+                # contain a,b.py as well as a,b.py,c.py or b.py,c.py.
+                if first in range_ends:
+                    break  # only the last entry of a segment can have a range
+                for last in segment[position:]:
                     range_end = range_ends.get(last)
-                literal = text[tokens[first].start : range_end or tokens[last].end]
-                # Preserve actual filename punctuation as well as accepting
-                # punctuation appended by the model after a finish entry.
-                candidates = [literal, literal.rstrip(".;:)]'\"`")]
-                if range_end is None:
-                    if len(literal_entries) + trailing[last] > _FINISH_LITERAL_LIMIT:
+                    literal = text[tokens[first].start : range_end or tokens[last].end]
+                    # Preserve actual filename punctuation as well as accepting
+                    # punctuation appended by the model after a finish entry.
+                    candidates = [literal, literal.rstrip(".;:)]'\"`")]
+                    if range_end is None:
+                        if (
+                            len(literal_entries) + trailing[last]
+                            > _FINISH_LITERAL_LIMIT
+                        ):
+                            overflow = (
+                                "too many literal file names to check (limit "
+                                f"{_FINISH_LITERAL_LIMIT} without a range between them)"
+                            )
+                            break
+                        candidates += [
+                            literal + "," * count
+                            for count in range(1, trailing[last] + 1)
+                        ]
+                    for candidate in candidates:
+                        if "," in candidate:
+                            # Range suffixes can truncate the candidate before
+                            # 'last'. Only the specs whose names are actually in
+                            # this literal are alternatives to it, not the run's
+                            # independent files or range continuations.
+                            end = tokens[first].start + len(candidate)
+                            entries = literal_entries.setdefault(candidate, set())
+                            entries.update(
+                                spec_starts[i]
+                                for i in segment
+                                if tokens[first].start <= tokens[i].start < end
+                            )
+                # A literal ending in commas can carry its own range: in a,b,:1-2
+                # the token ":1-2" is the range of the file "a,b,", and its numeric
+                # continuations (a,b,:1,3) belong to the same entry.
+                for k in segment if overflow is None else ():
+                    if k <= first:
+                        continue
+                    if any(i in range_ends for i in range(first, k)):
+                        break  # the literal already ended at an earlier range
+                    if not re.fullmatch(r":\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[k].text):
+                        continue
+                    if len(literal_entries) >= _FINISH_LITERAL_LIMIT:
                         overflow = (
                             "too many literal file names to check "
-                            f"(limit {_FINISH_LITERAL_LIMIT} per run)"
+                            f"(limit {_FINISH_LITERAL_LIMIT} without a range between them)"
                         )
                         break
-                    candidates += [
-                        literal + "," * count for count in range(1, trailing[last] + 1)
-                    ]
-                for candidate in candidates:
-                    if "," in candidate:
-                        # Range suffixes can truncate the candidate before
-                        # 'last'. Only the specs whose names are actually in
-                        # this literal are alternatives to it, not the run's
-                        # independent files or earlier range continuations.
-                        end = tokens[first].start + len(candidate)
-                        entries = literal_entries.setdefault(candidate, set())
-                        entries.update(
-                            spec_starts[i]
-                            for i in starts
-                            if tokens[first].start <= tokens[i].start < end
-                        )
-                if range_end is not None:
-                    break  # later tokens produce exactly the same literal
-            # A literal ending in commas can carry its own range: in a,b,:1-2
-            # the token ":1-2" is the range of the file "a,b,", and its numeric
-            # continuations (a,b,:1,3) belong to the same entry.
-            for k in run if overflow is None else ():
-                if k <= first:
-                    continue
-                if any(i in range_ends for i in range(first, k)):
-                    break  # the literal already ended at an earlier range
-                if not re.fullmatch(r":\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[k].text):
-                    continue
-                if len(literal_entries) >= _FINISH_LITERAL_LIMIT:
-                    overflow = (
-                        "too many literal file names to check "
-                        f"(limit {_FINISH_LITERAL_LIMIT} per run)"
+                    if k not in range_owned:
+                        # Continuations follow any comma, as in a.py:1, 3, so they
+                        # may lie past the run; walked once per range token.
+                        owned = k + 1
+                        while (
+                            owned < len(tokens)
+                            and "," in tokens[owned - 1].sep
+                            and not tokens[owned].quoted
+                            and re.fullmatch(
+                                r"\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[owned].text
+                            )
+                        ):
+                            owned += 1
+                        range_owned[k] = owned
+                    literal_entries.setdefault(
+                        text[tokens[first].start : tokens[k].start], set()
+                    ).update(
+                        spec_starts[i]
+                        for i in range(first, range_owned[k])
+                        if i in spec_starts
                     )
+                if overflow is not None:
                     break
-                if k not in range_owned:
-                    # Continuations follow any comma, as in a.py:1, 3, so they
-                    # may lie past the run; walked once per range token.
-                    owned = k + 1
-                    while (
-                        owned < len(tokens)
-                        and "," in tokens[owned - 1].sep
-                        and not tokens[owned].quoted
-                        and re.fullmatch(
-                            r"\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[owned].text
-                        )
-                    ):
-                        owned += 1
-                    range_owned[k] = owned
-                literal_entries.setdefault(
-                    text[tokens[first].start : tokens[k].start], set()
-                ).update(
-                    spec_starts[i]
-                    for i in range(first, range_owned[k])
-                    if i in spec_starts
-                )
             if overflow is not None:
-                break
-        if overflow is not None:
-            # Never silently choose the list when checking every literal would
-            # require unbounded span enumeration and filesystem probes.
+                # Never silently choose the list when checking every literal
+                # would require unbounded span enumeration and filesystem
+                # probes. Only this segment is withheld; entries outside it
+                # cannot be part of any of its literal names.
+                final = segment[-1]
+                end = tokens[specs[spec_starts[final]].tokens[-1]].end
+                if final not in range_ends:
+                    end += trailing[final]
+                ambiguities.append(
+                    {
+                        "text": text[tokens[segment[0]].start : end],
+                        "literals": [],
+                        "entries": {},
+                        "overflow": overflow,
+                        "overflow_entries": [spec_starts[i] for i in segment],
+                    }
+                )
+                continue
+            for candidate, entries in literal_entries.items():
+                run_literals.setdefault(candidate, set()).update(entries)
+        if run_literals:
             ambiguities.append(
                 {
-                    "text": run_text,
-                    "literals": [],
-                    "entries": {},
-                    "overflow": overflow,
-                    "overflow_entries": [spec_starts[i] for i in ambiguous_starts],
-                }
-            )
-        elif literal_entries:
-            ambiguities.append(
-                {
-                    "text": run_text,
-                    "literals": list(literal_entries),
-                    "entries": {k: sorted(v) for k, v in literal_entries.items()},
+                    "text": text[tokens[run[0]].start : token.end + trailing[index]],
+                    "literals": list(run_literals),
+                    "entries": {k: sorted(v) for k, v in run_literals.items()},
                 }
             )
     return files, ambiguities
@@ -1050,8 +1074,8 @@ class LocalProvider:
                     path=ambiguity["text"],
                     content=(
                         f"# Ambiguous finish entry: {ambiguity['overflow']}; nothing "
-                        "was returned for this run. Separate the files with spaces "
-                        "or backtick-quote literal names."
+                        "was returned for these files. Separate the files with "
+                        "spaces or backtick-quote literal names."
                     ),
                 )
                 continue
