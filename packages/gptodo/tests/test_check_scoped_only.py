@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from gptodo import cli as cli_mod
@@ -93,3 +94,46 @@ def test_scoped_only_malformed_live_dep_exists_and_malformed_target_fails(
     bad = CliRunner().invoke(cli, ["check", "--scoped-only", "tasks/broken-dep.md"])
     assert bad.exit_code == 1, bad.output
     assert "Unloadable Task Files" in bad.output
+
+
+@pytest.mark.parametrize("dependency", ["123", "2026-01-01", "null", "true", "1.5"])
+@pytest.mark.parametrize("transitive", [False, True])
+def test_non_string_dependencies_match_default_report(
+    tmp_path: Path, monkeypatch, dependency: str, transitive: bool
+) -> None:
+    tasks_dir = tmp_path / "tasks"
+    _write_task(
+        tasks_dir / "target.md",
+        extra=f"requires: [{'live-dep' if transitive else dependency}]\n",
+    )
+    if transitive:
+        _write_task(tasks_dir / "live-dep.md", extra=f"requires: [{dependency}]\n")
+    monkeypatch.chdir(tmp_path)
+
+    runner = CliRunner()
+    default = runner.invoke(cli, ["check", "tasks/target.md"])
+    scoped = runner.invoke(cli, ["check", "--scoped-only", "tasks/target.md"])
+    assert default.exit_code == (0 if transitive else 1), default.output
+    assert scoped.exit_code == default.exit_code, repr(scoped.exception)
+    assert scoped.output == default.output
+    if not transitive:
+        assert "Dependency '" in scoped.output
+        assert "not found" in scoped.output
+
+
+@pytest.mark.parametrize("location", ["tasks", "tasks/sub", "elsewhere"])
+def test_default_check_keeps_top_level_dependency_ids(
+    tmp_path: Path, monkeypatch, location: str
+) -> None:
+    _write_task(tmp_path / "tasks" / "a.md", extra="requires: [b]\n")
+    dependency_path = tmp_path / location / "b.md"
+    _write_task(dependency_path)
+    monkeypatch.chdir(tmp_path)
+
+    runner = CliRunner()
+    default = runner.invoke(cli, ["check", "tasks/a.md", str(dependency_path)])
+    scoped = runner.invoke(cli, ["check", "--scoped-only", "tasks/a.md", str(dependency_path)])
+    assert default.exit_code == (0 if location == "tasks" else 1), default.output
+    if location != "tasks":
+        assert "Dependency 'b' not found" in default.output
+    assert scoped.exit_code == 0, scoped.output

@@ -1979,11 +1979,11 @@ def check(fix: bool, done_unresolved: bool, scoped_only: bool, task_files: list[
     # blocking dependency error on an otherwise valid scoped task.
     # An archived file that fails to parse still exists, for the same reason.
     task_ids = {task.id for task in all_tasks}
-    task_ids.update(task.id for task in tasks_to_validate)
     task_ids.update(path.stem for path, _ in global_load_errors)
     task_ids.update(path.stem for path, _ in scoped_load_errors)
 
     if use_lazy_live:
+        task_ids.update(task.id for task in tasks_to_validate)
         for task in tasks_to_validate:
             dependency_universe[task.id] = task
 
