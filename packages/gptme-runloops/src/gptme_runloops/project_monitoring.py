@@ -14,6 +14,7 @@ except ImportError:
     _fcntl = None  # type: ignore[assignment]
 
 from gptme_runloops.base import BaseRunLoop
+from gptme_runloops.own_push import only_own_push
 from gptme_runloops.prompt_templates import ItemPromptParams, render_main_prompt
 from gptme_runloops.unfinished_work import UnfinishedWork, WorkItem
 from gptme_runloops.utils.execution import ExecutionResult
@@ -383,6 +384,7 @@ class ProjectMonitoringRun(BaseRunLoop):
             List of WorkItem for updated PRs
         """
         work_items = []
+        read_at = int(time.time())
 
         try:
             # Get open PRs by author
@@ -400,7 +402,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                     "--limit",
                     _LIST_LIMIT,
                     "--json",
-                    "number,title,updatedAt,url,headRefName,isDraft",
+                    "number,title,updatedAt,url,headRefName,headRefOid,isDraft",
                 ],
                 capture_output=True,
                 text=True,
@@ -422,24 +424,28 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.state_dir / f"{repo.replace('/', '-')}-pr-{pr_number}.state"
                 )
 
+                # What this read saw. Only the first line decides what is new;
+                # _only_own_push_since_last_try reads the others.
+                seen = f"{updated_at}\n{pr.get('headRefOid', '')}\n{read_at}"
+
                 with locked_state_file(state_file):
-                    last_check = (
+                    last_seen = (
                         state_file.read_text(encoding="utf-8").strip()
                         if state_file.exists()
                         else ""
                     )
-                    if updated_at <= last_check:
+                    if updated_at <= last_seen.split("\n")[0]:
                         continue
 
                     # Check if last comment is just mentioning someone else (e.g., "@greptileai review")
                     if self._is_mention_of_someone_else(repo, pr_number):
-                        atomic_write_text(state_file, updated_at)
+                        atomic_write_text(state_file, seen)
                         continue
 
                     # Check spam prevention before adding work item. Its own
                     # per-comment lock protects the separate comment state.
                     if self.should_post_comment(repo, pr_number, "update"):
-                        atomic_write_text(state_file, updated_at)
+                        atomic_write_text(state_file, seen)
 
                         branch_name = pr.get("headRefName", "unknown")
                         draft_note = (
@@ -456,7 +462,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                                 url=pr["url"],
                                 details=f"PR #{pr_number} updated: {updated_at}\n  - **Branch**: `{branch_name}` (push to this branch!){draft_note}",
                                 own_push=self._only_own_push_since_last_try(
-                                    repo, pr_number, last_check
+                                    repo, pr_number, last_seen
                                 ),
                             )
                         )
@@ -731,102 +737,15 @@ class ProjectMonitoringRun(BaseRunLoop):
         return True
 
     def _only_own_push_since_last_try(
-        self, repo: str, pr_number: int, last_seen: str | None
+        self, repo: str, pr_number: int, last_seen: str
     ) -> bool:
-        """Did the PR's failed last try push, and nobody else do anything since?
-
-        Such an update must not start the item's retry count again. False if
-        there was no failed try, or if a lookup fails. Changes that leave no
-        comment, review or commit (a label, the description) aren't looked for:
-        the item keeps its count then, and the next try sees them. A commit
-        created in an earlier try and pushed in this one starts the count again:
-        commit dates cannot prove when an existing commit was pushed.
-        """
+        """Did the PR's failed last try push, and nobody else do anything since?"""
         began = self._unfinished.last_try("pr_update", repo, pr_number)
-        if began is None or not last_seen:
+        if began is None:
             return False
-        attempted = datetime.fromtimestamp(int(began), timezone.utc)
-        # Discovery saves updatedAt before begin() runs. Include activity after
-        # that observation as well as activity in the attempt's boundary second.
-        try:
-            observed = datetime.fromisoformat(last_seen.replace("Z", "+00:00"))
-        except ValueError:
-            return False
-        # REST's since is exclusive, while the attempt boundary is inclusive.
-        since = min(attempted, observed) - timedelta(seconds=1)
-        pr = f"repos/{repo}/pulls/{pr_number}"
-
-        def lines(*args: str) -> list[dict]:
-            """gh's output, including activity since the previous observation."""
-            result = subprocess.run(
-                ["gh", *args], capture_output=True, text=True, timeout=30, check=True
-            )
-            rows = [json.loads(line) for line in result.stdout.split("\n") if line]
-            return [
-                row
-                for row in rows
-                if (at := datetime.fromisoformat(row["at"].replace("Z", "+00:00")))
-                >= attempted
-                or at > observed
-            ]
-
-        try:
-            commits = lines(
-                "api",
-                "--paginate",
-                f"{pr}/commits?per_page=100",
-                "--jq",
-                ".[] | {by: [.author.login, .committer.login], at: .commit.committer.date}",
-            )
-            if not any(
-                datetime.fromisoformat(c["at"].replace("Z", "+00:00")) >= attempted
-                for c in commits
-            ) or any(c["by"] != [self.author] * 2 for c in commits):
-                return False
-            owner, name = repo.split("/", 1)
-            said = lines(
-                "api",
-                "graphql",
-                "--paginate",
-                "-F",
-                f"owner={owner}",
-                "-F",
-                f"name={name}",
-                "-F",
-                f"number={pr_number}",
-                "-f",
-                "query=query($owner: String!, $name: String!, $number: Int!, "
-                "$endCursor: String) { repository(owner: $owner, name: $name) { "
-                "pullRequest(number: $number) { reviews(first: 100, after: $endCursor) { "
-                "nodes { author { login } body submittedAt lastEditedAt } "
-                "pageInfo { hasNextPage endCursor } } } } }",
-                "--jq",
-                ".data.repository.pullRequest.reviews.nodes[] | "
-                "select(.submittedAt != null) | "
-                "{by: .author.login, body, at: ([.lastEditedAt, .submittedAt] | max)}",
-            )
-            # gh pr view omits comment edit times. Review summaries are edited
-            # in place, so use REST's updated_at for both kinds of comment.
-            for endpoint in (
-                f"repos/{repo}/issues/{pr_number}/comments",
-                f"{pr}/comments",
-            ):
-                said += lines(
-                    "api",
-                    "--paginate",
-                    f"{endpoint}?per_page=100&since={since:%Y-%m-%dT%H:%M:%SZ}",
-                    "--jq",
-                    ".[] | {by: .user.login, body, at: (.updated_at // .created_at)}",
-                )
-            # The AI reviewer posts under the agent's login, but is inbound work.
-            return all(
-                row["by"] == self.author
-                and not self._is_ai_reviewer_output(row["body"])
-                for row in said
-            )
-        except Exception as e:
-            self.logger.warning(f"Error checking who updated {repo}#{pr_number}: {e}")
-            return False
+        return only_own_push(
+            repo, pr_number, self.author, began, last_seen, self._is_ai_reviewer_output
+        )
 
     def _is_last_activity_by_self(self, repo: str, pr_number: int) -> bool:
         """Check if the last activity on the PR was by the agent.
