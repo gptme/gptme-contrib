@@ -118,6 +118,50 @@ def test_codex_command_lists_are_not_reduced_to_the_last_arg(
     assert _label(tmp_path, _codex_shell(command)) == label
 
 
+def _codex_exec_source(source: str) -> dict:
+    """Codex code mode: the raw JavaScript passed to the ``exec`` tool."""
+    payload = {
+        "type": "custom_tool_call",
+        "name": "exec",
+        "input": source,
+        "call_id": "call-1",
+    }
+    return {"type": "response_item", "payload": payload}
+
+
+@pytest.mark.parametrize(
+    ("command", "label"),
+    [
+        # A direct argv is exec'd without a shell, so separators inside an
+        # element are data — the quoted command was never executed.
+        (["git", "commit", "-m", "fix; gh pr create"], "observe"),
+        (["git", "commit", "-m", "fix\ngh pr create"], "observe"),
+        (["git", "commit", "-m", "a && git push"], "observe"),
+        (["echo", ";", "gh", "pr", "create"], "observe"),
+    ],
+)
+def test_separators_inside_a_direct_argv_element_are_not_commands(
+    tmp_path, command, label
+) -> None:
+    assert _label(tmp_path, _codex_shell(command)) == label
+
+
+@pytest.mark.parametrize(
+    ("source", "label"),
+    [
+        ('await tools.exec_command({cmd: "git push origin HEAD"});', "engage"),
+        ('await tools.exec_command({"cmd": "git push origin HEAD"});', "engage"),
+        ('await tools.exec_command({"cmd": "gh pr create --fill"});', "ship"),
+        ("await tools.exec_command({cmd: 'gh pr create --fill'});", "ship"),
+        ('await tools.exec_command({"cmd": "gh pr view 5"});', "observe"),
+        # The command merely quoted as data is still not a command.
+        ('await tools.exec_command({"cmd": "rg \'gh pr create\' docs"});', "observe"),
+    ],
+)
+def test_codex_code_mode_reads_a_quoted_cmd_key(tmp_path, source, label) -> None:
+    assert _label(tmp_path, _codex_exec_source(source)) == label
+
+
 def test_an_unreadable_trajectory_is_observe(tmp_path) -> None:
     path = tmp_path / "trajectory.jsonl"
     path.write_text('not json\n{"type": "something_new"}\n', encoding="utf-8")
