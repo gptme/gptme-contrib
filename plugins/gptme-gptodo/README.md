@@ -19,7 +19,7 @@ tool:
 | `delegate(prompt, task_id=None, backend="gptme", agent_type="execute", timeout=600, background=True)` | `gptodo spawn <task_id> --prompt ...` in the background or `gptodo run ...` in the foreground. Without `task_id` it first creates a task from the prompt, in state `waiting` so that `gptodo next` and `gptodo loop` don't offer it to another agent. `backend` is `gptme` or `claude`. `agent_type` is `general`, `explore`, `plan` or `execute`. |
 | `check_agent(session_id)` | `gptodo output <session_id>`: status and output |
 | `list_agents()` | `gptodo sessions --json` |
-| `list_tasks(state="active")` | `gptodo list`, plus `--active-only` when `state="active"`. Any state other than `"all"` lists only the tasks in that state |
+| `list_tasks(state="active")` | `gptodo list`, plus `--active-only` when `state="active"`. Other valid states list only tasks in that state; `"all"` lists everything. Unknown states return an error. |
 | `task_status(compact=True)` | `gptodo status --compact`, or `--full` when `compact=False` |
 | `add_task(title, description="", priority="medium", task_type="action")` | `gptodo add --priority ... --type ... <title>`, with the description as the task body |
 
@@ -74,6 +74,26 @@ check_agent("agent_a1b2c3d4")
 
 From a shell, `gptodo sessions`, `gptodo output <session_id>` and
 `gptodo kill <session_id>` work on the same sessions.
+
+### After an agent ends
+
+A background spawn only confirms that the agent started. Check `list_agents()` and
+`check_agent(session_id)` for its eventual result. A failed or killed agent can have
+made partial changes; it does **not** automatically requeue its task. The task stays
+`waiting` and is visible in `list_tasks("waiting")`, but not in the default active
+queue. The coordinator must inspect the output and any changes before deciding
+what to do next:
+
+- To retry, call `delegate("Retry after inspecting the partial work", task_id="the-task-id")`.
+  Use the `task_id` in `list_agents()`; this reuses the task instead of creating another.
+- To return it to the shared queue, run
+  `gptodo edit the-task-id --set state backlog --set waiting_for none`.
+- To finish it, verify the result and close the task through the normal task workflow.
+
+If spawning fails immediately (or a foreground run returns a failure), `delegate`
+tries to return a task it just created to the backlog and reports whether that
+succeeded. Background failures after a successful spawn require the explicit
+coordinator decision above. Successful agents do not automatically close tasks either.
 
 ## See also
 

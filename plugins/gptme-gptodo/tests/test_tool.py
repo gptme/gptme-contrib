@@ -4,8 +4,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -115,6 +118,56 @@ def test_delegate_without_a_task_creates_one_and_runs_it(workspace):
     assert (session["session_id"], session["status"]) == (session_id, "completed")
 
 
+def test_failed_background_agent_is_visible_and_can_be_retried(workspace):
+    """Use a real, isolated tmux; the agent is a deterministic stand-in."""
+    tmux = shutil.which("tmux")
+    if not tmux:
+        pytest.skip("tmux is required for background delegation")
+    socket = f"gptodo-plugin-test-{uuid.uuid4().hex}"
+    bin_dir = workspace.parent / "bin"
+    # Keep this test away from the user's tmux server and configuration.
+    tmux_shim = bin_dir / "tmux"
+    tmux_shim.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(tmux)} -L {socket} -f /dev/null "$@"\n'
+    )
+    tmux_shim.chmod(0o755)
+    agent = bin_dir / "gptme"
+    agent.write_text("#!/bin/sh\necho 'agent failed after starting'\nexit 1\n")
+    try:
+        output = gptodo_tool.delegate("Inspect the failed run")
+        session_id = _session_id(output)
+        deadline = time.monotonic() + 10
+        while True:
+            (session,) = json.loads(gptodo_tool.list_agents())
+            if session["status"] != "running":
+                break
+            assert time.monotonic() < deadline, session
+            time.sleep(0.1)
+
+        assert session["status"] == "failed"
+        assert session["task_id"] == "inspect-the-failed-run"
+        status = gptodo_tool.check_agent(session_id)
+        assert "Status: failed" in status
+        assert "agent failed after starting" in status
+        assert "inspect-the-failed-run" in gptodo_tool.list_tasks("waiting")
+        task = workspace / "tasks" / "inspect-the-failed-run.md"
+        assert "state: waiting" in task.read_text()
+
+        # The coordinator explicitly retries the same task, without making a duplicate.
+        agent.write_text("#!/bin/sh\necho 'retry succeeded'\n")
+        retry = gptodo_tool.delegate(
+            "Retry after checking the partial work",
+            task_id=session["task_id"],
+            background=False,
+        )
+        assert "Status: completed" in gptodo_tool.check_agent(_session_id(retry))
+        assert len(list((workspace / "tasks").glob("*.md"))) == 1
+    finally:
+        subprocess.run(
+            [tmux, "-L", socket, "kill-server"], capture_output=True, check=False
+        )
+
+
 def test_delegate_for_an_existing_task(workspace):
     gptodo_tool.add_task("Some task")
     # A prompt that starts with a dash is still a prompt.
@@ -159,6 +212,37 @@ def test_list_tasks_filters_by_state(workspace):
     assert gptodo_tool.list_tasks("new") == "1 backlog tasks\nopen-one (medium)"
     both = gptodo_tool.list_tasks("all")
     assert "open-one" in both and "old-one" in both
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "backlog",
+        "todo",
+        "waiting",
+        "ready_for_review",
+        "draft",
+        "someday",
+        "done",
+        "cancelled",
+        "expired",
+        "new",
+        "paused",
+    ],
+)
+def test_list_tasks_accepts_canonical_states_and_legacy_aliases(workspace, state):
+    wanted = "backlog" if state in ("new", "paused") else state
+    assert gptodo_tool.list_tasks(state) == f"0 {wanted} tasks"
+
+
+@pytest.mark.parametrize("state", ["completed", "in_progress", "open", "", "DONE"])
+def test_list_tasks_rejects_unknown_states(workspace, state):
+    """Misspellings must not masquerade as an empty queue."""
+    result = gptodo_tool.list_tasks(state)
+    assert result.startswith("Error: unknown task state"), result
+    assert repr(state) in result
+    for valid in ("all", "active", "backlog", "todo", "waiting", "done"):
+        assert valid in result
 
 
 def test_delegate_says_when_the_task_could_not_go_to_the_backlog(monkeypatch):

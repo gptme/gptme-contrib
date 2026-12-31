@@ -236,12 +236,30 @@ def list_tasks(state: str = "active") -> str:
     if state == "all":
         return _run_gptodo(*args)
 
+    # gptodo reads the old names 'new' and 'paused' as backlog.
+    wanted = "backlog" if state in ("new", "paused") else state
+    states = (
+        "backlog",
+        "todo",
+        "active",
+        "waiting",
+        "ready_for_review",
+        "draft",
+        "someday",
+        "done",
+        "cancelled",
+        "expired",
+    )
+    if wanted not in states:
+        return (
+            f"Error: unknown task state {state!r}. "
+            f"Valid states: {', '.join(states)}, all (aliases: new, paused)."
+        )
+
     # The CLI has no --state option.
     ok, output = _call_gptodo("list", "--json")
     if not ok:
         return output
-    # gptodo reads the old names 'new' and 'paused' as backlog.
-    wanted = "backlog" if state in ("new", "paused") else state
     tasks = [t for t in json.loads(output)["tasks"] if t["state"] == wanted]
     lines = [f"{t['name']} ({t['priority'] or 'no priority'})" for t in tasks]
     return "\n".join([f"{len(tasks)} {wanted} tasks", *lines])
@@ -327,6 +345,9 @@ add_task(title, description="", priority="medium", task_type="action")
 - Use `background=False` to wait for the agent, then read its result with `check_agent`
 - `delegate` without `task_id` creates a waiting task, which stays open until someone closes it
 - Check agent status before synthesizing results
+- Background failures do not requeue tasks: inspect partial work before retrying
+- Use `list_tasks("waiting")` to see delegated tasks, including failed attempts
+- To retry a failed agent, reuse its `task_id` from `list_agents()` in `delegate`
 
 **Example workflow:**
 ```python
