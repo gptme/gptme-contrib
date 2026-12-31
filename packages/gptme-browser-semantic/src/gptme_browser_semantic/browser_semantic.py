@@ -275,6 +275,111 @@ _FILLER_WORDS = frozenset(
 )
 
 
+# A string request names one element. These two word groups turn a shared label
+# into another action, so they are compared exactly instead of interpreted.
+_DIRECTIONS = frozenset({"out", "off", "up", "down"})
+_NEGATIONS = frozenset(
+    {"not", "no", "nor", "never", "cannot", "without", "except", "avoid", "instead"}
+    # Apostrophes are dropped by _words, so these cover both spellings.
+    | {"dont", "cant", "wont", "isnt", "doesnt", "didnt", "shouldnt", "mustnt"}
+    | {"arent", "wasnt", "werent", "wouldnt", "couldnt", "neednt", "hasnt"}
+    | {"havent", "hadnt"}
+)
+# Words that only say "act on this": "click up" has no verb of its own, "check out" has.
+_POINTING_WORDS = frozenset({"click", "press", "tap", "select", "choose", "hover"})
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"\w+", re.sub(r"(?<=\w)['’](?=\w)", "", text.lower()))
+
+
+def _contains(words: list[str], phrase: list[str]) -> bool:
+    n = len(phrase)
+    return n > 0 and any(words[i : i + n] == phrase for i in range(len(words) - n + 1))
+
+
+def _requested_label(words: list[str]) -> list[str]:
+    """``words`` without "please click the" before and "button" after the label."""
+    lead = _POINTING_WORDS | {"open", "please", "on", "the", "a", "an"}
+    start, end = 0, len(words)
+    while start < end and words[start] in lead:
+        start += 1
+    while end > start and words[end - 1] in _ROLE_WORDS:
+        end -= 1
+    return words[start:end]
+
+
+def _first_in_or_on(words: list[str], after: set[str]) -> str:
+    start = next((i for i, w in enumerate(words) if w in after), len(words))
+    same = {"in": "in", "into": "in", "on": "on", "onto": "on"}
+    return next((same[w] for w in words[start:] if w in same), "")
+
+
+def _means_otherwise(query: str, name: str) -> bool:
+    """True unless ``query`` and ``name`` agree on negation and direction.
+
+    This does not parse sentences. An exclusion ("Save, not the link"), or an
+    "out", "off", "up" or "down" the name lacks, is refused, never guessed at.
+    """
+    q_words = _words(query)
+    generic = _FILLER_WORDS | _ROLE_WORDS
+
+    def unasked(note: re.Match[str]) -> str:
+        return note[0] if set(_words(note[0])) & set(q_words) - generic else " "
+
+    # A note in brackets that the request doesn't mention says nothing about the
+    # action: "Email (not required)", "Continue (opens pop-up)".
+    n_words = _words(re.sub(r"\([^()]*\)", unasked, name)) or _words(name)
+    same = set(q_words) & set(n_words) - generic
+    # In "click the submit button", "submit" is the label; in "open the link",
+    # "open" is not, unless the name negates it.
+    role_only = (
+        bool(set(q_words) & _ROLE_WORDS)
+        and same <= _POINTING_WORDS | {"open"}
+        and {"in", "on"}.isdisjoint(q_words)
+        and _NEGATIONS.isdisjoint(n_words)
+    )
+    if set(q_words) <= generic | _ACTION_WORDS and (not same or role_only):
+        return False  # "open the link" names no part of a label to contradict
+    label = _requested_label(q_words)
+    # "sign in" for "Sign in or sign up": the label holds the whole request.
+    quoted = _contains(n_words, label)
+
+    if not _NEGATIONS.isdisjoint(q_words + n_words):
+        # A negation is only ever part of a label ("click don't save"), which
+        # may be followed by where it is ("click not now in the header").
+        rest = label[len(n_words) :]
+        placed = (
+            label[: len(n_words)] == n_words
+            and set(rest[:1]) <= _FILLER_WORDS | _ROLE_WORDS
+            and _NEGATIONS.isdisjoint(rest)
+        )
+        return _NEGATIONS.isdisjoint(label) or not (quoted or placed)
+
+    q_directions, n_directions = _DIRECTIONS & set(q_words), _DIRECTIONS & set(n_words)
+    if q_directions != n_directions:
+        return not quoted or (_DIRECTIONS | {"in", "on"}).isdisjoint(label)
+    if (
+        n_directions
+        and not set(q_words) <= _DIRECTIONS | _POINTING_WORDS | _FILLER_WORDS
+    ):
+        # "check me out" for "Log me out": the same direction of another verb.
+        first = min(i for i, w in enumerate(n_words) if w in _DIRECTIONS)
+        before = [w for w in n_words[:first] if w not in generic]
+        if before and before[0] not in q_words and not quoted:
+            return True
+
+    # "in" and "on" mostly say where. Only the first one after the first word that
+    # says something belongs to the action: neither "turn on" nor "turn it on in
+    # this page" is "Turn in assignment". For logins they are the same.
+    shared = set(q_words) & set(n_words) - generic - {"in", "on"}
+    if quoted or shared & {"log", "sign"}:
+        return False
+    asked = _first_in_or_on(q_words, set(q_words) - generic - _POINTING_WORDS)
+    named = _first_in_or_on(n_words, shared)
+    return bool(asked and named and asked != named)
+
+
 def _act_target_matches(
     query: str, element: dict[str, Any], elements: list[dict[str, Any]]
 ) -> bool:
@@ -287,8 +392,11 @@ def _act_target_matches(
     "Save and publish", or "the blue Cancel button" for "Cancel"). Sharing one
     word while each side adds its own ("cancel my account" vs "Delete
     account") names a different element. Otherwise the query names only a role
-    and exactly one element has that role.
+    and exactly one element has that role. A name that says the opposite of the
+    request ("Log out" for "log in") never matches.
     """
+    if _means_otherwise(query, element["name"]):
+        return False
     q_tokens = {t.lower() for t in re.findall(r"\w+", query)}
     name_tokens = {t.lower() for t in re.findall(r"\w+", element["name"])}
     descriptive = q_tokens - _FILLER_WORDS - _ROLE_WORDS
@@ -532,9 +640,15 @@ def browser_act(
             None,
         )
         if named is None:
+            message = f"no elements matched: {action_or_observed!r}"
+            if not _NEGATIONS.isdisjoint(_words(reobserve_query)):
+                message += (
+                    "; exclusions are not supported, name only the element to act"
+                    " on or pass one from browser_observe()"
+                )
             return ActResult(
                 success=False,
-                message=f"no elements matched: {action_or_observed!r}",
+                message=message,
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
         best = _to_observation(action_or_observed, named)
