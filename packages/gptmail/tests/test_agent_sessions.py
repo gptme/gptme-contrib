@@ -1440,6 +1440,21 @@ def test_unread_mail_follows_an_alias_to_its_new_session(
     assert len(queued_first) == 1, result.output
     moved = _queued(workspace, "codex", "sess-10")
     assert len(moved) == (1 if old_session == "stopped" else 0), result.output
+    if old_session == "stopped":
+        # Exercise the actual stdlib-only hook after resuming the old session.
+        _adapters_session(workspace, "codex", "sess-9")
+        hook = (
+            Path(__file__).resolve().parents[2]
+            / "gptme-session-adapters/src/gptme_session_adapters/inbox.py"
+        )
+        resumed = subprocess.run(
+            [sys.executable, "-I", str(hook), "hook", "codex"],
+            input=json.dumps({"hook_event_name": "PostToolUse", "session_id": "sess-9"}),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert resumed.stdout == "", resumed.stdout
 
 
 def _stale_event(workspace: Path) -> dict[str, str]:
@@ -1828,3 +1843,50 @@ def test_session_self_send_to_a_pull_only_self_entry_is_refused(workspace: Path)
     assert result.exit_code == 1, result.output
     assert "Sent to" not in result.output
     assert not list((workspace / "messages" / "outbox").glob("*.md"))
+
+
+@pytest.mark.parametrize("winner", ["watcher", "hook"])
+def test_reassignment_and_a_final_hook_claim_the_record_once(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, winner: str
+) -> None:
+    """Use the real hook's drain, paused after it reads but before it claims."""
+    import runpy
+
+    _adapters_session(workspace, "codex", "sess-9")
+    event = _stale_event(workspace)
+    messages = workspace / "messages"
+    assert agent_sessions.queue_event_in_adapters_inbox(messages, "codex", "sess-9", event)
+    hook = (
+        Path(__file__).resolve().parents[2]
+        / "gptme-session-adapters/src/gptme_session_adapters/inbox.py"
+    )
+    drain = runpy.run_path(str(hook))["drain"]
+    settle = drain.__globals__["_settle"]
+    ready, proceed = threading.Event(), threading.Event()
+    delivered = []
+
+    def _paused_settle(*args: object, **kwargs: object) -> bool:
+        ready.set()
+        assert proceed.wait(5)
+        return settle(*args, **kwargs)
+
+    monkeypatch.setitem(drain.__globals__, "_settle", _paused_settle)
+    reader = threading.Thread(target=lambda: delivered.extend(drain("codex", "sess-9", via="test")))
+    reader.start()
+    try:
+        assert ready.wait(5)
+        if winner == "hook":
+            proceed.set()
+            reader.join(5)
+        retired = agent_sessions.retire_replaced_mail(messages, "codex", "sess-9", event)
+    finally:
+        proceed.set()
+        reader.join(5)
+    assert not reader.is_alive()
+    assert retired is (winner == "watcher")
+    assert len(delivered) == (1 if winner == "hook" else 0)
+    assert agent_sessions.mark_settled_mail_read(messages, "codex", "sess-9", event) is (
+        winner == "hook"
+    )
+    archive = workspace / "adapters/inbox/codex/sess-9/superseded"
+    assert len(list(archive.glob("*.json"))) == (1 if winner == "watcher" else 0)

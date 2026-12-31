@@ -937,6 +937,33 @@ def mark_settled_mail_read(
     return True
 
 
+def retire_replaced_mail(
+    messages_dir: Path, harness: str, session_id: str, event: dict[str, Any]
+) -> bool:
+    """Atomically take unread mail out of the old hook's queue before reassigning it.
+
+    The hook also claims with a rename. Whichever rename wins owns the record:
+    if the hook won, settlement on the next tick marks it read instead of moving
+    it. Preserve retired records under ``superseded/`` for history, not injection.
+    """
+    path = Path(str(event["path"]))
+    rec_id = _source_record_id(_event_source_id(event, path))
+    box = _adapters_box(harness, session_id)
+    with _session_registry_lock(messages_dir):
+        archive = box / "superseded"
+        for queued in box.glob(f"*-{rec_id}.json"):
+            record = _read_session_file(queued)
+            if record is None or record.get("id") != rec_id:
+                continue
+            archive.mkdir(mode=0o700, exist_ok=True)
+            try:
+                queued.rename(archive / queued.name)
+            except FileNotFoundError:
+                return False  # The hook took it; let the next tick settle it.
+            return True
+        return any(archive.glob(f"*-{rec_id}.json"))  # Another watcher retired it.
+
+
 # -- Click CLI wiring --------------------------------------------------------
 
 
@@ -1347,9 +1374,16 @@ def attach_session_commands(
                     continue
                 if done:
                     in_flight.pop(msg_id, None)
+                    awaiting_live.pop(msg_id, None)
                 elif replaced:
-                    in_flight.pop(msg_id, None)
-                    awaiting_live[msg_id] = event
+                    try:
+                        retired = retire_replaced_mail(messages_dir, *target, event)
+                    except OSError as exc:
+                        click.echo(f"Warning: could not retire mail for {msg_id}: {exc}", err=True)
+                        continue
+                    if retired:
+                        in_flight.pop(msg_id, None)
+                        awaiting_live[msg_id] = event
 
         def _queue_pending() -> None:
             """Queue messages that arrived before the session was running.

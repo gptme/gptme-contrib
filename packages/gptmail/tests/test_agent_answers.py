@@ -145,8 +145,15 @@ REVIEW_REPLY = "20261231-002003-056161-bob-Re--Check-PR.md"
 
 @pytest.mark.parametrize("to_session", ["review", None])
 @pytest.mark.parametrize("to_host", [None, "local", "other"])
+@pytest.mark.parametrize("parent", [REVIEW_ASK, "20261231-002002-877043"])
+@pytest.mark.parametrize("watch_id", [REVIEW_ASK, "20261231-002002-877043"])
 def test_reply_from_another_session_of_the_same_agent(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch, to_session: str | None, to_host: str | None
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    to_session: str | None,
+    to_host: str | None,
+    parent: str,
+    watch_id: str,
 ) -> None:
     """``send bob/review`` from bob: the answer is mail from bob to bob.
 
@@ -160,7 +167,7 @@ def test_reply_from_another_session_of_the_same_agent(
         "from": "bob",
         "to": "bob",
         "subject": "Re: Check PR",
-        "in_reply_to": REVIEW_ASK,
+        "in_reply_to": parent,
         **({"to_host": to_host} if to_host else {}),
     }
     is_answer = bool(to_session) and to_host != "other"
@@ -177,7 +184,7 @@ def test_reply_from_another_session_of_the_same_agent(
     )
     watch = runner.invoke(
         agent_cli.agent,
-        ["watch", "--thread", REVIEW_ASK, "--once", "--interval", "1", "--timeout", "1s"],
+        ["watch", "--thread", watch_id, "--once", "--interval", "1", "--timeout", "1s"],
     )
     assert (watch.exit_code, watch.stdout.strip()) == (
         (0, REVIEW_REPLY) if is_answer else (agent_cli.WATCH_TIMEOUT_EXIT, "")
