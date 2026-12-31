@@ -3331,3 +3331,29 @@ def test_timeout_after_budget_reservation_omits_abandoned_fields(
     # Reservation is deliberately conservative; recovery must not overwrite
     # concurrent hooks' counters or block on the state lock after the timeout.
     assert hook.load_session_state("reserved-timeout")["budget_bytes"] > 0
+
+
+def test_trajectory_persistence_fits_behind_two_other_lessons(hook):
+    """The no-deletion rule must not be dropped because it ranks third.
+
+    Its old text nearly filled the event budget alone, so any lesson ranked
+    above it pushed it out (gptme-contrib#4264).
+    """
+    lessons_dir = Path(__file__).resolve().parent.parent / "lessons"
+    shipped = [
+        m
+        for m in hook.scan_lessons([lessons_dir])
+        if m["path"].endswith("/trajectory-persistence.md")
+    ]
+    assert len(shipped) == 1
+    others = [
+        {**shipped[0], "path": f"/other-{n}.md", "body": "x" * 2400, "score": 2.0}
+        for n in range(2)
+    ]
+    kept, dropped = hook.fit_lessons_to_budget(
+        [*others, {**shipped[0], "score": 1.0}],
+        "PreToolUse",
+        hook.DEFAULT_EVENT_BYTE_BUDGET,
+    )
+    assert dropped == []
+    assert kept[-1]["path"] == shipped[0]["path"]
