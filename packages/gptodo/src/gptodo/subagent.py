@@ -628,6 +628,8 @@ def kill_session(session_id: str, workspace: Path | None = None) -> bool:
             capture_output=True,
         )
 
+        if result.returncode != 0:
+            return False
         (get_sessions_dir(workspace) / f"{session_id}.env").unlink(missing_ok=True)
         session.status = "killed"
         session.completed_at = datetime.now(timezone.utc).isoformat()

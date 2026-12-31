@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -912,6 +913,8 @@ def test_spawned_agent_gets_the_keys_and_the_file_is_gone(tmp_path, monkeypatch)
     for key in _KEYS:
         monkeypatch.delenv(key)
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Restore the stub path after /etc/profile, which may replace PATH.
+    (tmp_path / ".bash_profile").write_text(f"export PATH={shlex.quote(os.environ['PATH'])}\n")
 
     subprocess.run(args[-1], shell=True, check=False, capture_output=True, timeout=20)
 
@@ -990,3 +993,14 @@ def test_login_shell_failure_unlinks_keys_before_initialization(tmp_path, monkey
     assert result.returncode == 9
     assert not list(get_sessions_dir(tmp_path).glob("*.env"))
     assert not Path(session.output_file).exists()
+
+
+def test_failed_kill_preserves_running_session_and_unconsumed_keys(tmp_path, monkeypatch):
+    session, _ = _spawn_with_keys(tmp_path, monkeypatch)
+    key_file = get_sessions_dir(tmp_path) / f"{session.session_id}.env"
+    with patch("gptodo.subagent.subprocess.run", return_value=MagicMock(returncode=1)):
+        assert not kill_session(session.session_id, tmp_path)
+    assert key_file.exists()
+    saved = load_session(session.session_id, tmp_path)
+    assert saved is not None
+    assert saved.status == "running"
