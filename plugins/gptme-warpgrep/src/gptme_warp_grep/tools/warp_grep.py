@@ -280,8 +280,11 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
     # Parse finish: finish file1:ranges file2:ranges ...
     if re.match(r"finish(\s|$)", text):
         files_text = text[6:].strip()
-        files = _parse_finish_files(files_text)
-        return ToolCall(name="finish", arguments={"files": files})
+        files, ambiguities = _parse_finish(files_text)
+        arguments: dict = {"files": files}
+        if ambiguities:
+            arguments["ambiguities"] = ambiguities
+        return ToolCall(name="finish", arguments=arguments)
 
     return None
 
@@ -333,29 +336,71 @@ def _to_extended_regex(pattern: str) -> str:
 
 def _parse_finish_files(text: str) -> list[dict]:
     """Parse finish command file specifications. A file without ranges is whole."""
-    files: list[dict] = []
-    specs: list[str] = []
-    separator = ""
-    # A comma separates files unless it continues an existing numeric range list.
-    for token in re.finditer(r"(`[^`]+`[^,\s]*|[^,\s]+)([,\s]*)", text):
-        spec = token[1].strip("`")
+    return _parse_finish(text)[0]
+
+
+@dataclass
+class _FinishToken:
+    text: str
+    start: int
+    end: int
+    quoted: bool
+    sep: str
+
+
+@dataclass
+class _FinishSpec:
+    """One file entry of a finish command, made of one or more tokens."""
+
+    text: str
+    tokens: list[int]
+
+
+def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
+    """Parse a finish command into file specifications and comma ambiguities.
+
+    The grammar is purely syntactic: an unquoted comma separates files unless it
+    continues a numeric range list, and a backtick-quoted name is always one
+    literal path. An unquoted run like ``src/a,b.py:1-3`` could also have meant
+    the literal file ``src/a,b.py``, so each such run is reported as an
+    ambiguity with its literal candidates; the resolver refuses to guess when
+    one of them exists (see ``LocalProvider.resolve_finish_files``).
+    """
+    tokens = [
+        _FinishToken(
+            text=m[1].strip("`"),
+            start=m.start(1),
+            end=m.end(1),
+            quoted=m[1].startswith("`"),
+            sep=m[2],
+        )
+        for m in re.finditer(r"(`[^`]+`[^,\s]*|[^,\s]+)([,\s]*)", text)
+    ]
+    # Each spec is one file entry, made of one or more tokens (a range list
+    # continued after a comma is merged into the entry that owns it).
+    specs: list[_FinishSpec] = []
+    for index, token in enumerate(tokens):
+        previous = tokens[index - 1] if index else None
         if (
-            "," in separator
-            and not token[1].startswith("`")
+            previous is not None
+            and "," in previous.sep
+            and not token.quoted
             and specs
-            and re.fullmatch(r".+?:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", specs[-1])
-            and re.fullmatch(r"\d+(?:-\d+)?[.;:)\]'\"`]*", spec)
+            and re.fullmatch(r".+?:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", specs[-1].text)
+            and re.fullmatch(r"\d+(?:-\d+)?[.;:)\]'\"`]*", token.text)
         ):
-            specs[-1] += "," + spec
+            specs[-1].text += "," + token.text
+            specs[-1].tokens.append(index)
         else:
-            specs.append(spec)
-        separator = token[2]
+            specs.append(_FinishSpec(token.text, [index]))
+
+    files: list[dict] = []
     for spec in specs:
         match = re.fullmatch(
-            r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)[.;:)\]'\"`]*", spec
+            r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)[.;:)\]'\"`]*", spec.text
         )
         if not match:
-            files.append({"path": spec, "lines": []})
+            files.append({"path": spec.text, "lines": []})
             continue
         ranges = []
         for range_match in re.finditer(r"(\d+)(?:-(\d+))?", match.group(2)):
@@ -363,7 +408,46 @@ def _parse_finish_files(text: str) -> list[dict]:
             end = int(range_match.group(2)) if range_match.group(2) else start
             ranges.append([start, end])
         files.append({"path": match.group(1).strip("`"), "lines": ranges})
-    return files
+
+    # Runs of unquoted tokens joined by a bare comma (no space) are the ones
+    # whose unsplit text could be a single filename containing commas.
+    ambiguities: list[dict] = []
+    run_start = 0
+    for index, token in enumerate(tokens):
+        if (
+            index + 1 < len(tokens)
+            and token.sep == ","
+            and not token.quoted
+            and not tokens[index + 1].quoted
+        ):
+            continue
+        run = range(run_start, index + 1)
+        run_start = index + 1
+        if len(run) < 2 or any(tokens[i].quoted for i in run):
+            continue
+        literals: list[str] = []
+        spec_starts = {spec.tokens[0] for spec in specs}
+        for first in run[:-1]:
+            if first not in spec_starts:
+                continue  # inside a range list: "3,b.py" was never a name
+            literal = text[tokens[first].start : token.end]
+            literal = re.split(r":\d", literal, maxsplit=1)[0]
+            literal = literal.rstrip(".;:)]'\"`")
+            if "," in literal and literal not in literals:
+                literals.append(literal)
+        if literals:
+            ambiguities.append(
+                {
+                    "text": text[tokens[run[0]].start : token.end],
+                    "literals": literals,
+                    "entries": [
+                        i
+                        for i, spec in enumerate(specs)
+                        if any(t in run for t in spec.tokens)
+                    ],
+                }
+            )
+    return files, ambiguities
 
 
 def format_tool_result(name: str, args: dict, output: str) -> str:
@@ -752,21 +836,70 @@ class LocalProvider:
 
         return entries[:max_results]
 
-    def resolve_finish_files(self, files: list[dict]) -> list[ResolvedFile]:
+    def _normalize_finish_path(self, path: str) -> str:
+        """Strip the repo_root prefix if the model included it.
+
+        e.g., "home/user/project/file.md" -> "file.md"
+        """
+        repo_root_str = str(self.repo_root)
+        if path.startswith(repo_root_str):
+            return path[len(repo_root_str) :].lstrip("/")
+        if path.startswith(repo_root_str.lstrip("/")):
+            # Handle missing leading slash: "home/user/..." -> strip it
+            return path[len(repo_root_str.lstrip("/")) :].lstrip("/")
+        return path
+
+    def _ambiguous_finish_entries(
+        self, ambiguities: list[dict]
+    ) -> tuple[dict[int, int], list[ResolvedFile]]:
+        """Find unquoted comma runs that name a real file when taken literally.
+
+        Returns the entry indexes to skip (mapped to their ambiguity) and one
+        explicit message per ambiguity, so that neither the literal file nor the
+        file list is silently chosen.
+        """
+        skipped: dict[int, int] = {}
+        messages: dict[int, ResolvedFile] = {}
+        for number, ambiguity in enumerate(ambiguities):
+            existing = []
+            for literal in ambiguity["literals"]:
+                candidate = (
+                    self.repo_root / self._normalize_finish_path(literal)
+                ).resolve()
+                if candidate.is_relative_to(self.repo_root) and candidate.is_file():
+                    existing.append(literal)
+            if not existing:
+                continue
+            quoted = ", ".join(f"`{literal}`" for literal in existing)
+            messages[number] = ResolvedFile(
+                path=existing[0],
+                content=(
+                    f"# Ambiguous finish entry: {ambiguity['text']!r} is either a "
+                    f"comma-separated file list or the literal file name "
+                    f"{existing[0]!r}; nothing was returned for it. Backtick-quote "
+                    f"the file name ({quoted}) to select a literal file, or "
+                    "separate the files with spaces to select the list."
+                ),
+            )
+            for entry in ambiguity["entries"]:
+                skipped.setdefault(entry, number)
+        return skipped, [messages[n] for n in sorted(messages)]
+
+    def resolve_finish_files(
+        self, files: list[dict], ambiguities: list[dict] | None = None
+    ) -> list[ResolvedFile]:
         """Read file ranges specified in a finish command."""
-        resolved = []
-        for file_spec in files:
+        resolved: list[ResolvedFile] = []
+        skipped: dict[int, int] = {}
+        if ambiguities:
+            skipped, resolved = self._ambiguous_finish_entries(ambiguities)
+        for index, file_spec in enumerate(files):
+            if index in skipped:
+                continue
             path = file_spec["path"]
             ranges = file_spec.get("lines", [])
 
-            # Normalize path: strip repo_root prefix if model included it
-            # e.g., "home/user/project/file.md" -> "file.md"
-            repo_root_str = str(self.repo_root)
-            if path.startswith(repo_root_str):
-                path = path[len(repo_root_str) :].lstrip("/")
-            elif path.startswith(repo_root_str.lstrip("/")):
-                # Handle missing leading slash: "home/user/..." -> strip it
-                path = path[len(repo_root_str.lstrip("/")) :].lstrip("/")
+            path = self._normalize_finish_path(path)
 
             file_path = (self.repo_root / path).resolve()
             # Security: prevent path traversal attacks
@@ -898,7 +1031,10 @@ def warp_grep_search(
         # Check for finish first
         finish_call = next((c for c in tool_calls if c.name == "finish"), None)
         if finish_call:
-            return provider.resolve_finish_files(finish_call.arguments.get("files", []))
+            return provider.resolve_finish_files(
+                finish_call.arguments.get("files", []),
+                finish_call.arguments.get("ambiguities"),
+            )
 
         # Execute all tools
         results = []

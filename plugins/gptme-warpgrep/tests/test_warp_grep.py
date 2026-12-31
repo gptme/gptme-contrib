@@ -687,6 +687,85 @@ class TestLocalProvider:
         ]
 
     @pytest.mark.parametrize(
+        "spec", ["src/a,b.py:1-3", "src/a,b.py", "src/a,b.py:2", "src/a,b.py."]
+    )
+    def test_search_finish_unquoted_literal_comma_name_is_ambiguous(
+        self, tmp_path, spec
+    ):
+        """An unquoted name that is also a comma list must not pick either side."""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src/a,b.py").write_text("literal\n")
+        (tmp_path / "src/a").write_text("a-list\n")
+        (tmp_path / "b.py").write_text("unrelated root b\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [f.path for f in files] == ["src/a,b.py"]
+        assert files[0].content.startswith("# Ambiguous finish entry")
+        assert "`src/a,b.py`" in files[0].content
+        for leaked in ("a-list", "unrelated root b"):
+            assert leaked not in files[0].content
+
+    def test_search_finish_ambiguity_leaves_other_entries_alone(self, tmp_path):
+        (tmp_path / "a,b.py").write_text("literal\n")
+        (tmp_path / "b.py").write_text("b1\nb2\n")
+        (tmp_path / "c.py").write_text("c1\nc2\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value="<tool_call>finish c.py:2 a,b.py:1</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        by_path = {f.path: f.content for f in files}
+        assert by_path["c.py"].strip() == "c2"
+        assert by_path["a,b.py"].startswith("# Ambiguous finish entry")
+
+    @pytest.mark.parametrize(
+        "spec, expected",
+        [
+            # A comma list whose joined text names no file stays a list.
+            ("src/a,b.py:1-3", [("b.py", "b1\nb2\nb3")]),
+            # A space after the comma is a list separator, never a literal name.
+            ("a.py, b.py:1", [("a.py", "a1\na2"), ("b.py", "b1")]),
+            # Quoting always selects the literal name, ambiguity or not.
+            ("`a,b.py`:1", [("a,b.py", "literal")]),
+        ],
+    )
+    def test_search_finish_ambiguity_only_when_literal_exists(
+        self, tmp_path, spec, expected
+    ):
+        (tmp_path / "a.py").write_text("a1\na2\n")
+        (tmp_path / "b.py").write_text("b1\nb2\nb3\n")
+        (tmp_path / "a,b.py").write_text("literal\nline2\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [(f.path, f.content.strip()) for f in files] == expected
+
+    @pytest.mark.parametrize(
+        "spec, literals",
+        [
+            ("src/a,b.py:1-3", ["src/a,b.py"]),
+            ("x.py:1,src/a,b.py:1-3,c.py", ["src/a,b.py"]),
+            ("a,b,c.py", ["a,b,c.py", "b,c.py"]),
+            ("a.py:1,3,b.py", []),
+            ("a.py, b.py", []),
+            ("`a,b.py`", []),
+        ],
+    )
+    def test_parse_finish_reports_literal_comma_candidates(self, spec, literals):
+        call = parse_tool_calls(f"<tool_call>finish {spec}</tool_call>")[0]
+        found = [
+            literal
+            for ambiguity in call.arguments.get("ambiguities", [])
+            for literal in ambiguity["literals"]
+        ]
+        assert found == literals
+
+    @pytest.mark.parametrize(
         "spec", ["a.py:1, `2024`", "a.py:1,`2024`", "a.py:1, `2024`:2"]
     )
     def test_search_finish_keeps_quoted_numeric_files_after_ranges(
