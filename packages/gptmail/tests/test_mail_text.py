@@ -237,11 +237,69 @@ def test_exported_mail_can_be_imported_into_another_folder(
     assert mail.import_from_maildir(tmp_path / "out", "sent")["skipped"] == 1
 
 
-def test_a_copy_stored_before_the_notes_is_the_same_message() -> None:
+@pytest.mark.parametrize("how", ["sync", "import"])
+@pytest.mark.parametrize("attached", [False, True])
+def test_note_looking_body_does_not_shadow_an_empty_stored_mail(
+    mail: AgentEmail, tmp_path: Path, how: str, attached: bool
+) -> None:
+    note = "[attachment not stored: a.pdf, application/pdf, 9 bytes]\n"
+    msg = _message("literal-note", note)
+    msg.make_mixed()
+    if attached:
+        msg.add_attachment(PDF, maintype="application", subtype="pdf", filename="a.pdf")
+    stored = _imported(mail, tmp_path, msg, "sync")
+    (original,) = (mail.email_dir / "inbox").glob("*.md")
+    empty = stored.partition("\n\n")[0] + "\n\n"
+    original.write_text(empty, encoding="utf-8")
+    source = _maildir(tmp_path / "second", bytes(msg))
+    if how == "sync":
+        mail.external_maildir_folders["sent"] = source
+        mail.sync_from_maildir("sent")
+    else:
+        assert mail.import_from_maildir(source, "sent")["skipped"] == 1
+    assert not list((mail.email_dir / "sent").glob("*.md"))
+    assert original.read_text(encoding="utf-8") == empty
+
+
+@pytest.mark.parametrize("how", ["sync", "import"])
+def test_a_legacy_copy_without_generated_notes_can_still_overlap_folders(
+    mail: AgentEmail, tmp_path: Path, how: str
+) -> None:
+    msg = _message("legacy-copy", "See attached.\n")
+    msg.add_attachment(PDF, maintype="application", subtype="pdf", filename="a.pdf")
+    stored = _imported(mail, tmp_path, msg, "sync")
+    (original,) = (mail.email_dir / "inbox").glob("*.md")
+    original.write_text(without_notes(stored) + "\n", encoding="utf-8")
+    source = _maildir(tmp_path / "second", bytes(msg))
+    if how == "sync":
+        mail.external_maildir_folders["sent"] = source
+        mail.sync_from_maildir("sent")
+    else:
+        assert mail.import_from_maildir(source, "sent")["success"] == 1
+    (copy,) = (mail.email_dir / "sent").glob("*.md")
+    assert copy.read_text(encoding="utf-8") == stored
+
+
+def test_a_note_looking_body_is_not_deduplicated_as_an_empty_sent_mail(
+    mail: AgentEmail, tmp_path: Path
+) -> None:
+    for number, body in enumerate(
+        ["", "[attachment not stored: a.pdf, application/pdf, 9 bytes]\n"]
+    ):
+        msg = _message(f"literal-{number}", body)
+        msg.make_mixed()
+        source = _maildir(tmp_path / f"delivery-{number}", bytes(msg))
+        (source / "cur" / "0.host:2,S").rename(source / "cur" / f"{number}.host:2,S")
+        mail.external_maildir_folders["sent"] = source
+        mail.sync_from_maildir("sent")
+    assert len(list((mail.email_dir / "sent").glob("*.md"))) == 2
+
+
+def test_stored_text_alone_cannot_prove_that_gptmail_added_notes() -> None:
     note = "[attachment not stored: a.pdf, application/pdf, 9 bytes]"
     old = "Subject: s\n\nSee attached.\n"
     new = "Subject: s\n\n" + add_notes("See attached.\n", [note])
-    assert _same_stored_message(old, new)
+    assert not _same_stored_message(old, new)
     assert not _same_stored_message(old.replace("See", "Do not see"), new)
     # Only lines at the end, in our form.
     assert without_notes(f"{note} is what it said") == f"{note} is what it said"

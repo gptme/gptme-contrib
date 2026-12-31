@@ -87,7 +87,6 @@ from gptmail.mail_text import (
     as_mime,
     not_stored_notes,
     widen_nested_lists,
-    without_notes,
 )
 from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
 from gptmail.message_ids import bare_message_id, header_message_ids
@@ -216,7 +215,7 @@ def _same_stored_message(stored: str, incoming: str) -> bool:
     # Without a separator the header block cannot be told apart from the body.
     if not (stored_sep and sep):
         return False
-    if body != stored_body and without_notes(body).rstrip() != stored_body.rstrip():
+    if body != stored_body:
         return False
     stored_names = Counter(line.partition(":")[0].lower() for line in stored_head.split("\n"))
     absent = {name.lower() for name in _LATE_SYNC_HEADERS} - stored_names.keys()
@@ -602,7 +601,7 @@ def _body_text(msg: Message) -> str | None:
     return "\n".join(_decoded_text(part) for part in parts)
 
 
-def _stored_body(email_msg: EmailMessage) -> str:
+def _stored_body(email_msg: EmailMessage, *, include_notes: bool = True) -> str:
     """The text to store for a mail: its body, and a line for each part left out."""
     if email_msg.is_multipart():
         body = _body_text(email_msg) or ""
@@ -616,10 +615,10 @@ def _stored_body(email_msg: EmailMessage) -> str:
         # The whole mail is one file, such as a PDF from a scanner or a named log
         # sent as the mail itself; it is a part left out, never the body.
         body = ""
-    return add_notes(body, not_stored_notes(email_msg))
+    return add_notes(body, not_stored_notes(email_msg)) if include_notes else body
 
 
-def _stored_form(email_msg: EmailMessage) -> str:
+def _stored_form(email_msg: EmailMessage, *, include_notes: bool = True) -> str:
     """A mail from a Maildir as the text file to store: decoded headers and body.
 
     Keeps envelope/Cc/Bcc so a transport-stripped BCC remains attributable.
@@ -643,7 +642,9 @@ def _stored_form(email_msg: EmailMessage) -> str:
     # Locally computed, never copied from an incoming header.
     if digest := mime_digest(email_msg):
         headers.append(f"X-Gptmail-Mime-Digest: {digest}")
-    body = _stored_body(email_msg).replace("\0", "").replace("\r\n", "\n")
+    body = (
+        _stored_body(email_msg, include_notes=include_notes).replace("\0", "").replace("\r\n", "\n")
+    )
     return "\n".join(headers) + "\n\n" + body
 
 
@@ -1357,18 +1358,26 @@ class AgentEmail:
                     return stored
         return None
 
-    def _conflicts_with_stored(self, filename: str, content: str) -> bool:
+    def _conflicts_with_stored(
+        self, filename: str, content: str, *, legacy_content: str | None = None
+    ) -> bool:
         """Whether storing ``content`` would shadow a different stored message.
 
         A copy in any message folder may overlap (All Mail/Inbox) only when it
-        is the same stored message.
+        is the same stored message. Only a caller with the original MIME can
+        supply its note-free legacy form: note-looking text is not proof that
+        gptmail added it.
         """
         originals = (self.email_dir / folder / filename for folder in self._MESSAGE_FOLDERS)
-        return any(
-            not _same_stored_message(path.read_text(encoding="utf-8"), content)
-            for path in originals
-            if path.is_file()
-        )
+        for path in originals:
+            if not path.is_file():
+                continue
+            stored = path.read_text(encoding="utf-8")
+            if not _same_stored_message(stored, content) and (
+                legacy_content is None or not _same_stored_message(stored, legacy_content)
+            ):
+                return True
+        return False
 
     def compose(
         self,
@@ -2530,7 +2539,7 @@ class AgentEmail:
         body_snippets = {_body_dedup_snippet(body) if body else ""}
         if email_msg.is_multipart():
             # Older versions stored the same mail without lines for left-out parts.
-            older = without_notes(body)
+            older = _stored_body(email_msg, include_notes=False)
             body_snippets.add(_body_dedup_snippet(older) if older else "")
 
         # Check index for potential duplicates using keys
@@ -2843,7 +2852,11 @@ class AgentEmail:
                             skipped += 1
                             processed_files.add(maildir_filename)
                             continue
-                        if self._conflicts_with_stored(filename, content):
+                        if self._conflicts_with_stored(
+                            filename,
+                            content,
+                            legacy_content=_stored_form(email_msg, include_notes=False),
+                        ):
                             skipped += 1
                             processed_files.add(maildir_filename)
                             print(f"Skipping conflicting Message-ID: {message_id[:50]}...")
@@ -3046,7 +3059,11 @@ class AgentEmail:
                         content = self._exported_original(filename, content) or content
                         # Skip if already exists, or if it would shadow a
                         # different message held in another folder.
-                        if dest_file.exists() or self._conflicts_with_stored(filename, content):
+                        if dest_file.exists() or self._conflicts_with_stored(
+                            filename,
+                            content,
+                            legacy_content=_stored_form(email_msg, include_notes=False),
+                        ):
                             skipped += 1
                             continue
 
