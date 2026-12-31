@@ -111,3 +111,36 @@ def test_msg_list_reads_utf8_under_a_non_utf8_locale(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "to:José" in result.stdout
+
+
+def test_msg_list_orders_same_day_messages_newest_first(tmp_path: Path) -> None:
+    """Within a day, msg list shows newest messages first, not reverse-alphabetical."""
+    day = tmp_path / "messages" / "2026-12-31"
+    day.mkdir(parents=True, exist_ok=True)
+    # Write 21 messages: zed first, then 19 from bob, then aaron LAST.
+    entries: list[tuple[str, str, str]] = [("from-zed-to-alice.md", "zed", "zed msg")]
+    for i in range(1, 20):
+        entries.append((f"from-bob-to-alice-{i}.md", "bob", f"m{i}"))
+    entries.append(("from-aaron-to-alice.md", "aaron", "LAST"))
+
+    base_mtime = 1_700_000_000.0
+    for idx, (fname, sender, subj) in enumerate(entries):
+        p = day / fname
+        p.write_text(
+            f"---\nfrom: {sender}\nto: alice\ndate: 2026-12-31\nsubject: {subj}\n---\nhi\n"
+        )
+        os.utime(p, (base_mtime + idx, base_mtime + idx))
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
+    assert len(lines) == 20
+    assert "LAST" in lines[0]
+    assert "zed msg" not in result.output
+
+
+def test_msg_list_all_help_matches_limit() -> None:
+    result = CliRunner().invoke(cli, ["msg", "list", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "7 days" not in result.output
+    assert "20" in result.output

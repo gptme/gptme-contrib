@@ -599,7 +599,7 @@ def msg_send(
     "--from", "from_agent", default=None, help="Filter to messages from this agent."
 )
 @click.option(
-    "--all", "show_all", is_flag=True, help="Show all messages (default: last 7 days)."
+    "--all", "show_all", is_flag=True, help="Show all messages (default: newest 20)."
 )
 @click.pass_context
 def msg_list(
@@ -611,7 +611,17 @@ def msg_list(
     if not msg_root.exists():
         click.echo("No messages directory found.")
         return
-    files = sorted(msg_root.rglob("*.md"), reverse=True)
+
+    def _sort_key(p: Path) -> tuple[str, float, str]:
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        # Parent directory name is YYYY-MM-DD; keep day order primary so a later
+        # edit/checkout of an older day's file never floats above a newer day.
+        return (p.parent.name, mtime, p.name)
+
+    files = sorted(msg_root.rglob("*.md"), key=_sort_key, reverse=True)
     import yaml
 
     def names(value: Any) -> list[str]:
