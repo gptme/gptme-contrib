@@ -113,15 +113,30 @@ def _looks_like_html(body: str) -> bool:
         start = end + 3
 
 
+def _split_head(stored: str) -> tuple[str, str, str]:
+    """Header block, the blank line after it, and the body.
+
+    A mail kept as it arrived still has CRLF line endings, so the blank line is
+    ``\\r\\n\\r\\n`` and splitting on ``\\n\\n`` would put the whole mail in the head.
+    """
+    found = [(stored.find(sep), sep) for sep in ("\r\n\r\n", "\n\n")]
+    positions = [(position, sep) for position, sep in found if position >= 0]
+    if not positions:
+        return stored, "", ""
+    position, separator = min(positions)
+    return stored[:position], separator, stored[position + len(separator) :]
+
+
 def as_mime(stored: str) -> str:
     """A stored mail with headers that describe the text it now has.
 
     The stored ``Content-Type`` is the original's. ``gptmail receive`` keeps a mail
     as it came, still encoded, and such a mail is returned unchanged.
     """
-    head, separator, body = stored.partition("\n\n")
+    head, separator, body = _split_head(stored)
+    line_ending = "\r\n" if separator == "\r\n\r\n" else "\n"
     fields: list[str] = []  # with their continuation lines
-    for line in head.split("\n"):
+    for line in head.split(line_ending):
         if fields and line[:1] in (" ", "\t"):
             fields[-1] += f"\n{line}"
         else:
@@ -139,7 +154,8 @@ def as_mime(stored: str) -> str:
         f"Content-Type: text/{subtype}; charset=utf-8",
         "Content-Transfer-Encoding: 8bit",
     ]
-    return "\n".join(kept) + (separator or "\n\n") + body
+    # The header block is rewritten with LF, so its blank line must match it.
+    return "\n".join(kept) + "\n\n" + body
 
 
 _LIST_ITEM = re.compile(r"(?P<indent>[ \t]*)(?:[-*+]|\d+\.)[ \t]+")

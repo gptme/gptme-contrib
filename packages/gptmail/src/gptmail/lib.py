@@ -65,7 +65,7 @@ from typing import Any, Dict, NamedTuple, Tuple
 
 import markdown
 
-from gptmail.body_parts import body_parts, mime_digest
+from gptmail.body_parts import body_parts, is_attached, mime_digest
 from gptmail.communication_utils.outbound_redact import guard_outbound
 from gptmail.communication_utils.private_io import open_private, write_private_text
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
@@ -610,10 +610,12 @@ def _stored_body(email_msg: EmailMessage) -> str:
         # A multipart header without its boundary: the parser leaves the whole
         # mail as text in the payload. Keep that text, it is the mail itself.
         return _decoded_text(email_msg)
-    elif email_msg.get_content_maintype() == "text":
+    elif email_msg.get_content_maintype() == "text" and not is_attached(email_msg):
         return _part_text(email_msg)
     else:
-        body = ""  # the whole mail is one file, such as a PDF from a scanner
+        # The whole mail is one file, such as a PDF from a scanner or a named log
+        # sent as the mail itself; it is a part left out, never the body.
+        body = ""
     return add_notes(body, not_stored_notes(email_msg))
 
 

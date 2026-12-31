@@ -61,6 +61,35 @@ def test_encoded_mail_is_stored_decoded(mail: AgentEmail, tmp_path: Path, how: s
     assert stored.endswith("\n\nHej Bob, vi ses på fredag\n")
 
 
+@pytest.mark.parametrize("how", ["sync", "import"])
+def test_a_text_file_sent_as_the_mail_itself_is_named_not_stored(
+    mail: AgentEmail, tmp_path: Path, how: str
+) -> None:
+    """A named text/plain is one file, like a PDF: the stored body is a note, not the file."""
+    raw = (
+        b"From: Erik <erik@example.com>\n"
+        b"To: test@example.com\n"
+        b"Subject: log\n"
+        b"Date: Wed, 30 Dec 2026 10:00:00 +0100\n"
+        b"Message-ID: <log@example.com>\n"
+        b'Content-Type: text/plain; charset=utf-8; name="secret.log"\n'
+        b'Content-Disposition: attachment; filename="secret.log"\n'
+        b"\n"
+        b"top secret log contents\n"
+    )
+    (tmp_path / "ws" / "email" / "inbox").mkdir(parents=True, exist_ok=True)
+    source = _maildir(tmp_path / "source", raw)
+    if how == "sync":
+        mail.external_maildir_folders["inbox"] = source
+        mail.sync_from_maildir("inbox")
+    else:
+        assert mail.import_from_maildir(source, "inbox")["success"] == 1
+    (stored,) = (mail.email_dir / "inbox").glob("*.md")
+    body = stored.read_text(encoding="utf-8").partition("\n\n")[2]
+    assert body == "[attachment not stored: secret.log, text/plain, 24 bytes]\n"
+    assert "top secret" not in body
+
+
 def test_import_gives_mail_without_an_id_one_and_refuses_other_files(
     mail: AgentEmail, tmp_path: Path
 ) -> None:
@@ -257,6 +286,23 @@ def test_exported_mail_is_readable(
 )
 def test_mail_kept_as_it_came_is_exported_unchanged(raw: str) -> None:
     assert as_mime(raw) == raw
+
+
+def test_a_mail_stored_with_crlf_line_endings_keeps_its_text_in_the_body() -> None:
+    """``receive`` keeps CRLF mail; its blank line is ``\\r\\n\\r\\n``, not ``\\n\\n``."""
+    raw = (
+        "From: a@example.com\r\nTo: b@example.com\r\nSubject: raw\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        "Hello there.\r\nSecond line.\r\n"
+    )
+    exported = as_mime(raw)
+    head, separator, body = exported.partition("\n\n")
+    assert separator == "\n\n"
+    assert body == "Hello there.\r\nSecond line.\r\n"
+    assert head.count("From:") == 1 and head.count("Content-Type:") == 1
+    msg = message_from_bytes(exported.encode(), policy=policy.default)
+    assert msg["Subject"] == "raw"
+    assert msg.get_content() == "Hello there.\r\nSecond line.\r\n"
 
 
 def _html(text: str) -> str:
