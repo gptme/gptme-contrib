@@ -13,6 +13,7 @@ cli.py imports from both lib.py and utils.py as needed.
 
 import json
 import logging
+import re
 import subprocess
 import sys
 from datetime import date
@@ -262,12 +263,13 @@ def map_priority_from_labels(labels: List[str]) -> str | None:
     Returns:
         Priority string (high, medium, low) or None if no priority label found
     """
-    labels_lower = [lbl.lower() for lbl in labels]
-    if any("high" in lbl or "critical" in lbl or "urgent" in lbl for lbl in labels_lower):
+    # Whole words only: "workflow" does not say low, nor "highlighting" high.
+    words = {word for lbl in labels for word in re.split(r"[^a-z0-9]+", lbl.lower())}
+    if words & {"high", "highest", "critical", "urgent"}:
         return "high"
-    if any("medium" in lbl for lbl in labels_lower):
+    if "medium" in words:
         return "medium"
-    if any("low" in lbl for lbl in labels_lower):
+    if words & {"low", "lowest"}:
         return "low"
     return None
 
