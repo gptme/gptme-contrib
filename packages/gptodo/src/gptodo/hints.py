@@ -104,6 +104,30 @@ def _missing_dependency(dep: str, tasks_dir: Path) -> str:
     return f"{dep} does not exist (renamed or deleted?)"
 
 
+def dependency_id(value: str, tasks_dir: Path, *, must_exist: bool = True) -> str:
+    """The id for a dependency given as a file, like task arguments may be.
+
+    ``beta.md``, ``tasks/beta.md`` and ``tasks/archive/2026/beta.md`` become
+    ``beta``, unless *must_exist* and there is no such task. Dependencies match
+    by id only, so stored as written they block forever. URLs, ids of another
+    store and paths into another folder are returned unchanged.
+    """
+    path = Path(value)
+    name = path.name.removesuffix(".md")
+    if value == name:
+        return value
+    home = tasks_dir.resolve()
+    folders = [path.parent.resolve(), (home / path.parent).resolve()]
+    if path.parts[:1] == ("tasks",):  # as seen from the workspace root
+        folders.append(home.joinpath(*path.parts[1:-1]).resolve())
+    if not any(f == home or f.is_relative_to(home / "archive") for f in folders):
+        return value
+    file = f"{glob.escape(name)}.md"
+    if must_exist and not any([*tasks_dir.glob(file), *tasks_dir.glob(f"archive/**/{file}")]):
+        return value
+    return name
+
+
 # Latin letters that Unicode does not split into a base letter and an accent.
 _UNSPLIT_LETTERS = str.maketrans(
     {
