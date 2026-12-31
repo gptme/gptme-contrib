@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -34,6 +35,10 @@ from .forum import (
     stays_inside,
     write_exclusive,
 )
+
+_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# `write_exclusive` disambiguates a filename collision by appending -1, -2, ...
+_COUNTER_RE = re.compile(r"-(\d+)\.md$")
 
 
 def _name(value: str, what: str) -> str:
@@ -574,6 +579,9 @@ def msg_send(
         "from": agent,
         "to": to_agent,
         "date": now.strftime("%Y-%m-%d"),
+        # Full send time, so `msg list` can order messages within a day even
+        # after they travelled through git (which does not keep mtimes).
+        "sent": now.isoformat(timespec="microseconds"),
         "subject": subject,
     }
     yaml_str = yaml.dump(meta, default_flow_style=False, allow_unicode=True).strip()
@@ -599,7 +607,7 @@ def msg_send(
     "--from", "from_agent", default=None, help="Filter to messages from this agent."
 )
 @click.option(
-    "--all", "show_all", is_flag=True, help="Show all messages (default: last 7 days)."
+    "--all", "show_all", is_flag=True, help="Show all messages (default: newest 20)."
 )
 @click.pass_context
 def msg_list(
@@ -611,8 +619,84 @@ def msg_list(
     if not msg_root.exists():
         click.echo("No messages directory found.")
         return
-    files = sorted(msg_root.rglob("*.md"), reverse=True)
+
     import yaml
+
+    def _day_of(path: Path, meta: dict) -> str:
+        # The day directory (YYYY-MM-DD) is primary, so an older day's message
+        # never floats above a newer day's one. Read it from the path relative
+        # to the message root, not `path.parent.name`: the scan is recursive, so
+        # a nested file's parent is a thread folder, and any letter sorts above
+        # a digit under the reverse sort, which would lift it above every dated
+        # day and push real recent messages past the default cut-off.
+        try:
+            parts = path.relative_to(msg_root).parts
+        except ValueError:
+            parts = (path.name,)
+        if len(parts) > 1 and _DAY_RE.fullmatch(parts[0]):
+            return parts[0]
+        # A file written outside a day folder still carries its date in the
+        # front matter; use it so such a message keeps its place.
+        declared = str(meta.get("date") or "")
+        return declared if _DAY_RE.fullmatch(declared) else ""
+
+    def _sort_key(entry: tuple[Path, dict]) -> tuple[str, tuple[int, ...], int, str]:
+        path, meta = entry
+        # Order by the recorded send time. mtime is unusable here: the forum is
+        # git-native, so a message that arrived through clone/pull carries the
+        # mtime of the checkout, which is later than any real send time and
+        # would float above genuinely newer messages. A message written before
+        # `sent` existed has no recorded time, so it sorts below the dated ones
+        # of the same day.
+        #
+        # The time is kept as a UTC field tuple rather than `timestamp()`: a
+        # hand-written value at the edge of the calendar parses but overflows
+        # on platforms where timestamp() is range-checked, and one bad file
+        # must not abort the whole listing.
+        when: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0)
+        raw = meta.get("sent")
+        if raw:
+            try:
+                # `Z` is not accepted by fromisoformat before 3.11, and a naive
+                # value would be read in local time, so normalise like
+                # _parse_since does.
+                dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                utc = dt.astimezone(timezone.utc)
+                when = (
+                    utc.year,
+                    utc.month,
+                    utc.day,
+                    utc.hour,
+                    utc.minute,
+                    utc.second,
+                    utc.microsecond,
+                )
+            except (ValueError, OverflowError):
+                when = (0, 0, 0, 0, 0, 0, 0)
+        # Ties fall back to the counter `write_exclusive` appends, counted
+        # numerically: its `-1`, `-2`, ... suffixes are creation order, which
+        # reverse lexicographic order scrambles (`-2` before `-19` before `-1`).
+        return (
+            _day_of(path, meta),
+            when,
+            _counter_of(path),
+            path.name,
+        )
+
+    def _counter_of(path: Path) -> int:
+        # A numeric suffix only means `write_exclusive` created a collision when
+        # the unsuffixed file it collided with is here. Otherwise the digits can
+        # belong to the recipient (`from-bob-to-alice-2.md`) and are not a
+        # creation order.
+        match = _COUNTER_RE.search(path.name)
+        if not match:
+            return 0
+        base = path.name[: match.start()] + ".md"
+        if not (path.parent / base).is_file():
+            return 0
+        return int(match.group(1))
 
     def names(value: Any) -> list[str]:
         # A hand-written or foreign file may hold a list, a number or nothing.
@@ -626,8 +710,8 @@ def msg_list(
         # Agent names are case-insensitive elsewhere (detection, @mentions).
         return wanted.casefold() in (n.casefold() for n in names(value))
 
-    shown = 0
-    for f in files:
+    messages: list[tuple[Path, dict]] = []
+    for f in msg_root.rglob("*.md"):
         if not stays_inside(f, msg_root):
             click.echo(f"skipping message outside the message folder: {f}", err=True)
             continue
@@ -652,6 +736,13 @@ def msg_list(
             continue
         if from_agent and not matches(meta.get("from"), from_agent):
             continue
+        messages.append((f, meta))
+
+    # Sort after reading: the send time lives in the front matter, not the path.
+    messages.sort(key=_sort_key, reverse=True)
+
+    shown = 0
+    for f, meta in messages:
         sender = ",".join(names(meta.get("from"))) or "?"
         recipient = ",".join(names(meta.get("to"))) or "?"
         # `date:` / `subject:` with no value parse to None, not a missing key.
