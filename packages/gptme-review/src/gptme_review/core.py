@@ -6379,6 +6379,8 @@ def drop_misquoted_findings(
     * No quote at all -> KEPT. Older outputs and the agent engine do not supply
       one, and absence is not evidence of misreading.
     * File not preloaded -> KEPT. We cannot check, so we do not judge.
+    * File cut at the preload limit -> KEPT when the quote is not in the part we
+      have: it can come from the rest, which the model saw in the diff.
     * Quote present and file known -> must match, ignoring leading/trailing
       whitespace on both sides (models re-indent) and ignoring line breaks
       inside the quote (a multi-line quote is compared as a whitespace-collapsed
@@ -6398,7 +6400,9 @@ def drop_misquoted_findings(
             kept.append(f)
             continue
         needle = " ".join(quote.split())
-        if needle and needle in haystack:
+        if (needle and needle in haystack) or file_contents[path].endswith(
+            _PRELOAD_TRUNCATION
+        ):
             kept.append(f)
         else:
             dropped.append(f)
