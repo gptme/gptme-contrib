@@ -1167,6 +1167,13 @@ class TestLocalProvider:
             ("a,b, c", "a,b,", ["c"]),
             ("a,", "a,", []),
             ("x.py:2, a,b, c", "a,b,", ["x.py", "c"]),
+            # A literal ending in commas may carry its own range suffix.
+            ("a,b,:1-2", "a,b,", []),
+            ("a,b,:1,2", "a,b,", []),
+            ("a,b,,:1", "a,b,,", []),
+            ("a,:1", "a,", []),
+            ("a,b,:2 c", "a,b,", ["c"]),
+            ("x.py:2,b,:1", "b,", ["x.py"]),
         ],
     )
     def test_search_finish_trailing_comma_literal_is_ambiguous(
@@ -1202,6 +1209,8 @@ class TestLocalProvider:
             # Without a literal file the trailing comma is just a separator.
             ("a,b", [("a", "a content"), ("b", "b content")]),
             ("a.py:1, b:1,", [("a.py", "a.py content"), ("b", "b content")]),
+            ("`a,b,`:1-2", [("a,b,", "literal content")]),
+            ("a,b,:1", [("a", "a content"), ("b", "b content")]),
         ],
     )
     def test_search_finish_trailing_comma_selections(self, tmp_path, spec, expected):
@@ -1300,6 +1309,8 @@ class TestLocalProvider:
             ("a.py, b.py", ["a.py,"]),
             ("a,b,", ["a,b", "a,b,", "b,"]),
             ("a,b,,c", ["a,b", "a,b,", "a,b,,c", "b,", "b,,c"]),
+            # A range token after the commas is the range of a comma-ending name.
+            ("a,b,:1-2", ["a,b", "a,b,:1-2", "a,b,", "b,:1-2", "b,"]),
             # A range suffix ends the name, and a quoted name is always literal.
             ("a.py:1,3,", []),
             ("a.py:1-2, b.py:2,", []),

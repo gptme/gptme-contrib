@@ -554,6 +554,35 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
                         )
                 if range_end is not None:
                     break  # later tokens produce exactly the same literal
+            # A literal ending in commas can carry its own range: in a,b,:1-2
+            # the token ":1-2" is the range of the file "a,b,", and its numeric
+            # continuations (a,b,:1,3) belong to the same entry.
+            for k in run if overflow is None else ():
+                if k <= first:
+                    continue
+                if any(i in range_ends for i in range(first, k)):
+                    break  # the literal already ended at an earlier range
+                if not re.fullmatch(r":\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[k].text):
+                    continue
+                if len(literal_entries) >= _FINISH_LITERAL_LIMIT:
+                    overflow = (
+                        "too many literal file names to check "
+                        f"(limit {_FINISH_LITERAL_LIMIT} per run)"
+                    )
+                    break
+                owned = k + 1
+                while owned <= index and re.fullmatch(
+                    r"\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[owned].text
+                ):
+                    owned += 1
+                end = tokens[owned - 1].end
+                literal_entries.setdefault(
+                    text[tokens[first].start : tokens[k].start], set()
+                ).update(
+                    spec_starts[i]
+                    for i in starts
+                    if tokens[first].start <= tokens[i].start < end
+                )
             if overflow is not None:
                 break
         if overflow is not None:
