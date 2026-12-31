@@ -455,7 +455,8 @@ _personal_repos() {
     fi
     auth_user=$(gh api user -q .login 2>/dev/null || true)
     if [ -n "$auth_user" ] && [ "${auth_user,,}" = "${user,,}" ]; then
-        repos=$(gh api 'user/repos?affiliation=owner&sort=pushed&per_page=100') || return
+        repos=$(gh api --paginate 'user/repos?affiliation=owner&sort=pushed&per_page=100' \
+            | jq -s 'add') || return
     else
         # Keep accessible private repos even for another target or an unknown
         # identity. Paginate so unrelated collaborations cannot crowd them out.
@@ -463,8 +464,8 @@ _personal_repos() {
             | jq -s 'add') || return
         # The authenticated listing need not contain all of the target's public
         # repos. Merge those in, then deduplicate and filter by target ownership.
-        repos=$(gh api "users/${user}/repos?type=owner&sort=pushed&per_page=100" \
-            | jq --argjson accessible "$repos" '$accessible + .') || return
+        repos=$(gh api --paginate "users/${user}/repos?type=owner&sort=pushed&per_page=100" \
+            | jq -s --argjson accessible "$repos" '$accessible + add') || return
     fi
     jq --arg user "$user" '[.[]
         | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))

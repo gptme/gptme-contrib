@@ -35,13 +35,21 @@ case "$*" in
         fi
         echo "${AUTH_USER:-bob}" ;;
     *orgs/gptme/repos*) jq -r "$filter" "$FIXTURES/org.json" ;;
-    *"user/repos?affiliation=owner&"*) jq -r "$filter" "$FIXTURES/user.json" ;;
+    *"user/repos?affiliation=owner&"*)
+        jq -r "$filter" "$FIXTURES/user.json"
+        if [[ "$*" == *--paginate* ]] && [ -f "$FIXTURES/next_page.json" ]; then
+            cat "$FIXTURES/next_page.json"
+        fi ;;
     "api --paginate user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100")
         jq -r "$filter" "$FIXTURES/user.json"
         if [ -f "$FIXTURES/next_page.json" ]; then
             cat "$FIXTURES/next_page.json"
         fi ;;
-    *users/*/repos*) jq -r "$filter" "$FIXTURES/other_user.json" ;;
+    *users/*/repos*)
+        jq -r "$filter" "$FIXTURES/other_user.json"
+        if [[ "$*" == *--paginate* ]] && [ -f "$FIXTURES/other_next_page.json" ]; then
+            cat "$FIXTURES/other_next_page.json"
+        fi ;;
     *) echo master ;;
 esac
 """
@@ -147,3 +155,50 @@ def test_rest_fallback_queries_target_user_endpoint_when_gh_user_differs(
     checked = {line.split()[1].rstrip(":") for line in result.stdout.splitlines()[2:]}
     assert checked == {"gptme/gptme", "alice/own-repo", "alice/private-shared"}
     assert result.stdout.count("alice/own-repo:") == 1
+
+
+@pytest.mark.parametrize("target_user", ["bob", "alice"])
+@pytest.mark.parametrize("auth_lookup_fail", ["", "1"])
+def test_rest_fallback_finds_source_repo_after_full_page_of_ineligible_repos(
+    tmp_path: Path, target_user: str, auth_lookup_fail: str
+) -> None:
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    (tmp_path / "org.json").write_text(json.dumps(ORG))
+    ineligible = [_repo(f"{target_user}/fork-{i}", fork=True) for i in range(50)] + [
+        _repo(f"{target_user}/archived-{i}", archived=True) for i in range(50)
+    ]
+    eligible = [_repo(f"{target_user}/source-on-page-two")]
+    # Another user's public source is not in the authenticated collaborations.
+    # For our own account, the private source is only on authenticated page two.
+    (tmp_path / "user.json").write_text(
+        json.dumps(ineligible if target_user == "bob" else USER)
+    )
+    (tmp_path / "other_user.json").write_text(
+        json.dumps(ineligible if target_user == "alice" else [])
+    )
+    next_page = "next_page.json" if target_user == "bob" else "other_next_page.json"
+    if target_user == "bob":
+        eligible[0]["private"] = True
+    (tmp_path / next_page).write_text(json.dumps(eligible))
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            "PATH": f"{gh.parent}:{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+            "GH_USER": target_user,
+            "AUTH_USER": "bob",
+            "FIXTURES": str(tmp_path),
+            "GRAPHQL_SPENT": "1",
+            "AUTH_LOOKUP_FAIL": auth_lookup_fail,
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    checked = {line.split()[1].rstrip(":") for line in result.stdout.splitlines()[2:]}
+    assert checked == {"gptme/gptme", f"{target_user}/source-on-page-two"}
