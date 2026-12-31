@@ -734,6 +734,21 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
             '- button "Delete account" [ref=e1]\n- link "Settings" [ref=e2]\n',
             "click cancel account",
         ),
+        # The shared word with another particle is another action (#4300).
+        ('- button "Log out" [ref=e1]\n', "click log in"),
+        ('- button "Log out" [ref=e1]\n', "log into my account"),
+        ('- button "Log in" [ref=e1]\n', "click log out in the header"),
+        ('- button "Sign up" [ref=e1]\n', "sign in"),
+        ('- button "Sign out" [ref=e1]\n', "sign in"),
+        ('- button "Turn on notifications" [ref=e1]\n', "turn notifications off"),
+        # A shared particle alone does not name the element.
+        ('- button "Log out" [ref=e1]\n', "click check out"),
+        ('- button "Check out" [ref=e1]\n', "log out"),
+        # A negated word is not a request for it.
+        ('- button "Delete" [ref=e1]\n', "do not delete"),
+        ('- button "Delete" [ref=e1]\n', "don’t click the delete button"),
+        ('- button "Delete" [ref=e1]\n', "do not click the button"),
+        ('- button "Don\'t save" [ref=e1]\n', "click save"),
     ],
 )
 def test_act_string_form_refuses_unnamed_element(
@@ -759,6 +774,28 @@ def test_act_string_form_refuses_unnamed_element(
         ),
         # The action word is itself the label.
         ('- button "Submit" [ref=e1]\n', "submit", "[ref=e1]"),
+        # The requested action is there, next to its opposite (#4300).
+        (
+            '- button "Log out" [ref=e1]\n- button "Log in" [ref=e2]\n',
+            "click log in",
+            "[ref=e2]",
+        ),
+        # A particle that says where, or belongs to another word, is no conflict.
+        ('- button "Sign in" [ref=e1]\n', "sign in on this page", "[ref=e1]"),
+        ('- button "Sign in" [ref=e1]\n', "scroll down and click sign in", "[ref=e1]"),
+        ('- button "Log out" [ref=e1]\n', "click log out in the header", "[ref=e1]"),
+        ('- button "Log on" [ref=e1]\n', "click log in", "[ref=e1]"),
+        ('- link "Open in new tab" [ref=e1]\n', "click new tab", "[ref=e1]"),
+        ('- button "Move up" [ref=e1]\n', "click up", "[ref=e1]"),
+        ('- button "Check out" [ref=e1]\n', "check out my cart", "[ref=e1]"),
+        # A negation is matched by the same one, and only bars what it negates.
+        ('- button "Don\'t save" [ref=e1]\n', "click don't save", "[ref=e1]"),
+        ('- button "Not now" [ref=e1]\n', "click not now", "[ref=e1]"),
+        (
+            '- button "Cancel" [ref=e1]\n- button "Save" [ref=e2]\n',
+            "click save, not cancel",
+            "[ref=e2]",
+        ),
         # The role boost ranks the unrelated button first; act skips to the
         # element the request names.
         (

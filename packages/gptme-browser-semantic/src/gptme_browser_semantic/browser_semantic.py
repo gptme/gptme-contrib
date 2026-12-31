@@ -275,6 +275,80 @@ _FILLER_WORDS = frozenset(
 )
 
 
+# "log in" and "log out" share their only identifying word: the particle after it
+# says which of the two is meant.
+_PARTICLES = {"in": "in", "into": "in", "on": "on", "onto": "on"} | {
+    p: p for p in ("out", "off", "up", "down")
+}
+_OPPOSITES = (("in", "out"), ("on", "off"), ("up", "down"))
+# Words that only say "act on this": "click up" has no verb of its own, "check out" has.
+_POINTING_WORDS = frozenset({"click", "press", "tap", "select", "choose", "hover"})
+_NEGATION = re.compile(r"\b(?:not|never|cannot|don['’]?t)\b", re.IGNORECASE)
+
+
+def _words(text: str) -> list[str]:
+    return [t.lower() for t in re.findall(r"\w+", text)]
+
+
+def _particles_by_word(words: list[str]) -> dict[str, set[str]]:
+    """The particles that directly follow each word: ``{"log": {"in"}}``."""
+    found: dict[str, set[str]] = {}
+    skip = _FILLER_WORDS | _ROLE_WORDS | _PARTICLES.keys()
+    for word, after in zip(words, words[1:]):
+        if after in _PARTICLES and word not in skip:
+            found.setdefault(word, set()).add(_PARTICLES[after])
+    return found
+
+
+def _negated_words(text: str) -> set[str]:
+    """The first identifying word after each negation; "" when there is none."""
+    skip = _FILLER_WORDS | _ROLE_WORDS | _ACTION_WORDS
+    return {
+        next((w for w in _words(text[m.end() :]) if w not in skip), "")
+        for m in _NEGATION.finditer(text)
+    }
+
+
+def _means_otherwise(query: str, name: str) -> bool:
+    """True when the shared words of ``query`` and ``name`` mean another action.
+
+    That is "log in" for "Log out", "sign in" for "Sign up", "turn notifications
+    off" for "Turn on notifications", "check out" for "Log out", and "do not
+    delete" for "Delete". A particle that only says where ("sign in on the
+    page") is no contradiction.
+    """
+    q_words, n_words = _words(query), _words(name)
+    q_negated, n_negated = _negated_words(query), _negated_words(name)
+    if "" in q_negated - n_negated or any(
+        w in q_words and w in n_words for w in q_negated ^ n_negated
+    ):
+        return True
+    q_by_word, n_by_word = _particles_by_word(q_words), _particles_by_word(n_words)
+    for word in q_by_word.keys() & n_by_word.keys():
+        asked, named = q_by_word[word], n_by_word[word]
+        # "log on" is "log in", so those two alone never contradict each other.
+        if not asked & named and (asked | named) - {"in", "on"}:
+            return True
+    # Only the particle is shared: then the verbs before it must not differ.
+    if not set(q_words) & set(n_words) - _FILLER_WORDS - _ROLE_WORDS - (
+        _PARTICLES.keys() | _POINTING_WORDS
+    ):
+        for particle in ("out", "off", "up", "down"):
+            q_verbs, n_verbs = (
+                {w for w, after in by_word.items() if particle in after}
+                - _POINTING_WORDS
+                for by_word in (q_by_word, n_by_word)
+            )
+            if q_verbs and n_verbs:
+                return True
+    q_all = {_PARTICLES[w] for w in q_words if w in _PARTICLES}
+    n_all = {_PARTICLES[w] for w in n_words if w in _PARTICLES}
+    return not q_all & n_all and any(
+        (a in q_all and b in n_all) or (b in q_all and a in n_all)
+        for a, b in _OPPOSITES
+    )
+
+
 def _act_target_matches(
     query: str, element: dict[str, Any], elements: list[dict[str, Any]]
 ) -> bool:
@@ -287,8 +361,11 @@ def _act_target_matches(
     "Save and publish", or "the blue Cancel button" for "Cancel"). Sharing one
     word while each side adds its own ("cancel my account" vs "Delete
     account") names a different element. Otherwise the query names only a role
-    and exactly one element has that role.
+    and exactly one element has that role. A name that says the opposite of the
+    request ("Log out" for "log in") never matches.
     """
+    if _means_otherwise(query, element["name"]):
+        return False
     q_tokens = {t.lower() for t in re.findall(r"\w+", query)}
     name_tokens = {t.lower() for t in re.findall(r"\w+", element["name"])}
     descriptive = q_tokens - _FILLER_WORDS - _ROLE_WORDS

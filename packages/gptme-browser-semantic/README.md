@@ -97,7 +97,8 @@ state = browser_extract()                       # ExtractResult; .data is the AR
   1. `browser_act("click the submit button")` — observes internally and
      dispatches the best match the request names (the query and the
      element's name share an identifying word and one covers the other, or a role-only query with one element of that role).
-     It fails rather than act on an unrelated element.
+     It fails rather than act on an unrelated element, or on one that says the
+     opposite ("Log out" for "log in", "Delete" for "do not delete").
   2. `browser_act(observed)` — dispatches a previously observed selector.
 
   `method` overrides the inferred action: `click`, `fill`, `select`, `hover`,
