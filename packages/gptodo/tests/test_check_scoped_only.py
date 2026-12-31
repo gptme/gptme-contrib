@@ -240,3 +240,21 @@ def test_scoped_only_matches_exact_stems_on_case_insensitive_filesystem(
     assert ("Dependency 'Foo' not found" in scoped.output) == (dependency == "Foo")
     if not malformed:
         assert scoped.output == default.output
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".markdown", ""])
+def test_non_markdown_scoped_file_cannot_shadow_live_task(
+    tmp_path: Path, monkeypatch, suffix: str
+) -> None:
+    tasks_dir = tmp_path / "tasks"
+    _write_task(tasks_dir / "a.md")
+    selected = tasks_dir / f"a{suffix}"
+    _write_task(selected, extra="requires: [a]\n")
+    monkeypatch.chdir(tmp_path)
+
+    runner = CliRunner()
+    default = runner.invoke(cli, ["check", str(selected)])
+    scoped = runner.invoke(cli, ["check", "--scoped-only", str(selected)])
+    assert default.exit_code == 0, default.output
+    assert scoped.exit_code == default.exit_code, scoped.output
+    assert scoped.output == default.output
