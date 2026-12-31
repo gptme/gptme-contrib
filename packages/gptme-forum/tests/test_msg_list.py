@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -124,13 +125,14 @@ def test_msg_list_orders_same_day_messages_newest_first(tmp_path: Path) -> None:
         entries.append((f"from-bob-to-alice-{i}.md", "bob", f"m{i}"))
     entries.append(("from-aaron-to-alice.md", "aaron", "LAST"))
 
-    base_mtime = 1_700_000_000.0
+    base = 1_767_200_000.0  # 2026-12-31T00:00:00Z, in send order
     for idx, (fname, sender, subj) in enumerate(entries):
+        sent = datetime.fromtimestamp(base + idx, tz=timezone.utc).isoformat()
         p = day / fname
         p.write_text(
-            f"---\nfrom: {sender}\nto: alice\ndate: 2026-12-31\nsubject: {subj}\n---\nhi\n"
+            f"---\nfrom: {sender}\nto: alice\ndate: 2026-12-31\n"
+            f"sent: {sent}\nsubject: {subj}\n---\nhi\n"
         )
-        os.utime(p, (base_mtime + idx, base_mtime + idx))
 
     result = _list(tmp_path)
     assert result.exit_code == 0, result.output
@@ -170,6 +172,29 @@ def test_msg_list_orders_by_sent_not_mtime(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
     assert [ln.split()[-1] for ln in lines] == ["LAST-SENT", "SECOND", "FIRST-SENT"]
+
+
+def test_msg_list_keeps_undated_messages_below_dated_ones(tmp_path: Path) -> None:
+    """A clone's checkout mtime must not lift an old message above a newer one."""
+    day = tmp_path / "messages" / "2026-12-31"
+    day.mkdir(parents=True, exist_ok=True)
+    # Written before `sent:` existed: sent at 08:00, but a clone gives it the
+    # checkout time of the next day, which is later than any same-day send.
+    legacy = day / "from-zed-to-alice.md"
+    legacy.write_text(
+        "---\nfrom: zed\nto: alice\ndate: 2026-12-31\nsubject: OLD-0800\n---\nhi\n"
+    )
+    checkout = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc).timestamp()
+    os.utime(legacy, (checkout, checkout))
+    (day / "from-aaron-to-alice.md").write_text(
+        "---\nfrom: aaron\nto: alice\ndate: 2026-12-31\n"
+        "sent: '2026-12-31T23:00:00+00:00'\nsubject: NEW-2300\n---\nhi\n"
+    )
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
+    assert [ln.split()[-1] for ln in lines] == ["NEW-2300", "OLD-0800"]
 
 
 def test_msg_send_records_send_time(tmp_path: Path) -> None:

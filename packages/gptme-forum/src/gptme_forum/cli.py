@@ -619,22 +619,18 @@ def msg_list(
 
     def _sort_key(entry: tuple[Path, dict]) -> tuple[str, float, str]:
         path, meta = entry
-        # Order by the recorded send time. mtime cannot be trusted here: the
-        # forum is git-native, so a message that arrived through clone/pull has
-        # the mtime of the checkout (in index order, i.e. alphabetical), not of
-        # the send. `sent:` is therefore primary; mtime is only a fallback for
-        # messages written before it existed.
+        # Order by the recorded send time. mtime is unusable here: the forum is
+        # git-native, so a message that arrived through clone/pull carries the
+        # mtime of the checkout, which is later than any real send time and
+        # would float above genuinely newer messages. A message written before
+        # `sent` existed has no recorded time, so it sorts below the dated ones
+        # of the same day and falls back to its name.
         when = 0.0
         raw = meta.get("sent")
         if raw:
             try:
                 when = datetime.fromisoformat(str(raw)).timestamp()
             except ValueError:
-                when = 0.0
-        if not when:
-            try:
-                when = path.stat().st_mtime
-            except OSError:
                 when = 0.0
         # The day directory (YYYY-MM-DD) is primary, so an older day's message
         # never floats above a newer day's one.
