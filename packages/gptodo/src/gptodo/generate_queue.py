@@ -23,11 +23,9 @@ import json
 import os
 import subprocess
 import sys
-from datetime import date, datetime, timezone
-
-from gptodo.utils import parse_wait
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, cast
+from typing import Any, Dict, List, cast
 
 import click
 
@@ -37,6 +35,19 @@ except ImportError:
     print("Error: python-frontmatter not installed")
     print("Install with: pip install python-frontmatter")
     sys.exit(1)
+
+from gptodo.utils import (
+    SELECTABLE_STATES,
+    TaskInfo,
+    build_dependency_universe,
+    is_task_ready,
+    load_tasks,
+    task_has_waiting_blocker,
+    task_matches_pool_filter,
+)
+
+# Newest issues read per priority label. The queue shows five.
+ISSUES_PER_LABEL = 200
 
 
 class Task:
@@ -106,7 +117,7 @@ class Task:
         # Add status
         if self.state == "active":
             lines.append("   - Status: 🏃 Active")
-        elif self.state == "new":
+        elif self.state in ("new", "backlog"):
             lines.append("   - Status: 🆕 New")
 
         # Add details if present
@@ -128,25 +139,6 @@ class Task:
         lines.append(f"   - Source: {self.source}/{self.id}")
 
         return "\n".join(lines)
-
-
-def _gq_task_is_frontier(task_id: str, metadata: dict) -> bool:
-    """Return True when a task belongs to the frontier pool.
-
-    Mirrors the detection logic in scripts/claim-cascade-task.py so
-    generate-queue pool filtering is consistent with the claim gate.
-    """
-    # Explicit frontmatter field wins over all implicit signals.
-    pool = metadata.get("pool")
-    if pool is not None:
-        return bool(pool == "frontier")
-    # Back-compat implicit signals (no explicit pool field in frontmatter).
-    if task_id.lower().startswith("frontier-"):
-        return True
-    tags = metadata.get("tags", []) or []
-    if "frontier" in tags:
-        return True
-    return False
 
 
 class QueueGenerator:
@@ -197,93 +189,73 @@ class QueueGenerator:
             print(f"Warning: Failed to run command: {e}", file=sys.stderr)
             return ""
 
+    def _load_live_tasks(self) -> List[TaskInfo]:
+        return [
+            task
+            for task in load_tasks(self.tasks_dir, include_subtasks=False)
+            if not task.name.startswith("_")
+        ]
+
     def get_file_tasks(self) -> List[Task]:
-        """Get high-priority tasks from tasks/*.md files (new or active state).
+        """Get the high/urgent tasks that ``gptodo ready`` would offer.
 
         Source: Local task files in tasks/ directory
-        Filter: priority=high/urgent AND state=new/active
-        Optional: Filter by assigned_to if --user is specified
+        Optional: Filter by assigned_to if --user is specified; this includes
+        every priority, to show that user's full queue.
         """
-        tasks: List[Task] = []
-
         if not self.tasks_dir.exists():
             print(f"Warning: Tasks directory not found: {self.tasks_dir}")
-            return tasks
+            return []
 
-        # Scan all task files for high-priority work
-        for task_file in self.tasks_dir.glob("*.md"):
-            if task_file.name.startswith("_"):
+        live = self._load_live_tasks()
+        universe = build_dependency_universe({task.name: task for task in live}, self.tasks_dir)
+        tasks: List[Task] = []
+        blocked = 0
+        for task in live:
+            # A waiting task without a blocker is a recurring one that is due.
+            if task.state not in SELECTABLE_STATES and not (
+                task.state == "waiting" and not task_has_waiting_blocker(task)
+            ):
+                continue
+            if self.user and (task.assigned_to or "agent") not in (self.user, "both"):
+                continue
+            if not task_matches_pool_filter(
+                task, pool=self.pool_filter, exclude_pool=self.exclude_pool
+            ):
+                continue
+            priority = cast(str, task.metadata.get("priority") or "medium")
+            if not self.user and priority not in ("high", "urgent"):
+                continue
+            if not is_task_ready(task, universe):
+                blocked += 1
                 continue
 
-            try:
-                post = frontmatter.load(task_file)
-
-                # Filter by state (new or active only)
-                state = post.metadata.get("state", "new")
-                if state not in ("new", "active", "todo"):
-                    continue
-
-                # Skip tasks whose wait: date/time hasn't arrived yet
-                wait_val = post.metadata.get("wait")
-                if wait_val:
-                    parsed = parse_wait(wait_val)
-                    if parsed is not None:
-                        if isinstance(parsed, datetime):
-                            if parsed > datetime.now(tz=parsed.tzinfo):
-                                continue
-                        elif parsed > date.today():
-                            continue
-
-                # Filter by assigned_to if --user is specified
-                if self.user:
-                    assigned_to = post.metadata.get("assigned_to", "agent")
-                    # Include if assigned to specified user or "both"
-                    if assigned_to != self.user and assigned_to != "both":
-                        continue
-
-                # Apply pool filter
-                if self.pool_filter is not None or self.exclude_pool is not None:
-                    is_frontier = _gq_task_is_frontier(task_file.stem, post.metadata)
-                    effective_pool = "frontier" if is_frontier else "general"
-                    if self.pool_filter is not None and effective_pool != self.pool_filter:
-                        continue
-                    if self.exclude_pool is not None and effective_pool == self.exclude_pool:
-                        continue
-
-                # Filter by priority (high or urgent only) - skip if filtering by user
-                # When filtering by user, include all priorities to show their full queue
-                priority = cast(str, post.metadata.get("priority", "medium"))
-                if not self.user and priority not in ("high", "urgent"):
-                    continue
-
-                # Extract title from content (first heading)
-                title = task_file.stem  # fallback to filename
-                content_lines = [line.strip() for line in post.content.split("\n") if line.strip()]
-                for line in content_lines:
-                    if line.startswith("# "):
-                        title = line[2:].strip()
-                        break
-
-                # Read dependency fields (depends and requires are both accepted)
-                requires_list = post.metadata.get("requires", []) or post.metadata.get(
-                    "depends", []
+            tasks.append(
+                Task(
+                    id=task.name,
+                    title=self._title(task),
+                    state=task.state or "backlog",
+                    priority=priority,
+                    source="tasks",
+                    requires=task.requires,
                 )
-
-                tasks.append(
-                    Task(
-                        id=task_file.stem,
-                        title=title,
-                        state=state,
-                        priority=priority,
-                        source="tasks",
-                        requires=requires_list if isinstance(requires_list, list) else [],
-                    )
-                )
-            except Exception as e:
-                print(f"Warning: Failed to parse {task_file}: {e}")
-                continue
-
+            )
+        if blocked:
+            print(f"  Filtered {blocked} blocked task(s)")
         return tasks
+
+    @staticmethod
+    def _title(task: TaskInfo) -> str:
+        """The first heading of the task file, or its name."""
+        for line in frontmatter.load(task.path).content.splitlines():
+            if line.strip().startswith("# "):
+                return cast(str, line.strip()[2:].strip())
+        return task.name
+
+    def _issues_with_label(self, repo: str, label: str) -> List[Dict[str, Any]]:
+        args = ["gh", "issue", "list", "--repo", repo, "--state", "open", "--label", label]
+        args += ["--json", "number,title,assignees", "--limit", str(ISSUES_PER_LABEL)]
+        return cast(List[Dict[str, Any]], json.loads(self.run_command(args) or "[]"))
 
     def get_github_issues(self) -> List[Task]:
         """Get high-priority issues from GitHub repository.
@@ -313,44 +285,18 @@ class QueueGenerator:
             repo_data = json.loads(result)
             repo = repo_data["nameWithOwner"]
 
-            # Get all high/urgent priority issues
-            result = self.run_command(
-                [
-                    "gh",
-                    "issue",
-                    "list",
-                    "--repo",
-                    repo,
-                    "--state",
-                    "open",
-                    "--json",
-                    "number,title,labels,assignees",
-                    "--limit",
-                    "50",
-                ]
-            )
-
-            if not result:
-                return tasks
-
-            issues = json.loads(result)
-
-            for issue in issues:
-                # Extract priority from labels
-                priority = None
-                labels = issue.get("labels", [])
-
-                for label in labels:
-                    label_name = label.get("name", "")
-                    if label_name == "priority:urgent":
-                        priority = "urgent"
-                        break
-                    elif label_name == "priority:high":
-                        priority = "high"
-
-                # Only include high/urgent priority issues
-                if priority not in ("high", "urgent"):
+            # Ask per label: filtering afterwards would only see the newest issues.
+            # Urgent first, so an issue with both labels is urgent.
+            found = [
+                (priority, issue)
+                for priority in ("urgent", "high")
+                for issue in self._issues_with_label(repo, f"priority:{priority}")
+            ]
+            seen: set[int] = set()
+            for priority, issue in found:
+                if issue["number"] in seen:
                     continue
+                seen.add(issue["number"])
 
                 # Check if explicitly assigned to configured username
                 assigned = False
@@ -409,84 +355,6 @@ class QueueGenerator:
         # Fallback: generic message
         return f"Session {datetime.now().strftime('%Y%m%d-%H%M')}: Work in progress"
 
-    def filter_blocked_tasks(self, tasks: List[Task]) -> List[Task]:
-        """Filter out tasks whose dependencies are not yet resolved.
-
-        A task is blocked if any of its requires references a task that is
-        not in 'done' or 'cancelled' state. We check against all task files
-        in the tasks directory (not just high-priority ones).
-        """
-        if not self.tasks_dir.exists():
-            return tasks
-
-        # Build a map of all task states (including done/cancelled ones)
-        all_task_states: dict[str, str] = {}
-        for task_file in self.tasks_dir.glob("*.md"):
-            if task_file.name.startswith("_"):
-                continue
-            try:
-                post = frontmatter.load(task_file)
-                all_task_states[task_file.stem] = cast(str, post.metadata.get("state", "new"))
-            except Exception:
-                continue
-
-        # Also check archive directory for completed tasks.
-        # Default to "done" for archive tasks (vs "new" for tasks/) because
-        # archived tasks are presumed completed unless metadata says otherwise.
-        archive_dir = self.tasks_dir / "archive"
-        if archive_dir.exists():
-            for task_file in archive_dir.glob("*.md"):
-                try:
-                    post = frontmatter.load(task_file)
-                    all_task_states[task_file.stem] = cast(str, post.metadata.get("state", "done"))
-                except Exception:
-                    continue
-
-        ready_tasks = []
-        for task in tasks:
-            task_file = self.tasks_dir / f"{task.id}.md"
-            if task_file.exists():
-                try:
-                    post = frontmatter.load(task_file)
-                    if post.metadata.get("state") == "waiting" or post.metadata.get("waiting_for"):
-                        continue
-                    # Skip tasks whose wait: date/time hasn't arrived yet
-                    wait_val = post.metadata.get("wait")
-                    if wait_val:
-                        parsed = parse_wait(wait_val)
-                        if parsed is not None:
-                            if isinstance(parsed, datetime):
-                                if parsed > datetime.now(tz=parsed.tzinfo):
-                                    continue
-                            elif parsed > date.today():
-                                continue
-                except Exception:
-                    pass
-
-            if not task.requires:
-                ready_tasks.append(task)
-                continue
-
-            # Check if all task-based requires are resolved
-            blocked = False
-            for req in task.requires:
-                # Skip URL-based requires (can't check without cache)
-                if isinstance(req, str) and req.startswith(("http://", "https://")):
-                    continue
-                req_state = all_task_states.get(req)
-                if req_state is None or req_state not in ("done", "cancelled"):
-                    blocked = True
-                    break
-
-            if not blocked:
-                ready_tasks.append(task)
-
-        filtered_count = len(tasks) - len(ready_tasks)
-        if filtered_count > 0:
-            print(f"  Filtered {filtered_count} blocked task(s) with unmet dependencies")
-
-        return ready_tasks
-
     def compute_unblocking_power(self, tasks: List[Task]) -> None:
         """Compute how many tasks each task transitively unblocks.
 
@@ -497,29 +365,18 @@ class QueueGenerator:
         if not self.tasks_dir.exists():
             return
 
-        # Build a map of all task requires (including non-queue tasks)
+        # Everything unfinished that depends on another task, queued or not
         all_requires: dict[str, list[str]] = {}
-        for task_file in self.tasks_dir.glob("*.md"):
-            if task_file.name.startswith("_"):
+        for info in self._load_live_tasks():
+            if info.state in ("done", "cancelled"):
                 continue
-            try:
-                post = frontmatter.load(task_file)
-                state = post.metadata.get("state", "new")
-                # Only count non-terminal tasks as "things to unblock"
-                if state in ("done", "cancelled"):
-                    continue
-                requires = post.metadata.get("requires", []) or post.metadata.get("depends", [])
-                if requires and isinstance(requires, list):
-                    # Filter to task-based requires only
-                    task_requires = [
-                        r
-                        for r in requires
-                        if isinstance(r, str) and not r.startswith(("http://", "https://"))
-                    ]
-                    if task_requires:
-                        all_requires[task_file.stem] = task_requires
-            except Exception:
-                continue
+            task_requires = [
+                req
+                for req in info.requires
+                if isinstance(req, str) and not req.startswith(("http://", "https://"))
+            ]
+            if task_requires:
+                all_requires[info.name] = task_requires
 
         for task in tasks:
             if task.source != "tasks":
@@ -594,9 +451,6 @@ class QueueGenerator:
         all_tasks = file_tasks + github_issues
 
         print(f"Found {len(file_tasks)} tasks from files, {len(github_issues)} from GitHub issues")
-
-        # Filter out blocked tasks (unmet dependencies)
-        all_tasks = self.filter_blocked_tasks(all_tasks)
 
         # Compute unblocking power for priority scoring
         self.compute_unblocking_power(all_tasks)
