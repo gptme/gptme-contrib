@@ -60,6 +60,17 @@ def peer_entries(agents: Agents, self_name: str) -> Agents:
     return {key: cfg for key, cfg in peers.items() if not same_as_plain(key)}
 
 
+def named_entries(agents: Agents, name: str, self_name: str) -> Agents:
+    """What ``name`` stands for when asking for mail: its own entry and, unless it
+    names a machine, the entry of each other machine of that agent."""
+    machines = {} if "@" in name else peer_entries(agents, self_name)
+    return {
+        key: cfg
+        for key, cfg in agents.items()
+        if key == name or (key in machines and base_name(key) == name)
+    }
+
+
 def is_own_message(meta: dict[str, Any], self_name: str) -> bool:
     """Whether this agent sent ``meta`` from this machine.
 

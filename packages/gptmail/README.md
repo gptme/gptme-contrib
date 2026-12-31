@@ -342,7 +342,9 @@ gptmail agent reply <file.md> "done"                 # the answer
 
 `from` and `to` stay plain agent names; the machines travel as `from_host` and
 `to_host`. A reply goes back to the machine that asked when the registry has an entry
-for it. `pull` and `watch` leave mail for another machine alone. Mail to the plain name
+for it. `pull --from erbot`, `watch --from erbot` and `watch --thread` on mail to `erbot`
+ask every machine of that agent; `erbot@laptop` asks only that one.
+`pull` and `watch` leave mail for another machine alone. Mail to the plain name
 has no `to_host`, so every machine that pulls gets its own copy, as before: address
 `agent@host` when only one should answer. Set `GPTMAIL_HOST` on every
 machine of such an agent: without it, a machine can't recognize mail meant for another

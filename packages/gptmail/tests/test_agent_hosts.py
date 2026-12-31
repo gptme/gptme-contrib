@@ -440,3 +440,61 @@ def test_an_old_name_reaches_an_agent_listed_per_host_only(fleet: Fleet) -> None
     assert result.exit_code == 0, result.output
     (message,) = fleet.files("laptop")
     assert (meta_of(message) or {})["to_host"] == "laptop"
+
+
+@pytest.mark.parametrize("home_entry", [True, False])
+def test_a_plain_name_asks_every_machine_of_the_agent(fleet: Fleet, home_entry: bool) -> None:
+    """gptme-contrib#4346: the reply lay on the laptop and nobody asked there."""
+    fleet.on("bob", "send", "erbot", "Which branch?", "?")
+    (sent,) = fleet.files("bob", "outbox")
+    if not home_entry:
+        fleet.registry.pop("erbot")
+        fleet.write_registry()
+    polled: list[str] = []
+
+    def rows(name: str, *_args, **_kwargs) -> list[dict]:
+        polled.append(name)
+        return []
+
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", rows)
+    machines = {"erbot@laptop", "erbot@workstation"}
+    wait = ("--timeout", "0.05s", "--interval", "1")
+    for args, expected in (
+        (("pull", "--dry-run", "--from", "erbot"), machines),
+        (("pull", "--dry-run", "--from", "erbot@laptop"), {"erbot@laptop"}),
+        (("watch", "--from", "erbot", *wait), machines),
+        (("watch", "--from", "erbot@laptop", *wait), {"erbot@laptop"}),
+        (("watch", "--thread", sent.name, *wait), machines),
+    ):
+        polled.clear()
+        result = fleet.on("bob", *args)
+        assert set(polled) == expected, (args, result.output)
+        assert "unknown agent" not in result.output
+    # The agent itself asks its other machine, not this one.
+    polled.clear()
+    fleet.on("laptop", "pull", "--dry-run", "--from", "erbot")
+    assert polled == ["erbot@workstation"]
+
+
+def test_an_unknown_name_is_still_refused(fleet: Fleet) -> None:
+    for name in ("nobody", "erbot@desktop"):
+        assert "unknown agent" in fleet.on("bob", "pull", "--from", name).output
+        watch = ("watch", "--from", name, "--timeout", "0.05s")
+        assert "unknown agent" in fleet.on("bob", *watch).output
+
+
+def test_a_pushed_reply_without_a_machine_counts_for_the_plain_name(fleet: Fleet) -> None:
+    fleet.on("bob", "send", "erbot", "Which branch?", "?")
+    (sent,) = fleet.files("bob", "outbox")
+    fleet.registry.pop("erbot")
+    fleet.write_registry()
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: [])
+    (fleet.root / "bob/messages/inbox/r.md").write_text(
+        f"---\nfrom: erbot\nto: bob\nsubject: 'Re: Q'\nin_reply_to: {sent.name}\n---\n\nmaster\n"
+    )
+    watch = ("watch", "--thread", sent.name, "--once", "--timeout", "0.05s")
+    assert fleet.on("bob", *watch, "--from", "erbot@laptop").exit_code == (
+        agent_cli.WATCH_TIMEOUT_EXIT
+    )
+    result = fleet.on("bob", *watch)
+    assert result.exit_code == 0, result.output
