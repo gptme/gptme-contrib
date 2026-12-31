@@ -1,6 +1,8 @@
 """What `ProjectMonitoringRun` finds after a failed run, and in long lists."""
 
+import subprocess
 import sys
+import time
 
 import pytest
 from gptme_runloops.project_monitoring import ProjectMonitoringRun
@@ -44,6 +46,7 @@ def fake_gh(tmp_path, monkeypatch):
             + """
 import json, os, sys
 args = sys.argv[1:]
+N = int(os.environ.get("FAKE_GH_COUNT", N))
 stamp = "2026-12-31T00:00:00Z"
 if args[:2] in (["issue", "list"], ["pr", "list"]):
     limit = int(args[args.index("--limit") + 1]) if "--limit" in args else 30
@@ -116,6 +119,27 @@ def test_failed_session_keeps_its_work(workspace, monkeypatch, fake_gh, failure)
     assert executor.calls == 2
 
 
+def test_success_acknowledges_only_the_items_in_its_prompt(
+    workspace, monkeypatch, fake_gh
+):
+    fake_gh(1)
+
+    class DiscoverDuringSession(_FakeExecutor):
+        def execute(self, prompt, **kwargs):
+            # A second discovery under the same run lock must not let the first
+            # session acknowledge work that arrived after its prompt was built.
+            assert "t2" not in prompt
+            monkeypatch.setenv("FAKE_GH_COUNT", "2")
+            assert run.has_work()
+            return ExecutionResult(0)
+
+    run = _monitoring_run(workspace, monkeypatch, DiscoverDuringSession())
+    assert run.run() == 0
+    pending = run._unfinished.begin([])
+    assert pending
+    assert {item.number for item in pending} == {2}
+
+
 def test_killed_run_keeps_its_work(workspace, monkeypatch, fake_gh):
     """A run that never gets to its end has already saved its work."""
     fake_gh(1)
@@ -126,6 +150,57 @@ def test_killed_run_keeps_its_work(workspace, monkeypatch, fake_gh):
     second = _monitoring_run(workspace, monkeypatch, executor)
     assert second.run() == 0
     assert _items(second) == _items(first)
+    assert "Earlier tries" in second.generate_prompt()
+
+
+def test_killed_process_keeps_its_work(workspace, monkeypatch, fake_gh):
+    """SIGKILL during a real run releases its lock but retains its saved work."""
+    fake_gh(1)
+    marker = workspace / "session-started"
+    script = """
+import sys, time
+from pathlib import Path
+from gptme_runloops.project_monitoring import ProjectMonitoringRun
+from gptme_runloops.utils.executor import GptmeExecutor
+workspace = Path(sys.argv[1])
+class BlockingExecutor(GptmeExecutor):
+    def execute(self, prompt, **kwargs):
+        (workspace / "session-started").write_text("started", encoding="utf-8")
+        time.sleep(60)
+ProjectMonitoringRun.pre_run = lambda self: True
+ProjectMonitoringRun(workspace, target_repos=["o/r"], author="bot",
+    executor=BlockingExecutor()).run()
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(workspace)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while (
+            not marker.exists() and proc.poll() is None and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert marker.exists(), "monitoring process never reached its session"
+        proc.kill()
+        proc.communicate(timeout=10)
+        assert proc.returncode == -9
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=10)
+
+    executor = _FakeExecutor(ExecutionResult(0))
+    second = _monitoring_run(workspace, monkeypatch, executor)
+    assert second.run() == 0
+    assert executor.calls == 1
+    assert {t for t, _ in _items(second)} >= {
+        "assigned_issue",
+        "ci_failure",
+        "pr_update",
+    }
     assert "Earlier tries" in second.generate_prompt()
 
 
@@ -200,6 +275,23 @@ def test_first_review_waits_for_backed_off_work(tmp_path, clock, item_type):
     assert work.begin([review]) == []
     clock[0] += 2 * 3600
     assert [i.item_type for i in work.begin([review])] == [item_type]
+
+
+@pytest.mark.parametrize("item_type", ["pr_update", "ci_failure"])
+def test_other_event_type_does_not_reset_a_retry(tmp_path, clock, item_type):
+    work = UnfinishedWork(tmp_path / "work.json")
+    work.begin([_item(7, item_type)])
+    assert "**Earlier tries**: 1" in work.begin([])[0].details
+    assert "**Earlier tries**: 2" in work.begin([])[0].details
+    mention = _item(7, "notification")
+    assert work.begin([mention]) == [mention]
+    work.finish([mention])
+    assert work.begin([]) == []
+    clock[0] += 2 * 3600
+    retried = work.begin([])
+    assert len(retried) == 1
+    assert retried[0].item_type == item_type
+    assert "**Earlier tries**: 3" in retried[0].details
 
 
 def test_unreadable_file_is_ignored(tmp_path, clock):

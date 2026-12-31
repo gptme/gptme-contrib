@@ -97,6 +97,8 @@ class ProjectMonitoringRun(BaseRunLoop):
 
         # Cache discovered work between has_work() and generate_prompt()
         self._discovered_work: list[WorkItem] = []
+        self._prompt_work: list[WorkItem] = []
+        self._session_work: list[WorkItem] = []
         self._final_session_result: ExecutionResult | None = None
         self._unfinished = UnfinishedWork(self.state_dir / "unfinished-work.json")
 
@@ -1617,6 +1619,8 @@ class ProjectMonitoringRun(BaseRunLoop):
             if (item.repo, item.number) not in review_targets
         ]
 
+        # A later discovery must not change which items this prompt acknowledges.
+        self._prompt_work = list(work_items)
         if not work_items:
             if not self._discovered_work:
                 self.logger.warning(
@@ -1725,6 +1729,7 @@ Begin processing the work now.
         # Execute each contributor in a fresh session so no generic repair,
         # push or merge instructions can leak into its review-only context.
         original_timeout = self.timeout
+        self._session_work = []
         failure_code = 0
         timed_out = False
         last_result = None
@@ -1761,6 +1766,7 @@ Begin processing the work now.
         if prompt:
             if last_result is not None:
                 super().post_run(last_result)
+            self._session_work = list(self._prompt_work)
             last_result = super().execute(prompt)
 
         if last_result is None:
@@ -1782,6 +1788,8 @@ Begin processing the work now.
         session = final_session if final_session is not None else result
         # The final session is the one that handles everything but contributor
         # reviews, which discovery finds again by itself.
-        if session.success and not session.timed_out:
-            self._unfinished.finish(self._discovered_work)
+        if self._session_work and session.success and not session.timed_out:
+            self._unfinished.finish(self._session_work)
+        self._session_work = []
+        self._prompt_work = []
         super().post_run(session)
