@@ -37,9 +37,11 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import archived_rows, continued_rows, index_stage, index_upgrade, lineage, stored_turns
+from . import launch_index
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .compressed import DecompressorUnavailable, other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
+from .index_stats import BuildStats
 from .config import ConfigError, config_path, load_config
 from .discovery import (
     discover_cc_sessions,
@@ -102,7 +104,8 @@ class IndexRecord(Protocol):
 # 19: retain the archived prefix when a pruned UUID session continues.
 # 20: refs of commands with a heredoc body, and no shell variable stored as a repo.
 # 21: turn_meta side table keeps _ranked_turns off the full-text turn_rows pages.
-INDEX_VERSION = 21
+# 22: launches table (direct launch ledgers) and parent_reason 'launch'.
+INDEX_VERSION = 22
 # Add an entry to index_upgrade.UPGRADES with every bump.
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
@@ -216,7 +219,7 @@ CREATE INDEX session_refs_by_session ON session_refs(session_key);
 """
 
 # What `schema` documents; the remaining objects are FTS and bookkeeping internals.
-PUBLIC_TABLES = ("sessions", "turns", "turns_fts", "session_refs")
+PUBLIC_TABLES = ("sessions", "turns", "turns_fts", "session_refs", "launches")
 
 
 class SessionIndexError(Exception):
@@ -481,6 +484,7 @@ def _connect_writer(
         if fresh:
             full_schema = _SCHEMA + "\n" + ";\n".join(index_upgrade.TURN_META_STATEMENTS) + ";\n"
             conn.executescript(f"BEGIN;{full_schema}COMMIT;")  # never half a schema on disk
+            launch_index.ensure_table(conn)
             conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
             conn.commit()
             # Keep the recognition schema in the main file, even if a later
@@ -634,19 +638,6 @@ def discover_paths(
             if jsonl.is_file():
                 found.add(jsonl.resolve())
     return sorted(found)
-
-
-@dataclass
-class BuildStats:
-    discovered: int = 0
-    indexed: int = 0
-    unchanged: int = 0
-    failed: int = 0
-    removed: int = 0
-    archived: int = 0
-    unverified: int = 0  # gone and sealed, but the bundle did not verify; rows kept
-    reparsed: int = 0
-    seconds: float = 0.0
 
 
 # Ledger-derived columns of ``sessions``, written only by ``_join_records``.
@@ -934,6 +925,7 @@ def build_index(
     roots: Mapping[str, Sequence[Path]] | None = None,
     records: Iterable[IndexRecord] | None = None,
     archives: Sequence[Path] | None = None,
+    launch_ledgers: Sequence[Path] | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
@@ -945,6 +937,9 @@ def build_index(
     records, an incremental run or in-place version upgrade keeps existing ledger
     fields, while a rebuild (including a version change that requires one) leaves
     them empty.
+
+    ``launch_ledgers`` replace this host's own launch ledger as the source of the ``launches``
+    table, which is rebuilt from them on every run.
 
     ``archives`` lists directories of sealed bundles (``seal --out``). A session
     whose transcript is gone but whose exact bytes sit in a verified bundle is
@@ -1074,7 +1069,9 @@ def build_index(
             stats.removed += 1
             stats.archived -= replaced in kept.newly
             stats.unverified -= replaced in kept.unverified
+        launch_index.clear_links(conn)
         lineage.label_sessions(conn)
+        launch_index.sync(conn, launch_ledgers, stats)
         if records is not None:
             _join_records(conn, records)
         index_upgrade.finish(conn)
@@ -1102,6 +1099,7 @@ def content_digest(conn: sqlite3.Connection) -> str:
         "SELECT s.path, r.seq, r.repo, r.number, r.branch, r.head_repo, r.kind, r.action, r.ok, r.ts"
         " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
         " ORDER BY s.path, r.seq, r.repo, r.number, r.branch, r.action",
+        launch_index.DIGEST_QUERY,
     ):
         for row in conn.execute(query):
             digest.update(repr(row).encode())
@@ -1679,6 +1677,8 @@ def describe(
                 {"name": row[1], "type": row[2] or ""}
                 for row in conn.execute(f"PRAGMA table_info({name})")
             ]
+            if not columns:  # absent from a readable older index
+                continue
             entry: dict[str, Any] = {"table": name, "columns": columns}
             # The FTS table mirrors turns; counting or sampling it says nothing new.
             if name != "turns_fts":

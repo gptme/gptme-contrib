@@ -1,0 +1,418 @@
+"""Launch ledgers in the index: ``launches`` table, ``parent_reason = 'launch'``, ``launches`` command.
+
+The ledgers come from the real ``run_launch`` wrapper around a stub program, and the
+index is built and read through the real CLI, so a field the wrapper writes and the
+index does not read shows up here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_sessions import launch_index, lineage, session_index
+from gptme_sessions.launch import (
+    _CALLER_ENV_VARS,
+    append_launch_event,
+    read_launch_events,
+    run_launch,
+)
+from gptme_sessions.reader_cli import cli
+
+STAMP = "2026-03-01T10:00:00Z"
+PARENT = "11111111-1111-4111-8111-111111111111"
+CHILD = "22222222-2222-4222-8222-222222222222"
+OTHER = "33333333-3333-4333-8333-333333333333"
+HOST = "here"
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for name, sub in (
+        ("CLAUDE_HOME", "claude"),
+        ("CODEX_HOME", "codex"),
+        ("GPTME_LOGS_DIR", "gptme"),
+        ("COPILOT_STATE_DIR", "copilot"),
+        ("AGY_BRAIN_DIR", "agy"),
+        ("PI_CODING_AGENT_DIR", "pi"),
+    ):
+        (tmp_path / sub).mkdir()
+        monkeypatch.setenv(name, str(tmp_path / sub))
+    monkeypatch.delenv("CODEX_SESSIONS_DIR", raising=False)
+    monkeypatch.setenv("GPTME_SESSIONS_INDEX", str(tmp_path / "index" / "index.db"))
+    monkeypatch.setenv("GPTME_SESSIONS_LAUNCH_LEDGER", str(tmp_path / "launches.jsonl"))
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(tmp_path / "no-config.toml"))
+    monkeypatch.setattr(lineage, "host_name", lambda: HOST)
+    (tmp_path / "records").mkdir()
+    for name in list(os.environ):
+        if name in {n for n, _ in _CALLER_ENV_VARS} or name.startswith(
+            ("GPTME_SESSIONS_CALLER_", "GPTME_SESSIONS_LAUNCH_ID", "GPTME_SESSIONS_LAUNCH_F")
+        ):
+            monkeypatch.delenv(name)
+    return tmp_path
+
+
+def _write(path: Path, *rows: dict) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return path
+
+
+def _claude(projects: Path, session: str, text: str = "main work") -> Path:
+    row = {"type": "user", "sessionId": session, "timestamp": STAMP, "cwd": "/home/me/repo"}
+    message = {"role": "user", "content": f"{text} " * 600}
+    return _write(projects / "-repo" / f"{session}.jsonl", {**row, "message": message})
+
+
+def _codex(root: Path, thread: str, source: object = "cli") -> Path:
+    meta = {"id": thread, "originator": "codex_cli_rs", "source": source, "cwd": "/home/me/repo"}
+    text = [{"type": "input_text", "text": "codex text"}]
+    message = {"type": "message", "role": "user", "content": text}
+    return _write(
+        root / "sessions/2026/03/01" / f"rollout-2026-03-01T10-00-00-{thread}.jsonl",
+        {"type": "session_meta", "timestamp": STAMP, "payload": meta},
+        {"type": "response_item", "timestamp": STAMP, "payload": message},
+    )
+
+
+def _stub(directory: Path, name: str, body: str = "#!/bin/sh\nexit 0\n") -> str:
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / name
+    script.write_text(body, encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return str(script)
+
+
+def _launch(home: Path, *cmd: str, caller: str | None = PARENT, **kwargs) -> int:
+    """Run *cmd* under the real wrapper, as a Claude Code session would."""
+    env = {"PATH": os.environ.get("PATH", "")}
+    if caller:
+        env["CLAUDE_CODE_SESSION_ID"] = caller
+    kwargs.setdefault("host", HOST)
+    return run_launch(list(cmd), ledger_path=home / "launches.jsonl", env=env, **kwargs)
+
+
+def _cli(home: Path, *args: str):
+    # An empty records directory: the ledger join must not read the host's real one.
+    return CliRunner().invoke(cli, ["--sessions-dir", str(home / "records"), *args])
+
+
+def _index(home: Path, *args: str) -> dict:
+    result = _cli(home, "index", "--json", *args)
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def _launches(home: Path, *args: str) -> list[dict]:
+    result = _cli(home, "launches", "--json", *args)
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def _rows(query: str) -> list[tuple]:
+    return session_index.run_sql(query, limit=1000)[1]
+
+
+def _digest() -> str:
+    with closing(session_index.open_reader()) as conn:
+        return session_index.content_digest(conn)
+
+
+def test_launch_links_transcript_and_gives_it_a_launch_parent(home: Path) -> None:
+    claude = _stub(home / "bin", "claude")
+    assert _launch(home, claude, "-p", "hello", "--session-id", CHILD) == 0
+    _claude(home / "claude" / "projects", CHILD)
+    _claude(home / "claude" / "projects", PARENT)
+    _index(home)
+    got = _rows("SELECT session_id, parent_session_id, parent_reason FROM sessions")
+    assert set(got) == {(CHILD, PARENT, "launch"), (PARENT, None, None)}
+    [row] = _launches(home)
+    assert (row["state"], row["transcript_session_id"], row["host"]) == ("linked", CHILD, HOST)
+    assert (row["caller_harness"], row["caller_session_id"]) == ("claude-code", PARENT)
+    assert (row["child_harness"], row["exit_code"], row["status"]) == ("claude-code", 0, "ok")
+    # Launched sessions stay sessions of their own: the default counts do not move.
+    where, params = lineage.run_filter(None, False)
+    assert _rows("SELECT count(*) FROM sessions") == [(2,)]
+    with closing(session_index.open_reader()) as conn:
+        counted = conn.execute(f"SELECT count(*) FROM sessions s WHERE {where}", params).fetchone()  # noqa: S608
+        covered = lineage.coverage(conn, None, False)
+    assert counted == (2,)
+    assert covered.included == {"work": 2} and not covered.excluded and covered.subagents == 0
+
+
+def test_both_arrival_orders_and_repeated_imports_agree(home: Path) -> None:
+    claude = _stub(home / "bin", "claude")
+    _launch(home, claude, "-p", "x", "--session-id", CHILD)
+    stats = _index(home)
+    # Launch first: a launch row, no session invented for it.
+    assert stats["discovered"] == 0 and stats["launches"] == 1
+    assert _rows("SELECT count(*) FROM sessions") == [(0,)]
+    assert [r["state"] for r in _launches(home)] == ["unmatched"]
+    # The transcript arrives later and links without the ledger changing.
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    assert [r["state"] for r in _launches(home)] == ["linked"]
+    first = _digest()
+    _index(home)
+    assert _digest() == first
+    _index(home, "--rebuild")
+    assert _digest() == first
+    assert _rows("SELECT count(*) FROM launches") == [(1,)]
+    # A ledger that goes away takes the launch parent with it.
+    (home / "launches.jsonl").unlink()
+    _index(home)
+    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
+    assert _rows("SELECT count(*) FROM launches") == [(0,)]
+
+
+def test_transcript_first_then_ledger(home: Path) -> None:
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    assert _rows("SELECT parent_reason FROM sessions") == [(None,)]
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    stats = _index(home)
+    assert stats["unchanged"] == 1  # the transcript was not read again
+    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(PARENT, "launch")]
+
+
+def test_states_of_launches_without_a_session(home: Path) -> None:
+    claude = _stub(home / "bin", "claude")
+    # Persistence off: ended, never a transcript.
+    _launch(home, claude, "-p", "x", "--no-session-persistence", "--session-id", CHILD)
+    # A command that ran and exited nonzero still ran; one that could not start did not.
+    _launch(home, _stub(home / "bin", "codex", "#!/bin/sh\nexit 3\n"), "exec", "hi")
+    _launch(home, str(home / "bin" / "missing"), "--version", child_harness="claude-code")
+    # A wrapper that died after its start row: unknown outcome, not success.
+    started = read_launch_events(home / "launches.jsonl")[0]
+    append_launch_event(
+        home / "launches.jsonl",
+        {**started, "launch_id": "a" * 32, "event": "start", "child_session_id": OTHER},
+    )
+    _index(home)
+    states = {(r["child_harness"], r["state"]): r for r in _launches(home)}
+    assert set(states) == {
+        ("claude-code", "no-transcript"),
+        ("codex", "unresolved"),
+        ("claude-code", "failed"),
+        ("claude-code", "running"),
+    }
+    by_state = {r["state"]: r for r in _launches(home)}
+    assert (
+        by_state["unresolved"]["exit_code"] == 3 and by_state["unresolved"]["status"] == "nonzero"
+    )
+    assert by_state["failed"]["exit_code"] is None
+    assert by_state["running"]["ended_at"] is None
+    assert _rows("SELECT count(*) FROM sessions") == [(0,)]
+    only = _launches(home, "--state", "failed", "--state", "running")
+    assert sorted(r["state"] for r in only) == ["failed", "running"]
+
+
+def test_failed_spawn_never_links_to_an_existing_session(home: Path) -> None:
+    _claude(home / "claude" / "projects", CHILD)
+    _launch(home, str(home / "bin" / "claude"), "-p", "x", "--session-id", CHILD)
+    _index(home)
+    assert [r["state"] for r in _launches(home)] == ["failed"]
+    assert _rows("SELECT parent_reason FROM sessions") == [(None,)]
+
+
+def test_native_parent_wins_over_a_launch(home: Path) -> None:
+    spawn = {"subagent": {"thread_spawn": {"parent_thread_id": PARENT}}}
+    child = _codex(home / "codex", CHILD, spawn)
+    parent = _codex(home / "codex", PARENT)
+    _launch(
+        home,
+        _stub(home / "bin", "codex"),
+        "exec",
+        "x",
+        caller=OTHER,
+        child_session_id=CHILD,
+    )
+    _index(home)
+    got = {
+        r[0]: r[1:]
+        for r in _rows("SELECT session_id, parent_session_id, parent_reason FROM sessions")
+    }
+    assert got == {child.stem: (parent.stem, "subagent"), parent.stem: (None, None)}
+    assert [r["state"] for r in _launches(home)] == ["linked"]
+    _index(home, "--rebuild")
+    assert _rows("SELECT parent_reason FROM sessions WHERE session_id = '%s'" % child.stem) == [
+        ("subagent",)
+    ]
+
+
+def test_codex_caller_resolves_to_the_indexed_thread(home: Path) -> None:
+    parent = _codex(home / "codex", PARENT)
+    _claude(home / "claude" / "projects", CHILD)
+    env = {"PATH": os.environ["PATH"], "CODEX_THREAD_ID": PARENT}
+    run_launch(
+        [_stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD],
+        ledger_path=home / "launches.jsonl",
+        env=env,
+        host=HOST,
+    )
+    _index(home)
+    assert _rows(
+        "SELECT parent_session_id, parent_reason FROM sessions WHERE session_id = '%s'" % CHILD
+    ) == [(parent.stem, "launch")]
+
+
+def test_same_child_id_on_two_hosts_links_only_its_own_host(home: Path) -> None:
+    claude = _stub(home / "bin", "claude")
+    _launch(home, claude, "-p", "x", "--session-id", CHILD)
+    _launch(home, claude, "-p", "x", "--session-id", CHILD, host="elsewhere")
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    assert {r["host"]: r["state"] for r in _launches(home)} == {
+        HOST: "linked",
+        "elsewhere": "unmatched",
+    }
+    # The same launch id on two hosts is two launches.
+    first = read_launch_events(home / "launches.jsonl")[0]
+    append_launch_event(home / "launches.jsonl", {**first, "host": "third"})
+    _index(home)
+    assert _rows("SELECT count(*) FROM launches") == [(3,)]
+
+
+def test_contradicting_rows_are_rejected_not_picked_by_order(home: Path) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    start = read_launch_events(home / "launches.jsonl")[0]
+    append_launch_event(home / "launches.jsonl", {**start, "child_session_id": OTHER})
+    # Junk and foreign rows are skipped, and never read beyond the typed fields.
+    append_launch_event(home / "launches.jsonl", {"event": "start", "launch_id": "no"})
+    append_launch_event(
+        home / "launches.jsonl", {**start, "launch_id": "b" * 32, "schema_version": 99}
+    )
+    append_launch_event(
+        home / "launches.jsonl",
+        {**start, "launch_id": "c" * 32, "caller_session_id": "x; DROP TABLE sessions"},
+    )
+    stats = _index(home)
+    assert stats["launches"] == 0
+    assert stats["launches_skipped"] == 4
+    assert _rows("SELECT count(*) FROM launches") == [(0,)]
+
+
+def test_duplicate_copy_of_a_ledger_changes_nothing(home: Path) -> None:
+    claude = _stub(home / "bin", "claude")
+    _launch(home, claude, "-p", "x", "--session-id", CHILD)
+    copy = home / "copy.jsonl"
+    copy.write_text((home / "launches.jsonl").read_text())
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    one = _digest()
+    stats = _index(
+        home, "--launch-ledger", str(home / "launches.jsonl"), "--launch-ledger", str(copy)
+    )
+    assert stats["launches"] == 1
+    assert _digest() == one
+
+
+def test_quotes_mail_and_issue_handoffs_are_not_launches(home: Path) -> None:
+    claude_line = f"claude -p 'do it' --session-id {CHILD}"
+    rows = [
+        {"type": "user", "sessionId": PARENT, "timestamp": STAMP, "cwd": "/home/me/repo"},
+        {
+            "type": "assistant",
+            "sessionId": PARENT,
+            "timestamp": STAMP,
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Bash",
+                        "input": {"command": f'echo "{claude_line}"'},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "t2",
+                        "name": "Bash",
+                        "input": {"command": f"gptmail agent send bob 'run: {claude_line}'"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "t3",
+                        "name": "Bash",
+                        "input": {"command": f"gh issue create --title t --body '{claude_line}'"},
+                    },
+                ],
+            },
+        },
+    ]
+    rows[0]["message"] = {"role": "user", "content": "handoffs " * 600}
+    _write(home / "claude" / "projects" / "-repo" / f"{PARENT}.jsonl", *rows)
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    assert _rows("SELECT count(*) FROM launches") == [(0,)]
+    assert _rows("SELECT count(*) FROM sessions WHERE parent_reason IS NOT NULL") == [(0,)]
+    assert _launches(home) == []
+
+
+def test_two_launches_with_different_callers_leave_the_child_without_a_parent(home: Path) -> None:
+    claude = _stub(home / "bin", "claude")
+    _launch(home, claude, "-p", "x", "--session-id", CHILD)
+    _launch(home, claude, "-p", "x", "--session-id", CHILD, caller=OTHER)
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    assert [r["state"] for r in _launches(home)] == ["linked", "linked"]
+    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
+
+
+def test_a_caller_is_not_its_own_parent(home: Path) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD, caller=CHILD)
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
+
+
+def test_pending_needs_a_configured_remote_root(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claude = _stub(home / "bin", "claude")
+    _launch(home, claude, "-p", "x", "--session-id", CHILD, host="far")
+    _launch(home, claude, "-p", "x", "--session-id", OTHER, host="near")
+    monkeypatch.setattr(launch_index, "configured_hosts", lambda: {Path("/mnt/far"): "far"})
+    _index(home)
+    assert {r["host"]: r["state"] for r in _launches(home)} == {
+        "far": "pending",
+        "near": "unmatched",
+    }
+
+
+def test_index_of_the_previous_version_gains_the_table(home: Path) -> None:
+    _claude(home / "claude" / "projects", CHILD)
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _index(home)
+    path = session_index.default_index_path()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("DROP TABLE launches")
+        conn.execute("UPDATE meta SET value = '21' WHERE key = 'version'")
+        conn.execute("UPDATE sessions SET parent_session_id = NULL, parent_reason = NULL")
+        conn.commit()
+    # Served read-only until upgraded: the command says so instead of failing in SQL.
+    shown = _cli(home, "launches")
+    assert shown.exit_code != 0 and "run 'gptme-sessions index'" in shown.output
+    names = [t["table"] for t in session_index.describe(allow_older=True)]
+    assert "launches" not in names and "sessions" in names
+    stats = _index(home)
+    assert stats["indexed"] == 0 and stats["launches"] == 1  # upgraded in place, not rebuilt
+    assert [r["state"] for r in _launches(home)] == ["linked"]
+    assert _rows("SELECT parent_reason FROM sessions") == [("launch",)]
+    assert "launches" in [t["table"] for t in session_index.describe()]
+
+
+def test_launches_command_text_output_and_empty(home: Path) -> None:
+    _index(home)
+    assert _cli(home, "launches").output.strip() == "No launches."
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _index(home)
+    out = _cli(home, "launches").output
+    assert "unmatched" in out and f"claude-code:{CHILD}" in out and f"claude-code:{PARENT}" in out

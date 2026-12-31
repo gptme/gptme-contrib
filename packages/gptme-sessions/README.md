@@ -421,8 +421,8 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
   When copies share a session id, indexed search, `read` and SQL use `<transcript_path>:<seq>`.
-- **Which sessions count**: `sessions` has `parent_session_id` and `parent_reason` (`subagent` or
-  `fork`), `kind` (`work`, `eval`, `test` or `unknown`) and `host`. Every subagent is a session of its
+- **Which sessions count**: `sessions` has `parent_session_id` and `parent_reason` (`subagent`,
+  `fork`, or `launch` for a caller named by a [launch ledger](#direct-launches-launch-launches)), `kind` (`work`, `eval`, `test` or `unknown`) and `host`. Every subagent is a session of its
   own. If gptme saved the kind when the conversation started (`GPTME_RUN_KIND`), `kind_source` is
   `recorded`. Otherwise it is `inferred`: a `gptme-evals-` name means `eval`, a pytest
   temp directory as workspace means `test`, and a name that only starts with `test` stays `unknown`. A
@@ -610,7 +610,7 @@ resolve against `--journal-root` (default: the record's project dir).
 |-------|----------|
 | Record | `post-session`, `sync`, `annotate`, `append` (deprecated), `stamp-attempt-kind` |
 | Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution`, `compare` |
-| Search | `index`, `search`, `read`, `sql`, `schema` |
+| Search | `index`, `search`, `read`, `sql`, `schema`, `launches` |
 | Trajectories | `reasoning`, `prompts`, `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
 | Maintenance | `dedup` (merge duplicate records), `rotate` (archive records older than `--keep-days`, default 30) |
@@ -636,6 +636,42 @@ used for measurement. If no permitted key resolves, the OpenRouter judge returns
 no score before initialization or inference. This key-purpose boundary does not
 attest the provider's effective data policy; retain provider/account privacy
 controls separately. Non-OpenRouter routes are unchanged.
+
+### Direct launches (`launch`, `launches`)
+
+`gptme-sessions launch -- claude -p "…" --session-id UUID` runs the command and appends a
+`start` row before it and an `end` row after to a local JSONL ledger
+(`$GPTME_SESSIONS_LAUNCH_LEDGER`, else `$XDG_DATA_HOME/gptme-sessions/launches.jsonl`). A row has
+the host, the caller's harness and session id (from the harness's own environment variable), the
+child's harness and, when the launcher chose it (`claude --session-id`, `gptme --name`), the
+child's session id, whether persistence was off, and how it ended. It never has the arguments,
+the prompt or the environment. Mail, issue assignments and quoted commands are not launches: only
+the wrapper writes a row.
+
+`gptme-sessions index` loads the ledger into the `launches` table (`--launch-ledger PATH`,
+repeatable, loads those files instead, for ledgers copied from other hosts). A launch is never a
+session. Each build works the rest out again from the ledgers and the sessions it holds, so a
+transcript and its launch can arrive in either order and a rebuild gives the same rows:
+
+- A transcript is linked only when exactly one session on the launch's host has the harness and
+  the child id that the launcher recorded. Time and directory are never used, so two launches in
+  parallel cannot be swapped. A launch that could not start is never linked.
+- A linked session gets `parent_session_id` = the caller and `parent_reason = 'launch'`, unless it
+  has a native parent (`subagent`, `fork`), which wins, or two launches name different callers. It
+  stays a session of its own: counts, `--no-subagents` and `coverage` do not change.
+- `gptme-sessions launches [--state S] [--since 7d] [--json]` lists launches by state:
+  `linked`; `failed` (could not start; a command that ran and exited nonzero is not failed);
+  `running` (a start row and no end row: still running, or the wrapper died); `no-transcript`
+  (persistence off); `unresolved` (ended and the child id was never known, as with `codex exec`);
+  `pending` (ended on a host whose transcripts come from a configured root, not seen yet);
+  `unmatched` (id known, nothing indexed has it); `ambiguous`.
+- Rows with another schema, fields outside their allowed form, or a launch whose start and end
+  contradict each other are skipped and counted in `index --json` (`launches_skipped`).
+
+Blind spots: a CLI started without the wrapper leaves no row, and the index cannot tell it from
+a session started by hand. A launch whose child id the launcher cannot know (Codex, Grok) has no
+link and shows as `unresolved`. An SSH launch records the target host the wrapper was given with
+`--host`, not the caller's own host.
 
 ### Session provenance (`blame`)
 
