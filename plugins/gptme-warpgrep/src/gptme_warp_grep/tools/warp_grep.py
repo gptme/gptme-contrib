@@ -289,7 +289,11 @@ def _parse_finish_files(text: str) -> list[dict]:
     """Parse finish command file specifications. A file without ranges is whole."""
     files: list[dict] = []
     # "a.py:1-15, 25-50" is one file with two ranges
-    text = re.sub(r",\s+(?=\d+(?:-\d+)?(?:[,\s]|$))", ",", text)
+    text = re.sub(
+        r":\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)+(?=[,\s`]|$)",
+        lambda m: re.sub(r"\s+", "", m[0]),
+        text,
+    )
     for spec in text.split():
         spec = spec.strip("`,")
         match = re.fullmatch(r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)", spec)
@@ -425,7 +429,8 @@ class LocalProvider:
                         r"\\(.)", lambda m: "[0-9]" if m[1] == "d" else m[0], pattern
                     )
                     retry = git_grep("-E", extended)
-                    if retry.returncode in (0, 1):
+                    # If both fail, "no Perl regexes" says nothing about the pattern.
+                    if retry.returncode in (0, 1) or "USE_LIBPCRE" in result.stderr:
                         result = retry
             else:
                 # Fall back to ripgrep with excludes

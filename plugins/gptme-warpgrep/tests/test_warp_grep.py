@@ -324,9 +324,17 @@ class TestLocalProvider:
         result = LocalProvider(tmp_path).grep(pattern, ".")
         if lines is None:
             assert result["error"].startswith("search failed")
+            assert "USE_LIBPCRE" not in result["error"]
         else:
             assert "error" not in result
             assert [int(line.split(":")[1]) for line in result["lines"]] == lines
+
+    def test_finish_with_a_number_as_file_name(self):
+        calls = parse_tool_calls("<tool_call>finish a.py, 2024</tool_call>")
+        assert calls[0].arguments["files"] == [
+            {"path": "a.py", "lines": []},
+            {"path": "2024", "lines": []},
+        ]
 
     def test_finish_returns_a_whole_file(self, tmp_path):
         (tmp_path / "small.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
