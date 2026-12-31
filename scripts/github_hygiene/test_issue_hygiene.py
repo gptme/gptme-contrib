@@ -115,7 +115,7 @@ def test_generate_asks_once_without_tools(run_generate, answer):
     process, out, seen = run_generate([text(answer)])
 
     assert process.returncode == 0, process.stderr
-    assert out.read_text() == answer + "\n"
+    assert out.read_text() == answer
     (request,) = seen
     assert not request.get("tools")
     assert "It crashes" in json.dumps(request["messages"])
@@ -137,13 +137,24 @@ def test_generate_duplicate_uses_number_and_reason_not_copied_title(
     process, out, seen = run_generate([text(answer)], recent_title=title)
 
     assert process.returncode == 0, process.stderr
-    assert out.read_text() == answer + "\n"
+    assert out.read_text() == answer
     (request,) = seen
     assert title in request["messages"][0]["content"][0]["text"]
     instructions = json.dumps(request["system"])
     assert "do not copy the title" in instructions
     assert "<title>" not in instructions
     assert post(out) == 0
+    assert len(github) == 1
+    assert answer in github[0]
+
+
+@pytest.mark.parametrize("answer", ["x" * 4000, "é" * 2000], ids=["ascii", "utf8"])
+def test_generate_maximum_size_result_can_be_posted(run_generate, github, answer):
+    process, out, _ = run_generate([text(answer)])
+
+    assert process.returncode == 0, process.stderr
+    assert post(out) == 0
+    assert len(out.read_bytes()) == issue_hygiene.MAX_RESULT_BYTES
     assert len(github) == 1
     assert answer in github[0]
 

@@ -207,7 +207,7 @@ def generate(request: Path, out: Path, *, timeout: int) -> None:
         key=os.environ.get("HYGIENE_MODEL_KEY", ""),
         model=os.environ.get("HYGIENE_MODEL", ""),
     )
-    out.write_text(check_result(text.encode("utf-8")) + "\n", encoding="utf-8")
+    out.write_text(check_result(text.encode("utf-8")), encoding="utf-8")
 
 
 def post(repo: str, issue_number: int, result: Path, *, dry_run: bool) -> None:
