@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from gptme_runloops.worker_records import (
@@ -242,3 +243,34 @@ def test_a_failing_reader_does_not_stop_the_record(
     path.write_text(json.dumps(_grok("git push")) + "\n", encoding="utf-8")
     record = augment_with_outcome_subtype({"outcome": "productive"}, path)
     assert record == {"outcome": "productive", "outcome_subtype": "observe"}
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        # Claude Code: assistant turns that ran no Bash command.
+        [
+            {
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "x"}]},
+            }
+        ],
+        # gptme: an assistant message with no tool call.
+        [{"role": "assistant", "content": "nothing to run"}],
+    ],
+)
+def test_claude_code_and_gptme_never_reach_the_fallback(
+    tmp_path, monkeypatch, entries
+) -> None:
+    """A pass that ran no command stays ``observe`` whatever the fallback finds."""
+
+    ship = SimpleNamespace(
+        role="assistant", tool_name="Bash", tool_input={"command": "gh pr create"}
+    )
+    monkeypatch.setattr(
+        "gptme_sessions.transcript.read_transcript",
+        lambda path: SimpleNamespace(messages=[ship]),
+    )
+    path = tmp_path / "trajectory.jsonl"
+    path.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+    assert detect_worker_outcome_subtype(path) == "observe"

@@ -239,10 +239,31 @@ def _iter_transcript_commands(trajectory: Path) -> Iterator[str]:
                 yield _codex_cmd_string(literal)
 
 
+def _has_native_assistant_entry(lines: Iterable[str]) -> bool:
+    """True when the file has an agent entry in the Claude Code or gptme shape.
+
+    Those two formats are what :func:`_iter_bash_commands` reads. A trajectory
+    that has such entries but no command is a pass that ran none, so it stays
+    ``observe``; only a file in some other harness's shape may be read by the
+    fallback. That keeps every Claude Code and gptme label as it was.
+    """
+    for raw in lines:
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and (
+            entry.get("type") == "assistant" or entry.get("role") == "assistant"
+        ):
+            return True
+    return False
+
+
 def _worker_commands(trajectory: Path) -> list[str]:
     with trajectory.open(encoding="utf-8", errors="replace") as fh:
-        commands = list(_iter_bash_commands(fh))
-    if commands:
+        lines = fh.readlines()
+    commands = list(_iter_bash_commands(lines))
+    if commands or _has_native_assistant_entry(lines):
         return commands
     try:
         return list(_iter_transcript_commands(trajectory))
