@@ -176,6 +176,8 @@ class UnfinishedWork:
             text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
+        except UnicodeDecodeError as e:
+            return {} if self._set_aside(e) else None
         except OSError as e:
             logger.error(
                 "Could not read %s; leaving it untouched and not tracking "

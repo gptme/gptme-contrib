@@ -304,21 +304,36 @@ def test_other_event_type_does_not_reset_a_retry(tmp_path, clock, item_type):
     assert "**Earlier tries**: 3" in retried[0].details
 
 
-@pytest.mark.parametrize("text", ["{", "[]", '{"a": {"item": {}}}', '{"a": 1}'])
-def test_damaged_file_is_kept_aside_not_erased(tmp_path, clock, text, caplog):
+@pytest.mark.parametrize(
+    "payload",
+    [b"{", b"[]", b'{"a": {"item": {}}}', b'{"a": 1}', b"\xff", b'{"a": "\xe2\x82'],
+)
+@pytest.mark.parametrize("operation", ["begin", "finish"])
+def test_damaged_file_is_kept_aside_not_erased(
+    tmp_path, clock, payload, operation, caplog
+):
     path = tmp_path / "work.json"
-    path.write_text(text)
-    assert _numbers(UnfinishedWork(path).begin([_item(1)])) == [1]
+    path.write_bytes(payload)
+    work = UnfinishedWork(path)
+    if operation == "begin":
+        assert _numbers(work.begin([_item(1)])) == [1]
+    else:
+        work.finish([_item(1)])
+        assert work.begin([]) == []
+        work.begin([_item(1)])
     aside = list(tmp_path.glob("work.json.corrupt-*"))
-    assert [p.read_text() for p in aside] == [text]
+    assert [p.read_bytes() for p in aside] == [payload]
     assert str(aside[0]) in caplog.text
     # The new state starts fresh and tracks item 1.
     assert _numbers(UnfinishedWork(path).begin([])) == [1]
 
 
-def test_damaged_file_that_cannot_be_moved_is_left_alone(tmp_path, clock, monkeypatch):
+@pytest.mark.parametrize("payload", [b"{", b"\xff", b'{"a": "\xe2\x82'])
+def test_damaged_file_that_cannot_be_moved_is_left_alone(
+    tmp_path, clock, monkeypatch, payload
+):
     path = tmp_path / "work.json"
-    path.write_text("{")
+    path.write_bytes(payload)
 
     def refuse(src, dst):
         raise PermissionError("no")
@@ -327,7 +342,7 @@ def test_damaged_file_that_cannot_be_moved_is_left_alone(tmp_path, clock, monkey
     work = UnfinishedWork(path)
     assert _numbers(work.begin([_item(1)])) == [1]
     work.finish([_item(1)])
-    assert path.read_text() == "{"
+    assert path.read_bytes() == payload
     assert list(tmp_path.glob("work.json.corrupt-*")) == []
 
 
