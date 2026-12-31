@@ -268,6 +268,29 @@ def create_lesson_pr(
         if current_branch == "HEAD":
             current_branch = start_sha
 
+        # The lesson branch starts at HEAD, so anything not yet on the PR's base
+        # would be published along with the lesson.
+        base_ref = "refs/remotes/origin/master"
+        subprocess.run(
+            ["git", "fetch", "--quiet", "origin", f"+refs/heads/master:{base_ref}"],
+            check=True,
+            cwd=repo_root,
+        )
+        extra_commits = subprocess.check_output(
+            ["git", "log", "--format=%h %s", f"{base_ref}..HEAD"],
+            text=True,
+            cwd=repo_root,
+        ).splitlines()
+        if extra_commits:
+            print(
+                f"❌ {current_branch} has {len(extra_commits)} commit(s) that are "
+                "not on origin/master and would be published with the lesson:"
+            )
+            for commit in extra_commits[:10]:
+                print(f"  - {commit}")
+            print("   Run this from a branch without them, such as a new worktree.")
+            return False
+
         # Snapshot staging before git add replaces the lesson's index entry.
         original_index = subprocess.run(
             ["git", "write-tree"],
