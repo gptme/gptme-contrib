@@ -291,6 +291,16 @@ def _to_extended_regex(pattern: str) -> str:
 
     POSIX extended regexes don't have PCRE escapes; in brackets a backslash
     is itself. Never silently turn an unsupported escape into a literal letter.
+
+    Unicode: this is deliberately a narrower dialect, not parity with PCRE. In
+    a UTF-8 locale git's PCRE enables Unicode properties, so ``\\d`` matches
+    every Nd digit and ``\\s`` every Unicode space. ERE has no portable spelling
+    for that: ``[[:digit:]]`` is ASCII-only in glibc, a bracket range of
+    non-ASCII characters is rejected as an invalid collation character, and
+    listing every Nd/space code point would be an unbounded alternation.
+    ``\\w`` and ``\\s`` therefore follow the C library's locale. The caller
+    labels every fallback result incomplete so the model never treats an
+    empty or short result as authoritative absence.
     """
     in_class = {"d": "0-9", "w": "[:alnum:]_", "s": "[:space:]"}
     out = ""
@@ -500,8 +510,9 @@ class LocalProvider:
                             fallback_warning = (
                                 "search may be incomplete: using ERE fallback; PCRE syntax "
                                 "could not be validated and ERE semantics can differ. "
-                                "Unicode character classes differ; in particular, \\d "
-                                "matches only ASCII digits in this fallback."
+                                "Unicode character classes differ: \\d matches only "
+                                "ASCII digits, and \\w, \\s and [[:class:]] follow the "
+                                "C library's locale rather than Unicode."
                             )
             else:
                 # Fall back to ripgrep with excludes
