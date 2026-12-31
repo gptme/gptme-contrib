@@ -502,9 +502,10 @@ change system timers or infer fulfillment from call duration or a hangup.
 Before dialing, a scheduler can call the stdlib-only
 `realtime.live_delivery.deliver_into_live_call(base_url, auth_token, request_id=...,
 caller=..., purpose=..., text=..., notes=...)`. It posts to `/calls/deliver`, signed
-with a key derived from `TWILIO_AUTH_TOKEN`. If that person is on an authenticated
-Twilio call with that number, the server hands the request to the voice agent, which covers it at the next pause. The function
-blocks until the outcome is known:
+with a key derived from `TWILIO_AUTH_TOKEN`. If that person is on a Twilio call
+registered under that number (see below), the server hands the request to the
+voice agent, which covers it at the next pause. The function blocks until the
+outcome is known:
 
 - `delivered`: spoken on the live call. Do not dial.
 - `no_live_call`: no such call, or it ended before the request was spoken. Dial.
@@ -515,9 +516,28 @@ blocks until the outcome is known:
 recorded in `state/voice-calls/delivered/<request_id>.json`, and the call record's
 `live_requests` metadata names every request the call received. Delivery is not
 fulfillment: it claims no caller confirmation. Local and browser calls do not
-receive requests, since they carry no authenticated phone identity. Nor does an
-inbound call from a number the server grants no body tools to (no
-`TWILIO_CALLER_ALLOWLIST` entry): the scheduler then sees no live call and dials.
+receive requests, since they carry no authenticated phone identity.
+
+A call registers for delivery only when the media stream was given a verified
+number (`granted_from`) at its start; a call without one is invisible to this
+endpoint and reads as `no_live_call`. A grant comes from one of two sources:
+
+- **Inbound call**: `TWILIO_AUTH_TOKEN` is set, the `/incoming` webhook signature
+  validated, and the caller's number is an exact entry in `TWILIO_CALLER_ALLOWLIST`.
+  Only that match mints the call-scoped body grant, and the media stream must
+  present it bound to the same number and CallSid. A signature-validated inbound
+  call from a number not on the allowlist, or on a server with no allowlist
+  configured, gets no grant and does not register.
+- **Outbound call the server placed**: `TWILIO_AUTH_TOKEN` is set and the stream
+  parameters (direction and dialed party) carry a valid, unexpired signature. The
+  signed dialed number is the grant; the allowlist is not consulted for
+  registration.
+
+The scheduler's `caller` must equal the registered number exactly. If the call is
+not registered, whatever the reason, the outcome is `no_live_call` and the
+scheduler dials as it would with no call in progress. Delivery never widens who
+may hear private scheduled notes: configure the allowlist for people who should
+receive them mid-call, and leave everyone else to the ordinary outbound call.
 
 ### Tool activity sounds
 
