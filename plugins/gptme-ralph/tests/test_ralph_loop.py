@@ -456,6 +456,13 @@ class TestExtractPlanFromOutput:
         assert "# Implementation Plan" in result
         assert "- [ ] Step 1" in result
 
+    @pytest.mark.parametrize("marker", ["-", "*", "1."])
+    def test_extract_plan_without_a_heading(self, marker):
+        from gptme_ralph.tools.ralph_loop import _extract_plan_from_output
+
+        plan = f"{marker} [ ] Create file\n{marker} [ ] Add tests"
+        assert _extract_plan_from_output(f"Here you go:\n\n{plan}") == plan
+
     def test_extract_plan_returns_none_for_invalid(self):
         """Test that invalid output returns None."""
         from gptme_ralph.tools.ralph_loop import _extract_plan_from_output

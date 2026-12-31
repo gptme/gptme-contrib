@@ -1076,7 +1076,7 @@ def _extract_plan_from_output(output: str) -> str | None:
             break
 
         # Fallback: first checkbox line (but only if we haven't found heading)
-        if plan_start is None and stripped.startswith("- [ ]"):
+        if plan_start is None and _CHECKBOX_STEP.match(line):
             plan_start = i
             # Don't break - keep looking for a proper heading
 
