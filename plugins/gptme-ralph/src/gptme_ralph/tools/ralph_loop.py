@@ -535,10 +535,11 @@ for i in $(seq 1 $MAX_ITER); do
     pending=$({shlex.quote(sys.executable)} -c '
 import sys
 from pathlib import Path
+sys.path.insert(0, sys.argv[2])
 from gptme_ralph.tools.ralph_loop import Plan
 plan = Plan.from_markdown(Path(sys.argv[1]).read_text(encoding="utf-8"))
 print(sum(step.status == "pending" for step in plan.steps))
-' "$PLAN_FILE") || exit 1
+' "$PLAN_FILE" {shlex.quote(str(Path(__file__).resolve().parents[2]))}) || exit 1
     if [ "$pending" -eq 0 ]; then
         echo "All steps completed!"
         break
@@ -1102,9 +1103,28 @@ def _extract_plan_from_output(output: str) -> str | None:
 
         return False
 
+    # A model may wrap its entire answer in a Markdown fence. Unwrap only
+    # when there is no executable plan outside fences; inner examples in a
+    # real plan must keep their delimiters and remain non-executable.
+    if not Plan.from_markdown(output).steps:
+        for i, line in enumerate(lines):
+            opening = re.fullmatch(r"\s*(`{3,}|~{3,})(?:markdown|md)?\s*", line)
+            if not opening:
+                continue
+            fence = opening.group(1)
+            for j in range(i + 1, len(lines)):
+                if re.fullmatch(
+                    rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*", lines[j]
+                ):
+                    plan = _extract_plan_from_output("\n".join(lines[i + 1 : j]))
+                    if plan:
+                        return plan
+                    break
+
+    outside_fences = dict(_unfenced_lines(lines))
     # Find the start of the plan - look for plan-specific heading patterns
     plan_start = None
-    for i, line in enumerate(lines):
+    for i, line in outside_fences.items():
         if is_noise_line(line):
             continue
 
@@ -1144,6 +1164,13 @@ def _extract_plan_from_output(output: str) -> str | None:
     consecutive_empty = 0
 
     for idx, line in enumerate(lines[plan_start:], start=plan_start):
+        # Preserve examples verbatim, including noise-like text, blank lines
+        # and conversation markers inside their fences.
+        if idx not in outside_fences:
+            plan_lines.append(line)
+            consecutive_empty = 0
+            continue
+
         # Skip noise lines
         if is_noise_line(line):
             continue
@@ -1154,16 +1181,6 @@ def _extract_plan_from_output(output: str) -> str | None:
         if stripped.startswith("Human:") or stripped.startswith("Assistant:"):
             break
         if stripped.startswith("User:") or stripped.startswith("System:"):
-            break
-
-        # Stop on code blocks that appear after plan content
-        if stripped.startswith("```") and plan_lines:
-            # Check if this is a code block inside the plan (notes section)
-            # or end of plan content
-            remaining = "\n".join(lines[idx:])
-            if "```" in remaining[3:50]:  # Closing fence nearby
-                # Small code block - might be part of notes, skip it
-                continue
             break
 
         # Stop on obvious end markers

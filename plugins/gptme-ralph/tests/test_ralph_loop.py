@@ -1,6 +1,8 @@
 """Tests for the Ralph Loop plugin."""
 
+import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -388,6 +390,64 @@ class TestRunLoop:
         assert "All steps completed!" in log
         assert "1. [x] One\n2. [x] Two" in (workspace / "my plan.md").read_text()
 
+    @pytest.mark.parametrize("backend", ["claude", "gptme"])
+    @pytest.mark.parametrize("background", [False, True])
+    def test_source_path_install_runs_without_installed_package(
+        self, workspace, fake_cli, tmp_path, backend, background
+    ):
+        # The documented plugins.paths installation changes only the host's
+        # import path. A fresh interpreter must not depend on our pytest venv.
+        python = tmp_path / "isolated" / "bin" / "python"
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(python.parent.parent)],
+            check=True,
+        )
+        fake_cli(
+            "gptme",
+            FAKE_CLAUDE.replace("prompt = sys.stdin.read()", "prompt = sys.argv[-1]"),
+        )
+        fake_cli(
+            "tmux",
+            "import pathlib, subprocess, sys\n"
+            "out = subprocess.run([sys.argv[-1]], capture_output=True, text=True)\n"
+            "pathlib.Path('log').write_text(out.stdout + out.stderr)\n"
+            "sys.exit(out.returncode)\n",
+        )
+        (workspace / "plan.md").write_text("1. One\n2. Two\n", encoding="utf-8")
+        source = Path(__file__).resolve().parents[1] / "src"
+        code = """
+import importlib.util, json, sys
+assert importlib.util.find_spec('gptme_ralph') is None
+sys.path.insert(0, sys.argv[1])
+from gptme_ralph.tools.ralph_loop import run_loop
+result = run_loop('spec.md', 'plan.md', backend=sys.argv[2],
+                  background=sys.argv[3] == 'True', max_iterations=3)
+print(json.dumps(result if isinstance(result, str) else result.status))
+"""
+        env = {
+            k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")
+        }
+        host = subprocess.run(
+            [str(python), "-I", "-c", code, str(source), backend, str(background)],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        result = json.loads(host.stdout)
+        if background:
+            log = (workspace / "log").read_text(encoding="utf-8")
+            assert "Background Ralph Loop started" in result, log
+            assert log.count("did a step") == 2
+            assert "All steps completed!" in log
+        else:
+            assert result == "completed"
+        assert (workspace / "plan.md").read_text(encoding="utf-8") == (
+            "1. [x] One\n2. [x] Two\n"
+        )
+
     def test_prompt_shows_the_step_as_it_is_in_the_file(self):
         plan = Plan.from_markdown("1. [x] One\n2. [ ] Two\n")
         prompt = _build_prompt("spec", plan, plan.steps[1], "plan.md")
@@ -457,6 +517,43 @@ class TestGeneratedPlan:
             1,
         )
         assert "1. API is REST" in Path(plan).read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
+    @pytest.mark.parametrize("fence", ["```text", "~~~~text"])
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_generated_fenced_example_is_preserved(
+        self, workspace, fake_cli, backend, fence, wrapped
+    ):
+        closing = fence.removesuffix("text")
+        # Exact reviewer reproduction, plus both fence styles and an outer
+        # Markdown wrapper whose nested fence is shorter than its own.
+        generated = f"# Demo\n\n{fence}\n1. Example\n{closing}\n\n## Steps\n1. Build\n"
+        output = f"`````markdown\n{generated}`````\n" if wrapped else generated
+        if backend == "claude":
+            fake_cli("claude", f"print({output!r})")
+            _, plan = create_project("Demo", str(workspace), backend="claude")
+        else:
+            # Exercise gptme's stdout compatibility caller as well as Claude.
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            fake_cli("gptme", f"print({output!r})")
+            content = _generate_plan_gptme("Generate a plan", None, workspace)
+            assert content is not None
+            plan = str(workspace / "plan.md")
+            Path(plan).write_text(content + "\n", encoding="utf-8")
+        assert Path(plan).read_text(encoding="utf-8") == generated
+        assert [s.description for s in Plan.from_markdown(generated).steps] == ["Build"]
+        # The executor must tick the actual step, never a checkbox in an example.
+        fake_cli("claude", FAKE_CLAUDE)
+        result = run_loop("spec.md", plan, workspace=str(workspace), backend="claude")
+        assert (result.status, result.completed_steps, result.total_steps) == (
+            "completed",
+            1,
+            1,
+        )
+        assert Path(plan).read_text(encoding="utf-8") == generated.replace(
+            "1. Build", "1. [x] Build"
+        )
 
     def test_identical_regenerated_plan_is_kept(self, workspace, fake_cli):
         generated = "# Plan\n\n- [ ] Add endpoint\n- [ ] Add tests\n"
