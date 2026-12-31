@@ -1,9 +1,17 @@
 """Tests for EmailRun class."""
 
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
 from gptme_runloops.email import EmailRun
+from gptme_runloops.utils.execution import ExecutionResult
+
+LISTING = f"""Found 1 unreplied emails:
+{"Sender":<30} | {"Subject":<40} | Message ID
+{"-" * 90}
+{"ann@example.com":<30} | {"Hello":<40} | <1@example.com>
+"""
 
 
 @pytest.fixture
@@ -66,9 +74,7 @@ def test_has_work_with_emails(mock_run, workspace):
     def side_effect(*args, **kwargs):
         cmd = args[0] if args else kwargs.get("args", [])
         if "check-unreplied" in str(cmd):
-            return MagicMock(
-                returncode=1, stdout="email1@example.com: Subject line", stderr=""
-            )
+            return MagicMock(returncode=1, stdout=LISTING, stderr="")
         return MagicMock(returncode=0, stdout="", stderr="")
 
     mock_run.side_effect = side_effect
@@ -77,7 +83,9 @@ def test_has_work_with_emails(mock_run, workspace):
     result = run.has_work()
 
     assert result is True
-    assert run._work_description is not None
+    assert (
+        run._work_description == "Found 1 unreplied emails: - ann@example.com: Hello..."
+    )
 
 
 @patch("gptme_runloops.email.subprocess.run")
@@ -103,8 +111,6 @@ def test_has_work_mbsync_failure(mock_run, workspace):
 @patch("gptme_runloops.utils.executor.execute_gptme")
 def test_execute_runs_gptme(mock_execute, workspace):
     """Test execute calls gptme (has_work already confirmed emails exist)."""
-    from gptme_runloops.utils.execution import ExecutionResult
-
     mock_execute.return_value = ExecutionResult(exit_code=0, timed_out=False)
 
     run = EmailRun(workspace)
@@ -125,3 +131,62 @@ def test_generate_prompt(workspace):
     assert "email" in prompt.lower()
     assert "check-unreplied" in prompt
     assert "gptmail" in prompt
+
+
+def _run_with_checks(workspace, *checks):
+    """Run the whole loop; each mail check returns (or raises) the next result.
+
+    Returns the exit code, the number of sessions started and the run.
+    """
+    results = iter(checks)
+
+    def fake_run(cmd, **kwargs):
+        if "check-unreplied" not in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        result = next(results)
+        if isinstance(result, Exception):
+            raise result
+        return subprocess.CompletedProcess(cmd, *result)
+
+    executor = MagicMock()
+    executor.execute.return_value = ExecutionResult(exit_code=0)
+    run = EmailRun(workspace, executor=executor)
+    with (
+        patch("gptme_runloops.email.subprocess.run", fake_run),
+        patch.object(run, "pre_run", return_value=True),
+        patch.object(run, "_record_session"),
+    ):
+        code = run.run()
+    return code, executor.execute.call_count, run
+
+
+@pytest.mark.parametrize(
+    ("check", "reason"),
+    [
+        ((1, "", "No module named gptmail"), "No module named gptmail"),
+        ((2, "", "Error: cannot read reply state"), "cannot read reply state"),
+        (subprocess.TimeoutExpired("uv", 30), "timed out"),
+        (FileNotFoundError("uv"), "uv"),
+    ],
+)
+def test_failed_mail_check_fails_the_run(workspace, caplog, check, reason):
+    """A check that failed is neither "has emails" nor "no emails"."""
+    code, sessions, _ = _run_with_checks(workspace, check)
+
+    assert sessions == 0
+    assert code != 0
+    assert reason in caplog.text
+    assert "No work found" not in caplog.text
+
+
+def test_failed_check_after_the_session_keeps_the_backoff(workspace):
+    """A crashed re-check must not look like a changed set of emails."""
+    found = (1, LISTING, "")
+    _, _, run = _run_with_checks(workspace, found, found)
+    before = run._load_backoff_state()
+    assert before
+
+    code, sessions, run = _run_with_checks(workspace, found, (1, "", "Traceback"))
+
+    assert (code, sessions) == (0, 1)
+    assert run._load_backoff_state() == before
