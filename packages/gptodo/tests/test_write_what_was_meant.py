@@ -47,6 +47,20 @@ def test_a_dependency_given_as_a_file_is_stored_as_its_id(tasks: Path, given: st
     assert "does not exist" not in result.output
 
 
+def test_a_path_from_a_subfolder_or_through_a_link(
+    tasks: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "link").symlink_to(tmp_path)
+    edit("--add", "depends", str(tmp_path / "link" / "tasks" / "beta.md"))
+    assert depends(tasks) == ["beta"]
+    edit("--remove", "depends", "beta")
+    (tmp_path / "gptme.toml").touch()
+    (tmp_path / "src").mkdir()
+    monkeypatch.chdir(tmp_path / "src")
+    result = edit("--add", "depends", "../tasks/beta.md")
+    assert depends(tasks) == ["beta"], result.output
+
+
 def test_one_task_with_the_old_spelling_does_not_spread_it(tasks: Path) -> None:
     (tasks / "gamma.md").write_text(
         "---\nstate: todo\ncreated: 2026-12-01\ndepends: [tasks/beta.md]\n---\n# T\n"
@@ -69,12 +83,13 @@ def test_other_dependencies_are_stored_as_given(tasks: Path, given: str) -> None
     assert depends(tasks) == [given]
 
 
-@pytest.mark.parametrize("stored", ["beta", "tasks/beta.md"])
-def test_remove_takes_the_file_form_of_either_spelling(tasks: Path, stored: str) -> None:
+@pytest.mark.parametrize("given", ["beta", "tasks/beta.md"])
+@pytest.mark.parametrize("stored", ["beta", "beta.md", "tasks/beta.md"])
+def test_remove_drops_every_spelling(tasks: Path, stored: str, given: str) -> None:
     (tasks / "alpha.md").write_text(
         f"---\nstate: todo\ncreated: 2026-12-01\ndepends: [{stored}]\n---\n# T\n"
     )
-    result = edit("--remove", "depends", "tasks/beta.md")
+    result = edit("--remove", "depends", given)
     assert result.exit_code == 0, result.output
     assert not depends(tasks)
 

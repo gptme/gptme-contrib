@@ -112,7 +112,9 @@ def dependency_id(value: str, tasks_dir: Path) -> str:
     URLs, ids of another store and unknown names are returned unchanged.
     """
     path = Path(value)
-    if path.parent not in (Path(), Path("tasks"), tasks_dir) or value == path.stem:
+    if value == path.name.removesuffix(".md") or not (
+        path.parent in (Path(), Path("tasks")) or path.parent.resolve() == tasks_dir.resolve()
+    ):
         return value
     name = path.name.removesuffix(".md")
     file = f"{glob.escape(name)}.md"
