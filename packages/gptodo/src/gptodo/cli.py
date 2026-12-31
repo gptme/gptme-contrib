@@ -7063,15 +7063,16 @@ def kill_cmd(session_id: str):
     if session is None:
         console.print(f"[red]✗ Session not found:[/] {session_id}")
         sys.exit(1)
-    if session.status != "running":
-        console.print(f"[dim]Session already ended:[/] {session_id} ({session.status})")
-        return
-
-    if kill_session(session_id, repo_root):
-        console.print(f"[green]✓ Killed session:[/] {session_id}")
-    else:
+    if session.status == "running":
+        if kill_session(session_id, repo_root):
+            console.print(f"[green]✓ Killed session:[/] {session_id}")
+            return
+        # It may have ended by itself just now.
+        session = check_session(session_id, repo_root) or session
+    if session.status == "running":
         console.print(f"[red]✗ Could not kill session:[/] {session_id}")
         sys.exit(1)
+    console.print(f"[dim]Session already ended:[/] {session_id} ({session.status})")
 
 
 @cli.command("cleanup-sessions")

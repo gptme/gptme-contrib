@@ -114,6 +114,21 @@ def test_kill_leaves_an_ended_session_as_it_is(
     assert session is not None and session.status == stored
 
 
+def test_kill_of_an_agent_that_ends_meanwhile_keeps_its_result(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _session(repo, "done\nEXIT_CODE=0\n")
+    alive = iter([0, 1])  # has-session: there at first, gone after the failed kill
+    monkeypatch.setattr(
+        "gptodo.subagent.subprocess.run",
+        lambda cmd, **k: MagicMock(returncode=1 if "kill-session" in cmd else next(alive)),
+    )
+    result = _run("kill", "agent_1")
+    assert result.exit_code == 0, result.output
+    session = load_session("agent_1", repo)
+    assert session is not None and session.status == "completed"
+
+
 def test_kill_that_fails_exits_1_and_keeps_the_session_running(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
