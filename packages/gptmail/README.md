@@ -422,6 +422,8 @@ a local Maildir (default `~/.local/share/mail/gmail/INBOX` and `.../Sent`), and
 `gptmail sync-maildir` imports new messages into `email/inbox` and `email/sent`.
 Duplicates are skipped. `export-maildir` / `import-maildir` convert between the
 Markdown folders and Maildir, for example to read the agent's mail in mutt or neomutt.
+Attachments and forwarded messages are not stored; the stored text ends with a line for each,
+such as `[attachment not stored: invoice.pdf, application/pdf, 9 bytes]`.
 
 **What counts as "unreplied".** A message in `inbox/` (add `-f archive` to also scan
 the archive) is unreplied when all of these hold:

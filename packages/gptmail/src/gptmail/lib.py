@@ -82,6 +82,13 @@ from gptmail.dedup import (
     _strip_send_audit,
 )
 from gptmail.from_header import single_sender
+from gptmail.mail_text import (
+    add_notes,
+    as_mime,
+    not_stored_notes,
+    widen_nested_lists,
+    without_notes,
+)
 from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
 from gptmail.message_ids import bare_message_id, header_message_ids
 from gptmail.recipient_match import recipients_among
@@ -207,7 +214,9 @@ def _same_stored_message(stored: str, incoming: str) -> bool:
     stored_head, stored_sep, stored_body = stored.partition("\n\n")
     head, sep, body = incoming.partition("\n\n")
     # Without a separator the header block cannot be told apart from the body.
-    if not (stored_sep and sep) or body != stored_body:
+    if not (stored_sep and sep):
+        return False
+    if body != stored_body and without_notes(body).rstrip() != stored_body.rstrip():
         return False
     stored_names = Counter(line.partition(":")[0].lower() for line in stored_head.split("\n"))
     absent = {name.lower() for name in _LATE_SYNC_HEADERS} - stored_names.keys()
@@ -591,6 +600,45 @@ def _body_text(msg: Message) -> str | None:
     if not parts:
         return None
     return "\n".join(_decoded_text(part) for part in parts)
+
+
+def _stored_body(email_msg: EmailMessage) -> str:
+    """The text to store for a mail: its body, and a line for each part left out."""
+    if email_msg.is_multipart():
+        body = _body_text(email_msg) or ""
+    elif email_msg.get_content_maintype() == "text":
+        return _part_text(email_msg)
+    else:
+        body = ""  # the whole mail is one file, such as a PDF from a scanner
+    return add_notes(body, not_stored_notes(email_msg))
+
+
+def _stored_form(email_msg: EmailMessage) -> str:
+    """A mail from a Maildir as the text file to store: decoded headers and body.
+
+    Keeps envelope/Cc/Bcc so a transport-stripped BCC remains attributable.
+    """
+    headers = []
+    for key in _SYNC_HEADERS:
+        if key not in email_msg:
+            continue
+        if key == "Authentication-Results":
+            values = _receiver_auth_results(
+                [_single_line_header(v) for v in email_msg.get_all(key, [])]
+            )
+        elif key == "From":
+            headers.extend(imported_from_headers(email_msg))
+            continue
+        elif key in _RECIPIENT_HEADERS:
+            values = [_single_line_header(v) for v in email_msg.get_all(key, [])]
+        else:
+            values = [_single_line_header(email_msg[key])]
+        headers.extend(f"{key}: {value}" for value in values)
+    # Locally computed, never copied from an incoming header.
+    if digest := mime_digest(email_msg):
+        headers.append(f"X-Gptmail-Mime-Digest: {digest}")
+    body = _stored_body(email_msg).replace("\0", "").replace("\r\n", "\n")
+    return "\n".join(headers) + "\n\n" + body
 
 
 def _bare_address(header: str) -> str:
@@ -1563,7 +1611,7 @@ class AgentEmail:
 
                 plain_text = body
                 html_body = markdown.markdown(
-                    fix_list_spacing(body),
+                    widen_nested_lists(fix_list_spacing(body)),
                     extensions=["extra", "codehilite", "sane_lists"],
                     # guess_lang triggers pygments' guess_lexer on every
                     # untagged code block, which raises KeyError on a broken
@@ -2451,17 +2499,8 @@ class AgentEmail:
         msg_date = _dedup_date(date_str)
 
         # Get message body for content comparison
-        if email_msg.is_multipart():
-            # Same extraction as the stored body, so a resynced copy compares equal.
-            body = _body_text(email_msg) or ""
-        else:
-            body = (
-                _part_text(email_msg)
-                if isinstance(email_msg, EmailMessage)
-                else email_msg.get_payload(decode=True)
-            )
-            if isinstance(body, bytes):
-                body = body.decode("utf-8", errors="replace")
+        # Same extraction as the stored body, so a resynced copy compares equal.
+        body = _stored_body(email_msg)
 
         # Fingerprint the whole body for comparison (ignore whitespace differences)
         body_snippet = _body_dedup_snippet(body) if body else ""
@@ -2766,55 +2805,7 @@ class AgentEmail:
                         )
                         continue
 
-                    # Convert to markdown format. Keep envelope/Cc/Bcc so a
-                    # transport-stripped BCC remains attributable after import.
-                    headers = []
-                    for key in _SYNC_HEADERS:
-                        if key not in email_msg:
-                            continue
-                        if key == "Authentication-Results":
-                            values = _receiver_auth_results(
-                                [_single_line_header(v) for v in email_msg.get_all(key, [])]
-                            )
-                        elif key == "From":
-                            headers.extend(imported_from_headers(email_msg))
-                            continue
-                        elif key in _RECIPIENT_HEADERS:
-                            values = [_single_line_header(v) for v in email_msg.get_all(key, [])]
-                        else:
-                            values = [_single_line_header(email_msg[key])]
-                        headers.extend(f"{key}: {value}" for value in values)
-
-                    # Locally computed, never copied from an incoming header.
-                    if digest := mime_digest(email_msg):
-                        headers.append(f"X-Gptmail-Mime-Digest: {digest}")
-                    # Handle multipart messages
-                    if email_msg.is_multipart():
-                        multipart_body = _body_text(email_msg)
-                        if multipart_body is None:
-                            print(f"Warning: No text content found in {message_id}")
-                            multipart_body = ""
-                        body = multipart_body
-                    else:
-                        # Single part message
-                        if isinstance(email_msg, EmailMessage):
-                            body = _part_text(email_msg)
-                        else:
-                            body = email_msg.get_payload(decode=True)
-                            if isinstance(body, bytes):
-                                body = body.decode("utf-8", errors="replace")
-
-                    # Ensure body is a string
-                    if isinstance(body, bytes):
-                        body = body.decode("utf-8", errors="replace")
-                    elif not isinstance(body, str):
-                        body = str(body)
-
-                    # Remove null bytes and normalize newlines
-                    body = body.replace("\0", "").replace("\r\n", "\n")
-
-                    # Combine into markdown format
-                    content = "\n".join(headers) + "\n\n" + body
+                    content = _stored_form(email_msg)
 
                     # Ensure the directory exists
                     save_dir.mkdir(parents=True, exist_ok=True)
@@ -2948,7 +2939,7 @@ class AgentEmail:
 
                 # Write to maildir cur/ directory (for read messages)
                 dest_file = dest_maildir / "cur" / filename
-                write_private_text(dest_file, content)
+                write_private_text(dest_file, as_mime(content))
 
                 success += 1
 
@@ -3009,31 +3000,18 @@ class AgentEmail:
                     continue
 
                 try:
-                    # Read maildir content
-                    content = maildir_file.read_text(encoding="utf-8")
-
-                    # Parse to extract Message-ID
-                    # Split headers and body
-                    if "\n\n" not in content:
-                        print(f"Invalid format (no header/body separator): {maildir_file.name}")
+                    raw = maildir_file.read_bytes()
+                    email_msg = message_from_bytes(raw, policy=IMPORT_POLICY)
+                    if not email_msg.keys():
+                        print(f"Invalid format (no mail headers): {maildir_file.name}")
                         failed += 1
                         continue
-
-                    headers_part, _ = content.split("\n\n", 1)
-
-                    # Extract Message-ID
-                    message_id = None
-                    for line in headers_part.split("\n"):
-                        if line.lower().startswith("message-id:"):
-                            message_id = line.split(":", 1)[1].strip()
-                            # Remove angle brackets if present
-                            message_id = message_id.strip("<>")
-                            break
-
+                    message_id = _single_line_header(email_msg["Message-ID"] or "")
                     if not message_id:
-                        print(f"No Message-ID found: {maildir_file.name}")
-                        failed += 1
-                        continue
+                        message_id = generated_message_id(email_msg, raw)
+                        del email_msg["Message-ID"]
+                        email_msg["Message-ID"] = message_id
+                    content = _stored_form(email_msg)
 
                     # Generate filename from message ID
                     filename = self._format_filename(message_id)

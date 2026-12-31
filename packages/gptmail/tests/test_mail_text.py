@@ -1,0 +1,200 @@
+"""Mail content stays readable when it is stored, imported, exported or sent."""
+
+from __future__ import annotations
+
+from email import message_from_bytes, policy
+from email.message import EmailMessage
+from pathlib import Path
+
+import markdown
+import pytest
+from gptmail.lib import AgentEmail, _same_stored_message, fix_list_spacing
+from gptmail.mail_text import add_notes, as_mime, widen_nested_lists, without_notes
+
+PDF = b"%PDF-1.4\n"
+
+
+@pytest.fixture
+def mail(tmp_path: Path) -> AgentEmail:
+    for folder in ("inbox", "sent", "archive", "drafts", "filters"):
+        (tmp_path / "ws" / "email" / folder).mkdir(parents=True)
+    return AgentEmail(str(tmp_path / "ws"), own_email="test@example.com")
+
+
+def _message(mid: str, body: str | None = None, **headers: str) -> EmailMessage:
+    msg = EmailMessage()
+    msg["From"] = "Erik <erik@example.com>"
+    msg["To"] = "test@example.com"
+    msg["Subject"] = headers.pop("subject", "Möte på fredag")
+    msg["Date"] = "Wed, 30 Dec 2026 10:00:00 +0100"
+    msg["Message-ID"] = f"<{mid}@example.com>"
+    if body is not None:
+        msg.set_content(body)
+    return msg
+
+
+def _maildir(root: Path, *messages: bytes) -> Path:
+    for folder in ("cur", "new", "tmp"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+    for number, raw in enumerate(messages):
+        (root / "cur" / f"{number}.host:2,S").write_bytes(raw)
+    return root
+
+
+def _imported(mail: AgentEmail, tmp_path: Path, msg: EmailMessage, how: str) -> str:
+    source = _maildir(tmp_path / "source", bytes(msg))
+    if how == "sync":
+        mail.external_maildir_folders["inbox"] = source
+        mail.sync_from_maildir("inbox")
+    else:
+        assert mail.import_from_maildir(source, "inbox")["success"] == 1
+    (stored,) = (mail.email_dir / "inbox").glob("*.md")
+    return stored.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("how", ["sync", "import"])
+def test_encoded_mail_is_stored_decoded(mail: AgentEmail, tmp_path: Path, how: str) -> None:
+    msg = _message("b64")
+    msg.set_content("Hej Bob, vi ses på fredag\n", cte="base64")
+    stored = _imported(mail, tmp_path, msg, how)
+    assert "Subject: Möte på fredag\n" in stored
+    assert stored.endswith("\n\nHej Bob, vi ses på fredag\n")
+
+
+def test_import_gives_mail_without_an_id_one_and_refuses_other_files(
+    mail: AgentEmail, tmp_path: Path
+) -> None:
+    msg = _message("x", "From a scanner\n")
+    del msg["Message-ID"]
+    source = _maildir(tmp_path / "source", bytes(msg), b"\njust some text\n")
+    result = mail.import_from_maildir(source, "inbox")
+    assert (result["success"], result["failed"]) == (1, 1)
+    assert mail.import_from_maildir(source, "inbox")["skipped"] == 1
+
+
+@pytest.mark.parametrize("how", ["sync", "import"])
+def test_left_out_parts_are_named(mail: AgentEmail, tmp_path: Path, how: str) -> None:
+    msg = _message("files", "See attached.\n")
+    msg.add_alternative("<p>See attached.</p>", subtype="html")
+    msg.add_attachment(PDF, maintype="application", subtype="pdf", filename="inv\x07 [1].pdf")
+    msg.add_attachment(_message("inner", "secret text\n", subject="Old thread"))
+    msg.add_attachment(b"sig", maintype="application", subtype="pgp-signature", filename="s.asc")
+    body = _imported(mail, tmp_path, msg, how).partition("\n\n")[2]
+    text, notes = body.split("\n\n")
+    assert text == "See attached."
+    first, second = notes.strip().split("\n")
+    assert first == "[attachment not stored: inv [1].pdf, application/pdf, 9 bytes]"
+    assert second.startswith("[forwarded message not stored: Old thread, message/rfc822, ")
+    assert "secret text" not in body
+
+
+def test_forwarded_mail_in_an_unknown_charset_is_not_lost(mail: AgentEmail, tmp_path: Path) -> None:
+    msg = _message("fwd", "FYI\n")
+    inner = _message("inner", "hej\n", subject="Old thread")
+    inner.replace_header("Content-Type", "text/plain; charset=unknown-8bit")
+    inner.set_payload("hej \udce5\n")
+    msg.add_attachment(inner)
+    raw = bytes(msg)
+    source = _maildir(tmp_path / "source", raw)
+    mail.external_maildir_folders["inbox"] = source
+    mail.sync_from_maildir("inbox")
+    (stored,) = (mail.email_dir / "inbox").glob("*.md")
+    assert "[forwarded message not stored: Old thread, message/rfc822" in stored.read_text()
+
+
+def test_a_mail_that_is_only_a_file_is_not_stored_as_text(mail: AgentEmail, tmp_path: Path) -> None:
+    msg = _message("scan")
+    msg.set_content(PDF, maintype="application", subtype="pdf", filename="scan.pdf")
+    body = _imported(mail, tmp_path, msg, "sync").partition("\n\n")[2]
+    assert body == "[attachment not stored: scan.pdf, application/pdf, 9 bytes]\n"
+
+
+def test_plain_and_html_of_the_same_text_get_no_note(mail: AgentEmail, tmp_path: Path) -> None:
+    msg = _message("both", "Hello\n")
+    msg.add_alternative("<p>Hello</p>", subtype="html")
+    assert "not stored" not in _imported(mail, tmp_path, msg, "sync")
+
+
+def test_a_copy_stored_before_the_notes_is_the_same_message() -> None:
+    note = "[attachment not stored: a.pdf, application/pdf, 9 bytes]"
+    old = "Subject: s\n\nSee attached.\n"
+    new = "Subject: s\n\n" + add_notes("See attached.\n", [note])
+    assert _same_stored_message(old, new)
+    assert not _same_stored_message(old.replace("See", "Do not see"), new)
+    # Only lines at the end, in our form.
+    assert without_notes(f"{note} is what it said") == f"{note} is what it said"
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body", "subtype"),
+    [
+        ('text/plain; charset="iso-8859-1"', "Vi ses på mötet\n", "plain"),
+        ('multipart/alternative; boundary="b"', "Vi ses på mötet\n", "plain"),
+        ('multipart/alternative; boundary="b"', "<div>på mötet</div>\n", "html"),
+        ("text/html", "<!-- a --> " * 5000 + "<p>x</p>\n", "html"),
+        ("text/html", "<!-- a --> " * 5000 + "text\n", "plain"),
+        # Drafts are Markdown under this type.
+        ("text/html; charset=utf-8", "# På mötet\n\n- ett\n", "plain"),
+        ("text/plain", "<a@example.com> wrote about mötet\n", "plain"),
+    ],
+)
+def test_exported_mail_is_readable(
+    mail: AgentEmail, tmp_path: Path, content_type: str, body: str, subtype: str
+) -> None:
+    head = (
+        f"MIME-Version: 1.0\nSubject: S\nMessage-ID: <e@example.com>\nContent-Type: {content_type}"
+    )
+    (mail.email_dir / "inbox" / "e.md").write_text(f"{head}\n\n{body}", encoding="utf-8")
+    mail.export_to_maildir("inbox", tmp_path / "out")
+    (exported,) = (tmp_path / "out" / "cur").iterdir()
+    msg = message_from_bytes(exported.read_bytes(), policy=policy.default)
+    assert msg.get_content_type() == f"text/{subtype}"
+    assert msg.get_content() == body
+    assert len(msg.get_all("Content-Type")) == len(msg.get_all("MIME-Version")) == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Subject: s\nContent-Type: text/plain;\n charset=utf-8\n"
+        "Content-Transfer-Encoding: base64\n\nSGVq\n",
+        'Subject: s\nContent-Type: multipart/mixed;\n boundary="b"\n\n'
+        "--b\nContent-Type: text/plain\n\nHej\n--b--\n",
+    ],
+)
+def test_mail_kept_as_it_came_is_exported_unchanged(raw: str) -> None:
+    assert as_mime(raw) == raw
+
+
+def _html(text: str) -> str:
+    html = markdown.markdown(
+        widen_nested_lists(fix_list_spacing(text)), extensions=["extra", "codehilite", "sane_lists"]
+    )
+    return "".join(html.split())
+
+
+@pytest.mark.parametrize("unit", [2, 3, 4])
+def test_nested_lists_keep_their_levels(unit: int) -> None:
+    one, two = " " * unit, " " * 2 * unit
+    html = _html(f"Food:\n- fruit\n{one}- apple\n{two}- red\n{one}- pear\n- bread\n")
+    assert html == (
+        "<p>Food:</p><ul><li>fruit<ul><li>apple<ul><li>red</li></ul></li><li>pear</li></ul></li>"
+        "<li>bread</li></ul>"
+    )
+
+
+def test_numbered_list_with_bullets_under_it() -> None:
+    html = _html("1. one\n   - a\n   - b\n2. two\n")
+    assert html == "<ol><li>one<ul><li>a</li><li>b</li></ul></li><li>two</li></ol>"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "```\n- a\n  - b\n```\n",
+        "Code:\n\n    - a\n      - b\n",
+        "- a\n- b\n\nText\n",
+    ],
+)
+def test_other_text_is_left_alone(text: str) -> None:
+    assert widen_nested_lists(text) == text
