@@ -43,6 +43,7 @@ def run_minutes(
 
     An unread run gets the mean of up to NEAREST reads of its kind on each side in time.
     The mean of the whole period would carry a saving back into the weeks before it.
+    Reads from before ``start`` count too, so a run costs the same in every period.
     """
     rows = [
         dict(row)
@@ -53,11 +54,15 @@ def run_minutes(
         )
     ]
     read: dict[tuple, tuple[list[str], list[float]]] = defaultdict(lambda: ([], []))
-    for row in rows:
-        if row["minutes"] is not None:
-            times, minutes = read[row["workflow"], row["stage"], row["outcome"]]
-            times.append(row["created"])
-            minutes.append(row["minutes"])
+    for row in db.execute(
+        f"SELECT created, minutes, {KIND} AS outcome FROM runs "
+        f"WHERE repo = ? AND created < ? AND minutes IS NOT NULL AND {COSTS} "
+        "ORDER BY created",
+        (repo, end),
+    ):
+        times, minutes = read[row["workflow"], row["stage"], row["outcome"]]
+        times.append(row["created"])
+        minutes.append(row["minutes"])
     for row in rows:
         row["estimated"] = row["minutes"] is None
         if row["estimated"]:
