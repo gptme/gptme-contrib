@@ -19,6 +19,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from gptme.dirs import get_data_dir
 from gptme.tools.base import ToolSpec
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,11 @@ def _run_claude(
         )
 
 
+def _session_log(session_id: str) -> Path:
+    """Where a background session's output is kept."""
+    return get_data_dir() / "claude-code" / f"{Path(session_id).name}.log"
+
+
 def _run_background(
     prompt: str,
     work_dir: Path,
@@ -114,12 +120,20 @@ def _run_background(
     """Run Claude Code in background tmux session."""
     session_id = f"claude_code_{uuid.uuid4().hex[:8]}"
 
-    # Create tmux session with the command
-    cmd = f"cd {shlex.quote(str(work_dir))} && timeout {timeout} claude -p {shlex.quote(prompt)}"
+    # tmux drops a session's output when its command ends, so keep it in a file.
+    log = _session_log(session_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    script = (
+        f"{{ timeout {timeout} claude -p {shlex.quote(prompt)}; code=$?; "
+        f'echo; echo "[finished with exit code $code]"; }} 2>&1 | tee {shlex.quote(str(log))}'
+    )
+    # sh by name: tmux would use the login shell, which may not be a POSIX one.
+    command = ["sh", "-c", script]
 
     try:
         subprocess.run(
-            ["tmux", "new-session", "-d", "-s", session_id, cmd],
+            ["tmux", "new-session", "-d", "-s", session_id, "-c", str(work_dir)]
+            + command,
             check=True,
         )
         return (
@@ -134,7 +148,7 @@ def _run_background(
 def analyze(
     prompt: str,
     workspace: str | None = None,
-    timeout: int = 600,
+    timeout: int | None = None,
     background: bool = False,
 ) -> ClaudeCodeResult | str:
     """
@@ -146,7 +160,7 @@ def analyze(
     Args:
         prompt: Analysis task description
         workspace: Directory to analyze (defaults to current directory)
-        timeout: Maximum time in seconds (default: 10 minutes)
+        timeout: Maximum time in seconds (default: 4 minutes, or 10 in the background)
         background: If True, run in tmux and return session ID
 
     Returns:
@@ -163,6 +177,9 @@ def analyze(
         analyze("Identify critical untested code paths.")
     """
     work_dir = Path(workspace) if workspace else Path.cwd()
+
+    if timeout is None:
+        timeout = 600 if background else 240
 
     # Warn about long sync calls
     if not background and timeout > 240:
@@ -371,7 +388,11 @@ def check_session(session_id: str) -> str:
             capture_output=True,
         )
 
+        log = _session_log(session_id)
         if has_result.returncode != 0:
+            if log.exists():
+                output = log.read_text(encoding="utf-8", errors="replace").strip()
+                return f"Session {session_id} has ended. Its output:\n\n{output}"
             return f"Session {session_id} not found (may have completed)"
 
         # Capture current output

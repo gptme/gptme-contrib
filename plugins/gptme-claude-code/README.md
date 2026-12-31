@@ -68,11 +68,11 @@ kill_session("claude_code_a1b2c3d4")
 
 | Function | Default timeout | Notes |
 |----------|-----------------|-------|
-| `analyze(prompt, workspace=None, timeout=600, background=False)` | 600s | Sync calls with `timeout >= 300` raise `ValueError` (to avoid blocking the session and losing the prompt cache) — pass `background=True` or a shorter `timeout` |
+| `analyze(prompt, workspace=None, timeout=None, background=False)` | 240s, 600s in the background | Sync calls with `timeout >= 300` raise `ValueError` (to avoid blocking the session and losing the prompt cache) — pass `background=True` or a shorter `timeout` |
 | `ask(question, workspace=None, timeout=300, background=False)` | 300s | |
 | `fix(issue, workspace=None, timeout=600, background=False, auto_commit=False)` | 600s | Tells Claude Code not to commit unless `auto_commit=True` |
 | `implement(feature, workspace=None, timeout=900, background=False, use_worktree=False, branch_name=None)` | 900s | `use_worktree=True` instructs Claude Code to work in `../worktree-<branch>` on a new branch |
-| `check_session(session_id)` | | Shows tmux pane output for a background run |
+| `check_session(session_id)` | | Shows the output of a background run, also after it has ended |
 | `kill_session(session_id)` | | Kills a background run |
 
 `workspace` defaults to the current directory. Sync calls return a result with
@@ -84,6 +84,8 @@ containing the tmux session ID (`claude_code_<8 hex>`).
 - Authentication, model choice and billing are whatever your `claude` CLI is
   configured with; this plugin passes no model or permission flags.
 - Background runs are wrapped in `timeout <seconds>` inside tmux.
+- The output of a background run is kept in `claude-code/<session ID>.log` in gptme's data directory
+  (by default `~/.local/share/gptme/`).
 
 ## License
 
