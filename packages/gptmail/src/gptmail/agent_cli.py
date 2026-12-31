@@ -58,6 +58,7 @@ from gptmail.agent_hosts import (
     entry_key,
     for_this_host,
     is_own_message,
+    named_entries,
     peer_entries,
     require_known_host,
     require_own_host,
@@ -2181,7 +2182,12 @@ def _fetch_from_agent(
         "Useful for pull-only recipients (e.g. humans) checking from a different host."
     ),
 )
-@click.option("--from", "from_agent", default=None, help="Fetch only from this registered agent.")
+@click.option(
+    "--from",
+    "from_agent",
+    default=None,
+    help="Fetch only from this agent (all its machines), or one NAME@HOST.",
+)
 @click.option("--mailbox", default="default", show_default=True, help="Mailbox to fetch into.")
 @click.option(
     "--all-mailboxes",
@@ -2237,12 +2243,12 @@ def pull(
         gptmail agent pull --notify-cmd "sh -c 'notify-send gptmail \"$SUMMARY\"'"
     """
     agents = _load_agents()
+    self_name = (as_recipient or _self_name()).lower()
     if from_agent is not None:
         from_agent = from_agent.strip().lower()
-        if from_agent not in agents:
+        agents = named_entries(agents, from_agent, self_name)
+        if not agents:
             raise click.BadParameter(f"unknown agent '{from_agent}'", param_hint="--from")
-        agents = {from_agent: agents[from_agent]}
-    self_name = (as_recipient or _self_name()).lower()
     mailboxes = _selected_mailboxes(mailbox, all_mailboxes)
     remote_mailboxes = [] if all_mailboxes else mailboxes
 
@@ -2417,7 +2423,8 @@ def status(mailbox: str, all_mailboxes: bool) -> None:
     "from_agents",
     default=None,
     help=(
-        "Comma-separated list of agents to watch (default: all SSH-reachable agents; "
+        "Comma-separated list of agents to watch, each with all its machines unless given "
+        "as NAME@HOST (default: all SSH-reachable agents; "
         "with --thread, the watched message's recipient when it is in the local outbox)."
     ),
 )
@@ -2521,12 +2528,15 @@ def watch(
         mailbox = "default"
 
     # Build the set of agents to watch.
+    names: list[str] = []
     if from_agents:
         names = [a.strip().lower() for a in from_agents.split(",") if a.strip()]
-        unknown = [n for n in names if n not in agents]
-        for u in unknown:
-            click.echo(f"Warning: unknown agent '{u}' in --from, skipping.", err=True)
-        watch_agents = {n: agents[n] for n in names if n in agents}
+        watch_agents = {}
+        for name in names:
+            entries = named_entries(agents, name, recipient)
+            if not entries:
+                click.echo(f"Warning: unknown agent '{name}' in --from, skipping.", err=True)
+            watch_agents.update(entries)
     else:
         watch_agents = peer_entries(agents, recipient)
 
@@ -2602,6 +2612,16 @@ def watch(
         key = entry_key(agents, name, meta.get("from_host"))
         return key if key in watch_agents else name
 
+    def _reports_by_push(sender: str) -> bool:
+        """Whether only the local inbox shows this sender's mail. A push that names no
+        listed machine counts for the plain name if one of its machines pushes."""
+        if sender in watch_agents:
+            return sender not in ssh_agents
+        return (not names or sender in names) and any(
+            base_name(key) == sender and cfg.get("delivery") == "receive-only"
+            for key, cfg in watch_agents.items()
+        )
+
     reported: set[str] = set()
     local_baseline: set[str] = set()
 
@@ -2621,11 +2641,7 @@ def watch(
             sender = _watched_key(meta)
             # SSH-polled peers are reported by their remote baseline below,
             # even if they also SCP-push a local copy during migration.
-            if (
-                sender not in watch_agents
-                or sender in ssh_agents
-                or not _addressed_to(meta, recipient)
-            ):
+            if not _reports_by_push(sender) or not _addressed_to(meta, recipient):
                 continue
             subject = sanitize_single_line(meta.get("subject", ""))
             click.echo(f"NEW message from {sender}: {subject} ({path.name})")
@@ -2660,7 +2676,7 @@ def watch(
                 path.parent in local_inboxes
                 and not is_own_message(meta, recipient)
                 and not meta.get("receipt_for")
-                and (from_agents is None or sender in watch_agents)
+                and (from_agents is None or sender in watch_agents or base_name(sender) in names)
                 and _addressed_to(meta, recipient)
                 and for_this_host(meta, recipient)
             ):
