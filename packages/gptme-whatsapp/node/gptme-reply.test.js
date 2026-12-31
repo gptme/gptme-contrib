@@ -93,7 +93,7 @@ test('<think> later in the message is ordinary text', () => {
 
 // The footer gptme writes before the closing tag of a signed Anthropic block.
 const signed = (thought) => `<think>\n${thought}\n<!-- think-sig: AAAA== -->\n`
-    + '<!-- think-sig: chars=40 crc32=1a2b3c4d -->\n</think>\n\n';
+    + `<!-- think-sig: chars=${Array.from(thought).length} crc32=1a2b3c4d -->\n</think>\n\n`;
 
 test('reasoning that quotes a think tag is dropped to its real end', () => {
     for (const thought of ['What does </think> mean?\nLet me see.', 'An example:\n<think>\nhm\n</think>\nOK.']) {
@@ -116,7 +116,16 @@ test('redacted thinking is not part of the reply', () => {
 test('signed thinking between two texts is dropped and both texts are kept', () => {
     assert.equal(extractReply(msg('assistant', `${signed('one')}First.${signed('two')}Second.`)),
         'First.\n\nSecond.');
+    // The thought may quote a think tag or hold characters outside the BMP.
+    const quoting = signed('An example 🧠:\n<think>\nhm\n</think>\nOK.');
+    assert.equal(extractReply(msg('assistant', `First.${quoting}Second.`)), 'First.\n\nSecond.');
     // A literal tag before the block is not its start.
-    assert.equal(extractReply(msg('assistant', `Write:\n<think>\nyour idea\n${signed('two')}Second.`)),
-        'Write:\n<think>\nyour idea\n\n\nSecond.');
+    assert.equal(extractReply(msg('assistant', `Write <think>\nhere.${signed('two')}Second.`)),
+        'Write <think>\nhere.\n\nSecond.');
+});
+
+test('an example of the format in the answer is kept', () => {
+    const example = 'It looks like this:\n```txt\n<think>\n…\n<!-- think-sig: SIG -->\n'
+        + '<!-- think-sig: chars=123 crc32=1a2b3c4d -->\n</think>\n<think redacted>\n\n</think redacted>\n```';
+    assert.equal(extractReply(msg('assistant', example)), example);
 });

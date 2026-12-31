@@ -33,10 +33,6 @@ function jsonEnd(content, start) {
 
 // gptme signs Anthropic thinking with one or two comments just before the closing tag.
 const FOOTER = String.raw`(?:<!-- think-sig: [^>]* -->\n){1,2}`;
-// A signed block anywhere. It cannot span a second opener, so a literal
-// `<think>` line earlier in the text is not taken for its start.
-const SIGNED_BLOCK = new RegExp(
-    String.raw`<(think|thinking)>\n(?:(?!<(?:think|thinking)>\n)[\s\S])*?${FOOTER}</\1>`, 'g');
 
 /** The offset just after the reasoning block that `opener` starts, or -1. */
 function thinkingEnd(text, [opener, tag, newline]) {
@@ -53,20 +49,43 @@ function thinkingEnd(text, [opener, tag, newline]) {
 }
 
 /**
- * Drop the model's reasoning, which gptme keeps in the message content: a
- * leading `<think>…</think>` span, signed spans anywhere (a model can think
- * again between two texts) and empty `<think redacted>` spans. An unsigned
- * `<think>` later in the text is ordinary prose; an unterminated leading one is
- * cut-off reasoning.
+ * Drop signed blocks wherever they are: a model can think again between two
+ * texts. The signature records the length of the thought in characters, so the
+ * block's start is known exactly even when the thought quotes a think tag, and
+ * an example of the format in the answer, whose length won't match, is kept.
+ */
+function withoutSignedBlocks(text) {
+    const footers = /\n<!-- think-sig: [^>]* -->\n<!-- think-sig: chars=(\d+) crc32=\w+ -->\n<\/(think|thinking)>/g;
+    let result = '';
+    let cursor = 0;
+    for (const footer of text.matchAll(footers)) {
+        const before = text.slice(cursor, footer.index);
+        // gptme counts code points; a JavaScript string counts UTF-16 units.
+        const points = Array.from(before);
+        const thought = points.slice(Math.max(0, points.length - Number(footer[1]))).join('');
+        const opener = `<${footer[2]}>\n`;
+        const start = before.length - thought.length - opener.length;
+        if (start < 0 || !before.startsWith(opener, start)) continue;
+        result += before.slice(0, start);
+        cursor = footer.index + footer[0].length;
+    }
+    return result + text.slice(cursor);
+}
+
+/**
+ * Drop the model's reasoning, which gptme keeps in the message content: leading
+ * `<think>…</think>` spans, including redacted ones, and signed spans anywhere.
+ * An unsigned `<think>` later in the text is ordinary prose; an unterminated
+ * leading one is cut-off reasoning.
  */
 function withoutThinking(content) {
-    const leading = /^\s*<(think|thinking)>(\n?)/;
-    let text = content.replace(/<think redacted>\s*<\/think redacted>/g, '');
+    const leading = /^\s*<(think|thinking|think redacted)>(\n?)/;
+    let text = content;
     for (let m = leading.exec(text); m; m = leading.exec(text)) {
         const end = thinkingEnd(text, m);
         text = end === -1 ? '' : text.slice(end);
     }
-    return text.replace(SIGNED_BLOCK, '');
+    return withoutSignedBlocks(text);
 }
 
 /** Strip complete structured calls, not their argument lines or code examples. */
