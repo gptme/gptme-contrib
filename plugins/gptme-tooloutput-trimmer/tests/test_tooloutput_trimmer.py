@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from gptme.message import Message
 
 # Add plugin source to path once at module load.
@@ -179,6 +180,18 @@ def test_is_tool_output_message_respects_raw_prefixes() -> None:
 
     # With a non-matching raw_prefix, should still be eligible.
     assert _is_tool_output_message(msg, max_output_chars=200, raw_prefixes=("diff ",))
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["Ran allowlisted command: `cat a.py`", "Executed code block (kernel)."],
+)
+def test_every_header_of_gptme_is_eligible(header: str) -> None:
+    msg = _msg("system", f"{header}\n\n" + "x" * 300)
+    assert _is_tool_output_message(msg, max_output_chars=200, raw_prefixes=())
+
+    raw = _is_tool_output_message(msg, max_output_chars=200, raw_prefixes=("cat ",))
+    assert raw is ("cat" not in header)
 
 
 def test_get_trimmer_config_coerces_single_raw_prefix_string() -> None:
