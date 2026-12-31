@@ -867,6 +867,7 @@ def test_browser_act_says_that_an_exclusion_is_not_supported(
         ('- button "Sign up" [ref=e1]\n', "click the button", "[ref=e1]"),
         ('- button "Sign up" [ref=e1]\n', "click the button on this page", "[ref=e1]"),
         ('- button "Don\'t save" [ref=e1]\n', "press the button", "[ref=e1]"),
+        ('- link "Sign up" [ref=e1]\n', "open the link", "[ref=e1]"),
         # The action word is itself the label.
         ('- button "Submit" [ref=e1]\n', "submit", "[ref=e1]"),
         # The requested action is there, next to its opposite (#4300).

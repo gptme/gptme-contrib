@@ -316,8 +316,11 @@ def _means_otherwise(query: str, name: str) -> bool:
     "out", "off", "up" or "down" the name lacks, is refused, never guessed at.
     """
     q_words, n_words = _words(query), _words(name)
-    if set(q_words) <= _POINTING_WORDS | _FILLER_WORDS | _ROLE_WORDS:
-        return False  # "click the button" names no action to contradict
+    generic = _FILLER_WORDS | _ROLE_WORDS
+    if set(q_words) <= generic | _ACTION_WORDS and not (
+        set(q_words) & set(n_words) - generic
+    ):
+        return False  # "open the link" names no part of a label to contradict
     label = _requested_label(q_words)
     # "sign in" for "Sign in or sign up": the label holds the whole request.
     quoted = _contains(n_words, label)
