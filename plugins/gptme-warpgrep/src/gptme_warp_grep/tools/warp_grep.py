@@ -286,6 +286,51 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
     return None
 
 
+# Standalone PCRE2 front ends whose compile errors can be told apart from every
+# other failure (missing engine, bad option, unreadable file). Each entry is the
+# command prefix plus a pattern for the error line that only a rejected pattern
+# produces.
+_PCRE_VALIDATORS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
+    (
+        ("rg", "--no-config", "-P", "-e"),
+        re.compile(
+            r"^(?:rg: )?PCRE2: error compiling pattern at offset \d+: .+$", re.M
+        ),
+    ),
+    (
+        ("pcre2grep", "-e"),
+        re.compile(r"^(?:pcre2grep: )?Failed to compile regex: .+$", re.M),
+    ),
+)
+
+
+def _check_pcre_syntax(pattern: str) -> tuple[str, str]:
+    """Ask a real PCRE2 engine whether ``pattern`` compiles.
+
+    Returns ``("invalid", message)`` when an engine rejected the pattern,
+    ``("valid", "")`` when one accepted it, and ``("unknown", "")`` when none
+    was usable. Git's ERE fallback cannot do this: ``root)|original`` is valid
+    ERE and invalid PCRE. Only a recognised compile error counts as a rejection,
+    so a missing engine or any other failure never invents a verdict.
+    """
+    for command, compile_error in _PCRE_VALIDATORS:
+        try:
+            probe = subprocess.run(
+                [*command, pattern, os.devnull],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        message = compile_error.search(probe.stderr)
+        if probe.returncode == 2 and message:
+            return "invalid", message[0]
+        if probe.returncode in (0, 1) and not probe.stderr.strip():
+            return "valid", ""
+    return "unknown", ""
+
+
 def _to_extended_regex(pattern: str) -> str:
     """Translate common character classes, rejecting unsupported escapes.
 
@@ -498,18 +543,32 @@ class LocalProvider:
                 ):
                     # Git without Perl regexes, or a file they can't read (older git
                     # stops at invalid UTF-8).
-                    try:
-                        extended_pattern = _to_extended_regex(pattern)
-                    except ValueError as translation_error:
-                        result.stderr += f"\n{translation_error}"
+                    pcre_status, pcre_detail = _check_pcre_syntax(pattern)
+                    extended_pattern: str | None = None
+                    if pcre_status == "invalid":
+                        # ERE may accept this pattern with another meaning, so a
+                        # match would answer a question the model never asked.
+                        result = subprocess.CompletedProcess(
+                            result.args, 128, "", f"invalid PCRE pattern: {pcre_detail}"
+                        )
                     else:
+                        try:
+                            extended_pattern = _to_extended_regex(pattern)
+                        except ValueError as translation_error:
+                            result.stderr += f"\n{translation_error}"
+                    if extended_pattern is not None:
                         retry = git_grep("-E", extended_pattern)
                         # If both fail, "no Perl regexes" says nothing about the pattern.
                         if retry.returncode in (0, 1) or "USE_LIBPCRE" in result.stderr:
                             result = retry
+                            syntax_note = (
+                                "the pattern is valid PCRE"
+                                if pcre_status == "valid"
+                                else "PCRE syntax could not be validated"
+                            )
                             fallback_warning = (
-                                "search may be incomplete: using ERE fallback; PCRE syntax "
-                                "could not be validated and ERE semantics can differ. "
+                                f"search may be incomplete: using ERE fallback; {syntax_note} "
+                                "and ERE semantics can differ. "
                                 "Unicode character classes differ: \\d matches only "
                                 "ASCII digits, and \\w, \\s and [[:class:]] follow the "
                                 "C library's locale rather than Unicode."

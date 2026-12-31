@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 from gptme_warp_grep.tools.warp_grep import (
     LocalProvider,
+    _check_pcre_syntax,
     format_analyse_tree,
     format_tool_result,
     format_turn_message,
@@ -676,10 +677,178 @@ class TestLocalProvider:
         monkeypatch.setattr(
             "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
         )
+        # No PCRE2 engine to ask: the fallback runs and says it could not check.
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep._check_pcre_syntax",
+            lambda pattern: ("unknown", ""),
+        )
         result = LocalProvider(tmp_path).grep(pattern, ".")
         assert result["lines"] == ["app.py:1:original"]
-        assert "PCRE syntax" in result["warning"]
+        assert "PCRE syntax could not be validated" in result["warning"]
         assert "incomplete" in result["warning"]
+
+    @staticmethod
+    def _git_repo_without_pcre(tmp_path, monkeypatch, engine_error, validators=None):
+        """A git repo whose `git grep -P` fails; other commands run for real.
+
+        ``validators`` maps a command name to a (returncode, stderr) answer, or
+        to None for "not installed". Unlisted commands run for real.
+        """
+        (tmp_path / "app.py").write_text("root)\noriginal\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "git" and "-P" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, "", engine_error)
+            if cmd[0] in (validators or {}):
+                answer = validators[cmd[0]]
+                if answer is None:
+                    raise FileNotFoundError(cmd[0])
+                return subprocess.CompletedProcess(cmd, answer[0], "", answer[1])
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", run)
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.skipif(
+        _check_pcre_syntax("a") != ("valid", ""),
+        reason="needs ripgrep built with PCRE2",
+    )
+    @pytest.mark.parametrize(
+        "engine_error",
+        [
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "pattern, valid, lines",
+        [
+            ("root)|original", False, None),
+            ("root)", False, None),
+            ("(?<=a+)b", False, None),
+            ("original", True, [2]),
+            ("orig(inal)?", True, [2]),
+            ("", True, [1, 2]),
+            (r"^\w+$", True, [2]),
+        ],
+    )
+    def test_grep_without_pcre_tells_invalid_patterns_from_results(
+        self, tmp_path, monkeypatch, engine_error, pattern, valid, lines
+    ):
+        self._git_repo_without_pcre(tmp_path, monkeypatch, engine_error)
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        if not valid:
+            assert result["lines"] == []
+            assert result["error"].startswith(
+                "search failed, results unknown: invalid PCRE pattern: "
+            )
+            assert "warning" not in result
+        else:
+            assert "error" not in result
+            assert [int(line.split(":")[1]) for line in result["lines"]] == lines
+            assert "valid PCRE" in result["warning"]
+            assert "incomplete" in result["warning"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.skipif(
+        _check_pcre_syntax("a") != ("valid", ""),
+        reason="needs ripgrep built with PCRE2",
+    )
+    def test_search_loop_reports_invalid_pcre_without_pcre_git(
+        self, tmp_path, monkeypatch
+    ):
+        self._git_repo_without_pcre(
+            tmp_path,
+            monkeypatch,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+        )
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            side_effect=[
+                "<tool_call>grep 'root)|original' .</tool_call>",
+                "<tool_call>finish app.py</tool_call>",
+            ],
+        ) as api:
+            warp_grep_search("find root", repo_root=tmp_path, api_key="test")
+        feedback = next(
+            m["content"]
+            for m in api.call_args_list[1].args[0]
+            if m["role"] == "user" and "<grep_output" in m["content"]
+        )
+        assert "invalid PCRE pattern" in feedback
+        assert "app.py:" not in feedback
+        assert "no matches" not in feedback
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize(
+        "validators",
+        [
+            # rg built without PCRE2, pcre2grep not installed
+            {
+                "rg": (2, "PCRE2 is not available in this build of ripgrep"),
+                "pcre2grep": None,
+            },
+            {"rg": None, "pcre2grep": None},
+            # an engine that fails for some other reason says nothing
+            {"rg": (2, "rg: IO error for operation on x: denied"), "pcre2grep": None},
+            {"rg": (1, "something unexpected"), "pcre2grep": (127, "")},
+        ],
+    )
+    def test_grep_without_any_pcre_engine_keeps_the_fallback(
+        self, tmp_path, monkeypatch, validators
+    ):
+        self._git_repo_without_pcre(
+            tmp_path,
+            monkeypatch,
+            "fatal: pcre2_match failed with error code -22",
+            validators,
+        )
+        result = LocalProvider(tmp_path).grep("root)|original", ".")
+        assert [int(line.split(":")[1]) for line in result["lines"]] == [1, 2]
+        assert "PCRE syntax could not be validated" in result["warning"]
+        assert "error" not in result
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    def test_grep_asks_pcre2grep_when_ripgrep_has_no_pcre2(self, tmp_path, monkeypatch):
+        self._git_repo_without_pcre(
+            tmp_path,
+            monkeypatch,
+            "fatal: pcre2_match failed with error code -22",
+            {
+                "rg": (2, "PCRE2 is not available in this build of ripgrep"),
+                "pcre2grep": (
+                    2,
+                    "pcre2grep: Failed to compile regex: "
+                    "unmatched closing parenthesis at offset 4",
+                ),
+            },
+        )
+        result = LocalProvider(tmp_path).grep("root)|original", ".")
+        assert result["lines"] == []
+        assert "invalid PCRE pattern" in result["error"]
+        assert "unmatched closing parenthesis" in result["error"]
+
+    @pytest.mark.skipif(not shutil.which("rg"), reason="needs ripgrep")
+    @pytest.mark.skipif(
+        _check_pcre_syntax("a") != ("valid", ""),
+        reason="needs ripgrep built with PCRE2",
+    )
+    @pytest.mark.parametrize(
+        "pattern, status",
+        [
+            ("root)|original", "invalid"),
+            ("(", "invalid"),
+            ("-unmatched)", "invalid"),
+            ("-x", "valid"),
+            ("(?<name>a)\\k<name>", "valid"),
+            ("", "valid"),
+        ],
+    )
+    def test_check_pcre_syntax_asks_a_real_engine(self, pattern, status):
+        assert _check_pcre_syntax(pattern)[0] == status
 
     @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
     @pytest.mark.parametrize("pattern", ["a+{2}", "a{1,2}{2}"])
