@@ -749,6 +749,8 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Delete" [ref=e1]\n', "don’t click the delete button"),
         ('- button "Delete" [ref=e1]\n', "do not click the button"),
         ('- button "Don\'t save" [ref=e1]\n', "click save"),
+        ('- button "Submit" [ref=e1]\n', "please do not submit"),
+        ('- button "Enter" [ref=e1]\n', "press submit, don't press enter"),
     ],
 )
 def test_act_string_form_refuses_unnamed_element(
@@ -796,6 +798,9 @@ def test_act_string_form_refuses_unnamed_element(
             "click save, not cancel",
             "[ref=e2]",
         ),
+        ('- button "Save" [ref=e1]\n', "click Save, not the link", "[ref=e1]"),
+        ('- button "Save" [ref=e1]\n', "click Save, not the other button", "[ref=e1]"),
+        ('- button "Save" [ref=e1]\n', "don't press enter, click save", "[ref=e1]"),
         # The role boost ranks the unrelated button first; act skips to the
         # element the request names.
         (

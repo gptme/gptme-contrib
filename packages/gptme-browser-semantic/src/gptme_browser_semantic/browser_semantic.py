@@ -283,6 +283,7 @@ _PARTICLES = {"in": "in", "into": "in", "on": "on", "onto": "on"} | {
 _OPPOSITES = (("in", "out"), ("on", "off"), ("up", "down"))
 # Words that only say "act on this": "click up" has no verb of its own, "check out" has.
 _POINTING_WORDS = frozenset({"click", "press", "tap", "select", "choose", "hover"})
+_CLAUSE_END = re.compile(r"[.,;:!?\n]|\b(?:but|then)\b", re.IGNORECASE)
 _NEGATION = re.compile(r"\b(?:not|never|cannot|don['’]?t)\b", re.IGNORECASE)
 
 
@@ -301,12 +302,24 @@ def _particles_by_word(words: list[str]) -> dict[str, set[str]]:
 
 
 def _negated_words(text: str) -> set[str]:
-    """The first identifying word after each negation; "" when there is none."""
-    skip = _FILLER_WORDS | _ROLE_WORDS | _ACTION_WORDS
-    return {
-        next((w for w in _words(text[m.end() :]) if w not in skip), "")
-        for m in _NEGATION.finditer(text)
-    }
+    """What each negation in ``text`` is about, looked for in its own clause.
+
+    That is the first identifying word ("do not click delete"), else the first
+    action word that can be a label ("don't press enter"). A negation without
+    either gives "" when the text asks for nothing before it ("do not click the
+    button"), and nothing when it does ("click Save, not the link").
+    """
+    generic = _FILLER_WORDS | _ROLE_WORDS | _POINTING_WORDS
+    found = set()
+    for m in _NEGATION.finditer(text):
+        clause = _words(_CLAUSE_END.split(text[m.end() :], maxsplit=1)[0])
+        labels = [w for w in clause if w not in generic]
+        named = [w for w in labels if w not in _ACTION_WORDS]
+        if labels:
+            found.add((named or labels)[0])
+        elif set(_words(text[: m.start()])) <= _FILLER_WORDS:
+            found.add("")
+    return found
 
 
 def _means_otherwise(query: str, name: str) -> bool:
