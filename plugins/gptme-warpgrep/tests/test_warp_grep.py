@@ -331,6 +331,64 @@ class TestLocalProvider:
             assert "error" not in result
             assert [int(line.split(":")[1]) for line in result["lines"]] == lines
 
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize(
+        "pattern, expected_lines",
+        [(r"foo\D", [1, 2]), (r"^\t", [4]), (r"[\S]", [1, 2, 3, 4, 5])],
+    )
+    @pytest.mark.parametrize(
+        "pcre_error",
+        [
+            None,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_grep_does_not_silently_change_unsupported_escapes(
+        self, tmp_path, monkeypatch, pattern, expected_lines, pcre_error
+    ):
+        (tmp_path / "app.py").write_text("fooD\nfoo!\ntab\n\tindented\nS\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+        if pcre_error is None:
+            probe = real_run(
+                ["git", "grep", "-P", "foo"], cwd=tmp_path, capture_output=True
+            )
+            if probe.returncode:
+                pytest.skip("this git was built without Perl regexes")
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd and pcre_error is not None:
+                return subprocess.CompletedProcess(cmd, 128, "", pcre_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        if pcre_error is None:
+            assert "error" not in result
+            assert [
+                int(line.split(":")[1]) for line in result["lines"]
+            ] == expected_lines
+        else:
+            assert result["lines"] == []
+            assert result["error"].startswith("search failed, results unknown:")
+            assert "unsupported escape" in result["error"]
+
+    @pytest.mark.parametrize("suffix", [".", ")", ";", "]", "'", '"', "`,"])
+    def test_search_finish_accepts_punctuation_after_ranges(self, tmp_path, suffix):
+        (tmp_path / "a.py").write_text("a1\na2\na3\n")
+        (tmp_path / "b.py").write_text("b1\nb2\nb3\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish a.py:1-2 and b.py:2-3{suffix}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [f.path for f in files] == ["a.py", "b.py"]
+        assert files[1].content.strip() == "b2\nb3"
+
     def test_finish_with_only_commas_between_files(self):
         calls = parse_tool_calls(
             "<tool_call>finish a.py:1-10,25,b.py:5-20,3d.py:7</tool_call>"

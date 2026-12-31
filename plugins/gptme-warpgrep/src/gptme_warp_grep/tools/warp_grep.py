@@ -286,20 +286,24 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
 
 
 def _to_extended_regex(pattern: str) -> str:
-    """Write a pattern without \\d, and without \\w and \\s in brackets.
+    """Translate common character classes, rejecting unsupported escapes.
 
-    POSIX extended regexes don't have these; in brackets a backslash is itself.
+    POSIX extended regexes don't have PCRE escapes; in brackets a backslash
+    is itself. Never silently turn an unsupported escape into a literal letter.
     """
     in_class = {"d": "0-9", "w": "[:alnum:]_", "s": "[:space:]"}
     out = ""
     inside = False
     for token in re.findall(r"\\.|\[\^?\]?|.", pattern, re.DOTALL):
+        if token.startswith("\\") and token[1:] not in in_class:
+            if inside or len(token) != 2 or token[1] not in r"\.^$*+?{}[]()|-":
+                raise ValueError(f"unsupported escape {token!r} in ERE fallback")
         if inside:
             if token[0] == "\\" and token[1:] in in_class:
                 token = in_class[token[1:]]
             inside = token != "]"
-        elif token == "\\d":
-            token = "[0-9]"
+        elif token.startswith("\\") and token[1:] in in_class:
+            token = f"[{in_class[token[1:]]}]"
         else:
             inside = token[0] == "["
         out += token
@@ -321,7 +325,9 @@ def _parse_finish_files(text: str) -> list[dict]:
     )
     for spec in text.split():
         spec = spec.strip("`,")
-        match = re.fullmatch(r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)", spec)
+        match = re.fullmatch(
+            r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)[.;:)\]'\"`]*", spec
+        )
         if not match:
             files.append({"path": spec, "lines": []})
             continue
@@ -450,10 +456,15 @@ class LocalProvider:
                 if result.returncode > 1:
                     # Git without Perl regexes, or a file they can't read (older git
                     # stops at invalid UTF-8).
-                    retry = git_grep("-E", _to_extended_regex(pattern))
-                    # If both fail, "no Perl regexes" says nothing about the pattern.
-                    if retry.returncode in (0, 1) or "USE_LIBPCRE" in result.stderr:
-                        result = retry
+                    try:
+                        extended_pattern = _to_extended_regex(pattern)
+                    except ValueError as exc:
+                        result.stderr += f"\n{exc}"
+                    else:
+                        retry = git_grep("-E", extended_pattern)
+                        # If both fail, "no Perl regexes" says nothing about the pattern.
+                        if retry.returncode in (0, 1) or "USE_LIBPCRE" in result.stderr:
+                            result = retry
             else:
                 # Fall back to ripgrep with excludes
                 exclude_args = []
