@@ -9,13 +9,17 @@ _record_backoff_success, _record_backoff_failure).
 """
 
 import hashlib
+import re
 import subprocess
 from pathlib import Path
 
-from gptme_runloops.base import BaseRunLoop
+from gptme_runloops.base import BaseRunLoop, WorkCheckError
 from gptme_runloops.utils.execution import ExecutionResult
 from gptme_runloops.utils.executor import Executor
 from gptme_runloops.utils.prompt import generate_base_prompt, get_agent_name
+
+# First line of the listing that `gptmail check-unreplied` prints with exit code 1
+_LISTING_START = re.compile(r"^Found \d+ unreplied emails?\b", re.MULTILINE)
 
 
 class EmailRun(BaseRunLoop):
@@ -102,6 +106,37 @@ class EmailRun(BaseRunLoop):
         except Exception as e:
             self.logger.error(f"Error syncing workspace email: {e}")
 
+    def _list_unreplied(self) -> str:
+        """Return gptmail's listing of unreplied emails, or "" if there are none.
+
+        Raises:
+            WorkCheckError: If the check itself failed
+        """
+        try:
+            result = subprocess.run(
+                ["uv", "run", "python3", "-m", "gptmail", "check-unreplied"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                cwd=self.workspace,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            raise WorkCheckError(f"gptmail check-unreplied failed: {e}") from e
+
+        if result.returncode == 0:
+            return ""
+        # Exit 1 means "has emails", but Python also exits 1 on a traceback or a
+        # missing gptmail module, so the listing has to be there too.
+        listing = _LISTING_START.search(result.stdout)
+        if result.returncode == 1 and listing:
+            return result.stdout[listing.start() :].strip()
+
+        reason = result.stderr.strip() or result.stdout.strip() or "no output"
+        raise WorkCheckError(
+            f"gptmail check-unreplied failed with exit code {result.returncode}: "
+            f"{reason[-2000:]}"
+        )
+
     def has_work(self) -> bool:
         """Check if there are unreplied emails BEFORE acquiring lock.
 
@@ -113,6 +148,9 @@ class EmailRun(BaseRunLoop):
 
         Returns:
             True if there are unreplied emails to process
+
+        Raises:
+            WorkCheckError: If the check for unreplied emails failed
         """
         # Sync emails first
         self._sync_emails()
@@ -120,52 +158,28 @@ class EmailRun(BaseRunLoop):
 
         # Check if there are unreplied emails
         self.logger.info("Checking for unreplied emails...")
-        try:
-            result = subprocess.run(
-                ["uv", "run", "python3", "-m", "gptmail", "check-unreplied"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                cwd=self.workspace,
-            )
-
-            # Exit codes: 0=no emails, 1=has emails, 2=error
-            if result.returncode == 0:
-                self.logger.info("No unreplied emails found")
-                self._record_backoff_success()
-                return False
-            elif result.returncode == 1:
-                # Parse output to get email count and first email info
-                output = result.stdout.strip()
-                lines = output.split("\n")
-                # First line has count, data rows start after header (line 2) and separator (line 3)
-                count_line = lines[0] if lines else "emails found"
-                # Get first data row (skip header and separator)
-                first_email = lines[3].strip() if len(lines) > 3 else ""
-                # Extract sender and subject from the data row
-                if first_email and "|" in first_email:
-                    parts = [p.strip() for p in first_email.split("|")]
-                    sender = parts[0] if parts else ""
-                    subject = parts[1][:30] if len(parts) > 1 else ""
-                    desc = f"{count_line} - {sender}: {subject}..."
-                else:
-                    desc = count_line
-
-                # Check if this is the same email set we've been failing on
-                self._current_email_hash = self._hash_email_set(output)
-                if self._check_backoff(self._current_email_hash):
-                    return False
-
-                self._work_description = desc
-                self.logger.info(f"Found {desc}")
-                return True
-            else:
-                self.logger.warning(f"Unexpected exit code: {result.returncode}")
-                return False
-
-        except Exception as e:
-            self.logger.error(f"Error checking for emails: {e}")
+        output = self._list_unreplied()
+        if not output:
+            self.logger.info("No unreplied emails found")
+            self._record_backoff_success()
             return False
+
+        # First line has count, data rows start after header (line 2) and separator (line 3)
+        lines = output.split("\n")
+        desc = lines[0]
+        first_email = lines[3].strip() if len(lines) > 3 else ""
+        if "|" in first_email:
+            sender, subject = [p.strip() for p in first_email.split("|")][:2]
+            desc = f"{desc} - {sender}: {subject[:30]}..."
+
+        # Check if this is the same email set we've been failing on
+        self._current_email_hash = self._hash_email_set(output)
+        if self._check_backoff(self._current_email_hash):
+            return False
+
+        self._work_description = desc
+        self.logger.info(desc)
+        return True
 
     def pre_run(self) -> bool:
         """Perform pre-run checks (git pull only since sync done in has_work).
@@ -246,21 +260,14 @@ Complete when all emails are addressed.
         """
         # Quick re-check: are the same emails still unreplied?
         try:
-            check = subprocess.run(
-                ["uv", "run", "python3", "-m", "gptmail", "check-unreplied"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                cwd=self.workspace,
-            )
-
-            if check.returncode == 0:
+            output = self._list_unreplied()
+            if not output:
                 # All emails resolved — reset backoff
                 self.logger.info("Post-run: all emails resolved, resetting backoff")
                 self._record_backoff_success()
-            elif check.returncode == 1:
+            else:
                 # Emails still unreplied — check if same set
-                post_hash = self._hash_email_set(check.stdout.strip())
+                post_hash = self._hash_email_set(output)
                 if post_hash == self._current_email_hash:
                     self._record_backoff_failure(post_hash)
                 else:
@@ -268,6 +275,7 @@ Complete when all emails are addressed.
                     self.logger.info("Post-run: email set changed, resetting backoff")
                     self._record_backoff_success()
         except Exception as e:
+            # The session is over: keep the backoff as it is and still record it
             self.logger.error(f"Post-run email check failed: {e}")
 
         # Chain to base class to record session and cleanup tmpdir
