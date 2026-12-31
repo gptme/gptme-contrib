@@ -51,13 +51,15 @@ EMBEDDING_FUNCTION_CHOICES = ["auto", "modernbert", "minilm", "mpnet", "openrout
 # The defaults are set in Indexer.__init__ and the *_chunks functions in embeddings.
 CHUNK_SIZE_HELP = (
     "Size of document chunks in tokens. The default depends on the embedding model: 160 for the "
-    "default ONNX MiniLM and for minilm, 240 for mpnet, 512 for modernbert, 1000 for openrouter. "
+    "default ONNX MiniLM and for minilm, 240 for mpnet, 512 for modernbert, 1000 for openrouter "
+    "(160 without an OpenRouter API key, because the default model is used then). "
     "MiniLM ignores everything after 256 word pieces of a chunk and mpnet after 384, so larger "
     "chunks lose text there."
 )
 CHUNK_OVERLAP_HELP = (
     "Overlap between chunks in tokens. The default depends on the embedding model: 32 for the "
-    "default ONNX MiniLM and for minilm, 48 for mpnet, 64 for modernbert, 200 for openrouter. "
+    "default ONNX MiniLM and for minilm, 48 for mpnet, 64 for modernbert, 200 for openrouter "
+    "(32 without an OpenRouter API key). "
     "Must be smaller than the chunk size."
 )
 

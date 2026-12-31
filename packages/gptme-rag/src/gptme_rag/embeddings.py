@@ -60,7 +60,8 @@ def onnx_chunks(chunk_size: int | None, chunk_overlap: int | None) -> tuple[int,
     """Chunk defaults for ONNXMiniLMEmbedding, keeping explicitly given values.
 
     The model drops input after 256 wordpieces. Measured on 250 Markdown files,
-    0.8% of 160-token chunks are longer than that, against 16% at 192.
+    0.8% of 160-token chunks are longer than that, against 16% at 192. On 200 Python
+    files it is 2.3% of the 160-token chunks, and the overlap repeats part of the cut end.
     """
     return (
         160 if chunk_size is None else chunk_size,

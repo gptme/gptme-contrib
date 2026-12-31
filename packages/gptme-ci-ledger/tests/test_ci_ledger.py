@@ -295,11 +295,11 @@ def test_the_sample_reads_new_runs_of_a_well_known_kind(db) -> None:
 
 
 def test_publishing_on_master_is_not_a_repeat(db) -> None:
-    add_run(db, 1, ago(days=2), stage="pr", tree="t", workflow="images.yml")
-    add_run(db, 2, ago(days=1), stage="master", tree="t", workflow="images.yml")
+    add_run(db, 1, ago(days=2), stage="pr", tree="t", workflow="infra.yml")
+    add_run(db, 2, ago(days=1), stage="master", tree="t", workflow="infra.yml")
     week = measure.run_minutes(db, "o/r", ago(days=7), ago(days=0))
     assert measure.repeats(REPO, week)["value"] == 0.5
-    publishes = Repo("o/r", publish_on_master=("images.yml",))
+    publishes = Repo("o/r", publish_on_master=("infra.yml",))
     assert measure.repeats(publishes, week)["value"] == 0
 
 
@@ -1179,6 +1179,20 @@ def test_an_unread_run_is_estimated_from_its_own_time(db) -> None:
     found = {run["id"]: run["minutes"] for run in runs if run["estimated"]}
     # 200 has 10 reads of its own time before it and 5 cheaper ones after it.
     assert found == {200: 20, 201: 10}
+
+
+def test_an_unread_run_costs_the_same_in_every_period(db) -> None:
+    for i in range(5):
+        add_run(db, i, ago(days=15, minutes=-i), minutes=30)
+        add_run(db, 100 + i, ago(days=12, minutes=-i), minutes=10)
+    add_run(db, 200, ago(days=13), minutes=None)
+    found = [
+        run["minutes"]
+        for days in (14, 20)
+        for run in measure.run_minutes(db, "o/r", ago(days=days), ago(days=0))
+        if run["id"] == 200
+    ]
+    assert found == [20, 20]
 
 
 def test_per_pr_is_a_distribution_over_merged_pull_requests(db) -> None:
