@@ -1,8 +1,11 @@
 """Tests for subagent session management."""
 
+import os
 import re
+import shlex
 import subprocess
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,7 +18,9 @@ from gptodo.subagent import (
     _setup_coordination,
     check_session,
     get_session_output,
+    get_sessions_dir,
     cleanup_sessions,
+    kill_session,
     list_sessions,
     load_session,
     save_session,
@@ -862,3 +867,148 @@ def test_spawn_records_the_workspace_on_the_tmux_session(sessions_dir):
 
     cmd = run.call_args_list[-1].args[0]
     assert cmd[cmd.index("-c") + 1] == str(sessions_dir)
+
+
+_KEYS = {
+    "OPENAI_API_KEY": "sk-openai-secret",
+    "ANTHROPIC_API_KEY": "sk-ant-secret",
+    "OPENROUTER_API_KEY": "sk-or-'quoted' $(secret)\nsecond line",
+}
+
+
+def _spawn_with_keys(workspace, monkeypatch, backend="gptme", tmux=None):
+    for key, value in _KEYS.items():
+        monkeypatch.setenv(key, value)
+    with patch(
+        "gptodo.subagent.subprocess.run", side_effect=tmux, return_value=MagicMock(returncode=0)
+    ) as run:
+        session = spawn_agent(
+            task_id="t", prompt="hi", backend=backend, background=True, workspace=workspace
+        )
+    return session, [str(arg) for call in run.call_args_list for arg in call.args[0]]
+
+
+def test_spawn_keeps_keys_off_the_command_line(sessions_dir, monkeypatch):
+    session, args = _spawn_with_keys(sessions_dir, monkeypatch)
+
+    assert args
+    assert not [arg for arg in args if "secret" in arg]
+    key_file = get_sessions_dir(sessions_dir) / f"{session.session_id}.env"
+    assert key_file.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("close_profile_fd", [False, True])
+def test_spawned_agent_gets_the_keys_and_the_file_is_gone(tmp_path, monkeypatch, close_profile_fd):
+    """Runs the command tmux would run, with an agent that reports what it sees."""
+    workspace = tmp_path / "it's a repo"
+    workspace.mkdir()
+    stub = tmp_path / "bin" / "gptme"
+    stub.parent.mkdir()
+    stub.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$OPENAI_API_KEY" "$ANTHROPIC_API_KEY" "$OPENROUTER_API_KEY"\n'
+        'if [ "${GPTODO_AGENT_KEY_EXPORTS+x}" ]; then echo unexpected-handoff-variable; fi\n'
+        "ls state/sessions/*.env 2>/dev/null; exit 0\n"
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub.parent}:{os.environ['PATH']}")
+    session, args = _spawn_with_keys(workspace, monkeypatch)
+    for key in _KEYS:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    # Restore the stub path after /etc/profile, which may replace PATH.
+    (tmp_path / ".bash_profile").write_text(
+        f"export PATH={shlex.quote(os.environ['PATH'])}\n"
+        + ("exec 3<&-\n" if close_profile_fd else "")
+    )
+
+    subprocess.run(
+        args[args.index(";") - 1], shell=True, check=False, capture_output=True, timeout=20
+    )
+
+    output = Path(session.output_file).read_text(encoding="utf-8")
+    assert output == "\n".join([*_KEYS.values(), "EXIT_CODE=0", ""])
+
+
+def test_failed_spawn_leaves_no_key_file(sessions_dir, monkeypatch):
+    session, _ = _spawn_with_keys(
+        sessions_dir, monkeypatch, tmux=lambda *a, **k: MagicMock(returncode=1, stderr="no server")
+    )
+    assert session.status == "failed"
+    with pytest.raises(FileNotFoundError):
+        _spawn_with_keys(sessions_dir, monkeypatch, tmux=FileNotFoundError("tmux"))
+
+    assert not list(get_sessions_dir(sessions_dir).glob("*.env"))
+
+
+def test_spawn_without_keys_writes_no_key_file(sessions_dir, monkeypatch):
+    _spawn_with_keys(sessions_dir, monkeypatch, backend="claude")
+
+    assert not list(get_sessions_dir(sessions_dir).glob("*.env"))
+
+
+def test_check_session_removes_keys_after_shell_startup_failure(tmp_path, monkeypatch):
+    """tmux started, but login-shell initialization exited before sourcing keys."""
+    session, _ = _spawn_with_keys(tmp_path, monkeypatch)
+    key_file = get_sessions_dir(tmp_path) / f"{session.session_id}.env"
+    assert key_file.exists()
+    with patch("gptodo.subagent.subprocess.run", return_value=MagicMock(returncode=1)):
+        checked = check_session(session.session_id, tmp_path)
+    assert checked.status != "running"
+    assert not key_file.exists()
+    assert load_session(session.session_id, tmp_path) is not None
+
+
+def test_kill_session_removes_unconsumed_keys(tmp_path, monkeypatch):
+    session, _ = _spawn_with_keys(tmp_path, monkeypatch)
+    key_file = get_sessions_dir(tmp_path) / f"{session.session_id}.env"
+    with patch("gptodo.subagent.subprocess.run", return_value=MagicMock(returncode=0)):
+        assert kill_session(session.session_id, tmp_path)
+    assert not key_file.exists()
+
+
+def test_cleanup_removes_orphaned_keys_but_preserves_new_spawns(tmp_path):
+    """A parent crash before save_session leaves no JSON to discover the file."""
+    sessions = get_sessions_dir(tmp_path)
+    old = sessions / "agent_old.env"
+    fresh = sessions / "agent_fresh.env"
+    old.write_text("export OPENAI_API_KEY=test\n")
+    fresh.write_text("export OPENAI_API_KEY=test\n")
+    os.utime(old, (1, 1))
+    with patch("gptodo.subagent.subprocess.run", side_effect=FileNotFoundError):
+        cleanup_sessions(tmp_path)
+    assert not old.exists()
+    assert fresh.exists()
+
+
+@pytest.mark.parametrize("status", ["failed", "killed", "completed", "auth_failed"])
+def test_cleanup_removes_keys_for_recent_terminal_session(tmp_path, status):
+    sessions = get_sessions_dir(tmp_path)
+    save_session(_make_session("agent_recent", status=status), tmp_path)
+    key_file = sessions / "agent_recent.env"
+    key_file.write_text("export OPENAI_API_KEY=test\n")
+    with patch("gptodo.subagent.subprocess.run", side_effect=FileNotFoundError):
+        assert cleanup_sessions(tmp_path) == 0
+    assert not key_file.exists()
+    assert (sessions / "agent_recent.json").exists()
+
+
+def test_login_shell_failure_unlinks_keys_before_initialization(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".bash_profile").write_text("exit 9\n")
+    session, args = _spawn_with_keys(tmp_path, monkeypatch)
+    result = subprocess.run(args[args.index(";") - 1], shell=True, capture_output=True, timeout=20)
+    assert result.returncode == 9
+    assert not list(get_sessions_dir(tmp_path).glob("*.env"))
+    assert not Path(session.output_file).exists()
+
+
+def test_failed_kill_preserves_running_session_and_unconsumed_keys(tmp_path, monkeypatch):
+    session, _ = _spawn_with_keys(tmp_path, monkeypatch)
+    key_file = get_sessions_dir(tmp_path) / f"{session.session_id}.env"
+    with patch("gptodo.subagent.subprocess.run", return_value=MagicMock(returncode=1)):
+        assert not kill_session(session.session_id, tmp_path)
+    assert key_file.exists()
+    saved = load_session(session.session_id, tmp_path)
+    assert saved is not None
+    assert saved.status == "running"

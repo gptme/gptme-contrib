@@ -67,6 +67,13 @@ def get_sessions_dir(workspace: Path | None = None) -> Path:
     return sessions_dir
 
 
+def _write_private(path: Path, text: str) -> None:
+    """Write a new file that only the current user can read."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
 def load_session(session_id: str, workspace: Path | None = None) -> AgentSession | None:
     """Load a session by ID."""
     sessions_dir = get_sessions_dir(workspace)
@@ -281,7 +288,8 @@ def spawn_agent(
         # (flat-fee) rather than API keys (metered).
         # If ANTHROPIC_API_KEY is in the env, Claude Code uses it, bypassing
         # the subscription and hitting API rate limits.
-        env_exports = []
+        env_exports: list[str] = []
+        key_exports: list[str] = []  # Secret values: never on a command line, see key_file
         env_unsets = []  # Variables to explicitly unset
 
         # Base environment variables needed by all backends
@@ -313,7 +321,8 @@ def spawn_agent(
             value = os.environ.get(key)
             if value:
                 # Export the variable inside the tmux session
-                env_exports.append(f"export {key}={shlex.quote(value)}")
+                exports = key_exports if key in api_key_vars else env_exports
+                exports.append(f"export {key}={shlex.quote(value)}")
 
         # Inject COORDINATION_DB for coordinated agents
         if coord_db_path:
@@ -347,6 +356,12 @@ def spawn_agent(
         if env_unsets:
             env_commands.append(f"unset {' '.join(env_unsets)}")
         env_commands.extend(env_exports)
+        # Every local user can read a process's arguments (ps), so the keys go
+        # through a private file that the command deletes before the agent runs.
+        key_file = sessions_dir.resolve() / f"{session_id}.env"
+        if key_exports:
+            safe_key_file = shlex.quote(str(key_file))
+            env_commands.append('eval "$GPTODO_AGENT_KEY_EXPORTS"; unset GPTODO_AGENT_KEY_EXPORTS')
         env_setup = "; ".join(env_commands) + "; " if env_commands else ""
 
         # Use bash -l to ensure login shell behavior (sources .profile/.bashrc)
@@ -354,19 +369,35 @@ def spawn_agent(
         # Note: workspace must be shell-quoted inside the command to handle paths with spaces
         safe_workspace = shlex.quote(str(workspace))
         full_cmd = f"bash -l -c {shlex.quote(f'cd {safe_workspace} && {env_setup}{shell_cmd}')}"
+        if key_exports:
+            # Capture and unlink before login initialization. Carry the quoted
+            # exports in the environment: profiles may reuse/close shell fds.
+            launcher = (
+                f"GPTODO_AGENT_KEY_EXPORTS=$(cat {safe_key_file}) && "
+                f"rm -f {safe_key_file} && export GPTODO_AGENT_KEY_EXPORTS && exec {full_cmd}"
+            )
+            full_cmd = f"bash -c {shlex.quote(launcher)}"
 
         # Start tmux session. With `remain-on-exit on` in the user's tmux.conf an ended
         # agent would keep its session, and check_session would call it running for ever.
         # Explicit window scope also works before tmux 3.0's scope inference.
         # -c records the workspace as the session's path; cleanup_sessions relies on it.
         start = ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd]
-        result = subprocess.run(
-            [*start, ";", "set-option", "-w", "-t", tmux_name, "remain-on-exit", "off"],
-            capture_output=True,
-            text=True,
-        )
+        started = False
+        try:
+            if key_exports:
+                _write_private(key_file, "\n".join(key_exports) + "\n")
+            result = subprocess.run(
+                [*start, ";", "set-option", "-w", "-t", tmux_name, "remain-on-exit", "off"],
+                capture_output=True,
+                text=True,
+            )
+            started = result.returncode == 0
+        finally:
+            if not started:
+                key_file.unlink(missing_ok=True)
 
-        if result.returncode != 0:
+        if not started:
             session.status = "failed"
             session.error = f"Failed to start tmux: {result.stderr}"
 
@@ -523,6 +554,7 @@ def check_session(session_id: str, workspace: Path | None = None) -> AgentSessio
         return None
 
     if session.status != "running":
+        (get_sessions_dir(workspace) / f"{session_id}.env").unlink(missing_ok=True)
         return session
 
     if session.tmux_session:
@@ -560,6 +592,7 @@ def check_session(session_id: str, workspace: Path | None = None) -> AgentSessio
                     else:
                         session.error = f"Exit code: {exit_code}"
 
+            (get_sessions_dir(workspace) / f"{session_id}.env").unlink(missing_ok=True)
             save_session(session, workspace)
 
     return session
@@ -608,6 +641,7 @@ def kill_session(session_id: str, workspace: Path | None = None) -> bool:
         if result.returncode != 0:
             return False
 
+        (get_sessions_dir(workspace) / f"{session_id}.env").unlink(missing_ok=True)
         session.status = "killed"
         session.completed_at = datetime.now(timezone.utc).isoformat()
         save_session(session, workspace)
@@ -644,6 +678,8 @@ def cleanup_sessions(
     # Phase 2: Remove old terminated sessions
     for session in sessions:
         if session.status in TERMINAL_SESSION_STATUSES:
+            # Keys have no retention period, unlike output and session records.
+            (sessions_dir / f"{session.session_id}.env").unlink(missing_ok=True)
             started = datetime.fromisoformat(session.started.replace("Z", "+00:00"))
             if started.timestamp() < cutoff:
                 # Remove session file
@@ -662,6 +698,17 @@ def cleanup_sessions(
                 prompt_file = sessions_dir / f"{session.session_id}.prompt"
                 if prompt_file.exists():
                     prompt_file.unlink()
+
+    # A parent can die after writing keys but before saving the session record.
+    # Match the orphaned-tmux grace period so an in-flight spawn keeps its file.
+    newest = datetime.now(timezone.utc).timestamp() - 60
+    for key_file in sessions_dir.glob("agent_*.env"):
+        if not key_file.with_suffix(".json").exists():
+            try:
+                if key_file.stat().st_mtime < newest:
+                    key_file.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass  # The child consumed it while cleanup was inspecting it.
 
     # Phase 3: Kill this workspace's orphaned tmux sessions (gptodo_ prefix, no
     # state file). The tmux server is shared by every repository of the user, so
