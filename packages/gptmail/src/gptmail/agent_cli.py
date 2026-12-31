@@ -773,13 +773,15 @@ def _pending_messages(
         return [{**m, "file": f.name} for f, m, _, _ in candidates]
 
     # Stat only outbox files that can affect surviving candidates: all of them
-    # if a candidate has an unresolved in_reply_to (custom message_id) or no
-    # timestamp; otherwise only outbox files at/after earliest candidate - 1d.
+    # if a candidate has an unresolved in_reply_to (custom message_id), no
+    # timestamp, or a future timestamp; otherwise only outbox files at/after
+    # earliest candidate - 1d. A future sender clock cannot bound local replies,
+    # including ones written days ago, so clamping the cutoff to now isn't safe.
     needs_full = any(
         bool(normalize_message_id(tid)) for _, _, tids, _ in candidates for tid in tids
     )
     outbox_cutoff: datetime | None = None
-    if not needs_full and all(ts is not None for _, _, _, ts in candidates):
+    if not needs_full and all(ts is not None and ts <= now for _, _, _, ts in candidates):
         outbox_cutoff = min(
             t for f, _, _, ts in candidates for t in (ts, _parse_filename_timestamp(f.name)) if t
         ) - timedelta(days=1)

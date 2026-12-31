@@ -690,6 +690,49 @@ def test_pending_messages_skips_old_outbox_stats_while_preserving_old_threads(
     assert old_custom.name in seen_outbox
 
 
+@pytest.mark.parametrize("reply_age_days", [0, 4])
+@pytest.mark.parametrize("window", [0, 7])
+def test_pending_messages_keeps_replies_to_future_dated_sender_mail(
+    tmp_path: Path, reply_age_days: int, window: int
+) -> None:
+    """SCP/pull keeps the sender's clock in both filename and frontmatter."""
+    from datetime import datetime, timedelta, timezone
+
+    messages = tmp_path / "messages"
+    inbox = messages / "inbox"
+    outbox = messages / "outbox"
+    inbox.mkdir(parents=True)
+    outbox.mkdir()
+    now = datetime.now(timezone.utc)
+    sender_time = now + timedelta(days=3)
+    ask_name = f"{sender_time:%Y%m%d-%H%M%S}-alice-question.md"
+    (inbox / ask_name).write_text(
+        "---\nfrom: alice\nto: bob\nsubject: Question\n"
+        f"timestamp: {sender_time.isoformat()}\n---\n\nPlease do X\n"
+    )
+    reply_time = now - timedelta(days=reply_age_days)
+    reply = outbox / f"{reply_time:%Y%m%d-%H%M%S}-bob-answer.md"
+    reply.write_text(
+        "---\nfrom: bob\nto: alice\nsubject: Answer\n"
+        f"timestamp: {reply_time.isoformat()}\nin_reply_to: {ask_name}\n"
+        "delivered: true\n---\n\nDone\n"
+    )
+    assert (
+        agent_cli._pending_messages(
+            messages, "bob", window, agents={}, no_reply_subject_patterns=[]
+        )
+        == []
+    )
+    # The un-stamped inbox message really is pending if the outbox reply is absent.
+    reply.unlink()
+    assert [
+        m["file"]
+        for m in agent_cli._pending_messages(
+            messages, "bob", window, agents={}, no_reply_subject_patterns=[]
+        )
+    ] == [ask_name]
+
+
 def test_receive_selects_workspace_without_git_or_login_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
