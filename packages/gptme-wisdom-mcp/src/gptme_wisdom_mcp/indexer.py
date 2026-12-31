@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
@@ -39,12 +41,37 @@ DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "gptme" / "session-index.db
 __all__ = ["SessionIndex", "BookIndex", "DEFAULT_DB_PATH"]
 
 
+def _make_private(db_path: Path) -> None:
+    """Let only the owner read the database, creating it if needed.
+
+    It copies text out of transcripts that are themselves 0600. SQLite creates
+    the WAL and SHM files with the mode of the database, so only files left by
+    an older version need tightening.
+    """
+    try:
+        os.close(os.open(db_path, os.O_RDONLY | os.O_CREAT, 0o600))
+    except OSError:
+        pass  # sqlite3.connect() reports what is wrong with the path
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        path = f"{db_path}{suffix}"
+        try:
+            if os.stat(path).st_mode & 0o077:
+                os.chmod(path, 0o600)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            warnings.warn(
+                f"{path} holds private session text and others can read it: {e}", stacklevel=3
+            )
+
+
 class SessionIndex:
     """SQLite FTS5-based session search index."""
 
     def __init__(self, db_path: Path | None = None):
         self.db_path = db_path or DEFAULT_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        _make_private(self.db_path)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
