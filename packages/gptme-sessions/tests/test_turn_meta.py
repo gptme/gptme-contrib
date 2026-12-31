@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -135,6 +136,10 @@ def test_search_matches_with_and_without_turn_meta_and_upgrades_in_place(
     )
 
     session_index.build_index(index_path, paths=[s1, s2])
+    # Model an index built earlier, so the upgrade cannot share its timestamp.
+    with sqlite3.connect(index_path) as conn:
+        conn.execute("UPDATE meta SET value = '2026-12-30T00:00:00+00:00' WHERE key = 'updated_at'")
+    conn.close()
 
     queries = [
         {"query": "perf"},
@@ -183,7 +188,10 @@ def test_search_matches_with_and_without_turn_meta_and_upgrades_in_place(
         conn.close()
 
     after_upgrade = [session_index.search_index(path=index_path, **q) for q in queries]
-    assert after_upgrade == with_meta
+    assert after_upgrade[0].updated_at != with_meta[0].updated_at
+    assert [replace(result, updated_at=None) for result in after_upgrade] == [
+        replace(result, updated_at=None) for result in with_meta
+    ]
 
 
 @pytest.mark.parametrize("failure", ["trigger", "backfill", "interrupt"])
