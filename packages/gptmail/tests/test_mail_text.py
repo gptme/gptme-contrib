@@ -115,6 +115,61 @@ def test_plain_and_html_of_the_same_text_get_no_note(mail: AgentEmail, tmp_path:
     assert "not stored" not in _imported(mail, tmp_path, msg, "sync")
 
 
+def test_an_html_rendering_with_pictures_is_not_an_attachment(
+    mail: AgentEmail, tmp_path: Path
+) -> None:
+    """Apple Mail and Thunderbird: alternative(plain, related(html, picture))."""
+    msg = _message("apple", "Hello\n")
+    msg.add_alternative("<p>Hello <img src='cid:a'></p>", subtype="html")
+    html = msg.get_payload()[1]  # type: ignore[index]
+    html.add_related(b"png", maintype="image", subtype="png", cid="<a>", filename="logo.png")
+    body = _imported(mail, tmp_path, msg, "sync").partition("\n\n")[2]
+    assert body == "Hello\n\n[attachment not stored: logo.png, image/png, 3 bytes]\n"
+
+
+@pytest.mark.parametrize("folder", ["inbox", "sent"])
+def test_a_redelivery_of_a_mail_stored_before_the_notes_is_skipped(
+    mail: AgentEmail, tmp_path: Path, folder: str
+) -> None:
+    def deliver(number: int, pdf: bytes) -> int:
+        msg = _message(f"m{number}", "See attached.\n")
+        msg.add_attachment(pdf, maintype="application", subtype="pdf", filename="a.pdf")
+        source = _maildir(tmp_path / f"s{number}", bytes(msg))
+        # A new delivery has a new file name; the same one counts as synced.
+        (source / "cur" / "0.host:2,S").rename(source / "cur" / f"{number}.host:2,S")
+        mail.external_maildir_folders[folder] = source
+        mail.sync_from_maildir(folder)
+        return len(list((mail.email_dir / folder).glob("*.md")))
+
+    assert deliver(1, PDF) == 1
+    (stored,) = (mail.email_dir / folder).glob("*.md")
+    text = stored.read_text()
+    assert "not stored" in text
+    stored.write_text(without_notes(text) + "\n")
+    mail.__dict__.pop("_message_index_cache", None)
+    assert deliver(2, PDF) == 1
+    assert deliver(3, b"%PDF another") == 2  # same text, different file
+
+
+@pytest.mark.parametrize("html_only", [False, True])
+def test_exported_mail_can_be_imported_into_another_folder(
+    mail: AgentEmail, tmp_path: Path, html_only: bool
+) -> None:
+    msg = _message("trip", None if html_only else "Hej på dig\n")
+    if html_only:
+        msg.set_content("<p>Hej på dig</p>\n", subtype="html")
+    msg.add_attachment(PDF, maintype="application", subtype="pdf", filename="a.pdf")
+    stored = _imported(mail, tmp_path, msg, "sync")
+    mail.export_to_maildir("inbox", tmp_path / "out")
+    (exported,) = (tmp_path / "out" / "cur").iterdir()
+    assert mail.import_from_maildir(tmp_path / "out", "archive")["success"] == 1
+    (copy,) = (mail.email_dir / "archive").glob("*.md")
+    assert copy.read_text(encoding="utf-8") == stored  # the original's headers, too
+    # A changed mail under the same Message-ID is still refused.
+    exported.write_bytes(exported.read_bytes().replace(b"Hej", b"Nej"))
+    assert mail.import_from_maildir(tmp_path / "out", "sent")["skipped"] == 1
+
+
 def test_a_copy_stored_before_the_notes_is_the_same_message() -> None:
     note = "[attachment not stored: a.pdf, application/pdf, 9 bytes]"
     old = "Subject: s\n\nSee attached.\n"

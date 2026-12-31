@@ -28,7 +28,7 @@ def _leaves(part: Message, *, rendering: bool = False) -> Iterator[Message]:
         and part.get_content_maintype() == "multipart"
         and not is_attached(part)
     ):
-        rendering = part.get_content_subtype() == "alternative"
+        rendering = rendering or part.get_content_subtype() == "alternative"
         for child in payload:
             if isinstance(child, Message):
                 yield from _leaves(child, rendering=rendering)

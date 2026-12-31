@@ -1333,6 +1333,21 @@ class AgentEmail:
         """Lock making "is this filename taken?" atomic with writing or moving it."""
         return FileLock(self.locks_dir / "message_store.lock")
 
+    def _exported_original(self, filename: str, content: str) -> str | None:
+        """The stored mail that ``content`` is an export of, read back.
+
+        An export describes the decoded text and not the original's format, so the
+        two differ in their headers.
+        """
+        for folder in self._MESSAGE_FOLDERS:
+            path = self.email_dir / folder / filename
+            if path.is_file():
+                stored = path.read_text(encoding="utf-8")
+                exported = message_from_bytes(as_mime(stored).encode(), policy=IMPORT_POLICY)
+                if _stored_form(exported) == content:
+                    return stored
+        return None
+
     def _conflicts_with_stored(self, filename: str, content: str) -> bool:
         """Whether storing ``content`` would shadow a different stored message.
 
@@ -2503,7 +2518,11 @@ class AgentEmail:
         body = _stored_body(email_msg)
 
         # Fingerprint the whole body for comparison (ignore whitespace differences)
-        body_snippet = _body_dedup_snippet(body) if body else ""
+        body_snippets = {_body_dedup_snippet(body) if body else ""}
+        if email_msg.is_multipart():
+            # Older versions stored the same mail without lines for left-out parts.
+            older = without_notes(body)
+            body_snippets.add(_body_dedup_snippet(older) if older else "")
 
         # Check index for potential duplicates using keys
         primary_key, alt_key = self._get_message_key(email_msg, folder)
@@ -2565,11 +2584,8 @@ class AgentEmail:
                     matches.append("date")
 
             # Body content match (whole body, whitespace-normalized)
-            if (
-                body_snippet
-                and existing["body_snippet"]
-                and body_snippet in (existing["body_snippet"], existing["body_snippet_raw"])
-            ):
+            same_body = body_snippets & {existing["body_snippet"], existing["body_snippet_raw"]}
+            if existing["body_snippet"] and any(same_body):
                 matches.append("body")
 
             # Consider it a duplicate if we have strong matches
@@ -2580,7 +2596,7 @@ class AgentEmail:
                 # a minute later), not a copy (gptme/gptme-contrib#3092). The
                 # Sent copy of a local send still matches: its body is the
                 # stored one, minus the recorded send-audit trailer.
-                if body_snippet not in (existing["body_snippet"], existing["body_snippet_raw"]):
+                if not same_body:
                     continue
                 # Strong match: In-Reply-To + Date + (Subject or Body)
                 if (
@@ -3018,6 +3034,7 @@ class AgentEmail:
                     dest_file = dest_dir / filename
 
                     with self._message_store_lock():
+                        content = self._exported_original(filename, content) or content
                         # Skip if already exists, or if it would shadow a
                         # different message held in another folder.
                         if dest_file.exists() or self._conflicts_with_stored(filename, content):
