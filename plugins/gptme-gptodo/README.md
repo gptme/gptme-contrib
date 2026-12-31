@@ -91,6 +91,8 @@ what to do next:
 
 - To retry, call `delegate("Retry after inspecting the partial work", task_id="the-task-id")`.
   Use the `task_id` in `list_agents()`; this reuses the task instead of creating another.
+  For a numeric task name, use the explicit filename (`123.md` or `work:123.md`):
+  a bare number is a CLI row selector, not an unambiguous filename.
 - To return it to the shared queue, run
   `gptodo edit the-task-id --set state backlog --set waiting_for none`.
 - To finish it, verify the result and close the task through the normal task workflow.

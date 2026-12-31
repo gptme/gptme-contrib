@@ -185,7 +185,9 @@ def test_failed_background_agent_is_visible_and_can_be_retried(
 
 @pytest.mark.parametrize("background", [False, True])
 @pytest.mark.parametrize("external_store", [False, True])
-@pytest.mark.parametrize("selector", [None, "work:some-work", "some-work"])
+@pytest.mark.parametrize(
+    "selector", [None, "work:some-work", "work:some-work.md", "some-work"]
+)
 def test_delegate_with_named_store(
     workspace, monkeypatch, request, background, external_store, selector
 ):
@@ -248,6 +250,22 @@ def test_numeric_selector_still_selects_a_row_without_a_matching_file(
     )
     _session_id(output)
     assert _finished_session()["task_id"] == "some-work"
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_numeric_row_still_wins_over_a_numeric_filename(workspace, request, background):
+    if background:
+        request.getfixturevalue("isolated_tmux")
+    tasks = workspace / "tasks"
+    (tasks / "fix-auth.md").write_text(
+        "---\nstate: backlog\ncreated: 2020-01-01T00:00:00+00:00\n---\n"
+    )
+    (tasks / "1.md").write_text(
+        "---\nstate: backlog\ncreated: 2021-01-01T00:00:00+00:00\n---\n"
+    )
+    output = gptodo_tool.delegate("Do row one", task_id="1", background=background)
+    _session_id(output)
+    assert _finished_session()["task_id"] == "fix-auth"
 
 
 @pytest.mark.parametrize("parallel", [1, 2])
@@ -434,6 +452,29 @@ def test_list_tasks_filters_by_state(workspace):
     assert gptodo_tool.list_tasks("new") == "1 backlog tasks\nopen-one (medium)"
     both = gptodo_tool.list_tasks("all")
     assert "open-one" in both and "old-one" in both
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("named_store", [False, True])
+def test_waiting_recovery_includes_nondefault_pools(
+    workspace, monkeypatch, request, background, named_store
+):
+    if background:
+        request.getfixturevalue("isolated_tmux")
+    tasks = workspace / "tasks"
+    (tasks / "review-work.md").write_text(
+        "---\nstate: waiting\nwaiting_for: agent\npool: frontier\n"
+        "created: 2020-01-01T00:00:00+00:00\n---\n"
+    )
+    if named_store:
+        monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={tasks}")
+    (workspace.parent / "bin" / "gptme").write_text("#!/bin/sh\nexit 1\n")
+    task_id = "work:review-work" if named_store else "review-work"
+    gptodo_tool.delegate("Review it", task_id=task_id, background=background)
+    assert _finished_session()["status"] == "failed"
+    output = gptodo_tool.list_tasks("waiting")
+    assert "1 waiting tasks" in output
+    assert task_id in output
 
 
 @pytest.mark.parametrize(

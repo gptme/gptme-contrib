@@ -159,6 +159,9 @@ def delegate(
             return output
         task_id = output
         created = f"Created task: {task_id}\n"
+        # Bare digits are CLI row selectors, not names of the file just created.
+        if task_id.rsplit(":", 1)[-1].isdigit():
+            task_id += ".md"
 
     ok, output = _call_gptodo(
         "spawn" if background else "run",
@@ -263,7 +266,7 @@ def list_tasks(state: str = "active") -> str:
         )
 
     # The CLI has no --state option.
-    ok, output = _call_gptodo("list", "--json")
+    ok, output = _call_gptodo("list", "--json", "--pool", "all")
     if not ok:
         return output
     tasks = [t for t in json.loads(output)["tasks"] if t["state"] == wanted]
@@ -358,6 +361,7 @@ add_task(title, description="", priority="medium", task_type="action")
 - Background failures do not requeue tasks: inspect partial work before retrying
 - Use `list_tasks("waiting")` to see delegated tasks, including failed attempts
 - To retry a failed agent, reuse its `task_id` from `list_agents()` in `delegate`
+- For numeric task names, use `123.md` or `work:123.md`; bare numbers select CLI rows
 - A CLI timeout is an unknown outcome: its agent may still be running; check before retrying
 - `timeout=0` disables the agent timeout and the enclosing CLI call's deadline
 

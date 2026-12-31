@@ -54,6 +54,8 @@ def _is_bare_filename(task_id: str, stores: List[Tuple[str, Path]]) -> bool:
     """
     if not task_id.endswith(".md") or Path(task_id).name != task_id:
         return False
+    if any(task_id.startswith(f"{name}:") for name, _ in stores):
+        return False
     if task_id.removesuffix(".md").isdigit() and not any(
         (directory / task_id).exists() for _, directory in stores
     ):
@@ -101,7 +103,11 @@ def route_task_ids(
             else:
                 store = stores[0]
                 bare_ids.append(task_id)
-        elif sep and not task_id.endswith(".md") and any(n == name for n, _ in stores):
+        elif (
+            sep
+            and any(n == name for n, _ in stores)
+            and (not task_id.endswith(".md") or Path(rest).name == rest)
+        ):
             store = select_store(stores, name)
             bare_ids.append(rest)
         elif task_id.endswith(".md"):
