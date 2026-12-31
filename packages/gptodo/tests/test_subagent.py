@@ -1,8 +1,10 @@
 """Tests for subagent session management."""
 
+import os
 import re
 import subprocess
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,6 +17,7 @@ from gptodo.subagent import (
     _setup_coordination,
     check_session,
     get_session_output,
+    get_sessions_dir,
     cleanup_sessions,
     list_sessions,
     load_session,
@@ -861,3 +864,72 @@ def test_spawn_records_the_workspace_on_the_tmux_session(sessions_dir):
 
     cmd = run.call_args_list[-1].args[0]
     assert cmd[cmd.index("-c") + 1] == str(sessions_dir)
+
+
+_KEYS = {
+    "OPENAI_API_KEY": "sk-openai-secret",
+    "ANTHROPIC_API_KEY": "sk-ant-secret",
+    "OPENROUTER_API_KEY": "sk-or-'quoted' $(secret)",
+}
+
+
+def _spawn_with_keys(workspace, monkeypatch, backend="gptme", tmux=None):
+    for key, value in _KEYS.items():
+        monkeypatch.setenv(key, value)
+    with patch(
+        "gptodo.subagent.subprocess.run", side_effect=tmux, return_value=MagicMock(returncode=0)
+    ) as run:
+        session = spawn_agent(
+            task_id="t", prompt="hi", backend=backend, background=True, workspace=workspace
+        )
+    return session, [str(arg) for call in run.call_args_list for arg in call.args[0]]
+
+
+def test_spawn_keeps_keys_off_the_command_line(sessions_dir, monkeypatch):
+    session, args = _spawn_with_keys(sessions_dir, monkeypatch)
+
+    assert args
+    assert not [arg for arg in args if "secret" in arg]
+    key_file = get_sessions_dir(sessions_dir) / f"{session.session_id}.env"
+    assert key_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_spawned_agent_gets_the_keys_and_the_file_is_gone(tmp_path, monkeypatch):
+    """Runs the command tmux would run, with an agent that reports what it sees."""
+    workspace = tmp_path / "it's a repo"
+    workspace.mkdir()
+    stub = tmp_path / "bin" / "gptme"
+    stub.parent.mkdir()
+    stub.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$OPENAI_API_KEY" "$ANTHROPIC_API_KEY" "$OPENROUTER_API_KEY"\n'
+        "ls state/sessions/*.env 2>/dev/null; exit 0\n"
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub.parent}:{os.environ['PATH']}")
+    session, args = _spawn_with_keys(workspace, monkeypatch)
+    for key in _KEYS:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    subprocess.run(args[-1], shell=True, check=False, capture_output=True, timeout=20)
+
+    output = Path(session.output_file).read_text(encoding="utf-8")
+    assert output.splitlines() == [*_KEYS.values(), "EXIT_CODE=0"]
+
+
+def test_failed_spawn_leaves_no_key_file(sessions_dir, monkeypatch):
+    session, _ = _spawn_with_keys(
+        sessions_dir, monkeypatch, tmux=lambda *a, **k: MagicMock(returncode=1, stderr="no server")
+    )
+    assert session.status == "failed"
+    with pytest.raises(FileNotFoundError):
+        _spawn_with_keys(sessions_dir, monkeypatch, tmux=FileNotFoundError("tmux"))
+
+    assert not list(get_sessions_dir(sessions_dir).glob("*.env"))
+
+
+def test_spawn_without_keys_writes_no_key_file(sessions_dir, monkeypatch):
+    _spawn_with_keys(sessions_dir, monkeypatch, backend="claude")
+
+    assert not list(get_sessions_dir(sessions_dir).glob("*.env"))

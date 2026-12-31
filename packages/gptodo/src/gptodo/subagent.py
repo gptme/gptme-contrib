@@ -66,6 +66,13 @@ def get_sessions_dir(workspace: Path | None = None) -> Path:
     return sessions_dir
 
 
+def _write_private(path: Path, text: str) -> None:
+    """Write a new file that only the current user can read."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
 def load_session(session_id: str, workspace: Path | None = None) -> AgentSession | None:
     """Load a session by ID."""
     sessions_dir = get_sessions_dir(workspace)
@@ -280,7 +287,8 @@ def spawn_agent(
         # (flat-fee) rather than API keys (metered).
         # If ANTHROPIC_API_KEY is in the env, Claude Code uses it, bypassing
         # the subscription and hitting API rate limits.
-        env_exports = []
+        env_exports: list[str] = []
+        key_exports: list[str] = []  # Secret values: never on a command line, see key_file
         env_unsets = []  # Variables to explicitly unset
 
         # Base environment variables needed by all backends
@@ -312,7 +320,8 @@ def spawn_agent(
             value = os.environ.get(key)
             if value:
                 # Export the variable inside the tmux session
-                env_exports.append(f"export {key}={shlex.quote(value)}")
+                exports = key_exports if key in api_key_vars else env_exports
+                exports.append(f"export {key}={shlex.quote(value)}")
 
         # Inject COORDINATION_DB for coordinated agents
         if coord_db_path:
@@ -346,6 +355,12 @@ def spawn_agent(
         if env_unsets:
             env_commands.append(f"unset {' '.join(env_unsets)}")
         env_commands.extend(env_exports)
+        # Every local user can read a process's arguments (ps), so the keys go
+        # through a private file that the command deletes before the agent runs.
+        key_file = sessions_dir.resolve() / f"{session_id}.env"
+        if key_exports:
+            safe_key_file = shlex.quote(str(key_file))
+            env_commands.append(f". {safe_key_file}; rm -f {safe_key_file}")
         env_setup = "; ".join(env_commands) + "; " if env_commands else ""
 
         # Use bash -l to ensure login shell behavior (sources .profile/.bashrc)
@@ -355,14 +370,22 @@ def spawn_agent(
         full_cmd = f"bash -l -c {shlex.quote(f'cd {safe_workspace} && {env_setup}{shell_cmd}')}"
 
         # Start tmux session
-        result = subprocess.run(
-            # -c records the workspace as the session's path; cleanup_sessions relies on it.
-            ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd],
-            capture_output=True,
-            text=True,
-        )
+        started = False
+        try:
+            if key_exports:
+                _write_private(key_file, "\n".join(key_exports) + "\n")
+            result = subprocess.run(
+                # -c records the workspace as the session's path; cleanup_sessions relies on it.
+                ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd],
+                capture_output=True,
+                text=True,
+            )
+            started = result.returncode == 0
+        finally:
+            if not started:
+                key_file.unlink(missing_ok=True)
 
-        if result.returncode != 0:
+        if not started:
             session.status = "failed"
             session.error = f"Failed to start tmux: {result.stderr}"
 
@@ -652,6 +675,9 @@ def cleanup_sessions(
                 prompt_file = sessions_dir / f"{session.session_id}.prompt"
                 if prompt_file.exists():
                     prompt_file.unlink()
+
+                # The command deletes its key file, unless it was killed first
+                (sessions_dir / f"{session.session_id}.env").unlink(missing_ok=True)
 
     # Phase 3: Kill this workspace's orphaned tmux sessions (gptodo_ prefix, no
     # state file). The tmux server is shared by every repository of the user, so
