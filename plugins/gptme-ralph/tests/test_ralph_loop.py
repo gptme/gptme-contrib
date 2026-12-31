@@ -122,6 +122,12 @@ class TestPlan:
         assert plan.steps[0].notes == "Done!"
         assert plan.current_step == 2
 
+    def test_fenced_checkboxes_do_not_override_numbered_steps(self):
+        plan = Plan.from_markdown(
+            "# Plan\n\n```markdown\n- [ ] Example\n```\n\n1. Build\n2. Test\n"
+        )
+        assert [step.description for step in plan.steps] == ["Build", "Test"]
+
 
 class TestPlanStep:
     """Tests for the PlanStep class."""
@@ -283,6 +289,44 @@ class TestRunLoop:
         )
         assert result.output.count("did a step") == 2
 
+    @pytest.mark.parametrize("background", [False, True])
+    @pytest.mark.parametrize("fence", ["```text", "~~~~text"])
+    def test_numbered_context_and_code_are_not_steps(
+        self, workspace, fake_cli, monkeypatch, fence, background
+    ):
+        closing = fence.removesuffix("text")
+        context = (
+            "# Plan\n\n## Context\n\n1. The API is REST\n\n"
+            "## Requirements\n\n1. Preserve compatibility\n\n"
+            "## Acceptance Criteria\n\n1. Requests succeed\n\n"
+            f"{fence}\n## Steps\n1. Code sample\n{closing}\n\n"
+        )
+        plan = context + "## Steps\n\n1. Add endpoint\n2. Add tests\n"
+        if background:
+            fake_cli(
+                "tmux",
+                "import pathlib, subprocess, sys\n"
+                "out = subprocess.run([sys.argv[-1]], capture_output=True, text=True, check=True).stdout\n"
+                "pathlib.Path('log').write_text(out)\n",
+            )
+            monkeypatch.chdir(workspace)
+        result = _run(workspace, plan, background=background, max_iterations=4)
+
+        if background:
+            assert "Background Ralph Loop started" in result
+            log = (workspace / "log").read_text(encoding="utf-8")
+            assert log.count("did a step") == 2
+            assert "All steps completed!" in log
+        else:
+            assert (result.status, result.completed_steps, result.total_steps) == (
+                "completed",
+                2,
+                2,
+            )
+            assert result.output.count("did a step") == 2
+        saved = (workspace / "plan.md").read_text(encoding="utf-8")
+        assert saved == context + "## Steps\n\n1. [x] Add endpoint\n2. [x] Add tests\n"
+
     def test_step_added_by_the_agent_counts(self, workspace):
         (workspace / "spec.md").write_text("ADD A STEP")
         result = _run(workspace, "- [ ] One\n")
@@ -352,6 +396,30 @@ class TestGeneratedPlan:
         _, plan = create_project("Demo", str(workspace), backend="gptme")
 
         assert "1. [ ] Mine" in Path(plan).read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("backend", ["gptme", "claude"])
+    @pytest.mark.parametrize("heading", ["# Plan\n\n", ""])
+    def test_generated_numbered_plan_is_preserved(
+        self, workspace, fake_cli, backend, heading
+    ):
+        generated = heading + "1. Create file\n2. Add tests\n"
+        code = (
+            f"open('plan.md', 'w').write({generated!r})"
+            if backend == "gptme"
+            else f"print({generated!r})"
+        )
+        fake_cli(backend, code)
+        _, plan = create_project("Demo", str(workspace), backend=backend)
+
+        assert Path(plan).read_text(encoding="utf-8").strip() == generated.strip()
+        # Exercise the documented next call, using the existing step executor.
+        fake_cli("claude", FAKE_CLAUDE)
+        result = run_loop("spec.md", plan, workspace=str(workspace), backend="claude")
+        assert (result.status, result.completed_steps, result.total_steps) == (
+            "completed",
+            2,
+            2,
+        )
 
     def test_plan_of_an_earlier_project_is_not_reused(self, workspace, fake_cli):
         fake_cli("gptme", "raise SystemExit(1)")

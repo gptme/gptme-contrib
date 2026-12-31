@@ -53,7 +53,7 @@ run_loop(spec, plan)
 
 ### Plan format
 
-Steps are Markdown checkboxes (`- [ ]` or `1. [ ]`). A plan without any checkbox may be a plain numbered list; `run_loop` adds the checkboxes to the file. The first unchecked step is the current one:
+Steps are Markdown checkboxes (`- [ ]` or `1. [ ]`). A plan without any checkbox may be a plain numbered list; `run_loop` adds the checkboxes to the file. Numbered steps may be a bare list, follow the document's title, or appear under headings starting with `Plan`, `Implementation`, `Step(s)`, `Task(s)` or `Phase`. Other sections (such as Context, Requirements or Notes), indented sub-items and fenced code samples are not converted. For other heading names, use explicit checkboxes. Generated plans accept the same step formats. The first unchecked step is the current one:
 
 ```markdown
 # Implementation Plan

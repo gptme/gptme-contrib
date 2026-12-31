@@ -94,7 +94,7 @@ class Plan:
                 break
 
         steps: list[PlanStep] = []
-        for line in lines:
+        for _, line in _unfenced_lines(lines):
             match = _CHECKBOX_STEP.match(line)
             if match:
                 desc = match.group("desc").strip()
@@ -156,23 +156,49 @@ class Plan:
                 self.current_step = len(self.steps) + 1
 
 
-def _with_checkboxes(lines: list[str]) -> list[str]:
-    """Give the steps of a plan without any checkbox one.
+def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Return source lines outside backtick or tilde code fences."""
+    result = []
+    fence = ""
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if fence:
+            if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", stripped):
+                fence = ""
+            continue
+        match = re.match(r"(`{3,}|~{3,})", stripped)
+        if match:
+            fence = match.group()
+            continue
+        result.append((i, line))
+    return result
 
-    These are the numbered items, except sub-items and those under a "Notes"
-    heading. A plan that has checkboxes is not changed: a numbered item in it is
-    a note, and would be a step that nobody can tick.
+
+def _with_checkboxes(lines: list[str]) -> list[str]:
+    """Give plain numbered steps checkboxes without rewriting other sections.
+
+    Bare lists and lists under the title, plan, steps, tasks or phase headings
+    are steps. Other sections and code samples are left alone. Explicit
+    checkboxes take precedence over all numbered lists.
     """
-    if any(_CHECKBOX_STEP.match(line) for line in lines):
+    prose = _unfenced_lines(lines)
+    if any(_CHECKBOX_STEP.match(line) for _, line in prose):
         return lines
-    new = []
-    in_notes = False
-    for line in lines:
-        if line.startswith("#"):
-            in_notes = re.match(r"#+\s*notes?\b", line, re.IGNORECASE) is not None
-        if not in_notes and not line[:1].isspace():
-            line = _NUMBERED_STEP.sub(r"\g<marker> [ ] \g<desc>", line)
-        new.append(line)
+    new = lines.copy()
+    in_steps = True
+    seen_heading = False
+    for i, line in prose:
+        heading = re.match(r"^(#{1,6})\s+(.+)", line)
+        if heading:
+            title = heading.group(2).strip()
+            in_steps = (not seen_heading and len(heading.group(1)) == 1) or re.match(
+                r"(?:implementation\b|plan\b|steps?\b|tasks?\b|phase\b)",
+                title,
+                re.IGNORECASE,
+            ) is not None
+            seen_heading = True
+        if in_steps and not line[:1].isspace():
+            new[i] = _NUMBERED_STEP.sub(r"\g<marker> [ ] \g<desc>", line)
     return new
 
 
@@ -945,8 +971,8 @@ Use the save tool to write the plan. Do not just output it - save it to the file
         new_plan = read_plan()
         if new_plan is not None and new_plan != old_plan:
             content = new_plan.strip()
-            # Validate it looks like a plan (has checkboxes)
-            if _CHECKBOX_STEP.search(content):
+            # Accept exactly the step formats that run_loop can execute.
+            if Plan.from_markdown(content).steps:
                 logger.info(f"Plan saved directly to {output_file}")
                 return content
             else:
@@ -1085,8 +1111,10 @@ def _extract_plan_from_output(output: str) -> str | None:
             plan_start = i
             break
 
-        # Fallback: first checkbox line (but only if we haven't found heading)
-        if plan_start is None and _CHECKBOX_STEP.match(line):
+        # Fallback: first step line (but only if we haven't found heading)
+        if plan_start is None and (
+            _CHECKBOX_STEP.match(line) or _NUMBERED_STEP.match(line)
+        ):
             plan_start = i
             # Don't break - keep looking for a proper heading
 
@@ -1139,8 +1167,8 @@ def _extract_plan_from_output(output: str) -> str | None:
 
     plan_content = "\n".join(plan_lines).strip()
 
-    # Validate it looks like a plan (has checkboxes)
-    if not _CHECKBOX_STEP.search(plan_content):
+    # Accept exactly the step formats that run_loop can execute.
+    if not Plan.from_markdown(plan_content).steps:
         return None
 
     return plan_content
