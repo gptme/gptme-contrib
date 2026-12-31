@@ -1170,6 +1170,8 @@ class TestLocalProvider:
             # A literal ending in commas may carry its own range suffix.
             ("a,b,:1-2", "a,b,", []),
             ("a,b,:1,2", "a,b,", []),
+            ("a,b,:1, 3", "a,b,", []),
+            ("a,b,:1,2, 3 c", "a,b,", ["c"]),
             ("a,b,,:1", "a,b,,", []),
             ("a,:1", "a,", []),
             ("a,b,:2 c", "a,b,", ["c"]),
@@ -1182,6 +1184,9 @@ class TestLocalProvider:
         """A literal ending in commas must not be read as its split-side files."""
         for name in ("a", "b", "c", "x.py"):
             (tmp_path / name).write_text(f"{name} one\n{name} two\n")
+        # Numeric names that must not leak as range continuations.
+        for name in ("2", "3"):
+            (tmp_path / name).write_text(f"{name} one\n")
         (tmp_path / literal).write_text("literal content\n")
         with patch(
             "gptme_warp_grep.tools.warp_grep._call_morph_api",
@@ -1192,7 +1197,7 @@ class TestLocalProvider:
         assert files[0].path == literal
         assert files[0].content.startswith("# Ambiguous finish entry")
         assert f"`{literal}`" in files[0].content
-        for leaked in ("literal content", "a one", "b one"):
+        for leaked in ("literal content", "a one", "b one", "2 one", "3 one"):
             assert leaked not in files[0].content
         expected = [
             (name, f"{name} two" if name == "x.py" else f"{name} one\n{name} two")

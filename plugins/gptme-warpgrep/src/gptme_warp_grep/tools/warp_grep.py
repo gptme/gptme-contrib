@@ -516,6 +516,7 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
         if len(ambiguous_starts) > 32:
             overflow = "too many unquoted comma-separated files (limit 32 per run)"
         literal_entries: dict[str, set[int]] = {}
+        range_owned: dict[int, int] = {}  # range token -> token after its continuations
         for first in run if overflow is None else ():
             if first not in spec_starts:
                 continue  # inside a range list: "3,b.py" was never a name
@@ -570,18 +571,26 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
                         f"(limit {_FINISH_LITERAL_LIMIT} per run)"
                     )
                     break
-                owned = k + 1
-                while owned <= index and re.fullmatch(
-                    r"\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[owned].text
-                ):
-                    owned += 1
-                end = tokens[owned - 1].end
+                if k not in range_owned:
+                    # Continuations follow any comma, as in a.py:1, 3, so they
+                    # may lie past the run; walked once per range token.
+                    owned = k + 1
+                    while (
+                        owned < len(tokens)
+                        and "," in tokens[owned - 1].sep
+                        and not tokens[owned].quoted
+                        and re.fullmatch(
+                            r"\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[owned].text
+                        )
+                    ):
+                        owned += 1
+                    range_owned[k] = owned
                 literal_entries.setdefault(
                     text[tokens[first].start : tokens[k].start], set()
                 ).update(
                     spec_starts[i]
-                    for i in starts
-                    if tokens[first].start <= tokens[i].start < end
+                    for i in range(first, range_owned[k])
+                    if i in spec_starts
                 )
             if overflow is not None:
                 break
