@@ -670,3 +670,20 @@ def test_gptme_error_without_assistant_rows_has_no_agent_output(tmp_path, monkey
     with patch.object(ro, "run_captured", return_value=proc):
         r = GptmeExecutor().run_once("more", WS, 60, resume=SID)
     assert r.is_error and not r.agent_output
+
+
+@pytest.mark.parametrize("resume", [None, SID])
+def test_codex_timeout_keeps_the_thread_id(resume):
+    """Codex prints the thread id first, so a timed-out run can be resumed."""
+    partial = json.dumps({"type": "thread.started", "thread_id": "THREAD-1"})
+    timeout = subprocess.TimeoutExpired("codex", 5, output=f'{partial}\n{{"type": "it')
+    with patch.object(ro, "run_captured", side_effect=timeout):
+        r = ro.codex_run_once("hi", WS, 5, resume=resume)
+    assert (r.session_id, r.exit_code, r.timed_out) == ("THREAD-1", 124, True)
+
+
+def test_codex_timeout_without_output_keeps_the_resumed_id():
+    with patch.object(
+        ro, "run_captured", side_effect=subprocess.TimeoutExpired("codex", 5)
+    ):
+        assert ro.codex_run_once("hi", WS, 5, resume=SID).session_id == SID

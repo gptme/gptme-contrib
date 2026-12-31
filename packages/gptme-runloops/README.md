@@ -424,6 +424,11 @@ green verification, actionable changes requested for defects, or a comment
 review for infrastructure/verification limits. It never edits or pushes the
 contributor branch, opens a parallel fix, or merges.
 
+When a `monitoring` session fails, times out or crashes, its work is not marked as
+seen, so the next run finds it again. After three failures in a row on the same
+work, runs are skipped at random, more often the longer it keeps failing. The count
+is in `state/project-monitoring-backoff.json`.
+
 The legacy `ProjectMonitoringRun` discovery loop also uses this shared review-only
 prompt. It executes each contributor review in a separate session, excludes those
 PRs (including other event types for the same PR) from its generic repair batch,

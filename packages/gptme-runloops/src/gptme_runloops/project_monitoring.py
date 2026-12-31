@@ -1,5 +1,6 @@
 """Project monitoring run loop implementation."""
 
+import hashlib
 import json
 import re
 import subprocess
@@ -26,6 +27,10 @@ from gptme_runloops.utils.state import atomic_write_text, locked_state_file
 # unstarted job and every StatusContext failure (gptme-contrib#2312).
 _FAILED_CHECK_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE"})
 _FAILED_STATUS_STATES = frozenset({"FAILURE", "ERROR"})
+
+
+# `gh pr list` and `gh issue list` stop at 30 items unless told otherwise.
+_LIST_LIMIT = "1000"
 
 
 def _is_failed_check(check: Mapping[str, Any]) -> bool:
@@ -107,6 +112,32 @@ class ProjectMonitoringRun(BaseRunLoop):
         self._discovered_work: list[WorkItem] = []
         self._final_session_result: ExecutionResult | None = None
 
+        # The "seen" marks as they were before discovery, held until the session
+        # that handles the work has succeeded.
+        self._marks_before: dict[Path, str] | None = None
+        self._work_hash = ""
+
+    def _read_marks(self) -> dict[Path, str]:
+        return {
+            path: path.read_text(encoding="utf-8", errors="replace")
+            for path in self.state_dir.glob("*.state")
+        }
+
+    def _take_back_marks(self) -> None:
+        """Undo this run's "seen" marks, so the next run finds its work again.
+
+        Needs the run lock, which keeps other runs from writing marks meanwhile.
+        """
+        before = self._marks_before
+        self._marks_before = None
+        if before is None:
+            return
+        for path, text in self._read_marks().items():
+            if path not in before:
+                path.unlink(missing_ok=True)
+            elif text != before[path]:
+                atomic_write_text(path, before[path])
+
     # Per-item timeout in seconds for work produced by this legacy discovery loop.
     # The slot-based executor uses run_item.timeout_tier() for dispatcher-derived
     # work such as Greptile fixes and convergence adjudication.
@@ -155,11 +186,25 @@ class ProjectMonitoringRun(BaseRunLoop):
         """
         self.logger.info("Checking for project monitoring work...")
 
+        self._marks_before = self._read_marks()
+
         # Discover work (this is the expensive operation)
         self._discovered_work = self.discover_work()
 
         if not self._discovered_work:
             self.logger.info("No project monitoring work found")
+            self._marks_before = None
+            return False
+
+        # Work whose session keeps failing is found again every time; try it
+        # less often instead of paying for a session on every poll.
+        work = sorted(
+            (item.item_type, item.repo, item.number, item.url)
+            for item in self._discovered_work
+        )
+        self._work_hash = hashlib.sha256(json.dumps(work).encode()).hexdigest()
+        if self._check_backoff(self._work_hash):
+            self._take_back_marks()
             return False
 
         # Adjust session timeout based on item complexity
@@ -261,6 +306,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.author,
                     "--state",
                     "open",
+                    "--limit",
+                    _LIST_LIMIT,
                     "--json",
                     "number,title,updatedAt,url,headRefName,isDraft",
                 ],
@@ -348,6 +395,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.author,
                     "--state",
                     "open",
+                    "--limit",
+                    _LIST_LIMIT,
                     "--json",
                     "number,title,statusCheckRollup,url,isDraft",
                 ],
@@ -1207,6 +1256,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.author,
                     "--state",
                     "open",
+                    "--limit",
+                    _LIST_LIMIT,
                     "--json",
                     "number,title,url",
                 ],
@@ -1726,4 +1777,21 @@ Begin processing the work now.
         """Record the actual final session, not an aggregate batch failure."""
         final_session = self._final_session_result
         self._final_session_result = None
-        super().post_run(final_session if final_session is not None else result)
+        # Only the final session handles marked work; contributor reviews, which
+        # run before it, are found through GitHub and have no marks.
+        session = final_session if final_session is not None else result
+        if session.success and not session.timed_out:
+            self._marks_before = None
+            self._record_backoff_success()
+        super().post_run(session)
+
+    def cleanup(self) -> None:
+        """Keep the work of a session that failed, then release the lock."""
+        try:
+            if self._marks_before is not None:
+                self._take_back_marks()
+                self._record_backoff_failure(self._work_hash)
+        except Exception as e:
+            self.logger.error(f"Could not keep the failed work for the next run: {e}")
+        finally:
+            super().cleanup()
