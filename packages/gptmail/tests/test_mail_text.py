@@ -252,6 +252,8 @@ def test_a_copy_stored_before_the_notes_is_the_same_message() -> None:
     [
         ('text/plain; charset="iso-8859-1"', "Vi ses på mötet\n", "plain"),
         ('multipart/alternative; boundary="b"', "Vi ses på mötet\n", "plain"),
+        ('multipart/alternative; boundary="b"', "Hello\n--bogus\nStill here\n", "plain"),
+        ('multipart/alternative; boundary="b"', "Hello\n--b extra\nStill here\n", "plain"),
         ('multipart/alternative; boundary="b"', "<div>på mötet</div>\n", "html"),
         ("text/html", "<!-- a --> " * 5000 + "<p>x</p>\n", "html"),
         # A mail typed as one text part keeps that part's subtype: the body is

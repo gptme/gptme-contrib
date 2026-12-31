@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from email import message_from_string
 from email.message import Message
 
 from gptmail.body_parts import body_parts, is_attached
@@ -149,8 +150,9 @@ def as_mime(stored: str, *, markdown_body: bool = False) -> str:
     if any(field.lower().startswith("content-transfer-encoding:") for field in fields):
         return stored
     ctype = next((f for f in fields if f.lower().startswith("content-type:")), "")
-    boundary = re.search(r'boundary\s*=\s*(?:"([^"]+)"|([^\s;]+))', ctype, re.IGNORECASE)
-    if boundary and f"\n--{boundary[1] or boundary[2]}" in f"\n{body}":
+    # Let the MIME parser recognize complete delimiter lines and actual parts;
+    # a line such as --bogus is not a delimiter for boundary="b".
+    if message_from_string(stored).is_multipart():
         return stored
     kept = [f for f in fields if not f.lower().startswith(_BODY_FORMAT_HEADERS)]
     declared = re.match(r"content-type:\s*text/(plain|html)\b", ctype, re.IGNORECASE)
