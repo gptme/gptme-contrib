@@ -53,6 +53,18 @@ unprivileged user namespaces work. The workflow relaxes
 preflight refuses to start an agent if the sandbox fails. There is no
 unsandboxed fallback.
 
+A workflow calling `jobs.py generate` directly can select the files or
+directories the agent receives with repeated `--path` arguments, for example
+`--path README.md --path docs`. Without these arguments it exports the full
+tree. This lets a small task run on a repository whose full tree exceeds the
+sandbox's limits or includes unavailable links outside the selected paths.
+The selected files keep the normal extraction checks. Files outside the export
+are also absent from the generation baseline, so publication preserves them.
+The agent may still create other files under the normal patch rules.
+
+The reusable workflow does not yet expose this CLI option; callers need a tools
+pin containing it before adding the flag to their generation step.
+
 ## Verification
 
 - `pytest scripts/github_isolated_resolver`: 166 passed, 1 skipped. No network,

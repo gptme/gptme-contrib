@@ -318,6 +318,80 @@ def test_export_ignores_archive_attributes(tmp_path):
     assert exported == files
 
 
+def test_export_selected_paths(world, tmp_path):
+    repo, home = world["checkout"], world["home"]
+    (repo / "external-service").symlink_to("/usr/lib/systemd/user/example.service")
+    (repo / "README.md").write_text("readme\n", encoding="utf-8")
+    git(repo, "add", "external-service", "README.md", home=home)
+    git(repo, "commit", "-qm", "add files outside scope", home=home)
+    sha = git(repo, "rev-parse", "HEAD", home=home).strip()
+    dest = tmp_path / "export"
+    dest.mkdir()
+    jobs.export_tree(repo, sha, dest, home, paths=["src", "README.md"])
+    assert sorted(p.name for p in dest.iterdir()) == ["README.md", "src"]
+    assert (dest / "src/a.py").read_text() == (repo / "src/a.py").read_text()
+    assert (repo / "external-service").is_symlink()
+
+
+@NEEDS_BWRAP
+def test_scoped_generation_preserves_other_published_files(world, upstream, tmp_path):
+    repo, home = world["checkout"], world["home"]
+    target = "/usr/lib/systemd/user/example.service"
+    (repo / "external-service").symlink_to(target)
+    git(repo, "add", "external-service", home=home)
+    git(repo, "commit", "-qm", "add file outside scope", home=home)
+    base = git(repo, "rev-parse", "HEAD", home=home).strip()
+    port, seen = upstream
+    art = tmp_path / "artifact"
+    res = jobs.generate(
+        repo,
+        base,
+        ["/usr/bin/python3", "-c", "open('src/a.py', 'w').write('x = 2\\n')"],
+        art,
+        policy_for(port),
+        timeout=60,
+        disable_userns=USERNS_FLAG,
+        paths=["src/a.py"],
+    )
+    assert res.status == "changed"
+    assert "external-service" not in res.patch
+    assert seen == []
+    result, _ = run_publish(world, art, base_sha=base)
+    assert result.status == "published"
+    assert (
+        git(world["remote"], "show", f"{result.commit}:external-service", home=home)
+        == target
+    )
+
+
+def test_cli_forwards_export_paths(monkeypatch, tmp_path):
+    monkeypatch.setenv("ISOLATED_RESOLVER_UPSTREAM_KEY", KEY)
+    monkeypatch.setenv("ISOLATED_RESOLVER_MODELS", MODEL)
+    seen = []
+
+    def generate(*args, **kwargs):
+        seen.append(kwargs["paths"])
+        return isolated_generate.GenerationResult("no-change", 0, "")
+
+    monkeypatch.setattr(jobs, "generate", generate)
+    base = [
+        "generate",
+        "--checkout",
+        str(tmp_path),
+        "--base-sha",
+        "a" * 40,
+        "--out",
+        str(tmp_path),
+    ]
+    assert (
+        jobs.main([*base, "--path", "README.md", "--path", "src", "--", "/bin/true"])
+        == 0
+    )
+    monkeypatch.setenv("ISOLATED_RESOLVER_UPSTREAM_KEY", KEY)
+    assert jobs.main([*base, "--", "/bin/true"]) == 0
+    assert seen == [["README.md", "src"], None]
+
+
 @pytest.mark.skipif(not USERNS_FLAG, reason="host forbids bwrap --disable-userns")
 def test_agent_cannot_create_nested_user_namespace(world, upstream, tmp_path):
     port, _ = upstream
