@@ -30,9 +30,27 @@ def test_every_open_state_has_a_weight() -> None:
 
 
 def test_scheduled_work_counts_more_than_the_backlog(tmp_path, monkeypatch) -> None:
-    impact = _plan(tmp_path, monkeypatch, a="active", t="todo", b="backlog", s="someday")
+    impact = _plan(tmp_path, monkeypatch, a="active", t="todo", b="backlog")
     score = {row["task"]: row["impact_contribution"] for row in impact["dependent_tasks"]}
-    assert score["a"] > score["t"] > score["b"] > score["s"]
+    assert score["a"] > score["t"] > score["b"]
+
+
+@pytest.mark.parametrize("state", ["waiting", "draft", "someday"])
+def test_zero_weight_states_are_not_counted_or_scored(tmp_path, monkeypatch, state) -> None:
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    head = "---\ncreated: 2026-01-01T00:00:00\n"
+    (tasks / "base.md").write_text(f"{head}state: active\n---\n# base\n")
+    (tasks / "deferred.md").write_text(
+        f"{head}state: {state}\npriority: high\ndepends: [base]\n---\n# deferred\n"
+    )
+    (tasks / "inflight.md").write_text(f"{head}state: active\ndepends: [base]\n---\n# inflight\n")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, ["plan", "base", "--json"], catch_exceptions=False)
+    impact: dict = json.loads(result.output)["impact_analysis"]
+    assert impact["would_unblock"] == 1
+    assert [row["task"] for row in impact["dependent_tasks"]] == ["inflight"]
+    assert impact["score"] == 3.0
 
 
 @pytest.mark.parametrize("state", ["done", "cancelled", "expired", "ready_for_review"])
