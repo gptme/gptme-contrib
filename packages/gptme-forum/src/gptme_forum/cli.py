@@ -640,7 +640,7 @@ def msg_list(
         declared = str(meta.get("date") or "")
         return declared if _DAY_RE.fullmatch(declared) else ""
 
-    def _sort_key(entry: tuple[Path, dict]) -> tuple[str, float, int, str]:
+    def _sort_key(entry: tuple[Path, dict]) -> tuple[str, tuple[int, ...], int, str]:
         path, meta = entry
         # Order by the recorded send time. mtime is unusable here: the forum is
         # git-native, so a message that arrived through clone/pull carries the
@@ -648,7 +648,12 @@ def msg_list(
         # would float above genuinely newer messages. A message written before
         # `sent` existed has no recorded time, so it sorts below the dated ones
         # of the same day.
-        when = 0.0
+        #
+        # The time is kept as a UTC field tuple rather than `timestamp()`: a
+        # hand-written value at the edge of the calendar parses but overflows
+        # on platforms where timestamp() is range-checked, and one bad file
+        # must not abort the whole listing.
+        when: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0)
         raw = meta.get("sent")
         if raw:
             try:
@@ -658,19 +663,40 @@ def msg_list(
                 dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
-                when = dt.timestamp()
-            except ValueError:
-                when = 0.0
+                utc = dt.astimezone(timezone.utc)
+                when = (
+                    utc.year,
+                    utc.month,
+                    utc.day,
+                    utc.hour,
+                    utc.minute,
+                    utc.second,
+                    utc.microsecond,
+                )
+            except (ValueError, OverflowError):
+                when = (0, 0, 0, 0, 0, 0, 0)
         # Ties fall back to the counter `write_exclusive` appends, counted
         # numerically: its `-1`, `-2`, ... suffixes are creation order, which
         # reverse lexicographic order scrambles (`-2` before `-19` before `-1`).
-        counter = _COUNTER_RE.search(path.name)
         return (
             _day_of(path, meta),
             when,
-            int(counter.group(1)) if counter else 0,
+            _counter_of(path),
             path.name,
         )
+
+    def _counter_of(path: Path) -> int:
+        # A numeric suffix only means `write_exclusive` created a collision when
+        # the unsuffixed file it collided with is here. Otherwise the digits can
+        # belong to the recipient (`from-bob-to-alice-2.md`) and are not a
+        # creation order.
+        match = _COUNTER_RE.search(path.name)
+        if not match:
+            return 0
+        base = path.name[: match.start()] + ".md"
+        if not (path.parent / base).is_file():
+            return 0
+        return int(match.group(1))
 
     def names(value: Any) -> list[str]:
         # A hand-written or foreign file may hold a list, a number or nothing.

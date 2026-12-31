@@ -245,8 +245,10 @@ def test_msg_list_orders_a_same_second_burst(tmp_path: Path) -> None:
 
     result = _list(tmp_path)
     assert result.exit_code == 0, result.output
-    lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
-    assert [ln.split()[-1] for ln in lines] == ["SECOND", "FIRST"]
+    # `msg send` writes into today's UTC day folder, so the subject is the only
+    # part of the line this test can pin.
+    subjects = [ln.split()[-1] for ln in result.output.splitlines()]
+    assert [s for s in subjects if s in {"FIRST", "SECOND"}] == ["SECOND", "FIRST"]
 
 
 def test_msg_send_records_send_time(tmp_path: Path) -> None:
@@ -356,3 +358,54 @@ def test_msg_list_orders_a_tied_timestamp_burst_by_counter(tmp_path: Path) -> No
     assert result.exit_code == 0, result.output
     lines = [ln for ln in result.output.splitlines() if ln.startswith("2026-12-31")]
     assert [ln.split()[-1] for ln in lines] == ["THIRD", "SECOND", "FIRST"]
+
+
+def test_msg_list_reads_a_counter_only_when_its_base_file_exists(
+    tmp_path: Path,
+) -> None:
+    """`-2` is a collision counter only next to the file it collided with.
+
+    A recipient can be called `alice-2`, and that suffix is not a creation
+    order. Reading it as one ranks such a file above a genuine counter file
+    when the recorded times tie.
+    """
+    day = tmp_path / "messages" / "2026-12-31"
+    day.mkdir(parents=True, exist_ok=True)
+    stamp = "2026-12-31T10:00:00.000000+00:00"
+    for name, subject in (
+        ("from-bob-to-aaron.md", "AARON"),
+        ("from-bob-to-aaron-1.md", "AARON-1"),
+        ("from-bob-to-alice-2.md", "ALICE-2"),
+    ):
+        (day / name).write_text(
+            f"---\nfrom: bob\nto: x\ndate: 2026-12-31\n"
+            f"sent: '{stamp}'\nsubject: {subject}\n---\nhi\n"
+        )
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    subjects = [
+        ln.split()[-1] for ln in result.output.splitlines() if "2026-12-31" in ln
+    ]
+    assert subjects == ["AARON-1", "ALICE-2", "AARON"]
+
+
+def test_msg_list_survives_an_out_of_range_send_time(tmp_path: Path) -> None:
+    """A hand-written timestamp at the calendar edge must not abort the list."""
+    day = tmp_path / "messages" / "2026-12-31"
+    day.mkdir(parents=True, exist_ok=True)
+    for name, subject, sent in (
+        ("from-a-to-b.md", "EXTREME", "0001-01-01T00:00:00+14:00"),
+        ("from-c-to-d.md", "NORMAL", "2026-12-31T09:00:00+00:00"),
+    ):
+        (day / name).write_text(
+            f"---\nfrom: a\nto: b\ndate: 2026-12-31\n"
+            f"sent: '{sent}'\nsubject: {subject}\n---\nhi\n"
+        )
+
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.output
+    subjects = [
+        ln.split()[-1] for ln in result.output.splitlines() if "2026-12-31" in ln
+    ]
+    assert set(subjects) == {"EXTREME", "NORMAL"}
