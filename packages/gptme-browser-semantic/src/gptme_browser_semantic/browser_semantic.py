@@ -358,8 +358,10 @@ def _means_otherwise(query: str, name: str) -> bool:
             )
             if q_verbs and n_verbs:
                 return True
-    q_all = {_PARTICLES[w] for w in q_words if w in _PARTICLES}
-    n_all = {_PARTICLES[w] for w in n_words if w in _PARTICLES}
+    # Compare action-bound particles, not location prepositions after fillers
+    # or other particles ("turn notifications off on this page").
+    q_all = {p for particles in q_by_word.values() for p in particles}
+    n_all = {p for particles in n_by_word.values() for p in particles}
     return not q_all & n_all and any(
         (a in q_all and b in n_all) or (b in q_all and a in n_all)
         for a, b in _OPPOSITES
@@ -387,7 +389,9 @@ def _act_target_matches(
     # label distinguishes "Save as draft, not Save"; otherwise an exclusion also
     # bars longer labels containing all its words. Leave other
     # negations (including role-only exclusions) to the conservative check below.
-    contrast = re.split(r"(?:[,;]|\bbut)\s+not\s+", query, maxsplit=1, flags=re.I)
+    contrast = re.split(
+        r"(?:[,;]|\bbut)\s+not\s+", query.rstrip(".!? \t\r\n"), maxsplit=1, flags=re.I
+    )
     if len(contrast) == 2 and not _CLAUSE_END.search(contrast[1]):
         generic = _FILLER_WORDS | _ROLE_WORDS | _POINTING_WORDS
         excluded = [w for w in _words(contrast[1]) if w not in generic]

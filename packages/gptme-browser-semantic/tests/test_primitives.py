@@ -741,6 +741,18 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Sign up" [ref=e1]\n', "sign in"),
         ('- button "Sign out" [ref=e1]\n', "sign in"),
         ('- button "Turn on notifications" [ref=e1]\n', "turn notifications off"),
+        *[
+            ('- button "Turn on notifications" [ref=e1]\n', instruction)
+            for instruction in (
+                "turn notifications off on this page",
+                "turn notifications off here on the screen",
+                "turn notifications off now on the form",
+            )
+        ],
+        (
+            '- button "Turn off notifications" [ref=e1]\n',
+            "turn notifications on in this page",
+        ),
         # Only login verbs treat "in" and "on" as interchangeable.
         ('- button "Turn in assignment" [ref=e1]\n', "turn on"),
         ('- button "Turn on" [ref=e1]\n', "turn in assignment"),
@@ -856,9 +868,17 @@ def test_act_string_form_refuses_unnamed_element(
                 "click the green Save as draft button, not Save",
                 "hit Save as draft; not Save",
                 "hit Save as draft but not Save",
+                "click Save as draft, not Save.",
+                "click Save as draft; not Save!",
+                "click Save as draft but not Save?",
             )
         ],
         ('- button "Save" [ref=e1]\n', "click Save, not Save as draft", "[ref=e1]"),
+        (
+            '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
+            "click Save, not Save as draft.",
+            "[ref=e2]",
+        ),
         (
             '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
             "click Save; not Save as draft",
