@@ -670,8 +670,17 @@ transcript and its launch can arrive in either order and a rebuild gives the sam
 
 Blind spots: a CLI started without the wrapper leaves no row, and the index cannot tell it from
 a session started by hand. A launch whose child id the launcher cannot know (Codex, Grok) has no
-link and shows as `unresolved`. An SSH launch records the target host the wrapper was given with
-`--host`, not the caller's own host.
+link and shows as `unresolved`. The wrapper does not read through `ssh`: for a remote launch name
+the target and the child yourself,
+
+```bash
+gptme-sessions launch --host far --child-harness claude-code --child-session-id UUID -- \
+  ssh far claude -p "…" --session-id UUID
+```
+
+and sync `far`'s transcripts into a [configured root](#extra-roots-configtoml) with `host = "far"`.
+The launch shows as `pending` until the transcript arrives there, then as `linked`. The ledger
+records the target host as given, not the caller's own host.
 
 ### Session provenance (`blame`)
 

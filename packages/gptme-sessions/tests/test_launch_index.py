@@ -416,3 +416,35 @@ def test_launches_command_text_output_and_empty(home: Path) -> None:
     _index(home)
     out = _cli(home, "launches").output
     assert "unmatched" in out and f"claude-code:{CHILD}" in out and f"claude-code:{PARENT}" in out
+
+
+def test_remote_launch_is_pending_until_its_root_delivers_the_transcript(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller's ledger names the target host; the child's transcript arrives later through
+    a root configured for that host, with the host stored. Real SSH was walked by hand."""
+    remote = home / "remote-projects"
+    _claude(remote, OTHER)  # a session of the same host, so its root is not empty
+    config = home / "config.toml"
+    config.write_text(f'[[roots]]\nharness = "claude-code"\npath = "{remote}"\nhost = "far"\n')
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    # ``ssh`` is the executable, so the wrapper cannot read the remote command: the
+    # caller names the child, as the README says.
+    _launch(
+        home,
+        _stub(home / "bin", "ssh"),
+        "far",
+        "claude-stub",
+        host="far",
+        child_harness="claude-code",
+        child_session_id=CHILD,
+    )
+    _index(home)
+    assert [(r["host"], r["state"]) for r in _launches(home)] == [("far", "pending")]
+    _claude(remote, CHILD)
+    _index(home)
+    assert [(r["host"], r["state"]) for r in _launches(home)] == [("far", "linked")]
+    query = (
+        f"SELECT host, parent_session_id, parent_reason FROM sessions WHERE session_id = '{CHILD}'"
+    )
+    assert _rows(query) == [("far", PARENT, "launch")]
