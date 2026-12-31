@@ -166,7 +166,8 @@ def _event(
     if raw["event"] == "end":
         code, status, error = raw.get("exit_code"), raw.get("status"), raw.get("error")
         if (
-            status not in _END_STATUSES
+            not isinstance(status, str)
+            or status not in _END_STATUSES
             or not (code is None or (isinstance(code, int) and not isinstance(code, bool)))
             or not (error is None or (isinstance(error, str) and len(error) <= 64))
         ):

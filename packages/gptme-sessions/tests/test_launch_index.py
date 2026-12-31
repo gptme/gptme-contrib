@@ -299,6 +299,25 @@ def test_contradicting_rows_are_rejected_not_picked_by_order(home: Path) -> None
     assert _rows("SELECT count(*) FROM launches") == [(0,)]
 
 
+@pytest.mark.parametrize("status", [[], {}, ["ok"], {"value": "ok"}, None, True, 0, "unknown"])
+def test_invalid_end_status_is_skipped_without_aborting_index(home: Path, status: object) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    # Corrupt only the end status of a real wrapper row. Keep another valid launch
+    # after it to prove validation does not stop reading the ledger.
+    _write(ledger, start, {**end, "status": status})
+    _launch(home, str(home / "bin" / "claude"), "-p", "x", "--session-id", OTHER)
+    stats = _index(home)
+    assert (stats["launches"], stats["launches_skipped"]) == (2, 1)
+    assert {r["child_session_id"]: (r["state"], r["status"]) for r in _launches(home)} == {
+        CHILD: ("running", None),
+        OTHER: ("unmatched", "ok"),
+    }
+    _index(home, "--rebuild")
+    assert _rows("SELECT count(*) FROM launches") == [(2,)]
+
+
 def test_explicit_empty_options_are_unknown_not_invalid(home: Path) -> None:
     _launch(
         home, _stub(home / "bin", "claude"), "-p", "x", caller_session_id="", child_session_id=""
