@@ -2157,6 +2157,7 @@ def _fetch_from_agent(
                 subprocess.run(
                     ["ssh", *ssh_opts, ssh_target, f"cat {shlex.quote(remote_path)}"],
                     check=True,
+                    stdin=subprocess.DEVNULL,  # else ssh eats the caller's input
                     stdout=message,
                     stderr=subprocess.PIPE,
                     timeout=15,

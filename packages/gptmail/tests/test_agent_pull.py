@@ -1298,3 +1298,25 @@ def test_failed_fetch_says_what_the_other_machine_said(
 
     assert "gone.md" in result.output
     assert "No such file" in result.output
+
+
+def test_pull_leaves_the_callers_input_alone(
+    pull_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In `while read peer; do gptmail agent pull ...`, ssh would eat the list."""
+    outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    (outbox / AgentTransport._make_filename("gordon", "one")).write_text(
+        _PULLED_MSG.format(body="x"), encoding="utf-8"
+    )
+    run = agent_cli.subprocess.run
+    inputs = []
+
+    def _run(cmd, **kwargs):
+        if cmd[0] == "ssh" and cmd[-1].startswith("cat "):
+            inputs.append(kwargs.get("stdin"))
+        return run(cmd, **kwargs)
+
+    monkeypatch.setattr(agent_cli.subprocess, "run", _run)
+    CliRunner().invoke(agent, ["pull"])
+
+    assert inputs == [agent_cli.subprocess.DEVNULL]
