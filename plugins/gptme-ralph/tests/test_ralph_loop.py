@@ -863,7 +863,8 @@ class TestGeneratedPlan:
 
     @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
     @pytest.mark.parametrize(
-        "boundary", ["Human:", "Assistant:", "User:", "---", "\n\n\n\n"]
+        "boundary",
+        ["Human:", "Assistant:", "User:", "System: Done", "---", "\n\n\n\n"],
     )
     @pytest.mark.parametrize("fence", ["```", "~~~"])
     def test_unclosed_fence_after_plan_boundary_is_ignored(

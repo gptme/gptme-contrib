@@ -1214,19 +1214,17 @@ def _extract_plan_from_output(output: str) -> str | None:
             consecutive_empty = 0
             continue
 
+        stripped = line.strip()
+
+        # Stop on conversation markers before filtering noise: System: is
+        # also noise, but its following message must stay outside the plan.
+        if stripped.startswith(("Human:", "Assistant:", "User:", "System:")):
+            plan_end = idx
+            break
+
         # Skip noise lines
         if is_noise_line(line):
             continue
-
-        stripped = line.strip()
-
-        # Stop on conversation markers (gptme output format)
-        if stripped.startswith("Human:") or stripped.startswith("Assistant:"):
-            plan_end = idx
-            break
-        if stripped.startswith("User:") or stripped.startswith("System:"):
-            plan_end = idx
-            break
 
         # Stop on obvious end markers
         if stripped.startswith("---") and len(stripped) >= 3 and plan_lines:
