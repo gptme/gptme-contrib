@@ -661,7 +661,7 @@ def _stored_body(email_msg: EmailMessage, *, include_notes: bool = True) -> str:
     if not include_notes:
         return body
     notes = not_stored_notes(email_msg)
-    if _body_type(email_msg) == "text/html":
+    if "text/html" in (_body_type(email_msg), email_msg.get_content_type()):
         notes = [html.escape(note, quote=False) for note in notes]
     return add_notes(body, notes)
 

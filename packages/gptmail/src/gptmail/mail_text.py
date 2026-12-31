@@ -165,7 +165,7 @@ def as_mime(stored: str, *, markdown_body: bool = False) -> str:
     # Let the MIME parser recognize complete delimiter lines and actual parts;
     # a line such as --bogus is not a delimiter for boundary="b".
     parsed = message_from_string(stored)
-    if not decoded and parsed.get_content_maintype() == "multipart" and parsed.is_multipart():
+    if not decoded and parsed.is_multipart():  # also true of message/rfc822
         return stored
     kept = [f for f in fields if not f.lower().startswith(_BODY_FORMAT_HEADERS)]
     body_type = next((f for f in fields if f.lower().startswith(_BODY_FORMAT_HEADERS[-1])), "")

@@ -318,7 +318,11 @@ def test_stored_text_alone_cannot_prove_that_gptmail_added_notes() -> None:
         ('multipart/alternative; boundary="b"', "Vi ses på mötet\n", "plain"),
         ('multipart/alternative; boundary="b"', "Hello\n--bogus\nStill here\n", "plain"),
         ('multipart/alternative; boundary="b"', "Hello\n--b extra\nStill here\n", "plain"),
-        ("message/rfc822", "[forwarded message not stored: s, message/rfc822]\n", "plain"),
+        (
+            "message/rfc822\nX-Gptmail-Mime-Digest: 0",
+            "[forwarded message not stored: s, message/rfc822]\n",
+            "plain",
+        ),
         ('multipart/alternative; boundary="b"', "<div>på mötet</div>\n", "html"),
         ("text/html", "<!-- a --> " * 5000 + "<p>x</p>\n", "html"),
         # A mail typed as one text part keeps that part's subtype: the body is
@@ -367,6 +371,29 @@ def test_a_file_name_is_text_in_an_html_mail(
     body = _imported(mail, tmp_path, msg, "sync").partition("\n\n")[2]
     name = "&lt;b&gt;a&amp;b&lt;/b&gt;.pdf" if subtype == "html" else "<b>a&b</b>.pdf"
     assert f"[attachment not stored: {name}, application/pdf" in body
+
+
+def test_a_file_name_is_text_when_the_mail_is_one_html_file(
+    mail: AgentEmail, tmp_path: Path
+) -> None:
+    msg = _message("page")
+    msg.set_content("<p>x</p>", subtype="html", filename="<b>r</b>.html", disposition="attachment")
+    body = _imported(mail, tmp_path, msg, "sync").partition("\n\n")[2]
+    assert body.startswith("[attachment not stored: &lt;b&gt;r&lt;/b&gt;.html, text/html")
+
+
+def test_a_mail_that_is_only_a_forwarded_message_exports_its_note(
+    mail: AgentEmail, tmp_path: Path
+) -> None:
+    msg = _message("only")
+    msg.set_content(_message("inner", "text\n", subject="Old thread"))
+    stored = _imported(mail, tmp_path, msg, "sync")
+    mail.export_to_maildir("inbox", tmp_path / "out")
+    (exported,) = (tmp_path / "out" / "cur").iterdir()
+    parsed = message_from_bytes(exported.read_bytes(), policy=policy.default)
+    assert parsed.get_content_type() == "text/plain"
+    assert parsed.get_content() == stored.partition("\n\n")[2]
+    assert "Old thread" in parsed.get_content()
 
 
 def test_text_that_quotes_its_own_boundary_is_exported_whole(
@@ -461,6 +488,7 @@ def test_a_draft_is_exported_as_the_markdown_it_is(mail: AgentEmail, tmp_path: P
         "Content-Transfer-Encoding: base64\n\nSGVq\n",
         'Subject: s\nContent-Type: multipart/mixed;\n boundary="b"\n\n'
         "--b\nContent-Type: text/plain\n\nHej\n--b--\n",
+        "Subject: s\nContent-Type: message/rfc822\n\nSubject: inner\n\nHej\n",
     ],
 )
 def test_mail_kept_as_it_came_is_exported_unchanged(raw: str) -> None:
