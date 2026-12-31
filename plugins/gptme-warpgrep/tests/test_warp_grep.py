@@ -433,6 +433,53 @@ class TestLocalProvider:
             assert "unsupported quantifier modifier" in result["error"]
 
     @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize(
+        "pattern, expected_lines",
+        [
+            (r"^[[]\d$", [1]),
+            (r"^[[]\w$", [1, 3]),
+            (r"^[[]\s$", [4]),
+            (r"^[[^]\d$", [1, 5]),
+            (r"^[]\d]\w$", [6, 7]),
+            (r"^[^][]\d$", [5, 8]),
+            (r"^[[[:alpha:]]\d$", [1, 8]),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "pcre_error",
+        [
+            None,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_grep_preserves_class_boundaries(
+        self, tmp_path, monkeypatch, pattern, expected_lines, pcre_error
+    ):
+        (tmp_path / "app.py").write_text("[5\n[0-9\n[a\n[ \n^5\n]a\n5a\na5\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+        if pcre_error is None:
+            probe = real_run(
+                ["git", "grep", "-P", "5"], cwd=tmp_path, capture_output=True
+            )
+            if probe.returncode:
+                pytest.skip("this git was built without Perl regexes")
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd and pcre_error is not None:
+                return subprocess.CompletedProcess(cmd, 128, "", pcre_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert "error" not in result
+        assert [int(line.split(":")[1]) for line in result["lines"]] == expected_lines
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
     @pytest.mark.parametrize("pattern", ["a+{2}", "a{1,2}{2}"])
     def test_grep_rejects_stacked_interval_quantifiers(self, tmp_path, pattern):
         (tmp_path / "app.py").write_text("a\naa\naaaa\n")

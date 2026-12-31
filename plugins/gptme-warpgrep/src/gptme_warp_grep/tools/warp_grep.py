@@ -296,9 +296,16 @@ def _to_extended_regex(pattern: str) -> str:
     out = ""
     inside = False
     quantified = False
-    for token in re.findall(
-        r"\\.|\[:[a-z]+:\]|\[\^?\]?|\{\d+(?:,\d*)?\}|.", pattern, re.DOTALL
-    ):
+    outside_token = re.compile(r"\\.|\[\^?\]?|\{\d+(?:,\d*)?\}|.", re.DOTALL)
+    inside_token = re.compile(r"\\.|\[:[a-z]+:\]|.", re.DOTALL)
+    pos = 0
+    while pos < len(pattern):
+        # Only a class opener can consume an initial literal ']'. Inside a
+        # class, '[' is literal unless it starts a POSIX character class.
+        match = (inside_token if inside else outside_token).match(pattern, pos)
+        assert match is not None  # The final '.' matches any remaining character.
+        token = match[0]
+        pos = match.end()
         is_quantifier = not inside and (
             token in ("?", "+", "*") or bool(re.fullmatch(r"\{\d+(?:,\d*)?\}", token))
         )
