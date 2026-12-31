@@ -159,3 +159,18 @@ def test_list_tasks_filters_by_state(workspace):
     assert gptodo_tool.list_tasks("new") == "1 backlog tasks\nopen-one (medium)"
     both = gptodo_tool.list_tasks("all")
     assert "open-one" in both and "old-one" in both
+
+
+def test_delegate_says_when_the_task_could_not_go_to_the_backlog(monkeypatch):
+    answers = {"add": (True, "some-work"), "spawn": (False, "no tmux")}
+    monkeypatch.setattr(
+        gptodo_tool,
+        "_call_gptodo",
+        lambda command, *args, **kwargs: answers.get(
+            command, (False, "task is locked")
+        ),
+    )
+    output = gptodo_tool.delegate("Some work")
+    assert "no tmux" in output
+    assert "still waiting" in output and "task is locked" in output
+    assert "is in the backlog" not in output

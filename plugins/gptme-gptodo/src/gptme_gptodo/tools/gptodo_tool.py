@@ -174,10 +174,14 @@ def delegate(
     )
     if created and not ok:
         # No agent works on it, so it must not stay hidden as waiting.
-        _call_gptodo(
+        moved, error = _call_gptodo(
             "edit", task_id, "--set", "state", "backlog", "--set", "waiting_for", "none"
         )
-        output += f"\nThe task is in the backlog. To retry, pass task_id={task_id!r}."
+        if moved:
+            output += "\nThe task is in the backlog."
+        else:
+            output += f"\nThe task is still waiting, move it to the backlog: {error}"
+        output += f" To retry, pass task_id={task_id!r}."
     return created + output
 
 
