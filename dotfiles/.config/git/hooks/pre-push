@@ -754,16 +754,12 @@ printf '%s\n' "${STDIN_LINES[@]}" | "$SCRIPT_DIR/validate-worktree-tracking.sh" 
 # upload, 4 to 7 s on every push. Look for new pointer files here first. Any doubt
 # (long range, failing git command) counts as "may add one".
 _may_add_lfs_pointer() {
-    local remote="$1" url="$2" line local_sha remote_sha count found
+    local line local_sha remote_sha count found
     local new=() known=(--not)
     # In a partial clone a missing object is a doubt, not a reason to fetch it.
     local -x GIT_NO_LAZY_FETCH=1
-    # Tracking refs say what the fetch URL has; a pushurl may lead elsewhere. The
-    # refs of a remote named "$remote/..." would match too, so don't use any then.
-    if [ -n "$url" ] && [ "$(git remote get-url "$remote" 2>/dev/null)" = "$url" ] &&
-       ! git config --get-regexp '^remote\..*\.url$' | awk -v p="remote.$remote/" 'index($0, p) == 1 { f = 1 } END { exit !f }'; then
-        known+=("--remotes=$remote")
-    fi
+    # Only Git's server-advertised old tips prove what this destination has.
+    # Tracking refs can outlive a remote URL change or a server-side rewind.
     for line in "${STDIN_LINES[@]}"; do
         read -r _ local_sha _ remote_sha <<< "$line"
         case "${local_sha:-}" in *[!0]*) new+=("$local_sha") ;; *) continue ;; esac  # deletion
@@ -787,7 +783,7 @@ _may_add_lfs_pointer() {
 }
 _LFS_DONE=""  # set once this push needs no (further) upload
 if command -v git-lfs >/dev/null 2>&1; then
-    if ! _may_add_lfs_pointer "$PUSH_REMOTE_NAME" "${2:-}" ||
+    if ! _may_add_lfs_pointer ||
        printf '%s\n' "${STDIN_LINES[@]}" | git lfs pre-push "$@" 2>/dev/null; then
         _LFS_DONE=1
     fi

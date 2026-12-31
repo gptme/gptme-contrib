@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from tests.test_pre_push_chains_repo_hook import _git, _repo, _run
+from tests.test_pre_push_chains_repo_hook import HOOK, _git, _repo, _run
 
 POINTER = (
     "version https://git-lfs.github.com/spec/v1\n"
@@ -76,12 +77,13 @@ def test_pointer_the_remote_already_has(
     sha = _commit(repo, "g", "y\n")
     _push(repo, env, sha, pushed)
     assert log.read_text() == ""
-    # A new branch: only the remote-tracking ref says so.
+    # A new branch: tracking refs alone cannot prove it has the pointer.
     url = "git@example.com:o/r.git"  # what _run pushes to
     _git(repo, "remote", "add", "mirror", url)
     _git(repo, "update-ref", "refs/remotes/mirror/main", pushed)
     _push(repo, env, sha)
-    assert log.read_text() == ""
+    assert sha in log.read_text()
+    log.write_text("")
     # Fetched from elsewhere, it says nothing about the push target.
     _git(repo, "remote", "set-url", "mirror", "git@example.com:upstream/r.git")
     _git(repo, "remote", "set-url", "--push", "mirror", url)
@@ -102,6 +104,67 @@ def test_pointer_the_remote_already_has(
     _git(repo, "remote", "set-url", "mirror", url)
     _git(repo, "update-ref", "refs/remotes/other/main", pushed)
     _push(repo, env, sha)
+    assert sha in log.read_text()
+
+
+@pytest.mark.parametrize("existing_branch", [False, True])
+def test_remote_url_change_does_not_hide_unuploaded_pointers(
+    tmp_path: Path, lfs: tuple[dict[str, str], Path], existing_branch: bool
+) -> None:
+    env, log = lfs
+    repo, base = _repo(tmp_path, None)
+    sha = _commit(repo, "image.png", POINTER)
+    old = tmp_path / "old.git"
+    new = tmp_path / "new.git"
+    for destination in (old, new):
+        _git(repo, "init", "--bare", "-q", str(destination))
+    # Seed the fixtures without the machine's global hooks. The push under test
+    # below installs and executes the real hook with Git's actual stdin tuple.
+    _git(
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        str(old),
+        f"{sha}:refs/heads/feat",
+    )
+    if existing_branch:
+        _git(
+            repo,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "push",
+            str(new),
+            f"{base}:refs/heads/feat",
+        )
+    _git(repo, "remote", "add", "mirror", str(old))
+    _git(repo, "fetch", "mirror")
+    assert _git(repo, "rev-parse", "refs/remotes/mirror/feat") == sha
+    _git(repo, "remote", "set-url", "mirror", str(new))
+    result = subprocess.run(
+        [
+            "git",
+            "-c",
+            f"core.hooksPath={HOOK.parent}",
+            "push",
+            "-u",
+            "mirror",
+            "HEAD:refs/heads/feat",
+        ],
+        cwd=repo,
+        env={
+            **os.environ,
+            **env,
+            "COORDINATION_DB": str(tmp_path / "coord.db"),
+            "AGENT_WORKSPACE": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _git(new, "rev-parse", "refs/heads/feat") == sha
+    assert log.read_text().startswith(f"pre-push mirror {new}\n")
     assert sha in log.read_text()
 
 
