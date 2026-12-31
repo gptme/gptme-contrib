@@ -2847,15 +2847,14 @@ def test_ssh_publication_works_without_gnu_ln(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
     source = tmp_path / "reply.md"
     source.write_text("complete body")
-    os.utime(source, (1, 1))
     run = agent_cli.subprocess.run
 
     def _run(cmd, **kwargs):
-        if cmd[0] == "ssh":
-            return run(["sh", "-c", cmd[-1]], **kwargs)
-        staged = Path(shlex.split(cmd[-1])[-1])
-        shutil.copy2(source, staged)
-        return agent_cli.subprocess.CompletedProcess(cmd, 0)
+        result = run(["sh", "-c", cmd[-1]], **kwargs)
+        if cmd[-1].startswith("cat > "):
+            # Publishing must set the arrival time itself.
+            os.utime(shlex.split(cmd[-1])[-1], (1, 1))
+        return result
 
     monkeypatch.setattr(agent_cli.subprocess, "run", _run)
     deliver = agent_cli._ssh_deliver(

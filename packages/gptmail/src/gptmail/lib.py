@@ -525,7 +525,8 @@ _NOTIFICATION_SENDER = re.compile(
 )
 _NOTIFICATION_SUBJECT = re.compile(
     r"new login to|security alert|verification code|password reset|account activity"
-    r"|github.*notification|accepted your.*invite|no-?reply|automated.*message",
+    r"|github.*notification|accepted your.*invite"
+    r"|^\W*automat(?:ed|ic) (?:e-?mail|message|notification)\b",
     re.IGNORECASE,
 )
 _REPLY_PREFIX = re.compile(r"\s*(?:re|fwd?|aw|wg|sv|vs)\s*:", re.IGNORECASE)

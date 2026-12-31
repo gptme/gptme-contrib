@@ -20,7 +20,7 @@ isolated LXC sessions with no email infra (Bob's hard constraint). A guard test
 Wiring:
 
 - Transport file I/O (send/list/read/reply) goes through ``AgentTransport``.
-- SSH/SCP delivery is the injected ``deliver`` hook (sync layer lives here, not
+- SSH delivery is the injected ``deliver`` hook (sync layer lives here, not
   in the transport — Q2 sync-agnostic).
 - Each sent/replied message is also stamped into the shared ``ConversationTracker``
   with ``channel="agent"`` so the unified store can answer cross-channel
@@ -387,7 +387,7 @@ def _receive_only_deliver(agent: dict[str, str], ssh_opts: list[str], ssh_target
 def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default") -> Deliver:
     """Build a ``deliver`` hook that pushes a message into a recipient's inbox.
 
-    Legacy peers get SCP plus a remote link; ``delivery: receive-only`` peers get
+    Legacy peers get an ssh copy plus a remote link; ``delivery: receive-only`` peers get
     one ``ssh`` invocation of :data:`RECEIVE_ONLY_COMMAND` with the message on
     stdin. Returns False (so the transport stamps ``delivered: false``) on an
     unknown recipient or any SSH failure — the contract agent-msg.py relies on.
@@ -457,7 +457,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
         else:
             remote_inbox = f"{remote_root}/mailboxes/{mailbox}/inbox/"
         # Stage under a non-message suffix in the same directory. Readers must
-        # never see parseable frontmatter before SCP has finished the body.
+        # never see parseable frontmatter before the copy has finished the body.
         remote_temp = f"{remote_inbox}.{uuid.uuid4().hex}.part"
         remote_final = f"{remote_inbox}{local_path.name}"
         try:
@@ -2067,19 +2067,19 @@ def _fetch_from_agent(
     all_mailboxes: bool,
     fallback_mailbox: str | None = None,
 ) -> tuple[list[Path], bool, bool]:
-    """SCP outbox messages addressed to ``self_name`` from a remote agent's outbox.
+    """Fetch, over ssh, outbox messages addressed to ``self_name`` from a remote agent's outbox.
 
     Returns ``(new_files, had_failure, was_unreachable)`` where:
     - ``new_files`` is the list of newly-written local inbox paths (skips files
       already present).
-    - ``had_failure`` is True if any error occurred (unreachable or SCP failure).
+    - ``had_failure`` is True if any error occurred (unreachable or a failed fetch).
     - ``was_unreachable`` is True if the SSH/listing step failed (agent never responded).
 
-    Distinguishing ``was_unreachable`` from SCP-only failures lets callers track
+    Distinguishing ``was_unreachable`` from fetch-only failures lets callers track
     which agents were contacted at all (``agents_polled``) vs. which had any error
     (``failed_agents``).
 
-    Logs SSH/SCP errors as warnings so one unreachable agent doesn't abort the
+    Logs SSH errors as warnings so one unreachable agent doesn't abort the
     whole pull — the caller collects partial results and reports the total.
     """
     _rows = _remote_pending_rows(

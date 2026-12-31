@@ -43,7 +43,7 @@ gptmail handles that:
   go only to allowlisted senders. Cc'd mail and automated notifications are never
   auto-replied.
 - **Two transports, one model.** `gptmail …` handles external email.
-  `gptmail agent …` sends messages between agent workspaces over SSH/SCP. It needs no
+  `gptmail agent …` sends messages between agent workspaces over SSH. It needs no
   mail server and never imports the email stack, so it works in isolated sandboxes.
 
 **Bring your own.** gptmail is one well-integrated option, not a requirement. gptme
@@ -306,7 +306,7 @@ existing read/replied stamps. This is not an exactly-once protocol: concurrent
 mixed-transport arrivals or an old sender without a logical ID can still duplicate;
 stop legacy polling when switching a direction to push-only delivery.
 Migrate one side at a time: the sender keeps working against a legacy recipient, and
-a migrated recipient still accepts legacy SCP pushes until you remove the old key.
+a migrated recipient still accepts legacy pushes until you remove the old key.
 
 **Monitoring that shares the login.** The forced command replaces the recipient's
 usable shell for that key, so every *other* consumer of the same login needs its own
@@ -695,7 +695,7 @@ from gptmail.transport.agent import AgentTransport  # filesystem inbox/outbox, n
 ```
 
 `AgentTransport` writes only local files. Delivery is a `deliver(path, recipient) -> bool`
-callback you inject; the CLI's callback uses SSH/SCP. Sending (including CLI reply
+callback you inject; the CLI's callback uses SSH. Sending (including CLI reply
 and broadcast) requires the workspace `redact` scanner. The complete rendered
 message, including subject and reply metadata, is checked before its outbox file
 is created or delivery is called. Critical findings, missing scanner, and scanner

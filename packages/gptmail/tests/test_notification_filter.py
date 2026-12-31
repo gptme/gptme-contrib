@@ -137,3 +137,15 @@ def test_mail_about_a_password_reset_is_listed_as_unreplied(
 @pytest.mark.parametrize("subject", ["Re: Password reset page", "Fwd: Security alert"])
 def test_reply_or_forward_about_a_notification_is_a_persons(agent: AgentEmail, subject: str):
     assert not agent._is_notification_email(subject, "What do you think?", "erik@example.com")
+
+
+@pytest.mark.parametrize(
+    "subject",
+    ["Question about our no-reply address", "Can we stop the automated status message?"],
+)
+def test_subject_about_automated_mail_is_a_persons(agent: AgentEmail, subject: str):
+    assert not agent._is_notification_email(subject, "What do you think?", "erik@example.com")
+
+
+def test_automated_message_subject_is_detected(agent: AgentEmail):
+    assert agent._is_notification_email("[Automated message] Disk full", "See above.")
