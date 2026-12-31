@@ -171,7 +171,6 @@ from gptodo.utils import (
     load_store_tasks,
     task_store_key,
     get_blocking_reasons,
-    _as_list,
     _terminal_at_head,
     # Cache
     get_cache_path,
@@ -3039,10 +3038,11 @@ def edit(
             # `--remove tags ""` stays possible, to clean up an older empty item.
             if op == "add" and not value.strip():
                 refuse(f"Cannot add an empty value to {field}")
-            if field in ("depends", "requires") and not any(
-                value in _as_list(task.metadata.get(field)) for task in target_tasks
-            ):
-                value = dependency_id(value, tasks_dir)
+            if field in ("depends", "requires"):
+                dep = dependency_id(value, tasks_dir)
+                if op == "remove" and dep != value:  # may be stored either way
+                    changes.append((op, field, value))
+                value = dep
             changes.append((op, field, value))
 
     if not changes:

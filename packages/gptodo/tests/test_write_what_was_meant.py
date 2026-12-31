@@ -47,6 +47,15 @@ def test_a_dependency_given_as_a_file_is_stored_as_its_id(tasks: Path, given: st
     assert "does not exist" not in result.output
 
 
+def test_one_task_with_the_old_spelling_does_not_spread_it(tasks: Path) -> None:
+    (tasks / "gamma.md").write_text(
+        "---\nstate: todo\ncreated: 2026-12-01\ndepends: [tasks/beta.md]\n---\n# T\n"
+    )
+    result = edit("gamma", "--add", "depends", "tasks/beta.md")
+    assert result.exit_code == 0, result.output
+    assert depends(tasks) == ["beta"]
+
+
 def test_a_dependency_on_an_archived_task_file(tasks: Path) -> None:
     edit("--add", "depends", "old.md")
     assert depends(tasks) == ["old"]
