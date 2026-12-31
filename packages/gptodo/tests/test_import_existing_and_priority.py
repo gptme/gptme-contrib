@@ -55,6 +55,7 @@ def test_import_skips_an_issue_whose_task_was_archived(repo: Path, where: str) -
         URL,
         f"{URL}#issuecomment-1",
         "https://github.com/o/r/pull/2",
+        f"[7, {{ignored: value}}, ['nested'], '{URL}']",
     ],
 )
 def test_import_knows_every_spelling_of_the_reference(repo: Path, tracking: str) -> None:
@@ -62,7 +63,10 @@ def test_import_knows_every_spelling_of_the_reference(repo: Path, tracking: str)
     assert _imported() == 0
 
 
-@pytest.mark.parametrize("tracking", ["'o/r#22'", "'o/other#2'", "7", "[]", "not a reference"])
+@pytest.mark.parametrize(
+    "tracking",
+    ["'o/r#22'", "'o/other#2'", "7", "[]", "not a reference", f"{{url: '{URL}'}}"],
+)
 def test_import_still_creates_a_task_for_another_issue(repo: Path, tracking: str) -> None:
     _task(repo / "tasks/other.md", tracking)
     assert _imported() == 1
@@ -75,6 +79,70 @@ def test_status_github_agrees_about_archived_tasks(
     result = CliRunner().invoke(cli, ["status", "--github", "--repo", "o/r"])
     assert result.exit_code == 0, result.output
     assert "1 untracked" not in result.output
+
+
+@pytest.mark.parametrize("field", ["related", "blocks"])
+def test_references_do_not_own_an_issue(repo: Path, field: str) -> None:
+    path = repo / "tasks/other.md"
+    _task(path, "[]")
+    path.write_text(path.read_text().replace("tracking: []", f"{field}: [{URL}]"))
+    assert _imported() == 1
+
+
+@pytest.mark.parametrize("ref", ["http://github.com/o/r/issues/2", "https://example.org/2"])
+def test_import_keeps_exact_matching_for_unparsed_urls(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, ref: str
+) -> None:
+    issue = {
+        "number": 2,
+        "title": "Two",
+        "state": "open",
+        "labels": [],
+        "url": ref,
+        "body": "",
+        "tracking_ref": ref,
+        "source": "github",
+    }
+    monkeypatch.setattr("gptodo.cli.fetch_github_issues", lambda *a, **k: [issue])
+    _task(repo / "tasks/earlier.md", f"[{ref}]")
+    assert _imported() == 0
+
+
+@pytest.mark.parametrize("where", ["two.md", "archive/2026/two.md"])
+def test_linear_import_skips_existing_identifier(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    ref = "https://linear.app/team/issue/ENG-2/new-title"
+    issue = {
+        "number": "ENG-2",
+        "title": "Two",
+        "state": "open",
+        "labels": [],
+        "url": ref,
+        "body": "",
+        "tracking_ref": ref,
+        "source": "linear",
+    }
+    monkeypatch.setattr("gptodo.cli.fetch_linear_issues", lambda *a, **k: [issue])
+    _task(
+        repo / "tasks" / where,
+        "['https://linear.app/team/issue/eng-2/old-title']",
+        "done",
+    )
+    result = CliRunner().invoke(cli, ["import", "--source", "linear", "--team", "ENG", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["count"] == 0
+    assert list((repo / "tasks").rglob("*.md")) == [repo / "tasks" / where]
+
+
+def test_status_with_no_tasks_directory(repo: Path) -> None:
+    (repo / "tasks/archive/2026").rmdir()
+    (repo / "tasks/archive").rmdir()
+    (repo / "tasks").rmdir()
+    result = CliRunner().invoke(cli, ["status", "--github", "--repo", "o/r"])
+    assert result.exit_code == 0, result.output
+    assert "1 untracked" in result.output
+    assert not (repo / "tasks").exists()
 
 
 @pytest.mark.parametrize(
@@ -90,6 +158,10 @@ def test_status_github_agrees_about_archived_tasks(
         ("High Priority", "high"),
         ("priority_urgent", "high"),
         ("P0-critical", "high"),
+        ("low-critical", "high"),
+        ("low medium", "medium"),
+        ("low-hanging-fruit", "low"),
+        ("HighPriority", None),
     ],
 )
 def test_priority_comes_from_whole_words(label: str, priority: str | None) -> None:
