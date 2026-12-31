@@ -1839,9 +1839,11 @@ def _is_skill_path(path: str) -> bool:
 
 
 def _renders_as_lesson_pointer(m: dict) -> bool:
-    """True if a non-skill lesson renders as Rule + path in pointer mode."""
+    """True if a non-skill lesson renders as Rule + path: in pointer mode, or
+    when its body alone is over the event budget (``mark_oversized_lessons``)."""
     return (
-        pointer_mode()
+        _lp is not None
+        and (pointer_mode() or bool(m.get("oversized")))
         and not _is_skill_path(m["path"])
         and not m.get("is_memory")
         and _lp.extract_rule(m.get("body", "")) is not None
@@ -1853,7 +1855,7 @@ def _renders_as_pointer(m: dict, event_type: str) -> bool:
     if pointer_mode() and m.get("is_memory"):
         return False
     if _is_skill_path(m["path"]):
-        return event_type == "PreToolUse" or pointer_mode()
+        return event_type == "PreToolUse" or pointer_mode() or bool(m.get("oversized"))
     return _renders_as_lesson_pointer(m)
 
 
@@ -1867,7 +1869,8 @@ def _render_lesson(m: dict, event_type: str) -> list[str]:
 
     With ``CONTEXT_RENDER_MODE=pointer`` skills point on both events, and a
     lesson renders as its verbatim ``## Rule`` plus its source path. A lesson
-    without an extractable Rule, and every memory, keep the full body.
+    without an extractable Rule, and every memory, keep the full body. A lesson
+    or skill over the event byte budget renders as its pointer in either mode.
     """
     if _renders_as_lesson_pointer(m):
         return _lp.render_lesson_pointer(m, _lp.extract_rule(m["body"]) or "")
@@ -1932,6 +1935,27 @@ def _context_bytes(matches: list[dict], event_type: str) -> int:
     return len(format_lessons(matches, set(), event_type=event_type).encode("utf-8"))
 
 
+def mark_oversized_lessons(
+    matches: list[dict], event_type: str, event_budget: int
+) -> list[dict]:
+    """Flag lessons and skills whose body can never fit an event, so they render
+    as their pointer: Rule + path, or description + path for a skill.
+
+    Without this they are dropped from every event of every session and nobody
+    sees that they exist. A memory and a lesson without an extractable Rule have
+    no pointer to fall back to and are still dropped.
+    """
+    if not event_budget:
+        return matches
+    return [
+        {**m, "oversized": True}
+        if _context_bytes([m], event_type) > event_budget
+        and _renders_as_pointer({**m, "oversized": True}, event_type)
+        else m
+        for m in matches
+    ]
+
+
 def fit_lessons_to_budget(
     matches: list[dict], event_type: str, allowed: int
 ) -> tuple[list[dict], list[dict]]:
@@ -1940,8 +1964,8 @@ def fit_lessons_to_budget(
     Returns ``(kept, dropped)``. The size measured is the formatted context
     including its heading, i.e. exactly what would be emitted. A lesson that
     does not fit is skipped and later, smaller ones may still fit. A single
-    lesson larger than ``allowed`` is dropped, never truncated, so an event
-    whose every lesson is too large injects nothing.
+    lesson larger than ``allowed`` is dropped, never truncated; see
+    :func:`mark_oversized_lessons` for one that is over the event budget itself.
     """
     kept: list[dict] = []
     dropped: list[dict] = []
@@ -1971,6 +1995,7 @@ def reserve_lesson_budget(
     event_budget, session_budget = byte_budgets()
     if not matches or (event_budget == 0 and session_budget == 0):
         return matches, {}
+    matches = mark_oversized_lessons(matches, event_type, event_budget)
     # Strict I/O: an unreadable or unwritable counter raises, so the caller
     # falls back to untrimmed injection and marks the receipt, instead of
     # trimming against (or failing to record) a wrong session total.
@@ -2866,7 +2891,12 @@ def _match_and_emit(
         def _commit(state: dict) -> None:
             pointed = {m["path"] for m in matches if _renders_as_pointer(m, event_type)}
             existing = set(state.get("injected", []))
-            existing.update(m["path"] for m in matches if m["path"] not in pointed)
+            # An oversized body never follows, so its pointer is final.
+            existing.update(
+                m["path"]
+                for m in matches
+                if m["path"] not in pointed or m.get("oversized")
+            )
             state["injected"] = list(existing)
             if pointed:
                 state["pointed"] = sorted(pointed.union(state.get("pointed", [])))
