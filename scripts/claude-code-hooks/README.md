@@ -158,7 +158,7 @@ are. The byte budgets bound the UTF-8 size of the emitted `additionalContext`
 - Lessons are kept whole, first-fit in the hook's priority order. A lesson that
   does not fit is skipped for this event and a later, smaller one may still fit.
   A lesson is never truncated.
-- A lesson that is over the per-event budget on its own is injected as its
+- A lesson over the per-event or whole session budget on its own is injected as its
   `## Rule` plus its path, and such a skill as its description plus its path,
   once per session, because the body could never be shown. A lesson without a
   `## Rule` section and a memory are dropped.

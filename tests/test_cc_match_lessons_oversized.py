@@ -84,8 +84,23 @@ def test_main_oversized_without_a_rule_is_still_dropped(
 def test_lesson_that_only_misses_the_session_remainder_is_no_pointer(
     hook, tmp_path, monkeypatch, capsys
 ):
-    """It fits an event, so a later session can show it whole."""
-    lesson = _budget_lesson(0) | {"body": "## Rule\nR.\n\n" + "x" * 3000}
+    """It fits a fresh session, so a later one can show it whole."""
+    lesson = _budget_lesson(1) | {"body": "## Rule\nR.\n\n## Context\n" + "x" * 3000}
+    _patch_main_for_budget(
+        hook, tmp_path, monkeypatch, [_budget_lesson(0, 3000), lesson]
+    )
+    monkeypatch.setenv(hook.SESSION_BYTE_BUDGET_ENV, "5000")
+    assert "### l0\n" in _run_prompt(hook, monkeypatch, capsys, "rest", "k0")
+    assert _run_prompt(hook, monkeypatch, capsys, "rest", "k1") == ""
+
+
+@pytest.mark.parametrize("event_budget", ["8000", "0"])
+def test_lesson_over_the_whole_session_budget_shows_its_rule(
+    hook, tmp_path, monkeypatch, capsys, event_budget
+):
+    lesson = _budget_lesson(0) | {"body": "## Rule\nR it.\n\n## Context\n" + "x" * 3000}
     _patch_main_for_budget(hook, tmp_path, monkeypatch, [lesson])
+    monkeypatch.setenv(hook.EVENT_BYTE_BUDGET_ENV, event_budget)
     monkeypatch.setenv(hook.SESSION_BYTE_BUDGET_ENV, "1000")
-    assert _run_prompt(hook, monkeypatch, capsys, "rest", "k0") == ""
+    context = _run_prompt(hook, monkeypatch, capsys, "small", "k0")
+    assert "R it." in context and "x" * 200 not in context
