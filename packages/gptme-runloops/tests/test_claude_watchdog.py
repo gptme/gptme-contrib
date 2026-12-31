@@ -439,6 +439,36 @@ def test_trailing_task_notification_keeps_error_result(
     assert verdict["result_is_error"] is True
 
 
+def test_trailing_system_chatter_cannot_defer_the_trip(
+    session_script: Path, tmp_path: Path
+) -> None:
+    # A hung process that keeps emitting system events (periodic hook output)
+    # must not reset the clock forever once the last background task closed.
+    config = WatchdogConfig(
+        idle_free=2.0, idle_tooled=4.0, grace=0.3, kill_after=0.5, poll=0.05
+    )
+    plan: list[dict[str, Any]] = [
+        {"emit": init()},
+        {"emit": {"type": "system", "subtype": "task_started", "task_id": "b1"}},
+        {"emit": result()},
+        {"sleep": config.grace * 2},
+        {"emit": {"type": "system", "subtype": "task_notification", "task_id": "b1"}},
+    ]
+    for _ in range(8):
+        plan += [
+            {"sleep": 0.1},
+            {"emit": {"type": "system", "subtype": "hook_response", "hook_name": "x"}},
+        ]
+    plan.append({"sleep": 30})
+
+    code, verdict, _, elapsed = run(session_script, tmp_path, plan, config)
+
+    assert code == 0
+    assert verdict["outcome"] == "ok"
+    assert verdict["trip"] == "post_result"
+    assert elapsed < config.idle_free
+
+
 def test_drained_line_does_not_rewrite_post_result_verdict(
     session_script: Path, tmp_path: Path
 ) -> None:
@@ -458,6 +488,9 @@ def test_drained_line_does_not_rewrite_post_result_verdict(
     assert verdict["trip"] == "post_result"
     assert verdict["result_is_error"] is True
     assert "shutting down" in out.decode()
+    # The line was drained (and counted) after the trip was decided: three
+    # events seen, so if the snapshot moved after the drain this test notices.
+    assert verdict["events"] == 3
 
 
 def test_hung_background_task_after_result_trips_tool_pending(
@@ -478,8 +511,11 @@ def test_hung_background_task_after_result_trips_tool_pending(
     assert code == EXIT_HANG
     assert verdict["outcome"] == "hang"
     assert verdict["trip"] == "tool_pending"
-    assert [p["id"] for p in verdict["pending_tools"]] == ["bg1"]
-    assert verdict["pending_tools"][0]["name"] == "background_task"
+    # A background task is reported under its own key, so a consumer that reads
+    # pending_tools as tool calls keeps its original shape.
+    assert verdict["pending_tools"] == []
+    assert [p["id"] for p in verdict["pending_tasks"]] == ["bg1"]
+    assert verdict["pending_tasks"][0]["name"] == "background_task"
     assert elapsed >= config.idle_tooled
 
 

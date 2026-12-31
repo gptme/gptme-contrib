@@ -113,26 +113,21 @@ class StreamState:
     result_seen: bool = False
     result_is_error: bool = False
 
-    def observe(self, line: bytes | str, now: float) -> str | None:
-        """Update the state from one stdout line.
-
-        Returns the event type of a parsed event, or ``None`` when the line is
-        not JSON or not an object.
-        """
+    def observe(self, line: bytes | str, now: float) -> None:
+        """Update the state from one stdout line. Non-JSON lines are ignored."""
         if isinstance(line, bytes):
             line = line.decode(errors="replace")
         line = line.strip()
         if not line:
-            return None
+            return
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
-            return None
+            return
         if not isinstance(ev, dict):
-            return None
+            return
         self.events += 1
-        raw_type = ev.get("type")
-        ev_type = raw_type if isinstance(raw_type, str) else None
+        ev_type = ev.get("type")
         if ev_type in ("assistant", "user") and self.result_seen:
             # A result that was not the last word in the stream was followed
             # by a new turn (a background task finished and resumed the
@@ -170,26 +165,28 @@ class StreamState:
             self.result_is_error = bool(ev.get("is_error")) or (
                 ev.get("subtype") not in (None, "success")
             )
-        return ev_type
 
     def has_pending(self) -> bool:
         """True while any tool call or background task is still open."""
         return bool(self.pending_tools or self.pending_tasks)
 
     def pending_summary(self, now: float) -> list[dict[str, Any]]:
-        """Pending tool calls and background tasks, oldest first, for the verdict."""
-        items: list[tuple[str, str, float]] = [
-            (uid, name, started) for uid, (name, started) in self.pending_tools.items()
-        ]
-        items.extend(
-            (tid, "background_task", started)
+        """Pending tool calls and background tasks, oldest first, for the reason."""
+        merged: dict[str, tuple[str, float]] = dict(self.pending_tools)
+        merged.update(
+            (tid, ("background_task", started))
             for tid, started in self.pending_tasks.items()
         )
-        items.sort(key=lambda item: item[2])
-        return [
-            {"id": uid, "name": name, "age_seconds": round(now - started, 1)}
-            for uid, name, started in items
-        ]
+        return _summarize(merged, now)
+
+
+def _summarize(items: dict[str, tuple[str, float]], now: float) -> list[dict[str, Any]]:
+    """Describe pending items, oldest first, as the verdict and reason report them."""
+    ordered = sorted(items.items(), key=lambda item: item[1][1])
+    return [
+        {"id": uid, "name": name, "age_seconds": round(now - started, 1)}
+        for uid, (name, started) in ordered
+    ]
 
 
 def _content_blocks(ev: dict[str, Any]) -> list[dict[str, Any]]:
@@ -403,6 +400,8 @@ def run_watchdog(
     escalated = False
     idle_seconds = 0.0
     pending_at_trip: list[dict[str, Any]] = []
+    pending_tools_at_trip: list[dict[str, Any]] = []
+    pending_tasks_at_trip: list[dict[str, Any]] = []
 
     try:
         while True:
@@ -437,6 +436,14 @@ def run_watchdog(
             # relay it first instead of tripping on a stale last_line.
             if result_at is None and idle_seconds >= limit and lines.empty():
                 pending_at_trip = state.pending_summary(now)
+                pending_tools_at_trip = _summarize(state.pending_tools, now)
+                pending_tasks_at_trip = _summarize(
+                    {
+                        tid: ("background_task", started)
+                        for tid, started in state.pending_tasks.items()
+                    },
+                    now,
+                )
                 if pending:
                     trip = "tool_pending"
                     names = ", ".join(
@@ -479,14 +486,16 @@ def run_watchdog(
                 continue
             last_line = time.monotonic()
             writer.put(raw)
-            ev_type = state.observe(raw, last_line)
-            if ev_type == "result" and not state.pending_tasks:
-                # Only a result that leaves nothing pending arms the post_result
-                # deadline. A result emitted while a background task is open is
-                # not the session's last word: the task's notification starts a
-                # new turn, so the idle clock governs until that turn arrives.
-                result_at = last_line
-            elif not state.result_seen or state.pending_tasks:
+            state.observe(raw, last_line)
+            if state.result_seen and not state.pending_tasks:
+                # The result is the last word so far and nothing is open: the
+                # session should exit. Arm the deadline once, at the moment the
+                # stream first satisfies both conditions (normally the result
+                # itself, but also when the last background task's notification
+                # closes it), so trailing system chatter cannot defer it.
+                if result_at is None:
+                    result_at = last_line
+            else:
                 result_at = None
 
         if trip is not None:
@@ -561,7 +570,8 @@ def run_watchdog(
         "result_is_error": verdict_result_is_error,
         "events": state.events,
         "idle_seconds": round(idle_seconds, 1),
-        "pending_tools": pending_at_trip,
+        "pending_tools": pending_tools_at_trip,
+        "pending_tasks": pending_tasks_at_trip,
         "escalated_to_sigkill": escalated,
         "duration_seconds": round(time.monotonic() - started, 1),
     }
