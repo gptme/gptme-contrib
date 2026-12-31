@@ -403,6 +403,30 @@ class TestLocalProvider:
             {"path": "3d.py", "lines": [[7, 7]]},
         ]
 
+    @pytest.mark.parametrize(
+        "spec, expected",
+        [
+            ("a.py,b.py:3", [("a.py", "a1\na2\na3"), ("b.py", "b3")]),
+            ("a.py,b.py", [("a.py", "a1\na2\na3"), ("b.py", "b1\nb2\nb3")]),
+            ("`a.py`,`b.py`:3", [("a.py", "a1\na2\na3"), ("b.py", "b3")]),
+            ("a.py,2024", [("a.py", "a1\na2\na3"), ("2024", "year")]),
+            ("a.py:1, 3,b.py", [("a.py", "a1\n\na3"), ("b.py", "b1\nb2\nb3")]),
+            ("a.py:1 2024", [("a.py", "a1"), ("2024", "year")]),
+        ],
+    )
+    def test_search_finish_with_whole_files_in_comma_lists(
+        self, tmp_path, spec, expected
+    ):
+        (tmp_path / "a.py").write_text("a1\na2\na3\n")
+        (tmp_path / "b.py").write_text("b1\nb2\nb3\n")
+        (tmp_path / "2024").write_text("year\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [(f.path, f.content.strip()) for f in files] == expected
+
     def test_finish_with_a_number_as_file_name(self):
         calls = parse_tool_calls("<tool_call>finish a.py, 2024</tool_call>")
         assert calls[0].arguments["files"] == [

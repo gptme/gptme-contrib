@@ -313,21 +313,22 @@ def _to_extended_regex(pattern: str) -> str:
 def _parse_finish_files(text: str) -> list[dict]:
     """Parse finish command file specifications. A file without ranges is whole."""
     files: list[dict] = []
-    # "a.py:1-15, 25-50" is one file with two ranges
-    text = re.sub(
-        r":\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)+(?=[,\s`.;:)\]'\"]|$)",
-        lambda m: re.sub(r"\s+", "", m[0]),
-        text,
-    )
-    # "a.py:1-10,b.py:5-20" is two files
-    text = re.sub(
-        r"(:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*`?),"
-        r"(?!\d+(?:-\d+)?[.;:)\]'\"`]*(?:[,\s]|$))(?=\S)",
-        r"\1 ",
-        text,
-    )
-    for spec in text.split():
-        spec = spec.strip("`,")
+    specs: list[str] = []
+    separator = ""
+    # A comma separates files unless it continues an existing numeric range list.
+    for token in re.finditer(r"([^,\s]+)([,\s]*)", text):
+        spec = token[1].strip("`")
+        if (
+            "," in separator
+            and specs
+            and re.fullmatch(r".+?:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", specs[-1])
+            and re.fullmatch(r"\d+(?:-\d+)?[.;:)\]'\"`]*", spec)
+        ):
+            specs[-1] += "," + spec
+        else:
+            specs.append(spec)
+        separator = token[2]
+    for spec in specs:
         match = re.fullmatch(
             r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)[.;:)\]'\"`]*", spec
         )
@@ -339,7 +340,7 @@ def _parse_finish_files(text: str) -> list[dict]:
             start = int(range_match.group(1))
             end = int(range_match.group(2)) if range_match.group(2) else start
             ranges.append([start, end])
-        files.append({"path": match.group(1), "lines": ranges})
+        files.append({"path": match.group(1).strip("`"), "lines": ranges})
     return files
 
 
