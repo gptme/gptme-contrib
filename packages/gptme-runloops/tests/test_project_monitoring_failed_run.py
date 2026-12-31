@@ -46,6 +46,11 @@ def fake_gh(tmp_path, monkeypatch):
             + """
 import json, os, sys
 args = sys.argv[1:]
+if os.environ.get("FAKE_GH_LOG"):
+    with open(os.environ["FAKE_GH_LOG"], "a") as log:
+        log.write(" ".join(args) + "\\n")
+if os.environ.get("FAKE_GH_FAIL") and args[:1] == ["api"] and "issues/" in args[1]:
+    sys.exit(1)
 N = int(os.environ.get("FAKE_GH_COUNT", N))
 stamp = os.environ.get("FAKE_GH_STAMP", "2026-12-31T00:00:00Z")
 if args[:2] in (["issue", "list"], ["pr", "list"]):
@@ -56,6 +61,11 @@ if args[:2] in (["issue", "list"], ["pr", "list"]):
          "statusCheckRollup": [{"conclusion": os.environ.get("FAKE_GH_LIST_CI", os.environ.get("FAKE_GH_CI", "FAILURE")), "status": "COMPLETED"}]}
         for i in range(N, 0, -1)
     ]
+    # Like gh: only open items, and only those assigned to the one asked for.
+    if os.environ.get("FAKE_GH_STATE", "open") != "open":
+        rows = []
+    if "--assignee" in args and args[args.index("--assignee") + 1] != os.environ.get("FAKE_GH_ASSIGNEE", "bot"):
+        rows = []
     print(json.dumps(rows[:limit]))
 elif args[:2] == ["pr", "view"]:
     print(json.dumps({"updatedAt": stamp, "headSha": "", "lastComment": None, "aiReviewMarker": "",
@@ -388,3 +398,135 @@ def test_more_than_30_items_are_seen(workspace, monkeypatch, fake_gh):
     assert len(run.check_assigned_issues("o/r")) == 35
     assert len(run.check_ci_failures("o/r")) == 35
     assert len(run.check_pr_updates("o/r")) == 35
+
+
+def _retry_reads(log):
+    """The `gh` reads that only a retry's live check makes."""
+    lines = log.read_text().splitlines() if log.exists() else []
+    return [
+        line
+        for line in lines
+        if (line.startswith("api repos/o/r/issues/") and not line.endswith("/99"))
+        or "isDraft,statusCheckRollup" in line
+    ]
+
+
+def _second_run_reads(workspace, monkeypatch, tmp_path, n, **env):
+    """Fail a session over *n* items of each kind, then count what the retry reads."""
+    log = tmp_path / "gh.log"
+    monkeypatch.setenv("FAKE_GH_LOG", str(log))
+    executor = _FakeExecutor(ExecutionResult(75))
+    assert _monitoring_run(workspace, monkeypatch, executor).run() != 0
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    log.unlink()
+    second = _monitoring_run(workspace, monkeypatch, executor)
+    assert second.has_work()
+    return second, _retry_reads(log)
+
+
+@pytest.mark.parametrize("n", [2, 40])
+def test_retries_the_lists_still_show_need_no_reads(
+    workspace, monkeypatch, fake_gh, tmp_path, n
+):
+    """Every pull request and issue is still open, so discovery already knows."""
+    fake_gh(n)
+    second, reads = _second_run_reads(workspace, monkeypatch, tmp_path, n)
+    types = [i.item_type for i in second._discovered_work]
+    assert types.count("assigned_issue") == n
+    assert types.count("ci_failure") == n
+    assert reads == []
+
+
+@pytest.mark.parametrize("n", [2, 40])
+def test_closed_retries_cost_one_read_per_target(
+    workspace, monkeypatch, fake_gh, tmp_path, n
+):
+    """A closed pull request has three kinds of retry but is read once."""
+    fake_gh(n)
+    second, reads = _second_run_reads(
+        workspace, monkeypatch, tmp_path, n, FAKE_GH_STATE="closed"
+    )
+    assert {i.item_type for i in second._discovered_work} == {"notification"}
+    assert len(reads) == n
+    assert len(set(reads)) == n
+
+
+@pytest.mark.parametrize("n", [2, 40])
+def test_unreadable_live_state_keeps_the_retries(
+    workspace, monkeypatch, fake_gh, tmp_path, n
+):
+    fake_gh(n)
+    second, reads = _second_run_reads(
+        workspace, monkeypatch, tmp_path, n, FAKE_GH_STATE="closed", FAKE_GH_FAIL="1"
+    )
+    types = [i.item_type for i in second._discovered_work]
+    assert types.count("ci_failure") == n
+    assert types.count("pr_update") == n
+    # Each failed read is made once, not once per kind of retry.
+    assert len(reads) == n
+
+
+@pytest.mark.parametrize("n", [2, 40])
+def test_spent_budget_stops_the_reads_and_keeps_the_retries(
+    workspace, monkeypatch, fake_gh, tmp_path, n
+):
+    fake_gh(n)
+    monkeypatch.setattr(ProjectMonitoringRun, "_RETRY_CHECK_BUDGET", 0.0)
+    second, reads = _second_run_reads(
+        workspace, monkeypatch, tmp_path, n, FAKE_GH_STATE="closed"
+    )
+    types = [i.item_type for i in second._discovered_work]
+    assert types.count("assigned_issue") == 0  # the list no longer shows them
+    assert types.count("ci_failure") == n
+    assert types.count("pr_update") == n
+    assert reads == []
+
+
+def test_budget_runs_out_part_way(workspace, monkeypatch, fake_gh, tmp_path):
+    fake_gh(10)
+    clock = [0.0]
+    monkeypatch.setattr(
+        "gptme_runloops.project_monitoring.time.monotonic", lambda: clock[0]
+    )
+    original = ProjectMonitoringRun._live_read
+
+    def slow_read(self, *cmd):
+        value = original(self, *cmd)
+        clock[0] += 30.0  # each read takes as long as its timeout
+        return value
+
+    monkeypatch.setattr(ProjectMonitoringRun, "_live_read", slow_read)
+    second, reads = _second_run_reads(
+        workspace, monkeypatch, tmp_path, 10, FAKE_GH_STATE="closed"
+    )
+    # 120 s of budget at 30 s a read: four targets are read, the rest are kept.
+    assert len(reads) == 4
+    kept = [i for i in second._discovered_work if i.item_type == "ci_failure"]
+    assert len(kept) == 6
+
+
+def test_failing_list_keeps_a_retry_when_dedup_hides_it_from_admission(
+    workspace, monkeypatch, fake_gh
+):
+    """list green -> list failing with comments deduped, while the per-PR read is green."""
+    fake_gh(1)
+    executor = _FakeExecutor(ExecutionResult(75))
+    assert _monitoring_run(workspace, monkeypatch, executor).run() != 0
+    # An earlier green list emptied the admission set.
+    (workspace / "logs/.project-monitoring-state/o-r-ci-failures.state").write_text("")
+    monkeypatch.setattr(
+        ProjectMonitoringRun,
+        "should_post_comment",
+        lambda self, repo, number, kind: kind != "ci_failure",
+    )
+    monkeypatch.setenv("FAKE_GH_LIST_CI", "FAILURE")
+    monkeypatch.setenv("FAKE_GH_CI", "SUCCESS")
+    second = _monitoring_run(workspace, monkeypatch, executor)
+    assert second.has_work()
+    assert "ci_failure" in {i.item_type for i in second._discovered_work}
+    # And the list's green view retires it again.
+    monkeypatch.setenv("FAKE_GH_LIST_CI", "SUCCESS")
+    third = _monitoring_run(workspace, monkeypatch, executor)
+    third.has_work()
+    assert "ci_failure" not in {i.item_type for i in third._discovered_work}
