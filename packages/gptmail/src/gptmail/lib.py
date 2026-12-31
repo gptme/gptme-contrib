@@ -1908,6 +1908,31 @@ class AgentEmail:
         except FileNotFoundError:
             return {}
 
+    @staticmethod
+    def _matches_local_send(recorded_digest: str | None, body: str) -> bool:
+        """Whether a digest recorded by _record_local_send belongs to this body.
+
+        Old senders recorded before appending the trailer. Accept that exact
+        pre-audit digest too, never a normalized body or prefix. Both formats
+        still bind the filename to the complete message body.
+        """
+        return recorded_digest is not None and recorded_digest in (
+            hashlib.sha256(body.encode("utf-8")).hexdigest(),
+            hashlib.sha256(_strip_send_audit(body).encode("utf-8")).hexdigest(),
+        )
+
+    def is_sent_mail(self, message_id: str) -> bool:
+        """Whether we sent this mail: it is in ``sent``, or was archived after we sent it.
+
+        Never decided by From or the send-audit trailer, which a received mail can forge.
+        """
+        folder = self._find_message_folder(message_id)
+        if folder != "archive":
+            return folder == "sent"
+        filename = self._format_filename(message_id)
+        _, body = self._markdown_to_email(self.read_message(message_id))
+        return self._matches_local_send(self._load_local_sends().get(filename), body)
+
     def list_messages(self, folder: str = "inbox") -> list[tuple[str, str, datetime]]:
         """List messages in specified folder.
 
@@ -2347,13 +2372,8 @@ class AgentEmail:
 
                 # Only bodies recorded as locally sent can carry our send-audit
                 # trailer; folder and From headers do not establish provenance.
-                # Old senders recorded before appending the trailer. Accept that
-                # exact pre-audit digest too, never a normalized body or prefix.
-                # Both formats still bind the filename to the complete message body.
-                recorded_digest = locally_sent.get(existing_file.name)
-                is_recorded_local_send = recorded_digest is not None and recorded_digest in (
-                    hashlib.sha256(existing_body.encode("utf-8")).hexdigest(),
-                    hashlib.sha256(_strip_send_audit(existing_body).encode("utf-8")).hexdigest(),
+                is_recorded_local_send = self._matches_local_send(
+                    locally_sent.get(existing_file.name), existing_body
                 )
                 body_snippet = (
                     _body_dedup_snippet(existing_body, local_sent=is_recorded_local_send)

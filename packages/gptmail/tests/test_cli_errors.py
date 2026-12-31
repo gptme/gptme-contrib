@@ -63,6 +63,9 @@ def test_editor_value_error_is_not_hidden(monkeypatch, tmp_path):
         def read_message(self, _message_id):
             return "From: sender@local\nSubject: hello\n\nbody"
 
+        def is_sent_mail(self, _message_id):
+            return False
+
     def broken_editor():
         raise ValueError("broken editor")
 
