@@ -71,6 +71,7 @@ from gptmail.agent_sessions import (
     split_session_address,
 )
 from gptmail.pull_validation import safe_pull_filename
+from gptmail.outbox_scan import file_arrival, scan_replies
 from gptmail.communication_utils.state.locks import FileLock
 from gptmail.communication_utils.state.tracking import (
     ConversationTracker,
@@ -751,7 +752,7 @@ def _pending_messages(
                     outbox_files.append(Path(entry.path))
                     my_outbox_ids.add(normalize_message_id(entry.name))
 
-    candidates: list[tuple[Path, dict, list[Any], datetime | None]] = []
+    candidates: list[tuple[Path, dict, list[Any], datetime | None, datetime | None]] = []
     for f in sorted(inbox.glob("*.md")):
         m = meta_of(f)
         if not m or m.get("receipt_for") or m.get("replied"):
@@ -767,10 +768,10 @@ def _pending_messages(
         thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
         if any(normalize_message_id(tid) in my_outbox_ids for tid in thread_ids):
             continue
-        candidates.append((f, m, thread_ids, ts))
+        candidates.append((f, m, thread_ids, ts, file_arrival(f)))
 
     if not candidates or not outbox_files:
-        return [{**m, "file": f.name} for f, m, _, _ in candidates]
+        return [{**m, "file": f.name} for f, m, _, _, _ in candidates]
 
     # Stat only outbox files that can affect surviving candidates: all of them
     # if a candidate has an unresolved in_reply_to (custom message_id), no
@@ -778,33 +779,26 @@ def _pending_messages(
     # earliest candidate - 1d. A future sender clock cannot bound local replies,
     # including ones written days ago, so clamping the cutoff to now isn't safe.
     needs_full = any(
-        bool(normalize_message_id(tid)) for _, _, tids, _ in candidates for tid in tids
+        bool(normalize_message_id(tid)) for _, _, tids, _, _ in candidates for tid in tids
     )
     outbox_cutoff: datetime | None = None
-    if not needs_full and all(ts is not None and ts <= now for _, _, _, ts in candidates):
-        outbox_cutoff = min(
-            t for f, _, _, ts in candidates for t in (ts, _parse_filename_timestamp(f.name)) if t
-        ) - timedelta(days=1)
+    if not needs_full and all(ts is not None and ts <= now for _, _, _, ts, _ in candidates):
+        # Earliest local evidence bounds when our reply could have been written.
+        # A sender clock ahead of ours skews both the frontmatter timestamp and
+        # (for pulled mail) the inbox filename, so it cannot bound the reply; the
+        # file's own arrival time can, once the sender timestamp stops being future.
+        floors = [
+            t
+            for f, _, _, ts, arrival in candidates
+            for t in (ts, _parse_filename_timestamp(f.name), arrival)
+            if t is not None
+        ]
+        outbox_cutoff = min(floors) - timedelta(days=1)
 
-    replied_to: set[tuple[str, str, str]] = set()
-    for f in outbox_files:
-        if outbox_cutoff is not None:
-            fn_ts = _parse_filename_timestamp(f.name)
-            if fn_ts is not None and fn_ts < outbox_cutoff:
-                continue
-        m = meta_of(f)
-        if m and m.get("in_reply_to") and not m.get("receipt_for"):
-            recipient = str(m.get("to") or "").strip().lower()
-            key = entry_key(agents, recipient, m.get("to_host"))
-            if m.get("delivered") is not False or not _is_push_reachable(key, agents):
-                replied_to.add(
-                    (recipient, str(m["in_reply_to"]), str(m.get("to_host") or "").strip().lower())
-                )
-        if m and m.get("message_id"):
-            my_outbox_ids.add(normalize_message_id(m["message_id"]))
+    replied_to = scan_replies(outbox_files, outbox_cutoff, agents, my_outbox_ids)
 
     pending: list[dict] = []
-    for f, m, thread_ids, _ in candidates:
+    for f, m, thread_ids, _, _ in candidates:
         sender = str(m.get("from")).strip().lower()
         sent_from = str(m.get("from_host") or "").strip().lower()
         if any(

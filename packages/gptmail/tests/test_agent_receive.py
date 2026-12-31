@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -1453,3 +1453,36 @@ def test_recent_reply_still_clears_the_ask_with_the_cutoff_active(tmp_path: Path
         message_id="ask-message-id",
     )
     assert _both(messages, 7) == ([], [])
+
+
+@pytest.mark.parametrize("window", [0, 7])
+def test_pending_messages_clears_fast_skewed_ask_after_its_stamp_becomes_past(
+    tmp_path: Path, window: int
+) -> None:
+    """A fast sender clock cannot make the local reply look older than the ask.
+
+    ``pull`` keeps the sender's clock in the inbox *filename* and names the file
+    by it, so neither the filename stamp nor the frontmatter stamp bounds when we
+    replied. Only the local arrival mtime does, and ``pull`` sets exactly that
+    (``os.utime(..., arrival)``). Once the sender's stamp stops being future, the
+    bounded outbox scan must still find the reply written at real arrival + 1h.
+    """
+    messages = _mailbox(tmp_path, [])
+    now = datetime.now(timezone.utc)
+    arrival = now - timedelta(days=6)
+    sender_ts = arrival + timedelta(days=5)  # sender clock 5 days fast; now past
+    ask_name = f"{sender_ts:%Y%m%d-%H%M%S}-alice-question.md"
+    (messages / "inbox" / ask_name).write_text(
+        "---\nfrom: alice\nto: bob\nsubject: Question\n"
+        f"timestamp: {sender_ts:%Y-%m-%dT%H:%M:%SZ}\n---\n\nPlease do X\n"
+    )
+    stamp = arrival.timestamp()
+    os.utime(messages / "inbox" / ask_name, (stamp, stamp))
+
+    reply_time = arrival + timedelta(hours=1)
+    (messages / "outbox" / f"{reply_time:%Y%m%d-%H%M%S}-bob-answer.md").write_text(
+        "---\nfrom: bob\nto: alice\nsubject: Answer\n"
+        f"timestamp: {reply_time:%Y-%m-%dT%H:%M:%SZ}\nin_reply_to: {ask_name}\n"
+        "delivered: true\n---\n\nDone\n"
+    )
+    assert _both(messages, window) == ([], [])
