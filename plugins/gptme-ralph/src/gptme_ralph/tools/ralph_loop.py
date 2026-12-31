@@ -158,43 +158,60 @@ class Plan:
 
 
 def _scan_fences(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
-    """Return unfenced lines and whether fences are unclosed or ambiguously nested."""
+    """Return unfenced lines and whether a fence is unclosed."""
     result = []
     fence = ""
-    markdown_fence = False
-    hidden_steps = False
-    ambiguous = False
     for i, line in enumerate(lines):
         if fence:
             delimiter = rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}"
             if re.fullmatch(rf"{delimiter}\s*", line):
                 fence = ""
-            elif (
-                markdown_fence
-                and hidden_steps
-                and (nested := re.match(delimiter, line))
-                and (fence[0] == "~" or "`" not in line[nested.end() :])
-            ):
-                # A same-length (or longer) inner opener after hidden tasks
-                # cannot nest inside their Markdown wrapper. Its closer ends
-                # the wrapper early, even if later samples balance the count.
-                ambiguous = True
-            if _CHECKBOX_STEP.match(line) or _NUMBERED_STEP.match(line):
-                hidden_steps = True
             continue
         match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
         if match and (match.group(1).startswith("~") or "`" not in line[match.end() :]):
             fence = match.group(1)
-            markdown_fence = line[match.end() :].strip() in ("", "md", "markdown")
-            hidden_steps = False
             continue
         result.append((i, line))
-    return result, bool(fence) or ambiguous
+    return result, bool(fence)
 
 
 def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
     """Return source lines outside backtick or tilde code fences."""
     return _scan_fences(lines)[0]
+
+
+def _unwrap_plan_wrapper(
+    lines: list[str], content_lines: list[int]
+) -> list[str] | None:
+    """Unwrap only a complete Markdown answer, rejecting early-closed wrappers.
+
+    Establish the answer's region before looking for executable steps. Otherwise
+    an inner bare fence can close the wrapper and expose an example as the plan.
+    Fences following a document heading or list belong to examples, not wrappers.
+    """
+    for first in content_lines:
+        line = lines[first]
+        opening = re.fullmatch(
+            r" {0,3}(`{3,}|~{3,})[ \t]*(?:markdown|md)?\s*", line, re.IGNORECASE
+        )
+        if opening:
+            fence = opening.group(1)
+            closing_pattern = rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}\s*"
+            closing = next(
+                (
+                    i
+                    for i in range(first + 1, len(lines))
+                    if re.fullmatch(closing_pattern, lines[i])
+                ),
+                None,
+            )
+            if closing != content_lines[-1]:
+                return None
+            return lines[first + 1 : closing]
+        # Allow a prose introduction, not a document containing a fenced example.
+        if re.match(r"\s*(?:#|[-*+>]\s|\d+[.)]\s|`{3,}|~{3,})", line):
+            break
+    return lines
 
 
 def _with_checkboxes(lines: list[str]) -> list[str]:
@@ -1025,11 +1042,21 @@ Use the save tool to write the plan. Do not just output it - save it to the file
         )
         if new_plan is not None and (new_plan != old_plan or rewritten):
             content = new_plan.strip("\r\n")
-            # Direct saves must reject the same ambiguous or unclosed fences as
-            # stdout plans; otherwise a malformed wrapper can expose only B.
+            # Establish the whole wrapper before parsing tasks, just as stdout
+            # extraction does. Never accept steps exposed by an early closer.
+            lines = content.split("\n")
+            unwrapped = _unwrap_plan_wrapper(
+                lines, [i for i, line in enumerate(lines) if line.strip()]
+            )
+            if unwrapped is not None:
+                content = "\n".join(unwrapped)
             _, unsafe_fences = _scan_fences(content.split("\n"))
             # Accept exactly the step formats that run_loop can execute.
-            if not unsafe_fences and Plan.from_markdown(content).steps:
+            if (
+                unwrapped is not None
+                and not unsafe_fences
+                and Plan.from_markdown(content).steps
+            ):
                 logger.info(f"Plan saved directly to {output_file}")
                 return content
             else:
@@ -1144,40 +1171,16 @@ def _extract_plan_from_output(output: str) -> str | None:
 
         return False
 
-    # A model may wrap its entire answer in a Markdown fence. Unwrap only
-    # when there is no executable plan outside fences; inner examples in a
-    # real plan must keep their delimiters and remain non-executable.
-    if not Plan.from_markdown(output).steps:
-        content_lines = [
-            i
-            for i, line in enumerate(lines)
-            if line.strip() and not is_noise_line(line)
-        ]
-        if len(content_lines) >= 2:
-            last = content_lines[-1]
-            for first in content_lines[:-1]:
-                line = lines[first]
-                opening = re.fullmatch(r"\s*(`{3,}|~{3,})(?:markdown|md)?\s*", line)
-                if opening:
-                    fence = opening.group(1)
-                    closing_pattern = rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*"
-                    closing = next(
-                        (
-                            i
-                            for i in range(first + 1, len(lines))
-                            if re.fullmatch(closing_pattern, lines[i])
-                        ),
-                        None,
-                    )
-                    if closing == last:
-                        return _extract_plan_from_output(
-                            "\n".join(lines[first + 1 : last])
-                        )
-                    break
-                # Allow a prose introduction, not a document containing a
-                # fenced example under a heading or list item.
-                if re.match(r"\s*(?:#|[-*+>]\s|\d+[.)]\s|`{3,}|~{3,})", line):
-                    break
+    # Validate a whole-answer wrapper before using any visible task to choose
+    # plan_start. A malformed wrapper can expose tasks that are only examples.
+    content_lines = [
+        i for i, line in enumerate(lines) if line.strip() and not is_noise_line(line)
+    ]
+    unwrapped = _unwrap_plan_wrapper(lines, content_lines)
+    if unwrapped is None:
+        return None
+    if unwrapped is not lines:
+        return _extract_plan_from_output("\n".join(unwrapped))
 
     outside_fences = dict(_unfenced_lines(lines))
     # Find the start of the plan - look for plan-specific heading patterns

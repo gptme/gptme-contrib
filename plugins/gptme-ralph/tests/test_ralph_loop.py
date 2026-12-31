@@ -837,16 +837,19 @@ class TestGeneratedPlan:
     @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
     @pytest.mark.parametrize("fence", ["```", "~~~"])
     @pytest.mark.parametrize("trailing_example", [False, True])
-    @pytest.mark.parametrize("wrapper_info", ["markdown", "md", ""])
+    @pytest.mark.parametrize(
+        "wrapper_info", ["markdown", "md", "", "Markdown", "MD", " markdown", "\tMD"]
+    )
+    @pytest.mark.parametrize("inner", ["python\nx", "\n- [ ] Example only"])
     def test_nested_wrapper_with_same_length_fences_is_rejected(
-        self, workspace, fake_cli, backend, fence, trailing_example, wrapper_info
+        self, workspace, fake_cli, backend, fence, trailing_example, wrapper_info, inner
     ):
         # The inner closing fence ends the wrapper under CommonMark, which
         # would expose step B alone and drop the title and step A. A later
         # code sample can balance all delimiters without repairing that loss.
         output = (
             f"{fence}{wrapper_info}\n# Plan\n- [ ] A\n"
-            f"{fence}python\nx\n{fence}\n- [ ] B\n{fence}\n"
+            f"{fence}{inner}\n{fence}\n- [ ] B\n{fence}\n"
         )
         if trailing_example:
             output += f"\nTo run:\n{fence}bash\nmake\n{fence}\n"
@@ -860,11 +863,43 @@ class TestGeneratedPlan:
             _, plan = create_project("Demo", str(workspace), backend=backend)
             saved = Path(plan).read_text(encoding="utf-8")
             assert "- [ ] B" not in saved
+            assert "Example only" not in saved
             assert len(Plan.from_markdown(saved).steps) == 5
         else:
             from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
 
             assert _generate_plan_gptme("Generate a plan", None, workspace) is None
+
+    @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    @pytest.mark.parametrize("wrapper_info", [None, "markdown", "Markdown", "MD", ""])
+    def test_complete_plan_with_bare_fenced_example_is_preserved(
+        self, workspace, fake_cli, backend, fence, wrapper_info
+    ):
+        generated = f"# Plan\n- [ ] A\n{fence}\n- [ ] Example only\n{fence}\n- [ ] B\n"
+        output = generated
+        if wrapper_info is not None:
+            outer = fence + fence[0]
+            output = f"{outer}{wrapper_info}\n{generated}{outer}\n"
+        code = (
+            f"open('plan.md', 'w').write({output!r})"
+            if backend == "gptme"
+            else f"print({output!r})"
+        )
+        fake_cli(backend.split("-")[0], code)
+        if backend == "gptme-stdout":
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            saved = _generate_plan_gptme("Generate a plan", None, workspace)
+        else:
+            _, plan_path = create_project("Demo", str(workspace), backend=backend)
+            saved = Path(plan_path).read_text(encoding="utf-8")
+        assert saved is not None
+        assert saved.strip() == generated.strip()
+        assert [step.description for step in Plan.from_markdown(saved).steps] == [
+            "A",
+            "B",
+        ]
 
     @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
     @pytest.mark.parametrize("example", ["```plan.md```", "```python"])
