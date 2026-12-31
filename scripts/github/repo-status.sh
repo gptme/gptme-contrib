@@ -448,16 +448,39 @@ check_repo() {
 
 # The user's recently pushed source repos, as [{nameWithOwner, pushedAt}].
 _personal_repos() {
-    local user="$1" repos
-    if repos=$(gh repo list "$user" --no-archived --source --json nameWithOwner,pushedAt --limit 10); then
+    local user="$1" repos auth_user public_repos
+    if repos=$(gh repo list "$user" --no-archived --source --json nameWithOwner,pushedAt --limit 10 2>/dev/null); then
         printf '%s' "$repos"
         return
     fi
-    gh api 'user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100' \
-        | jq --arg user "$user" '[.[]
-            | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
-            | select((.archived or .fork) | not)
-            | {nameWithOwner: .full_name, pushedAt: .pushed_at}]'
+    auth_user=$(gh api user -q .login 2>/dev/null || true)
+    if [ -n "$auth_user" ] && jq -ne --arg auth_user "$auth_user" --arg user "$user" \
+        '($auth_user | ascii_downcase) == ($user | ascii_downcase)' >/dev/null; then
+        repos=$(gh api --paginate 'user/repos?affiliation=owner&sort=pushed&per_page=100' \
+            | jq -s 'add') || return
+    else
+        # Keep accessible private repos even for another target or an unknown
+        # identity. Paginate so unrelated collaborations cannot crowd them out.
+        repos=$(gh api --paginate 'user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100' \
+            | jq -s 'add') || {
+            echo "Warning: authenticated listing failed; personal repository list may be incomplete" >&2
+            repos='[]'
+        }
+        # The authenticated listing need not contain all of the target's public
+        # repos. Merge those in, then deduplicate and filter by target ownership.
+        # A failed source must not discard the other source's successful results.
+        if public_repos=$(gh api --paginate "users/${user}/repos?type=owner&sort=pushed&per_page=100" \
+            | jq -s 'add'); then
+            repos=$(printf '%s\n' "$repos" "$public_repos" | jq -s 'add') || return
+        else
+            echo "Warning: public listing failed for $user; personal repository list may be incomplete" >&2
+        fi
+    fi
+    jq --arg user "$user" '[.[]
+        | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
+        | select((.archived or .fork) | not)
+        | {nameWithOwner: .full_name, pushedAt: (.pushed_at // "")}]
+        | unique_by(.nameWithOwner)' <<< "$repos"
 }
 
 echo "=== Repository CI Status ==="
@@ -501,11 +524,11 @@ else
     #
     # `gh repo list` is GraphQL. When that quota is spent it lists nothing,
     # although every CI read below is REST and still works, so the org list is
-    # REST and the personal list falls back to it. The fallback asks user/repos,
-    # not users/X/repos: the latter leaves out private repos.
+    # REST and the personal list falls back to it. For the authenticated user's
+    # repos, use user/repos: users/X/repos leaves out private repos.
     gh api --paginate 'orgs/gptme/repos?per_page=100' \
         --jq '.[] | select(.archived | not) | .full_name | select(test("-ghsa(-[a-z0-9]{4}){3}$") | not)' > "$TMPDIR/org_repos.txt" 2>/dev/null &
-    _personal_repos "${GH_USER:-ErikBjare}" > "$TMPDIR/personal_repos.json" 2>/dev/null &
+    _personal_repos "${GH_USER:-ErikBjare}" > "$TMPDIR/personal_repos.json" &
     wait
 
     # Get 5 most recently pushed personal repos
