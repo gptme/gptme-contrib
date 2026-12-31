@@ -2062,6 +2062,27 @@ def _pulled_binding_error(path: Path, *, peer: str, recipient: str) -> str | Non
     return None
 
 
+def _received_ids(inbox: Path) -> set[tuple[str, str, str]]:
+    """``(message_id, from, from_host)`` of every message in ``inbox``.
+
+    A pushed message is filed under a name of its own and carries the sender's
+    filename as ``message_id``, so a pull recognizes it by these. Not to be called
+    for every listed message: with a few thousand on both sides that is minutes of
+    CPU per pull.
+    """
+    ids = set()
+    for path in inbox.glob("*.md"):
+        if meta := meta_of(path):
+            ids.add(
+                (
+                    str(meta.get("message_id") or ""),
+                    str(meta.get("from", "")).lower(),
+                    str(meta.get("from_host") or "").strip().lower(),
+                )
+            )
+    return ids
+
+
 def _fetch_from_agent(
     agent_name: str,
     agent: dict[str, str],
@@ -2115,6 +2136,7 @@ def _fetch_from_agent(
     ]
     new_files: list[Path] = []
     any_fetch_failure = False
+    received: dict[Path, set[tuple[str, str, str]]] = {}  # per inbox, read when needed
     for row in rows:
         if not for_this_host(row, self_name):
             continue
@@ -2133,15 +2155,21 @@ def _fetch_from_agent(
             continue
         temp_dest = None
         try:
-            already_received = any(
-                meta.get("message_id") == filename
-                and str(meta.get("from", "")).lower() == base_name(agent_name.lower())
-                and str(meta.get("from_host") or "").strip().lower()
-                == str(row.get("from_host") or "").strip().lower()
-                for path in dest.parent.glob("*.md")
-                if (meta := meta_of(path))
-            )
-            if dest.exists() or already_received:
+            # Cheap check first: the peer lists every message it ever sent us, and
+            # nearly all of them are here already.
+            already_received = dest.exists()
+            if not already_received:
+                inbox = dest.parent
+                key = (
+                    filename,
+                    base_name(agent_name.lower()),
+                    str(row.get("from_host") or "").strip().lower(),
+                )
+                if key not in received.get(inbox, set()):
+                    # Looks new. Read the inbox again: it may have been pushed meanwhile.
+                    received[inbox] = _received_ids(inbox)
+                already_received = key in received[inbox]
+            if already_received:
                 # Skip-if-exists is load-bearing: local inbox copies carry
                 # read/replied stamps that the sender's outbox never has.
                 # Recopying would silently reset tracking (gptme/gptme-contrib#1476).

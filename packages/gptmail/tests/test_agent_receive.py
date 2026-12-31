@@ -719,6 +719,38 @@ def test_pull_skips_logical_id_already_received(workspace: Path, monkeypatch) ->
     assert len(list(original.parent.glob("*.md"))) == 1
 
 
+def test_pull_does_not_reread_the_inbox_for_messages_already_here(
+    workspace: Path, monkeypatch
+) -> None:
+    """The peer lists every message it ever sent; the inbox was read once for each."""
+    inbox = workspace / "messages" / "inbox"
+    pulled = [f"pulled-{i}.md" for i in range(20)]
+    for name in pulled:
+        (inbox / name).write_text(_message(), encoding="utf-8")
+    pushed = [f"pushed-{i}.md" for i in range(20)]
+    for name in pushed:
+        publish_message(
+            _message().replace("from: alice", f"message_id: {name}\nfrom: alice"), inbox
+        )
+    rows = [
+        {"file": n, "from": "alice", "to": "bob", "mailbox": "default"} for n in pulled + pushed
+    ]
+    monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **kw: rows)
+    monkeypatch.setattr(agent_cli.subprocess, "run", lambda *a, **kw: pytest.fail("fetched again"))
+    read = []
+    real = agent_cli.meta_of
+    monkeypatch.setattr(agent_cli, "meta_of", lambda path: read.append(path) or real(path))
+    new, failed, unreachable = agent_cli._fetch_from_agent(
+        "alice",
+        {"ssh": "alice@alice", "workspace": "/srv/alice"},
+        self_name="bob",
+        mailboxes=["default"],
+        all_mailboxes=False,
+    )
+    assert new == [] and not failed and not unreachable
+    assert len(read) == len(rows)  # one pass over the inbox
+
+
 def test_watch_local_filename_recognizes_logical_ancestor(workspace: Path, monkeypatch) -> None:
     original = publish_message(
         _message().replace("from: alice", "message_id: original.md\nfrom: alice"),
