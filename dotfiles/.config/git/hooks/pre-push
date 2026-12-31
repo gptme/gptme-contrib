@@ -756,6 +756,8 @@ printf '%s\n' "${STDIN_LINES[@]}" | "$SCRIPT_DIR/validate-worktree-tracking.sh" 
 _may_add_lfs_pointer() {
     local remote="$1" url="$2" line local_sha remote_sha count found
     local new=() known=(--not)
+    # In a partial clone a missing object is a doubt, not a reason to fetch it.
+    local -x GIT_NO_LAZY_FETCH=1
     # Tracking refs say what the fetch URL has; a pushurl may lead elsewhere. The
     # refs of a remote named "$remote/..." would match too, so don't use any then.
     if [ -n "$url" ] && [ "$(git remote get-url "$remote" 2>/dev/null)" = "$url" ] &&
