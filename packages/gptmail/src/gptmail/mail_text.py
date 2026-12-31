@@ -152,7 +152,8 @@ def as_mime(stored: str, *, markdown_body: bool = False) -> str:
     ctype = next((f for f in fields if f.lower().startswith("content-type:")), "")
     # Let the MIME parser recognize complete delimiter lines and actual parts;
     # a line such as --bogus is not a delimiter for boundary="b".
-    if message_from_string(stored).is_multipart():
+    parsed = message_from_string(stored)
+    if parsed.get_content_maintype() == "multipart" and parsed.is_multipart():
         return stored
     kept = [f for f in fields if not f.lower().startswith(_BODY_FORMAT_HEADERS)]
     declared = re.match(r"content-type:\s*text/(plain|html)\b", ctype, re.IGNORECASE)

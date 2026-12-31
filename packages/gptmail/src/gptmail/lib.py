@@ -201,6 +201,13 @@ def _joined_to(email_msg: Message) -> str:
     return ", ".join(v for v in map(_single_line_header, email_msg.get_all("To", [])) if v)
 
 
+def _is_recorded_local_send(body: str, recorded_digest: str | None) -> bool:
+    return recorded_digest is not None and recorded_digest in (
+        hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        hashlib.sha256(_strip_send_audit(body).encode("utf-8")).hexdigest(),
+    )
+
+
 def _same_stored_message(stored: str, incoming: str) -> bool:
     """Whether ``incoming`` is the message already stored as ``stored``.
 
@@ -1346,38 +1353,49 @@ class AgentEmail:
         An export describes the decoded text and not the original's format, so the
         two differ in their headers.
         """
+        locally_sent = self._load_local_sends()
         for folder in self._MESSAGE_FOLDERS:
             path = self.email_dir / folder / filename
             if path.is_file():
                 stored = path.read_text(encoding="utf-8")
+                _, body = self._markdown_to_email(stored)
+                markdown_body = folder == "drafts" or _is_recorded_local_send(
+                    body, locally_sent.get(filename)
+                )
                 exported = message_from_bytes(
-                    as_mime(stored, markdown_body=folder == "drafts").encode(),
+                    as_mime(stored, markdown_body=markdown_body).encode(),
                     policy=IMPORT_POLICY,
                 )
                 if _stored_form(exported) == content:
                     return stored
         return None
 
-    def _conflicts_with_stored(
-        self, filename: str, content: str, *, legacy_content: str | None = None
-    ) -> bool:
+    def _stored_form_for_filing(self, filename: str, email_msg: EmailMessage) -> str:
+        """Keep a legacy copy's body on overlapping deliveries.
+
+        Derive that body from the original MIME, never by stripping note-looking
+        text. Keeping the same body in every folder also keeps archive() safe.
+        The caller holds the message store lock.
+        """
+        legacy = _stored_form(email_msg, include_notes=False)
+        for folder in self._MESSAGE_FOLDERS:
+            path = self.email_dir / folder / filename
+            if path.is_file() and _same_stored_message(path.read_text(encoding="utf-8"), legacy):
+                return legacy
+        return _stored_form(email_msg)
+
+    def _conflicts_with_stored(self, filename: str, content: str) -> bool:
         """Whether storing ``content`` would shadow a different stored message.
 
         A copy in any message folder may overlap (All Mail/Inbox) only when it
-        is the same stored message. Only a caller with the original MIME can
-        supply its note-free legacy form: note-looking text is not proof that
-        gptmail added it.
+        is the same stored message.
         """
         originals = (self.email_dir / folder / filename for folder in self._MESSAGE_FOLDERS)
-        for path in originals:
-            if not path.is_file():
-                continue
-            stored = path.read_text(encoding="utf-8")
-            if not _same_stored_message(stored, content) and (
-                legacy_content is None or not _same_stored_message(stored, legacy_content)
-            ):
-                return True
-        return False
+        return any(
+            not _same_stored_message(path.read_text(encoding="utf-8"), content)
+            for path in originals
+            if path.is_file()
+        )
 
     def compose(
         self,
@@ -2432,10 +2450,7 @@ class AgentEmail:
                 # exact pre-audit digest too, never a normalized body or prefix.
                 # Both formats still bind the filename to the complete message body.
                 recorded_digest = locally_sent.get(existing_file.name)
-                is_recorded_local_send = recorded_digest is not None and recorded_digest in (
-                    hashlib.sha256(existing_body.encode("utf-8")).hexdigest(),
-                    hashlib.sha256(_strip_send_audit(existing_body).encode("utf-8")).hexdigest(),
-                )
+                is_recorded_local_send = _is_recorded_local_send(existing_body, recorded_digest)
                 body_snippet = (
                     _body_dedup_snippet(existing_body, local_sent=is_recorded_local_send)
                     if existing_body
@@ -2839,8 +2854,6 @@ class AgentEmail:
                         )
                         continue
 
-                    content = _stored_form(email_msg)
-
                     # Ensure the directory exists
                     save_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2852,11 +2865,8 @@ class AgentEmail:
                             skipped += 1
                             processed_files.add(maildir_filename)
                             continue
-                        if self._conflicts_with_stored(
-                            filename,
-                            content,
-                            legacy_content=_stored_form(email_msg, include_notes=False),
-                        ):
+                        content = self._stored_form_for_filing(filename, email_msg)
+                        if self._conflicts_with_stored(filename, content):
                             skipped += 1
                             processed_files.add(maildir_filename)
                             print(f"Skipping conflicting Message-ID: {message_id[:50]}...")
@@ -2962,6 +2972,7 @@ class AgentEmail:
 
         hostname = socket.gethostname()
 
+        locally_sent = self._load_local_sends()
         # Export each markdown file to maildir format
         for md_file in source_dir.glob("*.md"):
             try:
@@ -2977,7 +2988,11 @@ class AgentEmail:
 
                 # Write to maildir cur/ directory (for read messages)
                 dest_file = dest_maildir / "cur" / filename
-                write_private_text(dest_file, as_mime(content, markdown_body=folder == "drafts"))
+                _, body = self._markdown_to_email(content)
+                markdown_body = folder == "drafts" or _is_recorded_local_send(
+                    body, locally_sent.get(md_file.name)
+                )
+                write_private_text(dest_file, as_mime(content, markdown_body=markdown_body))
 
                 success += 1
 
@@ -3056,14 +3071,12 @@ class AgentEmail:
                     dest_file = dest_dir / filename
 
                     with self._message_store_lock():
-                        content = self._exported_original(filename, content) or content
+                        content = self._exported_original(
+                            filename, content
+                        ) or self._stored_form_for_filing(filename, email_msg)
                         # Skip if already exists, or if it would shadow a
                         # different message held in another folder.
-                        if dest_file.exists() or self._conflicts_with_stored(
-                            filename,
-                            content,
-                            legacy_content=_stored_form(email_msg, include_notes=False),
-                        ):
+                        if dest_file.exists() or self._conflicts_with_stored(filename, content):
                             skipped += 1
                             continue
 

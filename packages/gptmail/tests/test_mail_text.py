@@ -5,6 +5,7 @@ from __future__ import annotations
 from email import message_from_bytes, policy
 from email.message import EmailMessage
 from pathlib import Path
+import subprocess
 
 import markdown
 import pytest
@@ -276,8 +277,13 @@ def test_a_legacy_copy_without_generated_notes_can_still_overlap_folders(
         mail.sync_from_maildir("sent")
     else:
         assert mail.import_from_maildir(source, "sent")["success"] == 1
-    (copy,) = (mail.email_dir / "sent").glob("*.md")
-    assert copy.read_text(encoding="utf-8") == stored
+    # Both copies must still be archivable: the old copy is not rewritten just
+    # because a new delivery can describe its attachments.
+    mail.archive("<legacy-copy@example.com>")
+    mail.archive("<legacy-copy@example.com>")
+    assert not list((mail.email_dir / "sent").glob("*.md"))
+    (archived,) = (mail.email_dir / "archive").glob("*.md")
+    assert archived.read_text(encoding="utf-8") == without_notes(stored) + "\n"
 
 
 def test_a_note_looking_body_is_not_deduplicated_as_an_empty_sent_mail(
@@ -312,6 +318,7 @@ def test_stored_text_alone_cannot_prove_that_gptmail_added_notes() -> None:
         ('multipart/alternative; boundary="b"', "Vi ses på mötet\n", "plain"),
         ('multipart/alternative; boundary="b"', "Hello\n--bogus\nStill here\n", "plain"),
         ('multipart/alternative; boundary="b"', "Hello\n--b extra\nStill here\n", "plain"),
+        ("message/rfc822", "[forwarded message not stored: s, message/rfc822]\n", "plain"),
         ('multipart/alternative; boundary="b"', "<div>på mötet</div>\n", "html"),
         ("text/html", "<!-- a --> " * 5000 + "<p>x</p>\n", "html"),
         # A mail typed as one text part keeps that part's subtype: the body is
@@ -322,19 +329,52 @@ def test_stored_text_alone_cannot_prove_that_gptmail_added_notes() -> None:
         ("text/plain", "<div>quoted</div>\n", "plain"),
     ],
 )
+@pytest.mark.parametrize("folder", ["inbox", "sent", "archive"])
 def test_exported_mail_is_readable(
-    mail: AgentEmail, tmp_path: Path, content_type: str, body: str, subtype: str
+    mail: AgentEmail, tmp_path: Path, content_type: str, body: str, subtype: str, folder: str
 ) -> None:
     head = (
         f"MIME-Version: 1.0\nSubject: S\nMessage-ID: <e@example.com>\nContent-Type: {content_type}"
     )
-    (mail.email_dir / "inbox" / "e.md").write_text(f"{head}\n\n{body}", encoding="utf-8")
-    mail.export_to_maildir("inbox", tmp_path / "out")
+    (mail.email_dir / folder / "e.md").write_text(f"{head}\n\n{body}", encoding="utf-8")
+    mail.export_to_maildir(folder, tmp_path / "out")
     (exported,) = (tmp_path / "out" / "cur").iterdir()
     msg = message_from_bytes(exported.read_bytes(), policy=policy.default)
     assert msg.get_content_type() == f"text/{subtype}"
     assert msg.get_content() == body
     assert len(msg.get_all("Content-Type")) == len(msg.get_all("MIME-Version")) == 1
+
+
+@pytest.mark.parametrize("folder", ["sent", "archive"])
+def test_locally_sent_markdown_exports_readably_and_round_trips(
+    mail: AgentEmail, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    monkeypatch.setenv("EMAIL_SEND_ALLOWLIST", "reader@example.com")
+    monkeypatch.setattr(mail, "_validate_msmtp_config", lambda: True)
+    monkeypatch.setattr(mail, "_guard_email_outbound", lambda body: None)
+    deliveries = []
+
+    def deliver(command, **kwargs):
+        deliveries.append(kwargs["input"])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", deliver)
+    mid = mail.compose("reader@example.com", "Notes", "# Heading\n\n- item")
+    mail.send(mid)
+    assert len(deliveries) == 1
+    if folder == "archive":
+        mail.archive(mid)
+    (stored,) = (mail.email_dir / folder).glob("*.md")
+    original = stored.read_text(encoding="utf-8")
+    mail.export_to_maildir(folder, tmp_path / "out")
+    (exported,) = (tmp_path / "out" / "cur").iterdir()
+    msg = message_from_bytes(exported.read_bytes(), policy=policy.default)
+    assert msg.get_content_type() == "text/plain"
+    assert msg.get_content().startswith("# Heading\n\n- item\n")
+    target = "archive" if folder == "sent" else "sent"
+    assert mail.import_from_maildir(tmp_path / "out", target)["success"] == 1
+    (copy,) = (mail.email_dir / target).glob("*.md")
+    assert copy.read_text(encoding="utf-8") == original
 
 
 def test_a_draft_is_exported_as_the_markdown_it_is(mail: AgentEmail, tmp_path: Path) -> None:
