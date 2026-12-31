@@ -27,6 +27,7 @@ from gptme_sessions.config import BehaviorConfig, load_config
 from gptme_sessions.transcript import read_transcript
 
 from .behavior_counters import VERSIONS, BehaviorCounts, BehaviorSettings, count_messages
+from .ephemeral_launches import parser_available
 from .session_rows import dedupe_monitoring_pairs
 
 if TYPE_CHECKING:
@@ -35,7 +36,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 BEHAVIOR_FILE = "behavior-counters.jsonl"
-_COUNTERS = ("slow_searches", "minutes_left", "blocked_waiting", "failed_calls", "auto_compaction")
+_COUNTERS = (
+    "slow_searches",
+    "minutes_left",
+    "blocked_waiting",
+    "failed_calls",
+    "auto_compaction",
+    "ephemeral_launches",
+)
 
 
 @dataclass
@@ -76,6 +84,11 @@ class BehaviorRow:
         """A row whose every counter value names its own version."""
         body = counts.to_dict()
         versions = body.pop("versions")
+        if body["ephemeral_launches"] is None and not parser_available():
+            # The count is open until the parser is installed: a row that names the
+            # version would be skipped by every later backfill. When the parser is
+            # there and failed on this transcript, it would only fail again.
+            versions.pop("ephemeral_launches", None)
         counters = {
             name: None if body[name] is None else {**body[name], "version": versions[name]}
             for name in _COUNTERS
@@ -303,6 +316,21 @@ def one_per_session(rows: Iterable[BehaviorRow], raw_records: Iterable[dict]) ->
     return [r for r in rows if r.session_id in kept or r.session_id not in known]
 
 
+def _lacks_only_new_counters(held: BehaviorRow | None, settings: BehaviorSettings) -> bool:
+    """True when ``held`` was counted under the same settings and differs from
+    ``VERSIONS`` only by counters that did not exist yet.
+
+    Its transcript is gone, so it cannot be recounted; that is not a failure to
+    report on every later run.
+    """
+    return (
+        held is not None
+        and held.settings == settings.fingerprint()
+        and bool(held.versions)
+        and all(VERSIONS.get(name) == version for name, version in held.versions.items())
+    )
+
+
 def backfill(
     records: Iterable[SessionRecord],
     history: BehaviorHistory,
@@ -330,8 +358,9 @@ def backfill(
             continue
         row = count_record(record, settings, locate)
         if row is None:
-            # A row that only lacks the start field stays as it is.
-            if not current:
+            # A row that only lacks the start field stays as it is, and so does
+            # one that only lacks counters added since it was counted.
+            if not current and not _lacks_only_new_counters(held, settings):
                 missing += 1
         else:
             rows.append(row)
