@@ -520,7 +520,7 @@ def fix_list_spacing(markdown_text: str) -> str:
 
 
 _NOTIFICATION_SENDER = re.compile(
-    r"(?:^|[._+-])(?:no-?reply|do-?not-?reply)(?:[._+-][^@]*)?@|^notifications@github\.com$",
+    r"(?:^|[._+-])(?:no[-_]?reply|do[-_]?not[-_]?reply)(?:[._+-][^@]*)?@|^notifications@github\.com$",
     re.IGNORECASE,
 )
 _NOTIFICATION_SUBJECT = re.compile(
@@ -538,11 +538,13 @@ _NOTIFICATION_BODY = re.compile(
     re.IGNORECASE,
 )
 # Where a reply starts to quote: Gmail/Apple attribution (which may wrap onto a
-# second line), Outlook's quoted header block, or a forwarded-message rule.
+# second line), Outlook's quoted header block, or a forwarded-message rule. A mail
+# without a plain part is stored as HTML, where a quote is an element.
 _QUOTE_START = re.compile(
     r"^On [^\n]{4,200}(?:\n[^\n]{1,200})?\bwrote:[ \t]*$"
     r"|^-{2,} ?(?:Original|Forwarded) message ?-{2,}"
-    r"|^\*?From:\*? [^\n]+\n\*?(?:Sent|Date):",
+    r"|^\*?From:\*? [^\n]+\n\*?(?:Sent|Date):"
+    r"|<blockquote\b|<div\b[^>]*\b(?:gmail_quote|gmail_attr|divRplyFwdMsg)\b",
     re.IGNORECASE | re.MULTILINE,
 )
 

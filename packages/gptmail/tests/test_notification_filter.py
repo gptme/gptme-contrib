@@ -91,6 +91,10 @@ def test_noreply_in_quoted_content_ignored(agent: AgentEmail):
         "Sent: Tuesday\nSubject: Task\n\nDo not reply to this email.",
         "FYI\n\n---------- Forwarded message ---------\nFrom: X <no-reply@x.com>\n\n"
         "This is an automated message",
+        '<div>Can you take this?</div><div class="gmail_quote"><div class="gmail_attr">'
+        "On Tue bot wrote:<br></div>Do not reply to this email.</div>",
+        "<p>Can you take this?</p><blockquote type=cite>Do not reply to this email.</blockquote>",
+        '<p>FYI</p><div id="divRplyFwdMsg">From: Jira</div>Do not reply to this email.',
     ],
 )
 def test_person_writing_about_notifications_is_not_one(agent: AgentEmail, body: str):
@@ -105,6 +109,8 @@ def test_person_writing_about_notifications_is_not_one(agent: AgentEmail, body: 
         "notifications@github.com",
         "jira-noreply@example.com",
         "do-not-reply@example.com",
+        "no_reply@email.example.com",
+        "do_not_reply@example.com",
         "noreply+abc@example.com",
     ],
 )
@@ -149,3 +155,7 @@ def test_subject_about_automated_mail_is_a_persons(agent: AgentEmail, subject: s
 
 def test_automated_message_subject_is_detected(agent: AgentEmail):
     assert agent._is_notification_email("[Automated message] Disk full", "See above.")
+
+
+def test_automated_html_mail_is_detected(agent: AgentEmail):
+    assert agent._is_notification_email("Hello", "<p>Do not reply to this email.</p>")
