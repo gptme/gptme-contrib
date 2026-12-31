@@ -134,6 +134,10 @@ _TEMPLATE_COMMAND_RE = re.compile(r"(?:^|[;&|(\n])\s*\$\{")
 # The call whose argument object holds the command that runs. A ``cmd`` key
 # anywhere else in the script (a comment, a data object) runs nothing.
 _CODEX_EXEC_CALL_RE = re.compile(r"exec_command\s*\(\s*\{")
+# A ``/`` starts a regular expression only where a value can start; after one it
+# divides. A quote inside ``/'/g`` does not open a string.
+_JS_REGEX_RE = re.compile(r"/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/[a-z]*")
+_JS_BEFORE_VALUE = frozenset("(,=:[!&|?{};+>")
 _CODEX_EXEC_NAME_RE = re.compile(r"(?<![\w$])exec_command(?![\w$])")
 _CODEX_BRACKET_ACCESS_RE = re.compile(r"""(["'`])exec_command\1\s*\]""")
 
@@ -175,14 +179,18 @@ def _codex_cmd_literals(source: str) -> Iterator[str | None]:
     dropped before the ``cmd`` key is looked for.
     """
     i, n = 0, len(source)
+    last = ";"  # the last character that is neither a space nor in a comment
     while i < n:
         ch = source[i]
+        before, last = last, last if ch.isspace() or ch == "/" else ch
         if source.startswith("//", i):
             end = source.find("\n", i)
             i = n if end < 0 else end
         elif source.startswith("/*", i):
             end = source.find("*/", i + 2)
             i = n if end < 0 else end + 2
+        elif before in _JS_BEFORE_VALUE and (regex := _JS_REGEX_RE.match(source, i)):
+            i, last = regex.end(), "/"
         elif ch in "'\"`":
             end = _js_string_end(source, i)
             if _CODEX_BRACKET_ACCESS_RE.match(source, i):  # tools["exec_command"]
@@ -203,6 +211,8 @@ def _codex_cmd_literals(source: str) -> Iterator[str | None]:
             ):
                 yield None  # the command, or a part of it, is not written here
         else:
+            if ch == "/":
+                last = ch
             i += 1
 
 
@@ -387,8 +397,8 @@ def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
                 return "ship"
             has_engage = has_engage or writes_to_github(cmd)
     except Exception:  # noqa: BLE001
-        # The label is an extra: neither a missing gptme-sessions nor an odd
-        # transcript may stop the caller from writing the session record.
+        # The label is an extra: an odd transcript must not stop the caller from
+        # writing the session record.
         logger.warning("could not label %s", trajectory, exc_info=True)
         return "unknown"
     if has_engage:

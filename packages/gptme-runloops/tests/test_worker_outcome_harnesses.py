@@ -306,6 +306,19 @@ def test_codex_code_mode_reads_a_quoted_cmd_key(tmp_path, source, label) -> None
         ),
         ('await tools.exec_command({cmd: ok ? "ls" : "git push"});', "unknown"),
         ('await tools.exec_command({workdir: "/x", "cmd" : "git push"});', "engage"),
+        # A quote in a regular expression opens no string; a division is no regex.
+        (
+            """const s = o.replace(/'/g, ""); await tools.exec_command({cmd: "git push"});""",
+            "engage",
+        ),
+        (
+            """const s = o.split(/["/`]/); await tools.exec_command({cmd: "git push"});""",
+            "engage",
+        ),
+        (
+            """const n = a / 2; await tools.exec_command({cmd: "git push"}); b / 2;""",
+            "engage",
+        ),
         # Mentions that run nothing.
         ("// tools.exec_command(a)\ntext(1);", "observe"),
         ("text('tools.exec_command(a)');", "observe"),
