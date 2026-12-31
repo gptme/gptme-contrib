@@ -391,7 +391,11 @@ class TestRunLoop:
     def test_nested_checkbox_does_not_replace_top_level_steps(
         self, workspace, fake_cli, monkeypatch, background, backend, marker
     ):
-        plan = f"1. Build API\n   {marker} [ ] write handler\n2. Add tests\n"
+        plan = (
+            f"1. Build API\n   {marker} [ ] write handler\n2. Add tests\n"
+            "\n## Requirements\nReturn HTTP 409 for duplicate names.\n"
+            "\n```text\nExample response\n```\n"
+        )
         # Follow the prompt's selected source line, not a second plan parser.
         # The old background prompt instead asks for the first unchecked box,
         # which is the nested detail on iteration two.
@@ -402,6 +406,9 @@ from pathlib import Path
 import re
 import sys
 prompt = sys.stdin.read() if Path(sys.argv[0]).name == "claude" else sys.argv[-1]
+assert "write handler" in prompt
+assert "Return HTTP 409 for duplicate names." in prompt
+assert "```text\\nExample response\\n```" in prompt
 plan = Path("plan.md")
 text = plan.read_text()
 selected = re.search(r"- ORIGINAL: `([^\\n]+)`", prompt)
@@ -443,9 +450,9 @@ print("did a step")
                 2,
                 2,
             )
-        assert (workspace / "plan.md").read_text(encoding="utf-8") == (
-            f"1. [x] Build API\n   {marker} [ ] write handler\n2. [x] Add tests\n"
-        )
+        assert (workspace / "plan.md").read_text(encoding="utf-8") == plan.replace(
+            "1. Build API", "1. [x] Build API"
+        ).replace("2. Add tests", "2. [x] Add tests")
 
     @pytest.mark.parametrize("background", [False, True])
     @pytest.mark.parametrize("indent", ["    ", "\t"])

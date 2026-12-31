@@ -221,7 +221,13 @@ def _check_backend_available(backend: str) -> bool:
     return False
 
 
-def _build_prompt(spec: str, plan: Plan, step: PlanStep, plan_file_path: str) -> str:
+def _build_prompt(
+    spec: str,
+    plan: Plan,
+    step: PlanStep,
+    plan_file_path: str,
+    plan_content: str | None = None,
+) -> str:
     """Build the prompt for a single loop iteration."""
     return f"""# Spec
 
@@ -231,7 +237,7 @@ def _build_prompt(spec: str, plan: Plan, step: PlanStep, plan_file_path: str) ->
 
 File: `{plan_file_path}`
 
-{plan.to_markdown()}
+{plan_content if plan_content is not None else plan.to_markdown()}
 
 # Current Task
 
@@ -448,7 +454,9 @@ def _run_sync_loop(
         logger.info(f"Ralph Loop iteration {iteration + 1}: Step {step.number}")
 
         # Build prompt for this iteration
-        prompt = _build_prompt(spec, plan, step, plan_file_path=str(plan_path))
+        prompt = _build_prompt(
+            spec, plan, step, plan_file_path=str(plan_path), plan_content=plan_content
+        )
 
         # Run the iteration
         success, output = _run_iteration(
@@ -553,11 +561,12 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[3])
 from gptme_ralph.tools.ralph_loop import Plan, _build_prompt
-plan = Plan.from_markdown(Path(sys.argv[1]).read_text(encoding="utf-8"))
+content = Path(sys.argv[1]).read_text(encoding="utf-8")
+plan = Plan.from_markdown(content)
 step = plan.get_current_step()
 if step is None:
     sys.exit("No pending step in " + sys.argv[1])
-print(_build_prompt(Path(sys.argv[2]).read_text(encoding="utf-8"), plan, step, sys.argv[1]))
+print(_build_prompt(Path(sys.argv[2]).read_text(encoding="utf-8"), plan, step, sys.argv[1], content))
 ' "$PLAN_FILE" "$SPEC_FILE" {shlex.quote(str(Path(__file__).resolve().parents[2]))}
 }}
 
