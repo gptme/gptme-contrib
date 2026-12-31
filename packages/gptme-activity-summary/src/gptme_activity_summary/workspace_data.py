@@ -14,6 +14,10 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+_TOP_LEVEL_DATE = re.compile(
+    r"""^(posted_at|created_at):\s*['"]?(\d{4}-\d{2}-\d{2})""", re.MULTILINE
+)
+
 
 @dataclass
 class PostedTweet:
@@ -21,7 +25,7 @@ class PostedTweet:
 
     text: str
     created_at: datetime
-    tweet_type: str = "tweet"  # "tweet" or "reply"
+    tweet_type: str = "tweet"  # "reply", or a kind of post: "tweet", "thread", "quote", ...
     in_reply_to: str = ""  # tweet ID replied to
     original_author: str = ""  # who we're replying to
     original_text: str = ""  # what we're replying to
@@ -96,36 +100,26 @@ def fetch_tweets(start: date, end: date, workspace: Path) -> list[PostedTweet]:
     tweets: list[PostedTweet] = []
 
     for yml_path in sorted(tweets_dir.glob("*.yml")):
-        # Quick date filter from filename: tweet_YYYYMMDD_*.yml or reply_YYYYMMDD_*.yml
-        name_match = re.match(r"(?:tweet|reply)_(\d{8})", yml_path.name)
-        if name_match:
-            file_date_str = name_match.group(1)
-            try:
-                file_date = date(
-                    int(file_date_str[:4]),
-                    int(file_date_str[4:6]),
-                    int(file_date_str[6:8]),
-                )
-                if file_date < start or file_date > end:
-                    continue
-            except ValueError:
-                continue
-        else:
-            continue
-
         try:
             content = yml_path.read_text(encoding="utf-8", errors="replace")
-            data = _parse_yaml_simple(content)
         except OSError as e:
             logger.debug("Failed to read %s: %s", yml_path, e)
             continue
+
+        # File names vary (tweet_, reply_, blog_tweet_, blog-<slug>, ...), so take the
+        # day from the content. Only files in the range need the slow YAML parser.
+        days = dict(_TOP_LEVEL_DATE.findall(content))
+        day = days.get("posted_at") or days.get("created_at")
+        if day is None or not start.isoformat() <= day <= end.isoformat():
+            continue
+        data = _parse_yaml_simple(content)
 
         text = data.get("text", "")
         if not text:
             continue
 
-        # Parse created_at
-        created_at_str = data.get("created_at", "")
+        # When it was posted; older files only say when it was written
+        created_at_str = data.get("posted_at") or data.get("created_at", "")
         try:
             created_at = datetime.fromisoformat(str(created_at_str))
         except (ValueError, TypeError):
@@ -249,7 +243,7 @@ def format_workspace_activity_for_prompt(activity: WorkspaceActivity) -> str:
             f"Period: {activity.start_date.isoformat()} to {activity.end_date.isoformat()}"
         )
 
-        original_tweets = [t for t in activity.tweets if t.tweet_type == "tweet"]
+        original_tweets = [t for t in activity.tweets if t.tweet_type != "reply"]
         replies = [t for t in activity.tweets if t.tweet_type == "reply"]
 
         lines.append(f"- **Tweets posted**: {len(original_tweets)}, **Replies**: {len(replies)}")
