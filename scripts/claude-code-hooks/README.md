@@ -330,7 +330,7 @@ reuse it. Lesson: `lessons/workflow/shared-checkout-git-safety.md`.
 
 ## Which gptme the guards use
 
-The tmux, gh, credential and verify-pipe guards ask the installed gptme and keep
+The tmux, gh and verify-pipe guards ask the installed gptme and keep
 a local checker for when there is none. `installed_gptme.py` picks it: the first
 `gptme-util` on `PATH` that is not inside the project being worked on, so a
 project's own virtual environment does not decide which version guards it. The
@@ -490,129 +490,70 @@ the matcher.
 
 ## `credential-value-read-guard.py` — Deny reads that print credential values
 
-The hook delegates to `gptme-util guard check --format claude --only secret-path
---secret-policy contrib` when that explicit policy is supported. It keeps the
-local checker for one supporting release. Missing tools, older gptme versions,
-nonzero exits, timeouts and malformed responses use that checker; they do not
-silently allow the command. This requires the API from
-[gptme/gptme#7695](https://github.com/gptme/gptme/pull/7695), not merely a version
-with the default `secret-path` rule. The default content-aware policy is not a
-substitute for this hook's reach-only scope.
+A standalone Bash PreToolUse checker for commands that print credential values
+into the conversation. It uses the content-aware print policy and does not call
+an installed gptme. The removed `--secret-policy contrib` adapter depended on an
+unreleased policy; its port was closed in
+[gptme/gptme#7695](https://github.com/gptme/gptme/pull/7695).
 
-The retained fallback corpus is exercised independently. Delegate tests cover
-response validation and failures; when a supporting CLI is on PATH they also
-exercise the actual process without permitting fallback. The full fixture
-corpus is ported into gptme's policy tests as well.
+A bounded replay over 3,000 saved command/cwd pairs refused 4 (0.13%) with
+this checker, compared with 725 (24.2%) using the former strict evaluator on
+the same sample. No replay command executed; both evaluators completed with
+zero errors and no missing-cwd fallbacks. These are sample refusal counts,
+not a population-wide false-positive rate. Synthetic direct-read protection
+and supported loading/count/name behavior are tested separately.
 
-A PreToolUse hook for the Bash tool, ported from the closed #2909 on the same
-`shell_tokens.py` boundary as the gh guard. Tool output goes to the model and
-its provider, so `cat .env` exposes every key in it. The hook denies a known
-printing reader (`cat`, `head`, `tail`, `less`, `sed`, `awk`, `grep`, `rg`,
-`cut`, `bat`, `jq`, ...) that **reaches** a credential file: `.env`,
-`.env.<name>` (not `.example`/`.sample`/`.template`/`.dist`, not `.envrc`) or
-`config.local.toml`.
+The checker recognizes ordinary printing readers, including `cat`, `head`,
+`tail`, `sed`, `awk`, `grep`, `rg`, `jq` and `yq`, against `.env`, `.env.<name>`
+and `config.local.toml`. Example/sample/template/dist files and `.envrc` remain
+ordinary files. Reader command words are normalized with `shlex`, including
+absolute executable paths and quoted spelling. `find` with a literal credential
+name selector and a printing `-exec`/`-execdir` reader is checked too.
 
-Reach is decided from the filesystem, never from the search pattern:
+It preserves supported value-free work: loading with `source`/`.`, presence
+checks, `grep`/`rg` names/counts/quiet modes, anchored name-only patterns,
+reducing pipelines and captured reads. A pattern mentioning a credential name
+while searching an ordinary source file is data, not a credential read.
+Quoted prose and ordinary heredoc file contents are also data.
 
-- naming the file, including path spellings such as `/bin/cat`, `c"a"t`,
-  `~/.config/gptme/config.local.toml`, and paths embedded after `=` in reader
-  options/assignments (`dd if=.env`, `diff --from-file=.env /dev/null`);
-- a glob that expands to it (`cat .e*`), resolved against the payload `cwd`;
-- an existing symlink whose chain passes through a credential name (`cat settings`
-  where `settings -> .env`), whether named, globbed, or met by `grep -R` / `rg -L`.
-  During a walk, exclusions and hidden-file rules apply to the link's own name.
-  For explicitly named files (including shell-expanded globs), grep honors
-  `--exclude` but rg ignores `-g '!GLOB'`, so those rg reads are still denied;
-- `grep -r`/`-R`/`--recursive`/`-d recurse` (and `rg --hidden`, `-uu`, `-.`)
-  over a directory that contains one. The walk is bounded, skips `.git`,
-  `node_modules`, `.venv`, and honors `--exclude=`, `--exclude-dir=` and
-  `rg -g '!GLOB'`. Both `--directories=recurse` and `--directories recurse`
-  are recognized. A walk that is too large, has a missing root, or starts from
-  an unresolvable directory is denied rather than assumed safe, including when
-  the payload has no `cwd` and the process's directory was deleted. Variable roots
-  such as `grep -r KEY "$WORK"` are refused too: the guard cannot walk the
-  runtime expansion. Name the root literally. Any `cd`,
-  `pushd` or `popd` invalidates the tracked directory: the tokenizer drops
-  separators, so it cannot tell whether a change ran, succeeded, or was in a
-  pipeline child. Prefixes such as `if`, `{`, `command` and `builtin` do not
-  hide a change: conservatively, any word mentioning `cd`/`pushd`/`popd` as a
-  word invalidates cwd (even `echo cd`). Use an absolute search root afterwards.
-  Searches that follow links (`grep -R`,
-  `--dereference-recursive`, `rg -L`/`--follow`) are refused on encountering
-  a symlinked directory rather than attempting an unbounded/cyclic walk.
+Globs are resolved against the payload's `cwd`. Recursive grep discovery checks
+credential files in the search root and one child level; it does not maintain
+a host-specific path index or walk the entire workspace. A discovered credential
+file matters only when the search pattern could print a value line, including
+quoted multiline continuations. Ordinary unrelated searches remain usable.
+This bounded mistake guard does not interpret arbitrary nested programs, shell
+expansions, reader-specific configuration or every filesystem alias.
 
-This closes the #2909 multiline bypass: `grep -rn SECOND_SECRET .` over a
-`.env` whose quoted value spans lines was allowed because the old
-pattern-vs-`NAME=value` check dropped lines without `=`.
+Generic xtrace and environment-value dumps are refused. Names/count reductions,
+program launches through `env`, named `printenv` variables and shell setup
+commands stay allowed. Refusal reasons suggest a safe alternative and never
+include command text or file contents. Malformed payloads remain no-ops.
 
-Allowed (value-free or not a reader): `grep`/`rg` with `-l`, `-c` or `-q`
-using only a short whitelist of other flags, `wc`, `test -f .env`, `ls`,
-`source .env`, `. .env`, `.env.example`, and any command that does not reach a
-credential file.
+A deliberate scoped read can prefix `AGENT_ALLOW_CREDENTIAL_READ=1` (the
+`BOB_ALLOW_CREDENTIAL_READ=1` alias is retained). A deliberate trace of a
+secret-free command can use `AGENT_ALLOW_XTRACE=1` or `BOB_ALLOW_XTRACE=1`.
+Overrides apply only to their command/pipeline, not a later command.
 
-Refused, by design:
+### Disposition of the former strict corpus
 
-- **Name listings** such as `grep -oE '^[A-Z_]+=' .env`. A continuation line of
-  a multiline value can look like `NAME=` and print value text, so a name
-  pattern cannot prove the output value-free. Use `grep -c`/`-l`/`-q`.
-- **Brace expansion and Bash-specific bracket patterns** (`[^...]`, POSIX
-  character classes, equivalence/collating symbols) in reader operands are
-  refused rather than approximated with Python glob. Mixing quoted glob
-  metacharacters with an active glob (`cat '[work]'/.e*`) is also refused;
-  flattening quotes would change which directory is searched. Use explicit
-  paths. Function definitions mentioning a credential file are also refused.
-- The same bracket patterns, or a backslash inside a bracket set, in
-  `--exclude`, `--exclude-dir` and `rg -g '!GLOB'`: `--exclude='.[^e]nv'`
-  does not exclude `.env` for grep, though Python's matcher says it does.
-- **Positive rg globs** (`-g '.env'`, `--glob=.env`) are refused: they can
-  include hidden files even without `--hidden`. Negative exclusion globs stay
-  supported. Active globs in the implicit grep/rg pattern position are also
-  refused (`grep .env*` can expand into a pattern plus credential-file operands).
-- **Unknown grep/rg long options**, including GNU grep abbreviations such as
-  `--recur` and `--dir=recurse`, are refused. Use supported full spellings.
-- **Reader environment settings**: grep/egrep/fgrep with `POSIXLY_CORRECT`, and
-  rg with nonempty `RIPGREP_CONFIG_PATH`, are refused because they can change
-  option parsing or inject hidden/follow flags. This includes inherited
-  settings and conservative mentions anywhere in this command or earlier
-  segments (even an empty assignment or `unset`). Separate environment setup
-  from reads to avoid mention-only false positives; remove inherited settings
-  before starting the agent, or use the deliberate override for a scoped read.
-- **Pipelines**: each pipeline stage is judged alone, so `cat .env | grep -c X`
-  is denied at `cat`; write `grep -c X .env`.
-- **Wrappers** that run nested text (`bash -c`, `eval`, `env`, `sudo`, `xargs`,
-  `find -exec`, `ssh`, `python -c`, `for`, ...) when an argument or leading
-  environment assignment mentions a credential file **or an argument names a
-  known reader**. For example, `command grep -r KEY .` and `nice cat .e*`
-  are refused rather than skipping reach analysis. This deliberately also
-  refuses harmless wrapped reads (`env cat app.py`) and reader names used as
-  data (`python3 script.py cat`); run readers directly instead of relying on
-  a partial wrapper-option interpreter. **Dynamic command names** such as
-  `$READER .env` are refused when they mention a credential file.
-- **Unsupported syntax** (heredoc, redirection, substitution, backslash-newline,
-  grouping, background `&`, unbalanced quotes) when the command text mentions a
-  credential file. Commands that do not mention one are out of scope. A heredoc
-  commit message that mentions `.env` is therefore a documented false positive.
-  The relevance screen removes quote/escape characters and joins continuation
-  lines conservatively so split spellings such as `.e"nv"` cannot hide that
-  mention. Without a mention, unsupported text is still refused when it has a
-  recursive grep, any `rg`/`ag`/`ack`, a reader with a glob or file-listing
-  operand (`cat $(ls -A)`, `grep K $(find . -type f)`), or a reader run by
-  `xargs` / `find -exec`.
+The previous corpus remains in git history and on the preserved core policy
+branch. This is an intentional policy replacement; strict parity is no longer
+the acceptance criterion. The migrated suite retains ordinary named reads,
+credential suffixes, glob/matching-recursion cases, source/name/count controls,
+prose/heredoc controls, payload handling, safe reasons and standalone replay.
 
-Override for a deliberate scoped read: prefix `AGENT_ALLOW_CREDENTIAL_READ=1`
-(or `BOB_ALLOW_CREDENTIAL_READ=1`). It does not rescue unsupported syntax.
+| Former test family | Replacement disposition |
+|--------------------|-------------------------|
+| Named credential-value readers | Retained, with a reader/filename fixture matrix |
+| Source, counts, quiet and ordinary-file controls | Retained, including the complete former `ALLOWED_NAMED` list |
+| Name patterns, reducing pipelines, captures | Allowed by the print policy; explicit positive controls replace strict refusals |
+| Recursive or glob search | Content-aware, shallow discovery; matching and unrelated-pattern controls retained |
+| Blanket wrapper/syntax refusal, missing roots, strict walk budgets | Retired with the strict parser; ordinary wrapped/prose searches have permit controls |
+| Parser internals, alias reach and reader-environment modeling | Retired with the strict implementation; outside the bounded print checker |
+| Delegate validation/fallback and installed-policy tests | Replaced by a no-external-process test; the delegate was removed |
+| JSON payloads, `evaluate`/`check`/`main`, process agreement | Retained |
 
-Not covered (mistake guard, not a sandbox): xtrace (`bash -x`), `env` /
-`systemctl show` dumps and unit-file reads (the original port's other
-shapes, left for separate follow-ups), exfiltration via programs not listed
-(`curl -d @.env`, `uv run`, `make`), values that only an expansion can name
-(`F=.env; cat $F`; variables are deliberately not tracked), hard links and
-copies, symlinks created or retargeted earlier in the same command
-(`ln -s .env s && cat s`; reach inspects the filesystem before execution), and
-relative symlink aliases once the cwd is unknown (after `cd`). Reasons are generic
-and never echo the command; malformed hook JSON or a non-Bash payload is a no-op.
-
-Register it like the gh guard (with the same two files beside it):
+Register the standalone file:
 
 ```json
 {
@@ -628,8 +569,9 @@ Register it like the gh guard (with the same two files beside it):
 }
 ```
 
-`check(payload)` returns the deny JSON or `None`; `evaluate(command, cwd)`
-returns the reason or `None`.
+`check(payload)` returns deny JSON or `None`; `evaluate(command, cwd)` returns
+the reason or `None`. Tests inspect command strings without executing them and
+use synthetic credential-file fixtures.
 
 ## `verify-pipe-before-commit-guard.py` — Deny pipelines that mask a failure before publishing
 
