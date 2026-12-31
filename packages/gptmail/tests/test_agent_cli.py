@@ -2692,7 +2692,7 @@ def test_ssh_push_publishes_only_complete_messages(
 
     def _run(cmd, **kwargs):
         assert cmd[0] == "ssh"
-        if not cmd[-1].startswith("cat "):
+        if not cmd[-1].startswith("umask 077; cat "):
             return run(["sh", "-c", cmd[-1]], **kwargs)
         destination = Path(shlex.split(cmd[-1])[-1])
         destination.write_text(
@@ -2740,7 +2740,7 @@ def test_ssh_push_racing_pull_preserves_delivery_and_send_dedup(tmp_path, monkey
 
     def _run(cmd, **kwargs):
         assert cmd[0] == "ssh"
-        if not cmd[-1].startswith("cat "):
+        if not cmd[-1].startswith("umask 077; cat "):
             return run(["sh", "-c", cmd[-1]], **kwargs)
         source = Path(kwargs["stdin"].name)
         staged = Path(shlex.split(cmd[-1])[-1])
@@ -2786,7 +2786,7 @@ def test_ssh_push_publication_failure_is_not_success(tmp_path, monkeypatch, fail
         assert cmd[0] == "ssh"
         if cmd[-1].startswith("python3 ") and failure == "link":
             raise agent_cli.subprocess.CalledProcessError(1, cmd)
-        if not cmd[-1].startswith("cat "):
+        if not cmd[-1].startswith("umask 077; cat "):
             return run(["sh", "-c", cmd[-1]], **kwargs)
         staged = Path(shlex.split(cmd[-1])[-1])
         shutil.copyfile(source, staged)
@@ -2851,7 +2851,7 @@ def test_ssh_publication_works_without_gnu_ln(tmp_path, monkeypatch):
 
     def _run(cmd, **kwargs):
         result = run(["sh", "-c", cmd[-1]], **kwargs)
-        if cmd[-1].startswith("cat > "):
+        if cmd[-1].startswith("umask 077; cat > "):
             # Publishing must set the arrival time itself.
             os.utime(shlex.split(cmd[-1])[-1], (1, 1))
         return result

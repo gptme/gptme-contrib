@@ -471,7 +471,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
             # removes the quotes, and before that an unquoted path is unsafe.
             with local_path.open("rb") as message:
                 subprocess.run(
-                    ["ssh", *ssh_opts, ssh_target, f"cat > {shlex.quote(remote_temp)}"],
+                    ["ssh", *ssh_opts, ssh_target, f"umask 077; cat > {shlex.quote(remote_temp)}"],
                     check=True,
                     stdin=message,
                     capture_output=True,
@@ -2175,8 +2175,8 @@ def _fetch_from_agent(
                 continue  # A concurrent pull published this message first.
             new_files.append(dest)
         except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            said = getattr(e, "stderr", None)
-            reason = sanitize_single_line(said.decode("utf-8", "replace")) if said else str(e)
+            said = (getattr(e, "stderr", None) or b"").decode("utf-8", "replace").strip()
+            reason = f"{e}: {sanitize_single_line(said)}" if said else str(e)
             click.echo(f"Warning: failed to fetch {filename} from {agent_name}: {reason}", err=True)
             any_fetch_failure = True
         finally:

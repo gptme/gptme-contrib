@@ -1320,3 +1320,33 @@ def test_pull_leaves_the_callers_input_alone(
     CliRunner().invoke(agent, ["pull"])
 
     assert inputs == [agent_cli.subprocess.DEVNULL]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit"])
+@pytest.mark.parametrize("stderr", [b"Warning: host key added\n", b" \n\t", b""])
+def test_failed_fetch_keeps_exception_with_remote_stderr(
+    pull_workspace: Path, monkeypatch: pytest.MonkeyPatch, failure: str, stderr: bytes
+) -> None:
+    outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    _write_outbox_msg(outbox, sender="gordon", recipient="erik", subject="fetch failure")
+    run = agent_cli.subprocess.run
+
+    def _run(cmd, **kwargs):
+        if cmd[0] == "ssh" and cmd[-1].startswith("cat "):
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 15, stderr=stderr)
+            raise subprocess.CalledProcessError(23, cmd, stderr=stderr)
+        return run(cmd, **kwargs)
+
+    monkeypatch.setattr(agent_cli.subprocess, "run", _run)
+    result = CliRunner().invoke(agent, ["pull", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["failed_agents"] == ["gordon"]
+    assert (
+        "timed out after 15 seconds" if failure == "timeout" else "exit status 23"
+    ) in result.stderr
+    if stderr.strip():
+        assert "Warning: host key added" in result.stderr
+    inbox = pull_workspace / "erik" / "messages" / "inbox"
+    assert list(inbox.iterdir()) == []
