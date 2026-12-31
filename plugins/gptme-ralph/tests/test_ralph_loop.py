@@ -861,6 +861,27 @@ class TestGeneratedPlan:
 
             assert _generate_plan_gptme("Generate a plan", None, workspace) is None
 
+    @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
+    @pytest.mark.parametrize(
+        "boundary", ["Human:", "Assistant:", "User:", "---", "\n\n\n\n"]
+    )
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_unclosed_fence_after_plan_boundary_is_ignored(
+        self, workspace, fake_cli, backend, boundary, fence
+    ):
+        generated = "# Implementation Plan\n- [ ] Build"
+        output = f"{generated}\n{boundary}\n{fence}python\nx = 1\n"
+        fake_cli(backend.split("-")[0], f"print({output!r})")
+        if backend == "claude":
+            _, plan = create_project("Demo", str(workspace), backend=backend)
+            saved = Path(plan).read_text(encoding="utf-8")
+        else:
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            saved = _generate_plan_gptme("Generate a plan", None, workspace)
+        assert saved is not None
+        assert saved.rstrip("\n") == generated
+
     @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
     @pytest.mark.parametrize("fence", ["```", "~~~"])
     @pytest.mark.parametrize("closed", [False, True])

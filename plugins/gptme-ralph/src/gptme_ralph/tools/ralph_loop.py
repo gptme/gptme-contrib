@@ -1163,15 +1163,7 @@ def _extract_plan_from_output(output: str) -> str | None:
                 if re.match(r"\s*(?:#|[-*+>]\s|\d+[.)]\s|`{3,}|~{3,})", line):
                     break
 
-    outside, unclosed = _scan_fences(lines)
-    if unclosed:
-        # Output that ends inside a code fence is truncated, or a wrapper whose
-        # same-length inner fence closed it early (CommonMark ends a fence at the
-        # first matching line). Either way the intended plan is unknowable, and
-        # taking the lines after the apparent close would save a partial plan.
-        return None
-
-    outside_fences = dict(outside)
+    outside_fences = dict(_unfenced_lines(lines))
     # Find the start of the plan - look for plan-specific heading patterns
     plan_start = None
     for i, line in outside_fences.items():
@@ -1212,6 +1204,7 @@ def _extract_plan_from_output(output: str) -> str | None:
     # Collect lines until we hit something that's clearly not part of the plan
     plan_lines: list[str] = []
     consecutive_empty = 0
+    plan_end = len(lines)
 
     for idx, line in enumerate(lines[plan_start:], start=plan_start):
         # Preserve examples verbatim, including noise-like text, blank lines
@@ -1229,25 +1222,32 @@ def _extract_plan_from_output(output: str) -> str | None:
 
         # Stop on conversation markers (gptme output format)
         if stripped.startswith("Human:") or stripped.startswith("Assistant:"):
+            plan_end = idx
             break
         if stripped.startswith("User:") or stripped.startswith("System:"):
+            plan_end = idx
             break
 
         # Stop on obvious end markers
         if stripped.startswith("---") and len(stripped) >= 3 and plan_lines:
+            plan_end = idx
             break
 
         # Track empty lines - too many in a row suggests end of plan
         if stripped == "":
             consecutive_empty += 1
             if consecutive_empty > 3:
+                plan_end = idx
                 break
         else:
             consecutive_empty = 0
 
         plan_lines.append(line)
 
-    if not plan_lines:
+    # Ignore fences in subsequent conversation, but include the prefix before
+    # plan_start: an early-closed wrapper can hide the title and first steps.
+    _, unclosed = _scan_fences(lines[:plan_end])
+    if unclosed or not plan_lines:
         return None
 
     plan_content = "\n".join(plan_lines).strip("\r\n")
