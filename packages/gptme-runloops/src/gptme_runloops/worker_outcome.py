@@ -35,8 +35,9 @@ logger = logging.getLogger(__name__)
 #   - ship takes priority over engage; both take priority over observe.
 
 # Match only a command position: start of a shell segment, optionally following
-# common wrappers (``env X=...`` / assignments). This deliberately does not
-# match command names inside quoted arguments, comments, or search patterns.
+# common wrappers (``env X=...`` / assignments). Quoted arguments are masked
+# before matching. This is a heuristic, not a shell parser: separators inside
+# comments and command-looking lines in heredoc bodies can still match.
 _WORKER_CMD_PREFIX = r"(?:^|[;&|]\s*)(?:env\s+)?(?:[A-Za-z_]\w*=\S+\s+)*"
 
 # Ship: create or merge a PR (permanently changes repo state).
@@ -99,6 +100,8 @@ def _iter_bash_commands(lines: Iterable[str]) -> Iterator[str]:
         try:
             entry = json.loads(raw)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
             continue
 
         # CC format: type='assistant', message.content is a list of content blocks.

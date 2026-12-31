@@ -149,6 +149,31 @@ def test_a_wrapper_reads_only_its_inline_script(tmp_path, command, label) -> Non
     assert _label(tmp_path, _codex_shell(command)) == label
 
 
+@pytest.mark.parametrize("value", [[], None, 42, "text"])
+@pytest.mark.parametrize("harness", ["claude-code", "gptme"])
+@pytest.mark.parametrize(
+    ("command", "label"),
+    [("gh pr create --fill", "ship"), ("git push origin HEAD", "engage")],
+)
+def test_non_object_rows_do_not_hide_later_commands(
+    tmp_path, value, harness, command, label
+) -> None:
+    """An odd JSON value must not stop scanning the rest of the trajectory."""
+    entry = (
+        _claude_code(command)
+        if harness == "claude-code"
+        else {
+            "role": "assistant",
+            "content": "@shell(call-1): " + json.dumps({"command": command}),
+        }
+    )
+    path = tmp_path / "trajectory.jsonl"
+    path.write_text(
+        json.dumps(value) + "\n" + json.dumps(entry) + "\n", encoding="utf-8"
+    )
+    assert detect_worker_outcome_subtype(path) == label
+
+
 def test_a_malformed_assistant_entry_is_observe(tmp_path) -> None:
     """One odd line must not abort the session-record write."""
     assert _label(tmp_path, {"type": "assistant", "message": "not-a-dict"}) == "observe"
