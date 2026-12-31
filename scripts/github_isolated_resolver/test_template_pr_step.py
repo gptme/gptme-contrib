@@ -85,6 +85,88 @@ def test_deployed_generate_routes_by_key(tmp_path, key, model, requested, expect
     assert (proc.returncode == 0) is (expected is not None)
 
 
+@pytest.mark.parametrize(
+    ("paths", "expected"),
+    [
+        (None, []),
+        ("", []),
+        ("\n\n", []),
+        ("README.md", ["--path=README.md"]),
+        ("README.md\n\ndocs\n", ["--path=README.md", "--path=docs"]),
+        (
+            "docs/a b.md\nnotes/[draft]*.md",
+            ["--path=docs/a b.md", "--path=notes/[draft]*.md"],
+        ),
+        ("-notes.md\nnotes\\draft.md", ["--path=-notes.md", "--path=notes\\draft.md"]),
+    ],
+)
+def test_deployed_generate_passes_literal_export_paths(tmp_path, paths, expected):
+    out = tmp_path / "argv.json"
+    fake = tmp_path / "python3"
+    fake.write_text(
+        f"#!{shutil.which('python3')}\n"
+        "import json, sys\n"
+        f"open({str(out)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+    )
+    fake.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GITHUB_SHA": "0" * 40,
+        "ISOLATED_RESOLVER_UPSTREAM_KEY": "sk-or-test",
+        "MODEL": "",
+        "REQUESTED_ISSUE": "7",
+        "EVENT_ISSUE": "7",
+    }
+    if paths is not None:
+        env["EXPORT_PATHS"] = paths
+    proc = subprocess.run(
+        [
+            "bash",
+            "-e",
+            "-o",
+            "pipefail",
+            "-c",
+            step(DEPLOYED, "generate", "Generate")["run"],
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    args = json.loads(out.read_text())
+    end = args.index("--")
+    assert args[:5] == [
+        "-E",
+        "-s",
+        "contrib/scripts/github_isolated_resolver/jobs.py",
+        "generate",
+        "--checkout",
+    ]
+    assert [arg for arg in args[:end] if arg.startswith("--path=")] == expected
+    assert "--path" not in args[:end]
+    if expected:
+        assert args[end - len(expected) : end] == expected
+    assert args[end + 1 :] == [
+        "/usr/local/lib/isolated-resolver-agent/bin/gptme",
+        "--non-interactive",
+        "--no-stream",
+        "--model",
+        "anthropic/deepseek/deepseek-v4-flash",
+    ]
+
+
+def test_deployed_export_paths_input_reaches_generate_environment():
+    wf = yaml.safe_load(DEPLOYED.read_text())
+    # PyYAML's YAML 1.1 loader reads the workflow's `on` key as True.
+    inputs = wf[True]["workflow_call"]["inputs"]
+    assert inputs["export-paths"]["type"] == "string"
+    assert inputs["export-paths"]["required"] is False
+    assert inputs["export-paths"]["default"] == ""
+    generate = step(DEPLOYED, "generate", "Generate")
+    assert generate["env"]["EXPORT_PATHS"] == "${{ inputs.export-paths }}"
+    assert "${{ inputs.export-paths }}" not in generate["run"]
+
+
 def run_step(
     tmp_path: Path, listed: list[dict], *, list_exit: int = 0, status: str = "published"
 ) -> list[str]:
