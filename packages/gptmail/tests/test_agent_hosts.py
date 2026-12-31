@@ -478,6 +478,13 @@ def test_a_plain_name_asks_every_machine_of_the_agent(fleet: Fleet, home_entry: 
     polled.clear()
     fleet.on("laptop", "pull", "--dry-run", "--from", "erbot")
     assert polled == ["erbot@workstation"]
+    if home_entry:  # the plain entry may name either machine, and is not asked as well
+        for machine in ("workstation", "laptop"):
+            fleet.registry["erbot"] = dict(fleet.registry[f"erbot@{machine}"])
+            fleet.write_registry()
+            polled.clear()
+            fleet.on("laptop", "watch", "--from", "erbot")
+            assert polled == ["erbot@workstation"], machine
 
 
 def test_an_unknown_name_is_still_refused(fleet: Fleet) -> None:

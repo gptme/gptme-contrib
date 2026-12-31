@@ -46,6 +46,12 @@ def is_self_entry(key: str, self_name: str) -> bool:
     return not host or own is None or host == own
 
 
+def _same_workspace(one: dict[str, str], other: dict[str, str]) -> bool:
+    return bool(one.get("ssh")) and all(
+        one.get(field) == other.get(field) for field in ("ssh", "workspace")
+    )
+
+
 def peer_entries(agents: Agents, self_name: str) -> Agents:
     """Every other mailbox to poll, once: a machine's entry is dropped when the
     agent's plain entry already reaches the same workspace."""
@@ -53,22 +59,25 @@ def peer_entries(agents: Agents, self_name: str) -> Agents:
 
     def same_as_plain(key: str) -> bool:
         plain = peers.get(base_name(key)) if "@" in key else None
-        if plain is None or not plain.get("ssh"):
-            return False
-        return all(plain.get(field) == peers[key].get(field) for field in ("ssh", "workspace"))
+        return plain is not None and _same_workspace(plain, peers[key])
 
     return {key: cfg for key, cfg in peers.items() if not same_as_plain(key)}
 
 
 def named_entries(agents: Agents, name: str, self_name: str) -> Agents:
     """What ``name`` stands for when asking for mail: its own entry and, unless it
-    names a machine, the entry of each other machine of that agent."""
-    machines = {} if "@" in name else peer_entries(agents, self_name)
-    return {
-        key: cfg
-        for key, cfg in agents.items()
-        if key == name or (key in machines and base_name(key) == name)
-    }
+    names a machine, the entry of each other machine of that agent. Each workspace
+    comes once, also when an agent asks for its own other machines."""
+    entries = {name: agents[name]} if name in agents else {}
+    if "@" in name:
+        return entries
+    listed = {key: cfg for key, cfg in agents.items() if "@" in key and base_name(key) == name}
+    machines = {key: cfg for key, cfg in peer_entries(agents, self_name).items() if key in listed}
+    if machines and is_self_entry(name, self_name):
+        # Our plain entry adds nothing if it is one of the machines, or this one.
+        if any(_same_workspace(entries.get(name, {}), cfg) for cfg in listed.values()):
+            return machines
+    return entries | machines
 
 
 def is_own_message(meta: dict[str, Any], self_name: str) -> bool:
