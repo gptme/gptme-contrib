@@ -1099,7 +1099,7 @@ def content_digest(conn: sqlite3.Connection) -> str:
         "SELECT s.path, r.seq, r.repo, r.number, r.branch, r.head_repo, r.kind, r.action, r.ok, r.ts"
         " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
         " ORDER BY s.path, r.seq, r.repo, r.number, r.branch, r.action",
-        launch_index.DIGEST_QUERY,
+        *launch_index.digest_queries(conn),
     ):
         for row in conn.execute(query):
             digest.update(repr(row).encode())

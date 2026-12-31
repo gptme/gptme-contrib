@@ -402,6 +402,9 @@ def test_index_of_the_previous_version_gains_the_table(home: Path) -> None:
     assert shown.exit_code != 0 and "run 'gptme-sessions index'" in shown.output
     names = [t["table"] for t in session_index.describe(allow_older=True)]
     assert "launches" not in names and "sessions" in names
+    # The digest of an index that is still served has no launches part, and does not fail.
+    with closing(session_index.open_reader(allow_older=True)) as conn:
+        assert len(session_index.content_digest(conn)) == 64
     stats = _index(home)
     assert stats["indexed"] == 0 and stats["launches"] == 1  # upgraded in place, not rebuilt
     assert [r["state"] for r in _launches(home)] == ["linked"]

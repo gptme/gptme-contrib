@@ -367,12 +367,17 @@ def link(conn: sqlite3.Connection) -> None:
     )
 
 
-DIGEST_QUERY = (
+_DIGEST_QUERY = (
     "SELECT l.host, l.launch_id, l.caller_harness, l.caller_session_id, l.child_harness,"
     " l.child_session_id, l.persistence_off, l.started_at, l.ended_at, l.exit_code,"
     " l.status, l.error, l.state, s.path FROM launches l"
     " LEFT JOIN sessions s ON s.key = l.child_key ORDER BY l.host, l.launch_id"
 )
+
+
+def digest_queries(conn: sqlite3.Connection) -> tuple[str, ...]:
+    """The launch part of ``content_digest``; none for an older index without the table."""
+    return (_DIGEST_QUERY,) if has_table(conn) else ()
 
 
 def sync(conn: sqlite3.Connection, ledgers: Sequence[Path] | None, stats: Any) -> None:
