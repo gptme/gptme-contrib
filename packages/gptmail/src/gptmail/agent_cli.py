@@ -1108,6 +1108,7 @@ def _remote_pending_rows(
                 agent["ssh"],
                 remote_cmd,
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=True,
