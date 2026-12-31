@@ -5555,7 +5555,7 @@ def plan(task_id: str, output_json: bool):
 
         console.print(table)
     else:
-        console.print("\n[dim]No open task depends on this task (leaf node).[/]")
+        console.print("\n[dim]No active, todo or backlog task depends on this task.[/]")
 
     # Summary recommendation
     console.print()
@@ -5568,7 +5568,7 @@ def plan(task_id: str, output_json: bool):
             "[yellow]Moderate impact.[/] Consider prioritizing if other high-impact tasks are blocked."
         )
     else:
-        console.print("[dim]Low impact.[/] This is a leaf task or has few dependents.")
+        console.print("[dim]Low impact.[/] Few or no active, todo or backlog dependents.")
 
 
 # ============================================================================
