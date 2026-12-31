@@ -300,7 +300,7 @@ def _contains(words: list[str], phrase: list[str]) -> bool:
 
 def _requested_label(words: list[str]) -> list[str]:
     """``words`` without "please click the" before and "button" after the label."""
-    lead = _POINTING_WORDS | {"please", "on", "the", "a", "an"}
+    lead = _POINTING_WORDS | {"open", "please", "on", "the", "a", "an"}
     start, end = 0, len(words)
     while start < end and words[start] in lead:
         start += 1
@@ -349,9 +349,9 @@ def _means_otherwise(query: str, name: str) -> bool:
         if first and set(n_words[:first]).isdisjoint(q_words):
             return True
 
-    # "in" and "on" mostly say where, so they only count after a shared word:
-    # neither "turn on" nor "turn it on" is "Turn in assignment". For logins they
-    # are the same.
+    # "in" and "on" mostly say where. Only the first one after a shared word belongs
+    # to it: neither "turn on" nor "turn it on in this page" is "Turn in assignment".
+    # For logins they are the same.
     if quoted:
         return False
     q_words = [{"into": "in", "onto": "on"}.get(w, w) for w in q_words]
@@ -359,12 +359,9 @@ def _means_otherwise(query: str, name: str) -> bool:
     for word in n_words:
         if word not in ("in", "on"):
             verb = verb if word in _FILLER_WORDS else word
-            continue
-        other = "on" if word == "in" else "in"
-        if verb in q_words and verb not in {"log", "sign"}:
-            if _contains(q_words, [verb, other]):
-                return True
-            if other in q_words and word not in q_words:
+        elif verb in q_words and verb not in {"log", "sign"}:
+            after = q_words[q_words.index(verb) :]
+            if word != next((w for w in after if w in ("in", "on")), word):
                 return True
     return False
 

@@ -763,6 +763,10 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Put on jacket" [ref=e1]\n', "put jacket in the box"),
         ('- button "Put on jacket" [ref=e1]\n', "put the jacket into the box"),
         ('- button "Put it on" [ref=e1]\n', "put it in"),
+        (
+            '- button "Put on jacket" [ref=e1]\n',
+            "put the jacket in the box on this page",
+        ),
         ('- button "Check it on" [ref=e1]\n', "check it in button"),
         ('- button "Turn in lamp" [ref=e1]\n', "turn on the lamp in this room"),
         # A shared particle alone does not name the element.
@@ -892,6 +896,7 @@ def test_browser_act_says_that_an_exclusion_is_not_supported(
         # A negation that is part of the label.
         ('- button "Don\'t save" [ref=e1]\n', "click don't save", "[ref=e1]"),
         ('- button "Not now" [ref=e1]\n', "click not now", "[ref=e1]"),
+        ('- link "No thanks" [ref=e1]\n', "open the No thanks link", "[ref=e1]"),
         # A negated label may say where it is.
         ('- button "Not now" [ref=e1]\n', "click not now in the header", "[ref=e1]"),
         (
