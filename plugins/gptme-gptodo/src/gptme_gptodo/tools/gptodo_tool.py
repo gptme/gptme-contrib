@@ -45,11 +45,12 @@ def _check_gptodo_available() -> bool:
 
 
 def _call_gptodo(
-    *args: str, body: str | None = None, timeout: int = 30
-) -> tuple[bool, str]:
+    *args: str, body: str | None = None, timeout: int | None = 30
+) -> tuple[bool | None, str]:
     """Run a gptodo CLI command in the current directory.
 
-    Returns whether it succeeded, and its output (with stderr after a failure).
+    Returns success and output (with stderr after a failure). Success is None
+    on a wrapper timeout: the CLI's agent may still be running.
     """
     if shutil.which("gptodo") is not None:
         cmd = ["gptodo", *args]
@@ -82,8 +83,8 @@ def _call_gptodo(
             text=True,
             timeout=timeout,
         )
-    except subprocess.TimeoutExpired:
-        return False, f"Error: gptodo command timed out after {timeout}s"
+    except subprocess.TimeoutExpired as e:
+        return None, f"Error: gptodo command timed out after {e.timeout}s"
     except Exception as e:
         return False, f"Error running gptodo: {e}"
 
@@ -93,7 +94,7 @@ def _call_gptodo(
     return result.returncode == 0, output
 
 
-def _run_gptodo(*args: str, timeout: int = 30) -> str:
+def _run_gptodo(*args: str, timeout: int | None = 30) -> str:
     """Run a gptodo CLI command and return output."""
     return _call_gptodo(*args, timeout=timeout)[1]
 
@@ -124,7 +125,7 @@ def delegate(
             If None, a task is created from the prompt.
         backend: Agent backend to use ('gptme' or 'claude').
         agent_type: Type of agent ('execute', 'plan', 'explore', 'general').
-        timeout: Maximum time in seconds for the agent (default: 600).
+        timeout: Maximum time in seconds for the agent (default: 600; 0 disables it).
         background: If True, spawn in background (default). If False, run
             in foreground and wait for completion.
 
@@ -170,9 +171,14 @@ def delegate(
         str(timeout),
         "--",
         task_id,
-        timeout=timeout + 30,
+        timeout=timeout + 30 if timeout > 0 else None,
     )
-    if created and not ok:
+    if created and ok is None:
+        output += (
+            f"\nThe task {task_id!r} is still waiting: its agent may still be running. "
+            "Check list_agents() and its output before retrying or requeuing."
+        )
+    elif created and not ok:
         # No agent works on it, so it must not stay hidden as waiting.
         moved, error = _call_gptodo(
             "edit", task_id, "--set", "state", "backlog", "--set", "waiting_for", "none"
@@ -352,6 +358,8 @@ add_task(title, description="", priority="medium", task_type="action")
 - Background failures do not requeue tasks: inspect partial work before retrying
 - Use `list_tasks("waiting")` to see delegated tasks, including failed attempts
 - To retry a failed agent, reuse its `task_id` from `list_agents()` in `delegate`
+- A CLI timeout is an unknown outcome: its agent may still be running; check before retrying
+- `timeout=0` disables the agent timeout and the enclosing CLI call's deadline
 
 **Example workflow:**
 ```python

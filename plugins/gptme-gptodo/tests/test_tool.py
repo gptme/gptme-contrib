@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -292,6 +293,72 @@ def test_delegate_for_an_existing_task(workspace):
     assert "Created task" not in output
     assert "\n- do it" in gptodo_tool.check_agent(_session_id(output))
     assert len(list((workspace / "tasks").glob("*.md"))) == 1
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_delegate_preserves_disabled_timeout(
+    workspace, monkeypatch, request, background
+):
+    if background:
+        request.getfixturevalue("isolated_tmux")
+    real_run = subprocess.run
+    deadlines = []
+
+    def observe_deadline(command, **kwargs):
+        if command[:2] in (["gptodo", "run"], ["gptodo", "spawn"]):
+            deadlines.append(kwargs["timeout"])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(gptodo_tool.subprocess, "run", observe_deadline)
+    output = gptodo_tool.delegate("Long-running work", timeout=0, background=background)
+    assert _finished_session()["status"] == "completed"
+    assert "Status: completed" in gptodo_tool.check_agent(_session_id(output))
+    assert deadlines == [None]
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_wrapper_timeout_does_not_requeue_a_live_agent(
+    workspace, monkeypatch, request, background
+):
+    if background:
+        request.getfixturevalue("isolated_tmux")
+        source = Path(__file__).parents[3] / "packages" / "gptodo" / "src"
+        # Real spawn succeeds, but its wrapper stalls before reporting completion.
+        (workspace.parent / "bin" / "gptodo").write_text(
+            f"#!/bin/sh\nPYTHONPATH={shlex.quote(str(source))} "
+            f'{shlex.quote(sys.executable)} -m gptodo "$@"\n'
+            'if [ "$1" = spawn ]; then exec /bin/sleep 10; fi\n'
+        )
+    real_run = subprocess.run
+    pid_file = workspace / "agent.pid"
+    agent = workspace.parent / "bin" / "gptme"
+    agent.write_text(
+        f"#!/bin/sh\necho $$ > {shlex.quote(str(pid_file))}\nexec /bin/sleep 10\n"
+    )
+
+    def shorten_outer_deadline(command, **kwargs):
+        if command[:2] in (["gptodo", "run"], ["gptodo", "spawn"]):
+            # Keep the real CLI and child, but reproduce its outer timeout quickly.
+            kwargs["timeout"] = 1
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(gptodo_tool.subprocess, "run", shorten_outer_deadline)
+    try:
+        output = gptodo_tool.delegate("Some slow work", background=background)
+        pid = int(pid_file.read_text())
+        os.kill(pid, 0)  # The agent outlived its killed CLI wrapper.
+        assert "timed out" in output
+        assert "still waiting" in output
+        assert "may still be running" in output
+        task = (workspace / "tasks" / "some-slow-work.md").read_text()
+        assert "state: waiting" in task
+        assert "is in the backlog" not in output
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
 
 def test_delegate_reports_what_went_wrong(workspace):

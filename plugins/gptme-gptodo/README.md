@@ -97,8 +97,12 @@ what to do next:
 
 If spawning fails immediately (or a foreground run returns a failure), `delegate`
 tries to return a task it just created to the backlog and reports whether that
-succeeded. Background failures after a successful spawn require the explicit
-coordinator decision above. Successful agents do not automatically close tasks either.
+succeeded. A timeout of the enclosing CLI call is an unknown outcome instead:
+its agent may still be running, so the task stays waiting and the coordinator
+must check it before retrying or requeuing. `timeout=0` disables both the agent
+timeout and the enclosing call's deadline. Background failures after a successful
+spawn require the explicit coordinator decision above. Successful agents do not
+automatically close tasks either.
 
 ## See also
 
