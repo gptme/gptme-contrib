@@ -54,13 +54,16 @@ if args[:2] in (["issue", "list"], ["pr", "list"]):
     ]
     print(json.dumps(rows[:limit]))
 elif args[:2] == ["pr", "view"]:
-    print(json.dumps({"updatedAt": stamp, "headSha": "", "lastComment": None, "aiReviewMarker": ""}))
+    print(json.dumps({"updatedAt": stamp, "headSha": "", "lastComment": None, "aiReviewMarker": "",
+        "isDraft": os.environ.get("FAKE_GH_DRAFT") == "1",
+        "statusCheckRollup": [{"conclusion": os.environ.get("FAKE_GH_CI", "FAILURE")}]}))
 elif args[:2] == ["api", "notifications"]:
     print(json.dumps([{"id": "1", "reason": "mention", "unread": True, "updated_at": stamp,
         "repository": {"full_name": "o/r"},
         "subject": {"title": "n", "type": "Issue", "url": "https://api/repos/o/r/issues/99"}}]))
 elif args[:1] == ["api"] and args[1] == "repos/o/r/issues/1":
-    print(json.dumps({"state": os.environ.get("FAKE_GH_STATE", "open")}))
+    print(json.dumps({"state": os.environ.get("FAKE_GH_STATE", "open"),
+        "assignees": [{"login": os.environ.get("FAKE_GH_ASSIGNEE", "bot")}]}))
 elif "--slurp" in args:
     print("[[]]")
 else:
@@ -187,6 +190,18 @@ def test_work_found_by_discovery_itself_is_not_kept(tmp_path, clock):
     assert [i.item_type for i in work.begin([review])] == ["notification"]
 
 
+@pytest.mark.parametrize("item_type", ["notification", "pr_update", "ci_failure"])
+def test_first_review_waits_for_backed_off_work(tmp_path, clock, item_type):
+    work = UnfinishedWork(tmp_path / "work.json")
+    work.begin([_item(7, item_type)])
+    work.begin([])
+    work.begin([])  # third failure starts the two-hour wait
+    review = _item(7, "contributor_unreviewed")
+    assert work.begin([review]) == []
+    clock[0] += 2 * 3600
+    assert [i.item_type for i in work.begin([review])] == [item_type]
+
+
 def test_unreadable_file_is_ignored(tmp_path, clock):
     path = tmp_path / "work.json"
     for text in ("{", "[]", '{"a": {"item": {}}}', '{"a": 1}'):
@@ -203,6 +218,48 @@ def test_closed_work_is_not_tried_again(workspace, monkeypatch, fake_gh):
     second = _monitoring_run(workspace, monkeypatch, executor)
     second.run()
     assert _items(second) == [("notification", 99)]
+
+
+@pytest.mark.parametrize(
+    "variable,value,dropped",
+    [
+        ("FAKE_GH_ASSIGNEE", "someone-else", "assigned_issue"),
+        ("FAKE_GH_CI", "SUCCESS", "ci_failure"),
+        ("FAKE_GH_DRAFT", "1", "ci_failure"),
+    ],
+)
+def test_retry_rechecks_live_reason(
+    workspace, monkeypatch, fake_gh, variable, value, dropped
+):
+    fake_gh(1)
+    executor = _FakeExecutor(ExecutionResult(75))
+    first = _monitoring_run(workspace, monkeypatch, executor)
+    assert first.run() != 0
+    assert dropped in {i.item_type for i in first._discovered_work}
+    monkeypatch.setenv(variable, value)
+    second = _monitoring_run(workspace, monkeypatch, executor)
+    assert second.run() != 0
+    assert dropped not in {i.item_type for i in second._discovered_work}
+    assert "notification" in {i.item_type for i in second._discovered_work}
+
+
+def test_discovery_review_does_not_bypass_failed_work(
+    workspace, monkeypatch, fake_gh, clock
+):
+    fake_gh(1)
+    monkeypatch.setattr(
+        ProjectMonitoringRun,
+        "check_contributor_unreviewed",
+        lambda self, repo: [_item(1, "contributor_unreviewed")],
+    )
+    executor = _FakeExecutor(ExecutionResult(75))
+    for _ in range(3):
+        assert _monitoring_run(workspace, monkeypatch, executor).run() != 0
+    # Discovery now offers only the first review; the old work is cooling down.
+    fourth = _monitoring_run(workspace, monkeypatch, executor)
+    assert fourth.run() == 0
+    assert _items(fourth) == []
+    assert executor.calls == 3
 
 
 def test_more_than_30_items_are_seen(workspace, monkeypatch, fake_gh):

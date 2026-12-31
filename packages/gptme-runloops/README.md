@@ -427,7 +427,15 @@ contributor branch, opens a parallel fix, or merges.
 When a `monitoring` session fails, times out or is killed, its items go into the next
 run again. After three tries an item waits two hours, then longer each time up to a
 day, and it is given up after a week. The list is in
-`logs/.project-monitoring-state/unfinished-work.json`.
+`logs/.project-monitoring-state/unfinished-work.json`. A first-review candidate
+waits while other unfinished work on that PR is in backoff. Due retries are
+rechecked against live state: closed issues/PRs, removed assignments and CI that
+is no longer failing are dropped. Failed API reads keep the retry rather than
+claiming the work is done. Mentions remain actionable even on closed issues.
+
+Completion is session-level: a successful generic session acknowledges every item
+in its prompt. The loop does not infer per-item completion from agent prose; a
+session that cannot finish its batch must report failure to retain it for retry.
 
 The legacy `ProjectMonitoringRun` discovery loop also uses this shared review-only
 prompt. It executes each contributor review in a separate session, excludes those

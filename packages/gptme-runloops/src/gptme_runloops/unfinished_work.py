@@ -78,11 +78,11 @@ class UnfinishedWork:
     def begin(
         self,
         found: list[WorkItem],
-        is_closed: Callable[[WorkItem], bool] = lambda item: False,
+        is_obsolete: Callable[[WorkItem], bool] = lambda item: False,
     ) -> list[WorkItem]:
         """The work for this session: *found*, plus earlier items due for a retry.
 
-        An earlier item that *is_closed* meanwhile is dropped. Pass the returned
+        An earlier item that *is_obsolete* meanwhile is dropped. Pass the returned
         list, which includes the retries, to :meth:`finish`.
         """
         now = time.time()
@@ -98,13 +98,19 @@ class UnfinishedWork:
                 logger.error("Giving up on %s after %d tries", key, entry.tries)
                 del entries[key]
             elif now >= entry.next_try:
-                if is_closed(entry.item):
+                if is_obsolete(entry.item):
                     del entries[key]
                 else:
                     retries.append(entry.item)
 
         # As in discovery, existing work on a PR goes before its first review.
-        targets = {(item.repo, item.number) for item in retries}
+        # Include entries waiting in backoff: a review must not bypass that wait.
+        targets = {(entry.item.repo, entry.item.number) for entry in entries.values()}
+        targets.update(
+            (item.repo, item.number)
+            for item in found
+            if item.item_type != "contributor_unreviewed"
+        )
         work = [
             item
             for item in found

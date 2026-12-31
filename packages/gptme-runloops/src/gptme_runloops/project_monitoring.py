@@ -136,11 +136,11 @@ class ProjectMonitoringRun(BaseRunLoop):
         )
         return min(total, self._MAX_TIMEOUT)
 
-    def _is_closed(self, item: WorkItem) -> bool:
-        """Whether the item's issue or pull request was closed since it was found.
+    def _retry_is_obsolete(self, item: WorkItem) -> bool:
+        """Drop retries whose live state no longer calls for this work.
 
         A notification stays: a mention on a closed issue still wants an answer.
-        So does an item whose state can't be read.
+        An unreadable state stays too, since an API failure isn't completion.
         """
         if item.item_type == "notification":
             return False
@@ -151,7 +151,39 @@ class ProjectMonitoringRun(BaseRunLoop):
                 text=True,
                 timeout=30,
             )
-            return bool(json.loads(result.stdout)["state"] == "closed")
+            if result.returncode != 0:
+                return False
+            issue = json.loads(result.stdout)
+            if issue["state"] == "closed":
+                return True
+            if item.item_type == "assigned_issue":
+                return not any(
+                    assignee["login"].casefold() == self.author.casefold()
+                    for assignee in issue["assignees"]
+                )
+            if item.item_type == "ci_failure":
+                result = subprocess.run(
+                    [
+                        "gh",
+                        "pr",
+                        "view",
+                        str(item.number),
+                        "--repo",
+                        item.repo,
+                        "--json",
+                        "isDraft,statusCheckRollup",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if result.returncode != 0:
+                    return False
+                pr = json.loads(result.stdout)
+                return bool(pr["isDraft"]) or not any(
+                    _is_failed_check(check) for check in pr["statusCheckRollup"]
+                )
+            return False
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             return False
 
@@ -170,7 +202,7 @@ class ProjectMonitoringRun(BaseRunLoop):
         # Discover work (this is the expensive operation). Discovery marks what
         # it finds as seen, so keep the work until its session has succeeded.
         self._discovered_work = self._unfinished.begin(
-            self.discover_work(), self._is_closed
+            self.discover_work(), self._retry_is_obsolete
         )
 
         if not self._discovered_work:
