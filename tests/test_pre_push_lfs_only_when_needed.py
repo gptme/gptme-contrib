@@ -93,7 +93,15 @@ def test_pointer_the_remote_already_has(
     # Nor does a remote whose name continues this one's.
     _git(repo, "remote", "set-url", "mirror", url)
     _git(repo, "update-ref", "-d", "refs/remotes/mirror/main")
-    _git(repo, "remote", "add", "mirror/fork", "git@example.com:fork/r.git")
+    # Git 2.56 rejects adding overlapping remote names. Seed the legacy config
+    # directly so the regression still covers repositories created by older Git.
+    _git(repo, "config", "remote.mirror/fork.url", "git@example.com:fork/r.git")
+    _git(
+        repo,
+        "config",
+        "remote.mirror/fork.fetch",
+        "+refs/heads/*:refs/remotes/mirror/fork/*",
+    )
     _git(repo, "update-ref", "refs/remotes/mirror/fork/main", pushed)
     _push(repo, env, sha)
     assert sha in log.read_text()
