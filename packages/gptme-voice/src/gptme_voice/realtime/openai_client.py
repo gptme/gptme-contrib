@@ -1114,12 +1114,35 @@ class OpenAIRealtimeClient:
         Returns whether a reply was requested. Without one the message may
         still be in the conversation (``on_send`` was called).
         """
-        if not wait_until_idle:
-            return await self._send_injected(text, label, on_send=on_send)
+        # A subagent task spawned from a tool callback inherits that tool's
+        # socket binding. Its result is a new user message for the current
+        # connection, not output for the old call, so it is not stale.
+        token = _TOOL_TASK_SOCKET.set(None)
+        try:
+            if wait_until_idle:
+                return await self._inject_when_idle(text, label, on_send, abandon)
+            await self._send_injected(text, label, on_send)
+            await self._send_event("response.create", {})
+            return True
+        finally:
+            _TOOL_TASK_SOCKET.reset(token)
+
+    async def _inject_when_idle(
+        self,
+        text: str,
+        label: str,
+        on_send: Callable[[], None] | None,
+        abandon: Callable[[], bool] | None,
+    ) -> bool:
         await self.wait_until_ready()
+        sent = False
         while True:
             # Outside the lock: a tool's reply must not wait for the caller.
-            await self._wait_turn_settled()
+            answered = await self._wait_turn_settled()
+            if sent and answered:
+                # The caller spoke once the message was in the conversation, and
+                # the provider replied to that by itself.
+                return True
             async with self._tool_response_lock:
                 await self._wait_response_idle()
                 # The call ended, or is about to, while this waited its turn.
@@ -1127,71 +1150,52 @@ class OpenAIRealtimeClient:
                     return False
                 if not self._turn_settled.is_set():
                     continue
-                return await self._send_injected(
-                    text,
-                    label,
-                    on_send=on_send,
-                    before_reply=self._wait_response_idle,
-                    abandon=abandon,
-                )
+                if not sent:
+                    await self._send_injected(text, label, on_send)
+                    sent = True
+                    # A reply, or the caller, can start while the item is sent.
+                    await self._wait_response_idle()
+                    if self._closing or (abandon is not None and abandon()):
+                        return False
+                    if not self._turn_settled.is_set():
+                        continue
+                await self._send_event("response.create", {})
+                return True
 
-    async def _wait_turn_settled(self) -> None:
-        """Wait until the caller's current turn has a reply, or never gets one."""
+    async def _wait_turn_settled(self) -> bool:
+        """Wait until the caller's current turn has a reply.
+
+        False if none came in time: noise can count as speech and get no reply.
+        """
         try:
             await asyncio.wait_for(
                 self._turn_settled.wait(), _CALLER_TURN_TIMEOUT_SECONDS
             )
         except asyncio.TimeoutError:
             self._turn_settled.set()
+            return False
+        return True
 
     async def _wait_response_idle(self) -> None:
         while not self._response_idle.is_set():
             await self._response_idle.wait()
 
     async def _send_injected(
-        self,
-        text: str,
-        label: str,
-        on_send: Callable[[], None] | None = None,
-        before_reply: Callable[[], Awaitable[None]] | None = None,
-        abandon: Callable[[], bool] | None = None,
-    ) -> bool:
+        self, text: str, label: str, on_send: Callable[[], None] | None
+    ) -> None:
         logger.info(f"Injecting message: {text[:100]}...")
-        # A subagent task spawned from a tool callback inherits that tool's
-        # socket binding. Its result is a new user message for the current
-        # connection, not output for the old call, so it is not stale.
-        token = _TOOL_TASK_SOCKET.set(None)
-        try:
-            if on_send is not None:
-                on_send()
-            await self._send_event(
-                "conversation.item.create",
-                {
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": f"[{label}]: {text}",
-                            }
-                        ],
-                    }
-                },
-            )
-            # A reply can start while the item is sent.
-            if before_reply is not None:
-                await before_reply()
-                if self._closing or (abandon is not None and abandon()):
-                    return False
-                if not self._turn_settled.is_set():
-                    # The caller started to speak. The provider replies to that
-                    # by itself, with this message in the conversation.
-                    return True
-            await self._send_event("response.create", {})
-            return True
-        finally:
-            _TOOL_TASK_SOCKET.reset(token)
+        if on_send is not None:
+            on_send()
+        await self._send_event(
+            "conversation.item.create",
+            {
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"[{label}]: {text}"}],
+                }
+            },
+        )
 
     @staticmethod
     def _should_auto_respond_after_function_output(name: str, result: Any) -> bool:

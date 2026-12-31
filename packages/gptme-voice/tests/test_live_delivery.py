@@ -551,9 +551,40 @@ def test_a_caller_who_starts_speaking_while_the_item_is_sent_is_not_spoken_over(
             await client._handle_event({"type": "input_audio_buffer.speech_started"})
 
         socket.on_send = caller_speaks
-        # The reply to the caller has the item in its context.
-        assert await client.inject_message("x", wait_until_idle=True)
+        task = asyncio.create_task(client.inject_message("x", wait_until_idle=True))
+        await asyncio.sleep(0.01)
         assert _types(socket) == ["conversation.item.create"]
+        # Meanwhile a tool's reply is not held up.
+        assert not client._tool_response_lock.locked()
+        # The reply to the caller has the item in its context.
+        await client._handle_event({"type": "response.created"})
+        assert await task
+        assert _types(socket) == ["conversation.item.create"]
+
+    asyncio.run(main())
+
+
+def test_noise_while_the_item_is_sent_does_not_leave_it_unspoken(monkeypatch):
+    from gptme_voice.realtime import openai_client
+
+    monkeypatch.setattr(openai_client, "_CALLER_TURN_TIMEOUT_SECONDS", 0.05)
+
+    async def main():
+        client, socket = _realtime_client()
+        await client._handle_event({"type": "session.updated"})
+
+        async def noise(event):
+            if event["type"] == "conversation.item.create":
+                await client._handle_event(
+                    {"type": "input_audio_buffer.speech_started"}
+                )
+
+        socket.on_send = noise
+        # Counted as speech, but the provider never replies to it.
+        assert await asyncio.wait_for(
+            client.inject_message("x", wait_until_idle=True), 2
+        )
+        assert _types(socket) == ["conversation.item.create", "response.create"]
 
     asyncio.run(main())
 
