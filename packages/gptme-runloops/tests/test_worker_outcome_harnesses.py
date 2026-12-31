@@ -134,6 +134,12 @@ def test_codex_command_lists_are_not_reduced_to_the_last_arg(
         # A real separator outside quotes is still a command.
         ("cd /repo && gh pr create --fill", "ship"),
         ("git commit -m done && git push", "engage"),
+        # A quoted assignment value is still a value, so the command after it
+        # is seen; an empty quoted value is one too.
+        ('TOKEN="value" git push origin HEAD', "engage"),
+        ("TOKEN='a b' gh pr create --fill", "ship"),
+        ('env A="" B=1 git push', "engage"),
+        ('TOKEN="value" gh pr view 5', "observe"),
     ],
 )
 def test_separators_inside_quotes_are_not_commands(tmp_path, cmd, label) -> None:
@@ -279,3 +285,51 @@ def test_claude_code_and_gptme_never_reach_the_fallback(
     path = tmp_path / "trajectory.jsonl"
     path.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
     assert detect_worker_outcome_subtype(path) == "observe"
+
+
+@pytest.mark.parametrize(
+    ("source", "label"),
+    [
+        # A `cmd` literal in a comment is not a call.
+        (
+            '// cmd: "gh pr create"\nawait tools.exec_command({cmd: "gh pr view 5"});',
+            "observe",
+        ),
+        (
+            '/* {cmd: "gh pr create"} */ await tools.exec_command({cmd: "gh pr view 5"});',
+            "observe",
+        ),
+        # Nor is one in a data object that no exec_command call receives.
+        (
+            'const notes = {cmd: "gh pr create"};\n'
+            'await tools.exec_command({cmd: "gh pr view 5"});',
+            "observe",
+        ),
+        # A commented-out key inside the call's own object is skipped too.
+        (
+            'await tools.exec_command({\n  // cmd: "gh pr create",\n'
+            '  cmd: "gh pr view 5",\n});',
+            "observe",
+        ),
+        # A `//` inside a string is not a comment: the real call after it counts.
+        (
+            'const u = "https://x.test"; await tools.exec_command({cmd: "git push"});',
+            "engage",
+        ),
+        # Every call in the script is read, each from its own object.
+        (
+            'await tools.exec_command({cmd: "gh pr view 5"});\n'
+            'await tools.exec_command({cmd: "gh pr create --fill", yield_time_ms: 9});',
+            "ship",
+        ),
+        # The call itself is still read when other text surrounds it.
+        (
+            '// done\nconst r = await tools.exec_command({cmd: "git push origin HEAD"});',
+            "engage",
+        ),
+    ],
+)
+def test_codex_code_mode_reads_only_the_exec_command_object(
+    tmp_path, source, label
+) -> None:
+    assert _label(tmp_path, _codex_exec_source(source)) == label

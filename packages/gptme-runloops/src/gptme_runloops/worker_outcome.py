@@ -147,6 +147,10 @@ _CODEX_CMD_RE = re.compile(
     r"""\bcmd["']?\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
 )
 
+# The call whose argument object holds the command that runs. A ``cmd`` key
+# anywhere else in the script (a comment, a data object) runs nothing.
+_CODEX_EXEC_CALL_RE = re.compile(r"exec_command\s*\(\s*\{")
+
 _SHELL_WRAPPERS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 _SHELL_INLINE_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 # A direct argv is exec'd without a shell, so these are ordinary data within an
@@ -164,13 +168,97 @@ def _codex_cmd_string(literal: str) -> str:
         return literal[1:-1]
 
 
+def _codex_cmd_literals(source: str) -> Iterator[str]:
+    """Yield each quoted ``cmd`` value in an ``exec_command({...})`` argument.
+
+    Scans the JavaScript so that comments, and strings that merely contain the
+    call, are not read as code. Inside the argument object, comments are
+    dropped before the ``cmd`` key is looked for.
+    """
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            i = n if end < 0 else end
+        elif source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        elif ch in "'\"`":
+            i = _js_string_end(source, i)
+        elif (
+            source.startswith("exec_command", i)
+            and not (i and (source[i - 1].isalnum() or source[i - 1] in "_$"))
+            and (call := _CODEX_EXEC_CALL_RE.match(source, i))
+        ):
+            start = call.end() - 1  # the opening brace
+            end, obj = _js_object_end(source, start)
+            for literal in _CODEX_CMD_RE.findall(obj):
+                yield _codex_cmd_string(literal)
+            i = end
+        else:
+            i += 1
+
+
+def _js_string_end(source: str, start: int) -> int:
+    """Index just past the string literal that opens at ``start``."""
+    quote = source[start]
+    i = start + 1
+    while i < len(source):
+        if source[i] == "\\":
+            i += 2
+        elif source[i] == quote:
+            return i + 1
+        else:
+            i += 1
+    return len(source)
+
+
+def _js_object_end(source: str, start: int) -> tuple[int, str]:
+    """Return the index past the object literal at ``start`` and its text.
+
+    The returned text has comments blanked, so a commented-out ``cmd`` key is
+    not read. An unterminated object runs to the end of the source.
+    """
+    parts: list[str] = []
+    depth = 0
+    i, n = start, len(source)
+    while i < n:
+        ch = source[i]
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            i = n if end < 0 else end
+            parts.append(" ")
+            continue
+        if source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            parts.append(" ")
+            continue
+        if ch in "'\"`":
+            end = _js_string_end(source, i)
+            parts.append(source[i:end])
+            i = end
+            continue
+        parts.append(ch)
+        i += 1
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                break
+    return i, "".join(parts)
+
+
 def _without_quoted(text: str) -> str:
     """Drop quoted spans, which a shell passes to the command as data.
 
     :data:`_WORKER_CMD_PREFIX` treats every ``;``, ``&`` or ``|`` as a segment
     boundary, so ``git commit -m "fix; gh pr create"`` matched a ship command
     inside the quoted message. Quotes are stateful, so this scans rather than
-    splitting.
+    splitting. An opening quote leaves a placeholder, not a space, so a quoted
+    assignment value (``TOKEN="x" git push``) is still a non-empty value.
     """
     out: list[str] = []
     quote: str | None = None
@@ -185,7 +273,7 @@ def _without_quoted(text: str) -> str:
                 escaped = True
                 out.append(" ")
             else:
-                out.append(" " if ch in "'\"" else ch)
+                out.append("_" if ch in "'\"" else ch)
                 if ch in "'\"":
                     quote = ch
         elif escaped:
@@ -243,8 +331,7 @@ def _iter_transcript_commands(trajectory: Path) -> Iterator[str]:
             yield cmd
         elif message.tool_name == "exec" and isinstance(args.get("raw"), str):
             # Codex code mode: JavaScript that calls exec_command({cmd: "..."})
-            for literal in _CODEX_CMD_RE.findall(args["raw"]):
-                yield _codex_cmd_string(literal)
+            yield from _codex_cmd_literals(args["raw"])
 
 
 def _has_native_assistant_entry(lines: Iterable[str]) -> bool:
