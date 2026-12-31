@@ -382,3 +382,98 @@ def test_read_policy_reason_is_reusable() -> None:
     assert response
     assert reason == response["hookSpecificOutput"]["permissionDecisionReason"]
     assert guard.evaluate("source .env") is None
+
+
+@pytest.mark.parametrize(
+    "command", ["grep -F 'needle' ordinary.txt", "grep -m '2' needle ordinary.txt"]
+)
+def test_reader_flags_and_patterns_are_not_message_prose(command: str) -> None:
+    assert guard._strip_prose(command) == command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -m 'ordinary message'",
+        "git -C work commit -m 'ordinary message'",
+        "gh pr comment 1 --body 'ordinary message'",
+    ],
+)
+def test_message_prose_is_removed_only_for_message_operations(command: str) -> None:
+    assert "ordinary message" not in guard._strip_prose(command)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "--label",
+        "--group-separator",
+        "--exclude-from",
+        "--binary-files",
+        "--devices",
+        "--directories",
+        "--encoding",
+        "--replace",
+        "--ignore-file",
+        "--context-separator",
+    ],
+)
+def test_required_option_values_are_not_reinterpreted_as_flags(option: str) -> None:
+    parsed = guard._parse_grep([option, "-c", "needle", "ordinary.txt"])
+    assert "c" not in parsed.letters
+    assert parsed.patterns == ["needle"]
+    assert parsed.files == ["ordinary.txt"]
+
+
+def test_explicit_pattern_collection_and_names_only_classification() -> None:
+    assert guard._grep_is_names_only("grep -o -e '^[A-Z_]+=' -e '^TOKEN' ordinary.txt")
+    assert not guard._grep_is_names_only(
+        "grep -o -e '^[A-Z_]+=' -e 'ordinary.*' ordinary.txt"
+    )
+    assert not guard._grep_is_names_only(
+        "grep -o -e '^[A-Z_]+=' -f patterns.txt ordinary.txt"
+    )
+    assert guard._grep_is_names_only("grep -c -f patterns.txt ordinary.txt")
+
+
+@pytest.mark.parametrize(
+    ("options", "letters"),
+    [
+        (["--ignore-case"], "i"),
+        (["--invert-match"], "v"),
+        (["--dereference-recursive"], "R"),
+        (["--directories", "recurse"], "r"),
+        (["--directories=recurse"], "r"),
+        (["-d", "recurse"], "r"),
+    ],
+)
+def test_grep_option_spellings_normalize_to_semantics(
+    options: list[str], letters: str
+) -> None:
+    parsed = guard._parse_grep([*options, "needle", "ordinary.txt"])
+    assert all(letter in parsed.letters for letter in letters)
+    assert parsed.patterns == ["needle"]
+    assert parsed.files == ["ordinary.txt"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep --ignore-case -r token .",
+        "grep --invert-match -r unmatched .",
+        "grep --dereference-recursive TOKEN .",
+        "grep -d recurse TOKEN .",
+        "grep --directories=recurse TOKEN .",
+    ],
+)
+def test_long_and_directory_search_options_share_content_semantics(
+    command: str, tree: Path
+) -> None:
+    assert decision(command, tree)
+
+
+def test_option_terminator_preserves_literal_file_operands() -> None:
+    parsed = guard._parse_grep(["--", "needle", "-c"])
+    assert parsed.patterns == ["needle"]
+    assert parsed.files == ["-c"]
+    assert "c" not in parsed.letters

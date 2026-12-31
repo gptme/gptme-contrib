@@ -514,7 +514,9 @@ It preserves supported value-free work: loading with `source`/`.`, presence
 checks, `grep`/`rg` names/counts/quiet modes, anchored name-only patterns,
 reducing pipelines and captured reads. A pattern mentioning a credential name
 while searching an ordinary source file is data, not a credential read.
-Quoted prose and ordinary heredoc file contents are also data.
+Quoted prose and quoted heredoc file contents are data. Literal command
+substitutions passed to printing commands, and expansions in unquoted heredocs,
+are inspected with bounded nesting.
 
 Globs are resolved against the payload's `cwd`. Recursive grep discovery checks
 credential files in the search root and one child level; it does not maintain
