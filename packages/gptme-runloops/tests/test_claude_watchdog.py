@@ -36,6 +36,7 @@ MODULE_PATH = Path(claude_watchdog.__file__)
 
 # Replays a plan of steps: {"emit": event} prints one stream-json line,
 # {"sleep": s} pauses, {"ignore_term": true} ignores SIGTERM,
+# {"on_term_emit": event} emits one line from the SIGTERM handler, then exits,
 # {"grandchild": pidfile} starts a long sleeper in the same process group,
 # {"stubborn_grandchild": pidfile} starts one that ignores SIGTERM,
 # {"bulk": n} prints n 1 KiB lines, {"close_stdout": true} closes stdout,
@@ -60,6 +61,12 @@ for step in json.loads(sys.argv[1]):
         time.sleep(step["sleep"])
     elif "ignore_term" in step:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    elif "on_term_emit" in step:
+        def _on_term(signum, frame, _ev=step["on_term_emit"]):
+            sys.stdout.write(json.dumps(_ev) + "\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, _on_term)
     elif "grandchild" in step:
         p = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
@@ -380,6 +387,77 @@ def test_new_turn_within_grace_clears_post_result_timer(
     assert verdict["outcome"] == "ok"
     assert verdict["trip"] is None
     assert "second turn" in out.decode()
+
+
+def test_trailing_system_event_after_result_keeps_post_result(
+    session_script: Path, tmp_path: Path
+) -> None:
+    # A single trailing system event (hook output) after a successful result
+    # must not discard the result: the session finished, only the exit hung.
+    # It has to trip post_result (exit 0) on the short grace, not wait for
+    # idle_free and report a hang.
+    config = WatchdogConfig(
+        idle_free=1.0, idle_tooled=2.0, grace=0.3, kill_after=0.5, poll=0.05
+    )
+    plan = [
+        {"emit": init()},
+        {"emit": result()},
+        {"emit": {"type": "system", "subtype": "hook_response", "hook_name": "x"}},
+        {"sleep": 30},
+    ]
+    code, verdict, _, elapsed = run(session_script, tmp_path, plan, config)
+
+    assert code == 0
+    assert verdict["outcome"] == "ok"
+    assert verdict["trip"] == "post_result"
+    assert verdict["result_seen"] is True
+    assert elapsed < config.idle_free
+
+
+def test_trailing_task_notification_keeps_error_result(
+    session_script: Path, tmp_path: Path
+) -> None:
+    # The task_notification that closes the last background task after an error
+    # result must not turn the verdict into a hang: no follow-up turn arrives,
+    # so the session finished with an error and the exit codes stay 1/error.
+    config = WatchdogConfig(
+        idle_free=0.3, idle_tooled=2.0, grace=0.3, kill_after=0.5, poll=0.05
+    )
+    plan = [
+        {"emit": init()},
+        {"emit": {"type": "system", "subtype": "task_started", "task_id": "b1"}},
+        {"emit": result(is_error=True)},
+        {"sleep": config.grace * 2},
+        {"emit": {"type": "system", "subtype": "task_notification", "task_id": "b1"}},
+        {"sleep": 30},
+    ]
+    code, verdict, _, _ = run(session_script, tmp_path, plan, config)
+
+    assert code == 1
+    assert verdict["outcome"] == "error"
+    assert verdict["trip"] == "post_result"
+    assert verdict["result_is_error"] is True
+
+
+def test_drained_line_does_not_rewrite_post_result_verdict(
+    session_script: Path, tmp_path: Path
+) -> None:
+    # A line the session writes while handling SIGTERM is drained after the
+    # trip was decided. An assistant line there must not clear the error result
+    # and report outcome ok / exit 0 for a post_result trip.
+    plan = [
+        {"emit": init()},
+        {"emit": result(is_error=True)},
+        {"on_term_emit": text("shutting down")},
+        {"sleep": 30},
+    ]
+    code, verdict, out, _ = run(session_script, tmp_path, plan)
+
+    assert code == 1
+    assert verdict["outcome"] == "error"
+    assert verdict["trip"] == "post_result"
+    assert verdict["result_is_error"] is True
+    assert "shutting down" in out.decode()
 
 
 def test_hung_background_task_after_result_trips_tool_pending(

@@ -14,9 +14,16 @@ Trip conditions (each is checked against the time since the last stdout line):
   ``tool_use`` block adds its id, a ``user`` event's ``tool_result`` block with
   a known ``tool_use_id`` removes it. Results with unknown ids (for example a
   subagent's own inner tool calls) are ignored, so they cannot clear the
-  parent's pending call and shrink the allowance.
-* **post_result**: the ``result`` event was seen but the process did not exit
-  within ``grace`` seconds.
+  parent's pending call and shrink the allowance. Background tasks are tracked
+  the same way: a ``system`` ``task_started`` event adds its ``task_id`` and a
+  ``task_notification`` for it removes it.
+* **post_result**: the ``result`` event was seen, nothing is pending, and the
+  process did not exit within ``grace`` seconds. A ``result`` that is not the
+  last word in the stream (a background task finishing starts a new turn) does
+  not arm this deadline; it is armed by a ``result`` event that leaves no
+  pending task. Trailing ``system`` events (hook output, task notifications)
+  never discard a result: only a new turn (an ``assistant`` or ``user`` event)
+  does.
 * **eof_no_exit**: stdout closed but the process did not exit within
   ``grace`` seconds. After a ``result`` event the earlier deadline (result
   plus ``grace``) still applies; closing stdout does not restart it.
@@ -106,24 +113,33 @@ class StreamState:
     result_seen: bool = False
     result_is_error: bool = False
 
-    def observe(self, line: bytes | str, now: float) -> None:
-        """Update the state from one stdout line. Non-JSON lines are ignored."""
+    def observe(self, line: bytes | str, now: float) -> str | None:
+        """Update the state from one stdout line.
+
+        Returns the event type of a parsed event, or ``None`` when the line is
+        not JSON or not an object.
+        """
         if isinstance(line, bytes):
             line = line.decode(errors="replace")
         line = line.strip()
         if not line:
-            return
+            return None
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
-            return
+            return None
         if not isinstance(ev, dict):
-            return
+            return None
         self.events += 1
-        ev_type = ev.get("type")
-        if ev_type != "result" and self.result_seen:
-            # A non-final result was followed by more stream activity (for
-            # example a background task finishing and starting a new turn).
+        raw_type = ev.get("type")
+        ev_type = raw_type if isinstance(raw_type, str) else None
+        if ev_type in ("assistant", "user") and self.result_seen:
+            # A result that was not the last word in the stream was followed
+            # by a new turn (a background task finished and resumed the
+            # conversation), so the result no longer describes the session.
+            # Only conversation content counts: a trailing ``system`` event
+            # (hook output, a task notification) must not discard the result,
+            # or a finished session that fails to exit is reported as a hang.
             self.result_seen = False
             self.result_is_error = False
         if ev_type == "system":
@@ -154,6 +170,7 @@ class StreamState:
             self.result_is_error = bool(ev.get("is_error")) or (
                 ev.get("subtype") not in (None, "success")
             )
+        return ev_type
 
     def has_pending(self) -> bool:
         """True while any tool call or background task is still open."""
@@ -429,6 +446,17 @@ def run_watchdog(
                         f"no stream event for {idle_seconds:.1f}s "
                         f"(limit {limit:g}s with a tool pending: {names})"
                     )
+                elif state.result_seen:
+                    # The session emitted its result, then a background task
+                    # closed and no follow-up turn arrived: the work finished
+                    # and only the exit hung. Report it exactly like a
+                    # post_result trip instead of a hang, or callers retry work
+                    # that already completed.
+                    trip = "post_result"
+                    reason = (
+                        f"'result' event seen but no stream event for "
+                        f"{idle_seconds:.1f}s (limit {limit:g}s with nothing pending)"
+                    )
                 else:
                     trip = "idle"
                     reason = (
@@ -451,12 +479,14 @@ def run_watchdog(
                 continue
             last_line = time.monotonic()
             writer.put(raw)
-            was_result = result_at is not None
-            state.observe(raw, last_line)
-            if state.result_seen and not state.pending_tasks:
-                if not was_result:
-                    result_at = last_line
-            else:
+            ev_type = state.observe(raw, last_line)
+            if ev_type == "result" and not state.pending_tasks:
+                # Only a result that leaves nothing pending arms the post_result
+                # deadline. A result emitted while a background task is open is
+                # not the session's last word: the task's notification starts a
+                # new turn, so the idle clock governs until that turn arrives.
+                result_at = last_line
+            elif not state.result_seen or state.pending_tasks:
                 result_at = None
 
         if trip is not None:
@@ -480,6 +510,14 @@ def run_watchdog(
             except (ValueError, OSError):
                 pass
 
+    # The verdict below is decided from the state at trip time. The drain that
+    # follows only relays output the session wrote while shutting down, so an
+    # event observed there must not rewrite the verdict: an ``assistant`` line
+    # would clear ``result_is_error`` and report a post_result trip on an error
+    # result as outcome ok / exit 0.
+    verdict_result_seen = state.result_seen
+    verdict_result_is_error = state.result_is_error
+
     # Relay anything the session wrote before it exited.
     reader_thread.join(timeout=1.0)
     while True:
@@ -502,8 +540,8 @@ def run_watchdog(
         outcome = "interrupted"
         exit_code = 128 + interrupted_by
     elif trip == "post_result":
-        outcome = "error" if state.result_is_error else "ok"
-        exit_code = 1 if state.result_is_error else 0
+        outcome = "error" if verdict_result_is_error else "ok"
+        exit_code = 1 if verdict_result_is_error else 0
     elif trip is not None:
         outcome = "hang"
         exit_code = EXIT_HANG
@@ -519,8 +557,8 @@ def run_watchdog(
         "reason": reason,
         "exit_code": exit_code,
         "child_returncode": child_rc,
-        "result_seen": state.result_seen,
-        "result_is_error": state.result_is_error,
+        "result_seen": verdict_result_seen,
+        "result_is_error": verdict_result_is_error,
         "events": state.events,
         "idle_seconds": round(idle_seconds, 1),
         "pending_tools": pending_at_trip,
