@@ -111,7 +111,8 @@ def mask_js(source: str) -> str:
 def _properties(source: str, masked: str, start: int) -> dict[str, str] | None:
     """The string-valued properties of the object literal opening at *start*.
 
-    None if it never closes: source that does not parse runs nothing.
+    None if it never closes. This is a lexical reader, not JavaScript syntax
+    validation; it does not reject every malformed program.
     """
     values: dict[str, str] = {}
     depth = 0

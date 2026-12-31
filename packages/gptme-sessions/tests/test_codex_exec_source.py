@@ -67,8 +67,7 @@ def test_an_example_is_not_a_command(tmp_path: Path, source: str) -> None:
     assert signals["tool_calls"] == {"exec": 1}
     assert signals["file_writes"] == []
     assert signals["productive"] is False
-    # The key arrives with gptme/gptme-contrib#4385, which counts from the same calls.
-    assert signals.get("gh_interactions", 0) == 0
+    assert signals["gh_interactions"] == 0
     assert _refs(source) == []
 
 
@@ -77,8 +76,39 @@ def test_a_real_call_still_counts(tmp_path: Path, source: str) -> None:
     assert [call["cmd"] for call in exec_command_calls(source)] == [CMD]
     signals = _signals(tmp_path, source)
     assert signals["file_writes"] == ["/work/out.md"]
-    assert signals.get("gh_interactions", 1) == 1
+    assert signals["gh_interactions"] == 1
     assert _refs(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "const example = 'tools.exec_command({cmd: \"gh pr comment 7 --body test\"})'; text(example);",
+            0,
+        ),
+        ('// tools.exec_command({cmd: "gh pr comment 7 --body test"})\ntext("example");', 0),
+        ('text(await tools.exec_command({cmd: "gh pr comment 7 --body test"}));', 1),
+        (
+            'const r = await tools.exec_command({cmd: "gh pr comment 7 --body test"}); text(r.output);',
+            1,
+        ),
+        (
+            'await tools.exec_command({cmd: "gh pr comment 7 --body test"}); '
+            'await tools.exec_command({cmd: "gh issue comment 8 --body test"});',
+            2,
+        ),
+        ('await tools.write_stdin({session_id: 1, chars: "gh pr comment 7 --body test\\n"});', 0),
+    ],
+    ids=["issue-quoted", "issue-commented", "issue-direct", "variable", "multiple", "stdin"],
+)
+def test_issue_4398_interactions(tmp_path: Path, source: str, expected: int) -> None:
+    # The exact issue inputs, through a real custom_tool_call JSONL, not a
+    # matcher stub. A missing counter must fail just as a wrong count does.
+    signals = _signals(tmp_path, source)
+    assert signals["gh_interactions"] == expected
+    assert signals["productive"] is (expected > 0)
+    assert signals["file_writes"] == []
 
 
 def test_several_calls_keep_their_order_and_own_arguments() -> None:
