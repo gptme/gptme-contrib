@@ -917,15 +917,20 @@ class TestLocalProvider:
         else:
             assert files[0].content.startswith("# Ambiguous finish entry")
 
+    @pytest.mark.parametrize("range_separator", [",", ", "])
     @pytest.mark.parametrize("count", [33, 40])
-    def test_search_finish_bounds_unquoted_comma_ambiguity(self, tmp_path, count):
+    def test_search_finish_bounds_unquoted_comma_ambiguity(
+        self, tmp_path, count, range_separator
+    ):
         names = [f"f{i:02}" for i in range(count)]
         run = ",".join(names)
         (tmp_path / "prior.py").write_text("one\ntwo\nthree\n")
         (tmp_path / "after.py").write_text("after\n")
         for name in (*names, run):
             (tmp_path / name).write_text("withheld\n")
-        response = f"<tool_call>finish prior.py:1, 3,{run} after.py</tool_call>"
+        response = (
+            f"<tool_call>finish prior.py:1{range_separator}3,{run} after.py</tool_call>"
+        )
         call = parse_tool_calls(response)[0]
         # Reject the oversized run before enumerating or probing its candidates.
         assert call.arguments["ambiguities"][0]["literals"] == []

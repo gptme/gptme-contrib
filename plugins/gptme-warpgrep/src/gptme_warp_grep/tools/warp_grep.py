@@ -436,7 +436,10 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
         starts = [i for i in run if i in spec_starts]
         if len(starts) < 2:
             continue  # only a numeric range list, not alternative filenames
-        if len(starts) > 32:
+        # A leading ranged file ends before its first comma and cannot be
+        # part of a literal span; preserve it even when the remaining run is large.
+        ambiguous_starts = starts[1:] if starts[0] in range_ends else starts
+        if len(ambiguous_starts) > 32:
             # Never silently choose the list when checking every literal would
             # require unbounded span enumeration and filesystem probes.
             ambiguities.append(
@@ -444,7 +447,7 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
                     "text": text[tokens[run[0]].start : token.end],
                     "literals": [],
                     "entries": {},
-                    "overflow_entries": [spec_starts[i] for i in starts],
+                    "overflow_entries": [spec_starts[i] for i in ambiguous_starts],
                 }
             )
             continue
