@@ -17,7 +17,9 @@ from gptme_runloops.run_item import (
 )
 
 from .test_run_item import (
+    FakeLifecycleIO,
     FakeRunCmd,
+    _plan_for,
     _write_work_file,
     make_config,
     make_hooks,
@@ -267,3 +269,49 @@ def test_a_deferred_mail_leaves_the_prs_pending_notification_state(
     )
     assert not marker.exists()  # deferred, so it comes back
     assert (pending / "notif-9.state").exists() is (types == ["agent_msg_reply"])
+
+
+def _pr_mail(sender: str):
+    """Mail about one pull request, as the dispatcher sends it: empty detail."""
+    return make_item(
+        types=["agent_msg_reply"],
+        detail="",
+        mail=[
+            {
+                "file": "20261230-m1.md",
+                "sender": sender,
+                "subject": "redo the parser",
+                "in_reply_to": "",
+                "reply_expected": False,
+            }
+        ],
+    )
+
+
+def test_the_prompt_names_mail_about_a_pull_request(tmp_path) -> None:
+    plan, _, _ = _plan_for(tmp_path, _pr_mail("alice"), FakeLifecycleIO())
+    assert '"file": "20261230-m1.md"' in plan.prompt
+    assert '"subject": "redo the parser"' in plan.prompt
+    assert '"reply_expected": false' in plan.prompt
+    assert "each `file` as MSG_FILE below" in plan.prompt
+
+
+def test_a_prompt_without_mail_has_no_mail_block(tmp_path) -> None:
+    item = make_item(types=["agent_msg_reply"], detail="file=m.md sender=alice")
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    assert "Private mail metadata" not in plan.prompt
+
+
+@pytest.mark.parametrize(
+    ("sender", "timeout"), [("erik", 1500), ("erbot", 1500), ("alice", 900)]
+)
+def test_a_principals_mail_about_a_pull_request_gets_the_longer_tier(
+    tmp_path, sender, timeout
+) -> None:
+    plan, _, _ = _plan_for(tmp_path, _pr_mail(sender), FakeLifecycleIO())
+    assert plan.timeout == timeout
+
+
+@pytest.mark.parametrize("mail", [None, "m1.md", {"file": "m1.md"}, ["m1.md", 3]])
+def test_malformed_mail_is_ignored(mail) -> None:
+    assert make_item(mail=mail).mail == ()
