@@ -972,7 +972,6 @@ def test_inspect_command_reads_the_remote_agent_behind_ssh(
         ["ssh", "gordon", "ls", "-la"],
         ["ssh", "gordon", "echo claude"],  # a word in a command is not a launch
         ["ssh", "-p"],
-        ["ssh", "bad host;rm", "claude"],
         ["ssh", "gordon", "cd /x && claude -p hi"],  # not read: documented blind spot
         ["scp", "claude", "gordon:"],
     ],
@@ -1070,3 +1069,47 @@ def test_nested_wrapper_reads_only_agents_as_its_own_flag() -> None:
     )
     assert inner == ("sh", "-c", "true")
     assert overrides == {"only_agents": True}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["ssh", "2001:db8::1", "claude", "-p", "x"],
+        ["ssh", "me@fe80::1%eth0", "claude", "-p", "x"],
+        ["ssh", "ssh://gordon:22", "claude", "-p", "x"],
+    ],
+)
+def test_ssh_destination_that_is_not_a_plain_name_still_counts_as_an_agent(argv: list[str]) -> None:
+    meta = inspect_command(argv)
+    assert meta.child_harness == "claude-code"
+    assert meta.target_host is None  # no free text in the ledger
+
+
+def test_outer_wrapper_honors_an_inner_only_agents(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    exe = Path(sys.executable).parent / "gptme-sessions"
+    if not exe.exists():
+        pytest.skip("gptme-sessions entry point is not installed")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "gptme_sessions",
+            "launch",
+            "--ledger",
+            str(ledger),
+            "--",
+            str(exe),
+            "launch",
+            "--only-agents",
+            "--",
+            sys.executable,
+            "-c",
+            "raise SystemExit(6)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 6, proc.stderr
+    assert not ledger.exists()

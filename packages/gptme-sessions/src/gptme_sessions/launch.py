@@ -294,7 +294,8 @@ _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 def _split_ssh(args: Sequence[str]) -> tuple[str | None, tuple[str, ...]]:
     """Split ``ssh [options] [user@]host [command ...]`` into ``(host, remote command)``.
 
-    Returns ``(None, ())`` when no host can be read. The remote command is the
+    The host is returned as written (minus ``user@``): the caller decides whether
+    it is safe to record. Returns ``(None, ())`` when there is no host. The remote command is the
     tokens after the host; a single token holding spaces is split like the remote
     shell would. Nothing here is recorded except the host name.
     """
@@ -322,7 +323,7 @@ def _split_ssh(args: Sequence[str]) -> tuple[str | None, tuple[str, ...]]:
             remote = tuple(shlex.split(remote[0]))
         except ValueError:
             remote = ()
-    return (host if _SSH_HOST_RE.match(host) else None), remote
+    return host, remote
 
 
 def inspect_command(cmd: Sequence[str]) -> CommandMetadata:
@@ -341,11 +342,13 @@ def inspect_command(cmd: Sequence[str]) -> CommandMetadata:
         remote_meta = inspect_command(remote) if host and remote else CommandMetadata()
         if remote_meta.child_harness is None:
             return CommandMetadata()
+        # An unusual destination (IPv6, ssh:// URL) is still an agent launch; only
+        # the host name is dropped so free text never reaches the ledger.
         return CommandMetadata(
             child_harness=remote_meta.child_harness,
             child_session_id=remote_meta.child_session_id,
             persistence_off=remote_meta.persistence_off,
-            target_host=host,
+            target_host=host if host and _SSH_HOST_RE.match(host) else None,
         )
     harness = _HARNESS_BINARIES.get(exe)
     rest = unwrapped[1:]
@@ -588,7 +591,7 @@ def run_launch(
     resolved_child_sid = _first_set(
         child_session_id, nested.get("child_session_id"), meta.child_session_id
     )
-    if only_agents and not resolved_child_harness:
+    if (only_agents or nested.get("only_agents")) and not resolved_child_harness:
         exit_code, _, _ = _exec_child_recording(cmd, base_env, _grace_for(base_env))
         return exit_code
     resolved_persistence_off = _first_set(
