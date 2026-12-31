@@ -194,3 +194,15 @@ def test_background_output_can_be_read_after_the_run_has_ended(fake_claude, tmp_
     assert "in it's a project: What's here\\?" in output
     assert "[finished with exit code 3]" in output
     assert not list((tmp_path / "data").rglob("*.sh"))
+
+
+@pytest.mark.parametrize(
+    "error", [subprocess.CalledProcessError(1, "tmux"), FileNotFoundError("tmux")]
+)
+def test_prompt_is_not_left_on_disk_when_tmux_fails(tmp_path, monkeypatch, error):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    with patch("gptme_claude_code.tools.claude_code.subprocess.run", side_effect=error):
+        output = analyze("secret plan", workspace=str(tmp_path), background=True)
+
+    assert "Error starting background session" in str(output)
+    assert not list((tmp_path / "data").rglob("*.sh"))

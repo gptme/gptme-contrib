@@ -154,7 +154,8 @@ def _run_background(
             f"Monitor with: check_session('{session_id}')\n"
             f"Kill with: kill_session('{session_id}')"
         )
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, OSError) as e:
+        script.unlink(missing_ok=True)  # it deletes itself only when it runs
         return f"Error starting background session: {e}"
 
 
