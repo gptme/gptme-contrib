@@ -6438,6 +6438,7 @@ def _execute_task_agent(
     system_prompt_file: str | None = None,
     coordination: bool = False,
     coordination_db: str | None = None,
+    resolve_stores: bool = False,
 ) -> bool:
     """Shared logic for run and spawn commands.
 
@@ -6450,7 +6451,8 @@ def _execute_task_agent(
     tasks_dir = repo_root / "tasks"
     # Resolve the task without repointing the caller's workspace or session registry.
     store = None
-    if stores := get_task_stores_or_usage_error():
+    # run/spawn opt in; loop has already selected a repository-local task.
+    if resolve_stores and (stores := get_task_stores_or_usage_error()):
         try:
             (store, tasks_dir), (task_id,) = route_task_ids([task_id], stores)
         except ValueError as e:
@@ -6642,6 +6644,7 @@ def run_cmd(
         agent_type=agent_type,
         backend=backend,
         background=False,
+        resolve_stores=True,
         model=model,
         timeout=timeout,
         system_prompt_file=system_prompt_file,
@@ -6753,6 +6756,7 @@ def spawn_cmd(
         agent_type=agent_type,
         backend=backend,
         background=not foreground,
+        resolve_stores=True,
         model=model,
         timeout=timeout,
         max_concurrent=max_concurrent,

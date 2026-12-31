@@ -80,6 +80,9 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.delenv("GPTODO_TASKS_PATH", raising=False)
     monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
 
     repo = tmp_path / "repo"
     (repo / "tasks").mkdir(parents=True)
@@ -205,6 +208,51 @@ def test_delegate_with_named_store(
     assert f"agent cwd: {workspace}" in status
     assert (tasks / "some-work.md").exists()
     assert (workspace / "state" / "sessions" / f"{session_id}.json").exists()
+
+
+@pytest.mark.parametrize("parallel", [1, 2])
+@pytest.mark.parametrize("collision", [False, True])
+def test_loop_keeps_its_local_task_with_named_stores(
+    workspace, monkeypatch, request, parallel, collision
+):
+    if parallel > 1:
+        request.getfixturevalue("isolated_tmux")
+    gptodo_tool.add_task("Some work", "LOCAL_ONLY")
+    foreign = workspace.parent / "foreign" / "tasks"
+    foreign.mkdir(parents=True)
+    if collision:
+        local = workspace / "tasks" / "some-work.md"
+        (foreign / local.name).write_text(
+            local.read_text().replace("LOCAL_ONLY", "FOREIGN")
+        )
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"team={foreign}")
+
+    result = subprocess.run(
+        ["gptodo", "loop", "--max-tasks", "1", "--parallel", str(parallel)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    session = _finished_session()
+    assert session["status"] == "completed"
+    assert session["task_id"] == "some-work"
+    output = gptodo_tool.check_agent(session["session_id"])
+    assert "LOCAL_ONLY" in output
+    assert "FOREIGN" not in output
+
+
+def test_background_standin_survives_login_profile_path_reset(workspace, isolated_tmux):
+    home = Path(os.environ["HOME"])
+    marker = home / "profile-was-read"
+    (home / ".bash_profile").write_text(
+        f"PATH=/usr/bin:/bin\nprintf profile-ran > {shlex.quote(str(marker))}\n"
+    )
+    output = gptodo_tool.delegate("Check the isolated agent")
+    session = _finished_session()
+    assert marker.read_text() == "profile-ran"
+    assert session["status"] == "completed"
+    assert "agent got: " in gptodo_tool.check_agent(_session_id(output))
 
 
 def test_filtered_tasks_preserve_store_identity(workspace, monkeypatch):
