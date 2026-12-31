@@ -176,11 +176,18 @@ class StreamState:
         The two kinds stay separate until sorting: tool_use ids and task ids come
         from different namespaces and can collide.
         """
-        items = _summarize(self.pending_tools, now) + self.task_summary(now)
-        # _summarize orders oldest first, i.e. by descending age; sorting on the
-        # ascending age would put the newest item first.
-        items.sort(key=lambda item: item["age_seconds"], reverse=True)
-        return items
+        items = [
+            (uid, name, started) for uid, (name, started) in self.pending_tools.items()
+        ]
+        items += [
+            (tid, "background_task", started)
+            for tid, started in self.pending_tasks.items()
+        ]
+        # Sort before rounding ages, which can hide the order of close starts.
+        return [
+            {"id": uid, "name": name, "age_seconds": round(now - started, 1)}
+            for uid, name, started in sorted(items, key=lambda item: item[2])
+        ]
 
     def task_summary(self, now: float) -> list[dict[str, Any]]:
         """Pending background tasks, oldest first."""
@@ -447,7 +454,13 @@ def run_watchdog(
                     break
                 time.sleep(min(config.poll, 0.1))
                 continue
-            if result_at is not None and now - result_at >= config.grace:
+            if (
+                result_at is not None
+                and now - result_at >= config.grace
+                and lines.empty()
+            ):
+                # A buffered continuation may clear the result or open a task;
+                # observe it before declaring that only the process exit hung.
                 trip = "post_result"
                 reason = f"'result' event seen but process still running after {config.grace:g}s"
                 break

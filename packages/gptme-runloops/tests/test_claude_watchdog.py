@@ -39,7 +39,7 @@ MODULE_PATH = Path(claude_watchdog.__file__)
 # {"on_term_emit": event} emits one line from the SIGTERM handler, then exits,
 # {"grandchild": pidfile} starts a long sleeper in the same process group,
 # {"stubborn_grandchild": pidfile} starts one that ignores SIGTERM,
-# {"orphan_emit": [event, delay]} writes from a descendant after the leader exits,
+
 # {"bulk": n} prints n 1 KiB lines, {"close_stdout": true} closes stdout,
 # {"exit": code} exits.
 STUBBORN = (
@@ -87,22 +87,7 @@ for step in json.loads(sys.argv[1]):
         for _ in range(step["bulk"]):
             sys.stdout.write("x" * 1023 + "\n")
         sys.stdout.flush()
-    elif "orphan_emit" in step:
-        # An orphan that inherits our stdout writes one event after we are gone,
-        # so it reaches the watchdog only through the post-exit drain.
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "import json, sys, time; time.sleep(float(sys.argv[2])); "
-                    "sys.stdout.write(json.dumps(json.loads(sys.argv[1])) + '\\n'); "
-                    "sys.stdout.flush()"
-                ),
-                json.dumps(step["orphan_emit"][0]),
-                str(step["orphan_emit"][1]),
-            ]
-        )
+
     elif "close_stdout" in step:
         sys.stdout.close()
         os.close(1)
@@ -848,16 +833,42 @@ def test_cli_signal_stops_session_group(session_script: Path, tmp_path: Path) ->
 
 @pytest.mark.parametrize("is_error", [False, True])
 def test_natural_exit_reports_result_observed_while_draining(
-    session_script: Path, tmp_path: Path, is_error: bool
+    session_script: Path,
+    tmp_path: Path,
+    is_error: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The session exits before its last line reaches the loop: an orphan that
-    # inherited stdout writes the result after the parent is gone, so the result
-    # is only observed in the drain. With no trip there is nothing to protect,
-    # and that post-drain state is the session's own last word: the verdict must
-    # report it instead of the state at the moment the loop stopped.
+    # Hold the real stdout reader until run_watchdog joins it after the loop.
+    # The real child exits with its result still in the pipe, guaranteeing that
+    # only the drain observes it, regardless of process scheduling.
+    release_reader = threading.Event()
+
+    class DrainOnlyReader(threading.Thread):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            target = kwargs["target"]
+            self.is_reader = target.__name__ == "reader"
+            if self.is_reader:
+
+                def delayed_reader() -> None:
+                    assert release_reader.wait(timeout=10)
+                    target()
+
+                kwargs["target"] = delayed_reader
+            super().__init__(*args, **kwargs)
+
+        def join(self, timeout: float | None = None) -> None:
+            if self.is_reader:
+                release_reader.set()
+            super().join(timeout)
+
+    monkeypatch.setattr(
+        claude_watchdog,
+        "threading",
+        types.SimpleNamespace(Thread=DrainOnlyReader, Event=threading.Event),
+    )
     plan = [
         {"emit": init()},
-        {"orphan_emit": [result(is_error=is_error), 0.2]},
+        {"emit": result(is_error=is_error)},
         {"exit": int(is_error)},
     ]
     code, verdict, out, _ = run(session_script, tmp_path, plan)
@@ -871,20 +882,26 @@ def test_natural_exit_reports_result_observed_while_draining(
     assert json.loads(out.decode().splitlines()[-1]) == result(is_error=is_error)
 
 
-def test_pending_summary_is_oldest_first_across_kinds() -> None:
+@pytest.mark.parametrize("oldest_started,newest_started", [(1.0, 5.0), (5.01, 5.04)])
+def test_pending_summary_is_oldest_first_across_kinds(
+    oldest_started: float, newest_started: float
+) -> None:
     # The reason names the oldest work first; a newer tool call must not sort
     # ahead of an older background task.
     state = StreamState()
-    state.observe(json.dumps(tool_use("toolu_new")), now=5.0)
+    state.observe(json.dumps(tool_use("toolu_new")), now=newest_started)
     state.observe(
         json.dumps(
             {"type": "system", "subtype": "task_started", "task_id": "task_old"}
         ),
-        now=1.0,
+        now=oldest_started,
     )
     summary = state.pending_summary(now=10.0)
     assert [item["id"] for item in summary] == ["task_old", "toolu_new"]
-    assert [item["age_seconds"] for item in summary] == [9.0, 5.0]
+    assert [item["age_seconds"] for item in summary] == [
+        round(10.0 - oldest_started, 1),
+        round(10.0 - newest_started, 1),
+    ]
 
 
 @pytest.mark.parametrize("oldest_kind", ["tool", "task"])
@@ -912,3 +929,69 @@ def test_pending_reason_names_oldest_work_first(
     assert [p["id"] for p in verdict["pending_tasks"]] == ["task1"]
     first, second = ("tool1", "task1") if oldest_kind == "tool" else ("task1", "tool1")
     assert verdict["reason"].index(first) < verdict["reason"].index(second)
+
+
+@pytest.mark.parametrize("continuation_kind", ["assistant", "task"])
+def test_queued_continuation_is_read_before_post_result_trip(
+    session_script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    continuation_kind: str,
+) -> None:
+    config = WatchdogConfig(
+        idle_free=2.0, idle_tooled=2.0, grace=0.2, kill_after=0.5, poll=0.01
+    )
+
+    class PausedQueue(queue.Queue):
+        """Resume supervision past grace with a continuation already buffered."""
+
+        saw_result = False
+        paused = False
+
+        def get(self, block: bool = True, timeout: float | None = None) -> Any:
+            if block and self.saw_result and not self.paused:
+                with self.not_empty:
+                    assert self.not_empty.wait_for(lambda: self._qsize() > 0, timeout=5)
+                self.paused = True
+                time.sleep(config.grace * 2)
+                raise queue.Empty
+            raw = super().get(block=block, timeout=timeout)
+            if raw is not None and json.loads(raw).get("type") == "result":
+                self.saw_result = True
+            return raw
+
+    buffered = PausedQueue()
+    made: list[Any] = []
+
+    def make_queue() -> Any:
+        q = buffered if not made else queue.Queue()
+        made.append(q)
+        return q
+
+    monkeypatch.setattr(
+        claude_watchdog,
+        "queue",
+        types.SimpleNamespace(Queue=make_queue, Empty=queue.Empty),
+    )
+    continuation = (
+        text("continued")
+        if continuation_kind == "assistant"
+        else {"type": "system", "subtype": "task_started", "task_id": "bg1"}
+    )
+    plan = [
+        {"emit": init()},
+        {"emit": result()},
+        {"sleep": 0.05},
+        {"emit": continuation},
+        {"sleep": 0.8},
+        {"emit": {"type": "system", "subtype": "task_notification", "task_id": "bg1"}},
+        {"emit": result()},
+        {"exit": 0},
+    ]
+    code, verdict, out, _ = run(session_script, tmp_path, plan, config)
+
+    assert buffered.paused
+    assert code == 0
+    assert verdict["trip"] is None
+    assert verdict["events"] == 5
+    assert json.loads(out.decode().splitlines()[-1]) == result()
