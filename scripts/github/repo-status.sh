@@ -454,7 +454,8 @@ _personal_repos() {
         return
     fi
     auth_user=$(gh api user -q .login 2>/dev/null || true)
-    if [ -n "$auth_user" ] && [ "${auth_user,,}" = "${user,,}" ]; then
+    if [ -n "$auth_user" ] && jq -ne --arg auth_user "$auth_user" --arg user "$user" \
+        '($auth_user | ascii_downcase) == ($user | ascii_downcase)' >/dev/null; then
         repos=$(gh api --paginate 'user/repos?affiliation=owner&sort=pushed&per_page=100' \
             | jq -s 'add') || return
     else
