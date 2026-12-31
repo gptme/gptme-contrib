@@ -446,9 +446,7 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
                     "text": text[tokens[run[0]].start : token.end],
                     "literals": literals,
                     "entries": [
-                        i
-                        for i, spec in enumerate(specs)
-                        if any(t in run for t in spec.tokens)
+                        i for i, spec in enumerate(specs) if spec.tokens[0] in run
                     ],
                 }
             )

@@ -783,6 +783,18 @@ class TestLocalProvider:
             assert "`src/a,b.py`" in files[0].content
             assert "literal content" not in files[0].content
 
+    def test_search_finish_ambiguity_preserves_prior_range_continuation(self, tmp_path):
+        (tmp_path / "a.py").write_text("one\ntwo\nthree\n", encoding="utf-8")
+        (tmp_path / "b,c.py").write_text("literal\n", encoding="utf-8")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value="<tool_call>finish a.py:1, 3,b,c.py</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        by_path = {f.path: f.content for f in files}
+        assert by_path["a.py"] == "one\n\nthree\n"
+        assert by_path["b,c.py"].startswith("# Ambiguous finish entry")
+
     def test_search_finish_ambiguity_leaves_other_entries_alone(self, tmp_path):
         (tmp_path / "a,b.py").write_text("literal\n")
         (tmp_path / "b.py").write_text("b1\nb2\n")
