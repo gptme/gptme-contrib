@@ -801,7 +801,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                 "--jq",
                 ".data.repository.pullRequest.reviews.nodes[] | "
                 "select(.submittedAt != null) | "
-                "{by: .author.login, body, at: (.lastEditedAt // .submittedAt)}",
+                "{by: .author.login, body, at: ([.lastEditedAt, .submittedAt] | max)}",
             )
             # gh pr view omits comment edit times. Review summaries are edited
             # in place, so use REST's updated_at for both kinds of comment.

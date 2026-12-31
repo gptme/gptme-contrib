@@ -951,13 +951,39 @@ def test_edited_submitted_review_starts_again(pr, tries):
 
 
 @_needs_jq
-def test_pending_review_does_not_restart_the_count(pr, tries):
+@pytest.mark.parametrize("own_push_last", [False, True])
+def test_submitting_an_edited_draft_review_starts_again(pr, tries, own_push_last):
+    """Submission is new feedback even when the draft's edit timestamp is old."""
+    draft = {
+        "author": {"login": "reviewer"},
+        "body": "please fix this too",
+        "submittedAt": None,
+        "lastEditedAt": pr._now(),
+    }
+    pr.reviews.append(draft)
+    pr._save(draft["lastEditedAt"])
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    if not own_push_last:
+        pr.push("bot")
+    draft["submittedAt"] = pr._now()
+    pr._save(draft["submittedAt"])
+    if own_push_last:
+        pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+@pytest.mark.parametrize("edited", [False, True])
+def test_pending_review_does_not_restart_the_count(pr, tries, edited):
     pr.reviews.append(
         {
             "author": {"login": "reviewer"},
             "body": "draft",
             "submittedAt": None,
-            "lastEditedAt": None,
+            "lastEditedAt": pr._now() if edited else None,
         }
     )
     pr._save(pr._now())
