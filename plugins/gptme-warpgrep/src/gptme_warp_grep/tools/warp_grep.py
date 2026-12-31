@@ -141,6 +141,7 @@ grep 'TODO' .
 Submit final answer with all relevant code locations.
 - Include generous line ranges—don't be stingy with context
 - Ranges are comma-separated: `file.py:10-30,50-60`
+- Separate files with spaces or commas. Backtick-quote filenames containing commas: `src/a,b.py`:1-3
 - ALWAYS include import statements at the top of files (usually lines 1-20)
 - If code spans multiple files, include ALL of them
 - Small files can be returned in full
@@ -298,13 +299,14 @@ def _to_extended_regex(pattern: str) -> str:
     for token in re.findall(
         r"\\.|\[:[a-z]+:\]|\[\^?\]?|\{\d+(?:,\d*)?\}|.", pattern, re.DOTALL
     ):
-        if not inside and token in ("?", "+", "*") and quantified:
+        is_quantifier = not inside and (
+            token in ("?", "+", "*") or bool(re.fullmatch(r"\{\d+(?:,\d*)?\}", token))
+        )
+        if is_quantifier and quantified:
             raise ValueError(
                 f"unsupported quantifier modifier {token!r} in ERE fallback"
             )
-        quantified = not inside and (
-            token in ("?", "+", "*") or bool(re.fullmatch(r"\{\d+(?:,\d*)?\}", token))
-        )
+        quantified = is_quantifier
         if token.startswith("\\") and token[1:] not in in_class:
             if inside or len(token) != 2 or token[1] not in r"\.^$*+?{}[]()|-":
                 raise ValueError(f"unsupported escape {token!r} in ERE fallback")
@@ -326,7 +328,7 @@ def _parse_finish_files(text: str) -> list[dict]:
     specs: list[str] = []
     separator = ""
     # A comma separates files unless it continues an existing numeric range list.
-    for token in re.finditer(r"([^,\s]+)([,\s]*)", text):
+    for token in re.finditer(r"(`[^`]+`[^,\s]*|[^,\s]+)([,\s]*)", text):
         spec = token[1].strip("`")
         if (
             "," in separator

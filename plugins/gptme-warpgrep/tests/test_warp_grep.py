@@ -432,6 +432,17 @@ class TestLocalProvider:
             assert result["error"].startswith("search failed, results unknown:")
             assert "unsupported quantifier modifier" in result["error"]
 
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("pattern", ["a+{2}", "a{1,2}{2}"])
+    def test_grep_rejects_stacked_interval_quantifiers(self, tmp_path, pattern):
+        (tmp_path / "app.py").write_text("a\naa\naaaa\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert result["lines"] == []
+        assert result["error"].startswith("search failed, results unknown:")
+        assert "unsupported quantifier modifier" in result["error"]
+
     @pytest.mark.parametrize("suffix", [".", ")", ";", "]", "'", '"', "`,"])
     @pytest.mark.parametrize("ranges", ["2-3", "1,3", "1, 3"])
     def test_search_finish_accepts_punctuation_after_ranges(
@@ -480,6 +491,22 @@ class TestLocalProvider:
         ):
             files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
         assert [(f.path, f.content.strip()) for f in files] == expected
+
+    @pytest.mark.parametrize(
+        "spec", ["`src/a,b.py`:1-3", "`src/a,b.py:1-3`", "`src/a,b.py`"]
+    )
+    def test_search_finish_with_quoted_comma_filename(self, tmp_path, spec):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src/a,b.py").write_text("a1\na2\na3\n")
+        (tmp_path / "b.py").write_text("wrong file\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [(f.path, f.content.strip()) for f in files] == [
+            ("src/a,b.py", "a1\na2\na3")
+        ]
 
     def test_finish_with_a_number_as_file_name(self):
         calls = parse_tool_calls("<tool_call>finish a.py, 2024</tool_call>")
