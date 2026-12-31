@@ -53,6 +53,12 @@ def _codex_exec(command: str) -> list[dict]:
     return _codex({"type": "custom_tool_call", "name": "exec", "input": source})
 
 
+def _codex_write_stdin(command: str) -> list[dict]:
+    """A command typed into a shell Codex already started with exec_command."""
+    arguments = json.dumps({"session_id": 1, "chars": command + "\n"})
+    return _codex({"type": "function_call", "name": "write_stdin", "arguments": arguments})
+
+
 def _grok(command: str) -> list[dict]:
     return [
         {"type": "available_commands", "sessionId": "s1", "commands": []},
@@ -85,6 +91,7 @@ def _copilot(command: str) -> list[dict]:
         (_agy, "agy"),
         (_codex_function, "codex"),
         (_codex_exec, "codex"),
+        (_codex_write_stdin, "codex"),
         (_copilot, "copilot"),
         (_grok, "grok"),
     ],
