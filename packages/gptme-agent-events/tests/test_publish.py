@@ -527,3 +527,16 @@ def test_commit_is_not_published_when_git_does_not_answer(tmp_path, monkeypatch)
     pub.tick()
     assert rows[-1]["milestone_kind"] is None
     assert rows[-1]["private_commits_1h"] == 1
+
+
+def test_commit_is_not_published_when_git_refuses_the_checkout(tmp_path, monkeypatch):
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")  # "dubious ownership"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    pub, rows, _clock, _ = make(public=("example/public-a",))
+    detail = {"repo": "example/public-a", "sha": "0" * 40, "dir": str(tmp_path)}
+    pub.handle(ev("commit", detail=detail))
+    pub.tick()
+    assert rows[-1]["milestone_kind"] is None

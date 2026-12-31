@@ -246,7 +246,8 @@ gptme-agent-events tail | gptme-agent-events publish --agent bob --dry-run
 
 A commit is published only if its SHA is in the checkout it was reported from.
 The publisher looks at that path on its own host. If a peer's path also exists
-there as a checkout without that commit, the commit is only counted, not linked.
+there without that commit, or git may not open it, the commit is only counted,
+not linked.
 
 `--token-cmd` prints an access token for the account that owns the agents in
 `public_agents`; it is re-run when the token expires. `GITHUB_TOKEN`, if set,

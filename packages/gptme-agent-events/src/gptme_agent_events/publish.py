@@ -40,39 +40,29 @@ LANDINGS = ("commit", "push", "pr_open")
 
 
 def _commit_in_checkout(directory: object, sha: object) -> bool:
-    """False when ``directory`` is a checkout that does not show it has ``sha``.
+    """False when ``directory`` exists here but git does not confirm it has ``sha``.
 
     A commit is only forwarded under the repository its own checkout names, so
-    a SHA that is not in that checkout is not published. Without a dir, a SHA or
-    a checkout to look in there is nothing to compare, so the answer is True.
-    Once there is a checkout, only a clear yes counts: a timeout or an ambiguous
-    SHA is False, because a missing milestone is better than one filed under the
-    wrong repository.
+    a SHA that is not in that checkout is not published. Without a SHA or a
+    directory on this host there is nothing to compare, so the answer is True.
+    Otherwise only a clear yes counts: a timeout, an ambiguous SHA or a checkout
+    git refuses to open (another owner) is False, because a missing milestone is
+    better than one filed under the wrong repository.
     """
     if not isinstance(directory, str) or not isinstance(sha, str):
         return True
     if not os.path.isdir(directory):
         return True
-
-    def git(*args: str) -> int | None:
-        try:
-            return subprocess.run(
-                ["git", "-C", directory, *args],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            ).returncode
-        except (OSError, subprocess.SubprocessError):
-            return None
-
-    is_checkout = git("rev-parse", "--git-dir")
-    if is_checkout is None:
-        return False  # no answer from git, so nothing to vouch for the SHA
-    if is_checkout != 0:
-        return True  # not a checkout we can inspect: do not suppress
-    # The directory is a git checkout, so a missing/ambiguous object means the
-    # SHA did not come from it.
-    return git("cat-file", "-e", f"{sha}^{{commit}}") == 0
+    try:
+        result = subprocess.run(
+            ["git", "-C", directory, "cat-file", "-e", f"{sha}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 def _iso(epoch: float) -> str:
