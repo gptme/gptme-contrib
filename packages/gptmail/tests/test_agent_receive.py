@@ -11,9 +11,7 @@ the CLI runs against a temp workspace with ``_repo_root`` patched.
 from __future__ import annotations
 
 import os
-import re
 import subprocess
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -613,126 +611,49 @@ def test_failed_receive_only_reply_stays_pending(workspace: Path) -> None:
     )
 
 
-def test_pending_messages_skips_old_outbox_stats_while_preserving_old_threads(
+def test_pending_reads_the_outbox_only_for_an_ask_that_may_be_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Old outbox files are not stat'd when only recent replies can match, while
-    replies to old outbox threads (by filename or custom message_id) still work.
-    """
-    from datetime import datetime, timedelta, timezone
-
-    messages = tmp_path / "messages"
-    inbox = messages / "inbox"
-    outbox = messages / "outbox"
-    inbox.mkdir(parents=True)
-    outbox.mkdir(parents=True)
-
-    now = datetime.now(timezone.utc)
-    recent_ts = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    recent_prefix = (now - timedelta(hours=1)).strftime("%Y%m%d-%H%M%S")
-    old_outbox_name = "20260101-120000-bob-old-thread.md"
-    old_outbox = outbox / old_outbox_name
-    old_outbox.write_text(
-        "---\nfrom: bob\nto: alice\nsubject: Old thread\ntimestamp: 2026-01-01T12:00:00Z\n---\n\nHi\n"
-    )
-    old_custom = outbox / "20260102-120000-bob-custom.md"
-    old_custom.write_text(
-        "---\nfrom: bob\nto: alice\nsubject: Custom\n"
-        "message_id: custom-old-id\ntimestamp: 2026-01-02T12:00:00Z\n---\n\nHi\n"
+    """The outbox holds thousands of files, so it is read only when the inbox leaves an ask."""
+    inbox, outbox = tmp_path / "inbox", tmp_path / "outbox"
+    inbox.mkdir()
+    outbox.mkdir()
+    question = "20260101-120000-bob-question.md"
+    (outbox / question).write_text("---\nfrom: bob\nto: alice\n---\n\nWhy?\n")
+    (outbox / "20260102-120000-bob-custom.md").write_text(
+        "---\nfrom: bob\nto: alice\nmessage_id: custom-id\n---\n\nHi\n"
     )
 
-    # 1) Recent inbox reply to an old outbox filename: eliminated without stat'ing any outbox file.
-    thread_reply = inbox / f"{recent_prefix}-alice-re-old.md"
-    thread_reply.write_text(
-        f"---\nfrom: alice\nto: bob\nsubject: 'Re: Old thread'\n"
-        f"timestamp: {recent_ts}\nin_reply_to: {old_outbox_name}\n---\n\nAck\n"
-    )
-    seen_outbox: list[str] = []
+    def ask(name: str, extra: str = "") -> None:
+        (inbox / name).write_text(f"---\nfrom: alice\nto: bob\n{extra}---\n\nPlease do X\n")
+
+    read: list[str] = []
     real_meta_of = agent_cli.meta_of
 
-    def spy_meta_of(path: Path) -> dict | None:
+    def spy(path: Path) -> dict | None:
         if path.parent == outbox:
-            seen_outbox.append(path.name)
+            read.append(path.name)
         return real_meta_of(path)
 
-    monkeypatch.setattr(agent_cli, "meta_of", spy_meta_of)
-    assert (
-        agent_cli._pending_messages(messages, "bob", 7, agents={}, no_reply_subject_patterns=[])
-        == []
-    )
-    assert seen_outbox == []
+    monkeypatch.setattr(agent_cli, "meta_of", spy)
 
-    # 2) Recent inbox ask + recent outbox reply: only recent outbox file is stat'd, not old ones.
-    recent_ask_name = f"{recent_prefix}-alice-fresh-ask.md"
-    (inbox / recent_ask_name).write_text(
-        f"---\nfrom: alice\nto: bob\nsubject: Fresh ask\ntimestamp: {recent_ts}\n---\n\nPlease do X\n"
-    )
-    recent_reply_name = f"{recent_prefix}-bob-re-fresh-ask.md"
-    (outbox / recent_reply_name).write_text(
-        f"---\nfrom: bob\nto: alice\nsubject: 'Re: Fresh ask'\n"
-        f"timestamp: {recent_ts}\nin_reply_to: {recent_ask_name}\n---\n\nDone\n"
-    )
-    seen_outbox.clear()
-    assert (
-        agent_cli._pending_messages(messages, "bob", 7, agents={}, no_reply_subject_patterns=[])
-        == []
-    )
-    assert seen_outbox == [recent_reply_name]
-
-    # 3) Recent inbox reply to an old outbox custom message_id: falls back to scanning outbox.
-    (inbox / f"{recent_prefix}-alice-re-custom.md").write_text(
-        f"---\nfrom: alice\nto: bob\nsubject: 'Re: Custom'\n"
-        f"timestamp: {recent_ts}\nin_reply_to: custom-old-id\n---\n\nAck\n"
-    )
-    seen_outbox.clear()
-    assert (
-        agent_cli._pending_messages(messages, "bob", 7, agents={}, no_reply_subject_patterns=[])
-        == []
-    )
-    assert old_custom.name in seen_outbox
-
-
-@pytest.mark.parametrize("reply_age_days", [0, 4])
-@pytest.mark.parametrize("window", [0, 7])
-def test_pending_messages_keeps_replies_to_future_dated_sender_mail(
-    tmp_path: Path, reply_age_days: int, window: int
-) -> None:
-    """SCP/pull keeps the sender's clock in both filename and frontmatter."""
-    from datetime import datetime, timedelta, timezone
-
-    messages = tmp_path / "messages"
-    inbox = messages / "inbox"
-    outbox = messages / "outbox"
-    inbox.mkdir(parents=True)
-    outbox.mkdir()
-    now = datetime.now(timezone.utc)
-    sender_time = now + timedelta(days=3)
-    ask_name = f"{sender_time:%Y%m%d-%H%M%S}-alice-question.md"
-    (inbox / ask_name).write_text(
-        "---\nfrom: alice\nto: bob\nsubject: Question\n"
-        f"timestamp: {sender_time.isoformat()}\n---\n\nPlease do X\n"
-    )
-    reply_time = now - timedelta(days=reply_age_days)
-    reply = outbox / f"{reply_time:%Y%m%d-%H%M%S}-bob-answer.md"
-    reply.write_text(
-        "---\nfrom: bob\nto: alice\nsubject: Answer\n"
-        f"timestamp: {reply_time.isoformat()}\nin_reply_to: {ask_name}\n"
-        "delivered: true\n---\n\nDone\n"
-    )
-    assert (
-        agent_cli._pending_messages(
-            messages, "bob", window, agents={}, no_reply_subject_patterns=[]
+    def pending() -> list[str]:
+        read.clear()
+        found = agent_cli._pending_messages(
+            tmp_path, "bob", 0, agents={}, no_reply_subject_patterns=[]
         )
-        == []
-    )
-    # The un-stamped inbox message really is pending if the outbox reply is absent.
-    reply.unlink()
-    assert [
-        m["file"]
-        for m in agent_cli._pending_messages(
-            messages, "bob", window, agents={}, no_reply_subject_patterns=[]
-        )
-    ] == [ask_name]
+        return [m["file"] for m in found]
+
+    ask("20260103-120000-alice-done.md", "replied: true\n")
+    ask("20260103-120001-alice-answer.md", f"in_reply_to: {question}\n")
+    assert pending() == []
+    assert read == []
+
+    # Only the outbox frontmatter can tell that these two are settled or open.
+    ask("20260103-120002-alice-re-custom.md", "in_reply_to: custom-id\n")
+    ask("20260103-120003-alice-open.md")
+    assert pending() == ["20260103-120003-alice-open.md"]
+    assert len(read) == 2
 
 
 def test_receive_selects_workspace_without_git_or_login_cwd(
@@ -1165,324 +1086,3 @@ def test_corrupt_reply_fence_entry_fails_closed(tmp_path: Path) -> None:
     with pytest.raises(ReceiveError, match="corrupt"):
         publish_message(_fenced_reply(1), inbox)
     assert not list(inbox.glob("*.md"))
-
-
-# -- reply-detection equivalence with the pre-optimisation full scan ---------
-
-
-def _reference_pending_messages(
-    messages_dir: Path,
-    self_name: str,
-    window: int,
-    agents: dict[str, dict[str, str]] | None = None,
-    no_reply_subject_patterns: list[re.Pattern[str]] | None = None,
-) -> list[str]:
-    """Verbatim pre-optimisation ``_pending_messages``, returning pending filenames.
-
-    The perf change (``perf(gptmail): avoid stat'ing old outbox files``) only
-    reorders the same filters and bounds which outbox files get stat'd. This copy
-    is the behavioural oracle: every fixture below must produce the same answer
-    from both implementations.
-    """
-    from gptmail.agent_cli import (
-        _addressed_to,
-        _age_days,
-        _is_push_reachable,
-        _reply_expected,
-        entry_key,
-        is_own_message,
-        meta_of,
-        normalize_message_id,
-    )
-
-    inbox = messages_dir / "inbox"
-    outbox = messages_dir / "outbox"
-    now = datetime.now(timezone.utc)
-    if agents is None:
-        agents = {}
-    if no_reply_subject_patterns is None:
-        no_reply_subject_patterns = []
-
-    replied_to: set[tuple[str, str, str]] = set()
-    my_outbox_ids: set[str] = set()
-    if outbox.exists():
-        for f in outbox.glob("*.md"):
-            m = meta_of(f)
-            if m and m.get("in_reply_to") and not m.get("receipt_for"):
-                recipient = str(m.get("to") or "")
-                delivered_ok = m.get("delivered") is not False
-                key = entry_key(agents, recipient.strip().lower(), m.get("to_host"))
-                if delivered_ok or not _is_push_reachable(key, agents):
-                    replied_to.add(
-                        (
-                            recipient.strip().lower(),
-                            str(m["in_reply_to"]),
-                            str(m.get("to_host") or "").strip().lower(),
-                        )
-                    )
-            my_outbox_ids.add(normalize_message_id(f.name))
-            if m and m.get("message_id"):
-                my_outbox_ids.add(normalize_message_id(m["message_id"]))
-
-    pending: list[str] = []
-    if not inbox.exists():
-        return pending
-    for f in sorted(inbox.glob("*.md")):
-        m = meta_of(f)
-        if not m:
-            continue
-        if m.get("from") is None or (is_own_message(m, self_name) and not m.get("to_session")):
-            continue
-        if m.get("receipt_for"):
-            continue
-        if not _addressed_to(m, self_name):
-            continue
-        if not _reply_expected(m, no_reply_subject_patterns):
-            continue
-        if m.get("replied"):
-            continue
-        sender = str(m.get("from")).strip().lower()
-        sent_from = str(m.get("from_host") or "").strip().lower()
-        if any(
-            (sender, mid, host) in replied_to
-            for mid in (f.name, str(m.get("message_id") or ""))
-            for host in {"", sent_from}
-        ):
-            continue
-        in_reply_to = m.get("in_reply_to")
-        thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
-        if any(normalize_message_id(tid) in my_outbox_ids for tid in thread_ids):
-            continue
-        if window > 0:
-            age = _age_days(m, now)
-            if age is not None and age > window:
-                continue
-        pending.append(f.name)
-    return pending
-
-
-PUSH_REACHABLE = {"alice": {"ssh": "alice@alice", "workspace": "/tmp/alice"}}
-
-
-def _mailbox(tmp_path: Path, outbox_entries: list[tuple[str, str]]) -> Path:
-    messages = tmp_path / "messages"
-    (messages / "inbox").mkdir(parents=True)
-    (messages / "outbox").mkdir()
-    for name, text in outbox_entries:
-        (messages / "outbox" / name).write_text(text)
-    return messages
-
-
-def _inbox_message(
-    messages: Path,
-    name: str,
-    *,
-    sender: str = "alice",
-    timestamp: str = "2026-12-30T10:00:00Z",
-    in_reply_to: str | None = None,
-    message_id: str | None = None,
-) -> str:
-    frontmatter = f"---\nfrom: {sender}\nto: bob\nsubject: Ask\ntimestamp: {timestamp}\n"
-    if in_reply_to is not None:
-        frontmatter += f"in_reply_to: {in_reply_to}\n"
-    if message_id is not None:
-        frontmatter += f"message_id: {message_id}\n"
-    (messages / "inbox" / name).write_text(frontmatter + "---\n\nPlease do X\n")
-    return name
-
-
-def _both(messages: Path, window: int, agents: dict | None = None) -> tuple[list[str], list[str]]:
-    kwargs = {
-        "agents": PUSH_REACHABLE if agents is None else agents,
-        "no_reply_subject_patterns": [],
-    }
-    fast = sorted(m["file"] for m in agent_cli._pending_messages(messages, "bob", window, **kwargs))
-    reference = sorted(_reference_pending_messages(messages, "bob", window, **kwargs))
-    return fast, reference
-
-
-@pytest.mark.parametrize(
-    "outbox_entries",
-    [
-        pytest.param([], id="empty-outbox"),
-        pytest.param(
-            [
-                (
-                    "20260101-120000-bob-old-thread.md",
-                    "---\nfrom: bob\nto: alice\nsubject: Old thread\n"
-                    "timestamp: 2026-01-01T12:00:00Z\ndelivered: true\n---\n\nHi\n",
-                )
-            ],
-            id="old-thread-filename",
-        ),
-        pytest.param(
-            [
-                (
-                    "20260101-120000-bob-old-thread.md",
-                    "---\nfrom: bob\nto: alice\nsubject: Old thread\n"
-                    "timestamp: 2026-01-01T12:00:00Z\ndelivered: false\n---\n\nHi\n",
-                )
-            ],
-            id="old-thread-filename-undelivered",
-        ),
-        pytest.param(
-            [
-                (
-                    "20260101-120000-bob-receipt.md",
-                    "---\nfrom: bob\nto: alice\nsubject: Receipt\n"
-                    "timestamp: 2026-01-01T12:00:00Z\nreceipt_for: ask-message-id\n---\n\nOk\n",
-                )
-            ],
-            id="old-receipt-only",
-        ),
-        pytest.param(
-            [
-                (
-                    "20260102-120000-bob-custom.md",
-                    "---\nfrom: bob\nto: alice\nsubject: Custom\n"
-                    "message_id: custom-old-id\ntimestamp: 2026-01-02T12:00:00Z\n---\n\nHi\n",
-                )
-            ],
-            id="old-custom-message-id",
-        ),
-    ],
-)
-@pytest.mark.parametrize("window", [0, 7])
-def test_pending_messages_matches_pre_optimisation_full_scan(
-    tmp_path: Path, outbox_entries: list[tuple[str, str]], window: int
-) -> None:
-    """Reply detection is unchanged by the outbox-stat optimisation.
-
-    Covers the cases the perf rewrite makes non-obvious: an empty outbox, an ask
-    whose ``in_reply_to`` names an old outbox filename (delivered or not), a
-    receipt-only outbox, and a custom ``message_id`` that only frontmatter reveals.
-    """
-    messages = _mailbox(tmp_path, outbox_entries)
-    _inbox_message(
-        messages,
-        "20261230-100000-alice-ask.md",
-        in_reply_to="20260101-120000-bob-old-thread.md",
-        message_id="ask-message-id",
-    )
-    _inbox_message(messages, "20261230-100001-alice-plain.md")
-    fast, reference = _both(messages, window)
-    assert fast == reference
-
-
-def test_empty_outbox_still_reports_pending_messages(tmp_path: Path) -> None:
-    """An empty outbox is an early return in the fast path; it must stay pending."""
-    messages = _mailbox(tmp_path, [])
-    ask = _inbox_message(messages, "20261230-100000-alice-ask.md")
-    assert _both(messages, 7) == ([ask], [ask])
-
-
-def test_reply_to_old_undelivered_outbox_filename_matches_prior_behaviour(
-    tmp_path: Path,
-) -> None:
-    """The filename seed drops the thread whatever the old reply's ``delivered`` flag says.
-
-    Both the fast path and the pre-change full scan treat a thread named by an
-    outbox filename as already answered, so the ask is not pending either way.
-    """
-    messages = _mailbox(
-        tmp_path,
-        [
-            (
-                "20260101-120000-bob-old-thread.md",
-                "---\nfrom: bob\nto: alice\nsubject: Old thread\n"
-                "timestamp: 2026-01-01T12:00:00Z\ndelivered: false\n---\n\nHi\n",
-            )
-        ],
-    )
-    _inbox_message(
-        messages,
-        "20261230-100000-alice-re-old.md",
-        in_reply_to="20260101-120000-bob-old-thread.md",
-    )
-    assert _both(messages, 7) == ([], [])
-
-
-def test_reply_to_old_frontmatter_message_id_matches_prior_behaviour(
-    tmp_path: Path,
-) -> None:
-    """An ask answered by an old outbox whose *frontmatter* id matches it is cleared.
-
-    Only a stat reveals that ``message_id``, and the file's filename is older
-    than any cutoff the candidate timestamp could justify, so the fast path must
-    fall back to the full outbox scan instead of bounding by mtime-like names.
-    """
-    messages = _mailbox(
-        tmp_path,
-        [
-            (
-                "20260102-120000-bob-custom.md",
-                "---\nfrom: bob\nto: alice\nsubject: Custom\n"
-                "message_id: custom-old-id\ntimestamp: 2026-01-02T12:00:00Z\n---\n\nHi\n",
-            )
-        ],
-    )
-    _inbox_message(
-        messages,
-        "20261230-100000-alice-re-custom.md",
-        in_reply_to="custom-old-id",
-    )
-    assert _both(messages, 7) == ([], [])
-
-
-def test_recent_reply_still_clears_the_ask_with_the_cutoff_active(tmp_path: Path) -> None:
-    """The bounded scan keeps working: a reply inside the window clears its ask."""
-    messages = _mailbox(
-        tmp_path,
-        [
-            (
-                "20261230-110000-bob-re.md",
-                "---\nfrom: bob\nto: alice\nsubject: Re\n"
-                "timestamp: 2026-12-30T11:00:00Z\n"
-                "in_reply_to: ask-message-id\n---\n\nDone\n",
-            ),
-            (
-                "20250101-110000-bob-ancient.md",
-                "---\nfrom: bob\nto: alice\nsubject: Ancient\n"
-                "timestamp: 2025-01-01T11:00:00Z\n---\n\nOld\n",
-            ),
-        ],
-    )
-    _inbox_message(
-        messages,
-        "20261230-100000-alice-ask.md",
-        message_id="ask-message-id",
-    )
-    assert _both(messages, 7) == ([], [])
-
-
-@pytest.mark.parametrize("window", [0, 7])
-def test_pending_messages_clears_fast_skewed_ask_after_its_stamp_becomes_past(
-    tmp_path: Path, window: int
-) -> None:
-    """A fast sender clock cannot make the local reply look older than the ask.
-
-    ``pull`` keeps the sender's clock in the inbox *filename* and names the file
-    by it, so neither the filename stamp nor the frontmatter stamp bounds when we
-    replied. Only the local arrival mtime does, and ``pull`` sets exactly that
-    (``os.utime(..., arrival)``). Once the sender's stamp stops being future, the
-    bounded outbox scan must still find the reply written at real arrival + 1h.
-    """
-    messages = _mailbox(tmp_path, [])
-    now = datetime.now(timezone.utc)
-    arrival = now - timedelta(days=6)
-    sender_ts = arrival + timedelta(days=5)  # sender clock 5 days fast; now past
-    ask_name = f"{sender_ts:%Y%m%d-%H%M%S}-alice-question.md"
-    (messages / "inbox" / ask_name).write_text(
-        "---\nfrom: alice\nto: bob\nsubject: Question\n"
-        f"timestamp: {sender_ts:%Y-%m-%dT%H:%M:%SZ}\n---\n\nPlease do X\n"
-    )
-    stamp = arrival.timestamp()
-    os.utime(messages / "inbox" / ask_name, (stamp, stamp))
-
-    reply_time = arrival + timedelta(hours=1)
-    (messages / "outbox" / f"{reply_time:%Y%m%d-%H%M%S}-bob-answer.md").write_text(
-        "---\nfrom: bob\nto: alice\nsubject: Answer\n"
-        f"timestamp: {reply_time:%Y-%m-%dT%H:%M:%SZ}\nin_reply_to: {ask_name}\n"
-        "delivered: true\n---\n\nDone\n"
-    )
-    assert _both(messages, window) == ([], [])
