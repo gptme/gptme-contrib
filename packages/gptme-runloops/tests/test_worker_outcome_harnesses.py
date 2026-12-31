@@ -1,0 +1,91 @@
+"""The ship/engage/observe label is the same for every harness.
+
+Split from ``test_worker_records.py``, which is over the file-size limit.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from gptme_runloops.worker_records import detect_worker_outcome_subtype
+
+
+def _claude_code(cmd: str) -> dict:
+    block = {"type": "tool_use", "name": "Bash", "input": {"command": cmd}}
+    return {"type": "assistant", "message": {"content": [block]}}
+
+
+def _grok(cmd: str) -> dict:
+    return {
+        "type": "tool_call",
+        "toolCallId": "call-1",
+        "toolName": "run_terminal_command",
+        "title": "run_terminal_command",
+        "kind": "execute",
+        "status": "pending",
+        "rawInput": {"command": cmd, "description": "x"},
+        "content": [],
+        "locations": [],
+    }
+
+
+def _codex(cmd: str) -> dict:
+    payload = {
+        "type": "function_call",
+        "name": "exec_command",
+        "arguments": json.dumps({"cmd": cmd}),
+        "call_id": "call-1",
+    }
+    return {"type": "response_item", "payload": payload}
+
+
+def _codex_code_mode(cmd: str) -> dict:
+    source = (
+        f"text(await tools.exec_command({{cmd:{json.dumps(cmd)},yield_time_ms:9}}));"
+    )
+    payload = {
+        "type": "custom_tool_call",
+        "name": "exec",
+        "input": source,
+        "call_id": "call-1",
+    }
+    return {"type": "response_item", "payload": payload}
+
+
+GROK_FIRST_ROW = {"type": "available_commands", "tools": [], "commands": []}
+HARNESSES = [_claude_code, _grok, _codex, _codex_code_mode]
+
+
+def _label(tmp_path: Path, *entries: dict) -> str:
+    path = tmp_path / "trajectory.jsonl"
+    lines = [json.dumps(e) for e in entries]
+    if "payload" in entries[0]:
+        meta = {"type": "session_meta", "payload": {"id": "s", "cwd": "/"}}
+        lines.insert(0, json.dumps(meta))
+    if "toolCallId" in entries[0]:
+        lines.insert(0, json.dumps(GROK_FIRST_ROW))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return detect_worker_outcome_subtype(path)
+
+
+@pytest.mark.parametrize("entry", HARNESSES)
+@pytest.mark.parametrize(
+    ("cmd", "label"),
+    [
+        ("cd /repo && gh pr create --fill", "ship"),
+        ("git push origin HEAD", "engage"),
+        ("gh api repos/o/r/issues/5/comments -f body=hi", "engage"),
+        ("gh pr view 5 --comments", "observe"),
+        ("rg 'gh pr create' docs", "observe"),
+    ],
+)
+def test_every_harness_gets_the_same_label(tmp_path, entry, cmd, label) -> None:
+    assert _label(tmp_path, entry(cmd)) == label
+
+
+def test_an_unreadable_trajectory_is_observe(tmp_path) -> None:
+    path = tmp_path / "trajectory.jsonl"
+    path.write_text('not json\n{"type": "something_new"}\n', encoding="utf-8")
+    assert detect_worker_outcome_subtype(path) == "observe"

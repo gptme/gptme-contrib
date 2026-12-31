@@ -156,7 +156,7 @@ def _iter_json_objects(text: str, start: int) -> Iterator[dict[str, Any]]:
 def _iter_bash_commands(lines: Iterable[str]) -> Iterator[str]:
     """Yield Bash command strings from agent-authored trajectory entries only.
 
-    Handles two trajectory formats:
+    Handles two trajectory formats (:func:`_iter_transcript_commands` reads the rest):
     - CC (Claude Code): ``type='assistant'`` records whose ``message.content``
       contains ``type='tool_use'`` blocks with ``name='Bash'``.
     - gptme: ``role='assistant'`` records whose ``content`` string embeds tool
@@ -211,6 +211,41 @@ def _iter_bash_commands(lines: Iterable[str]) -> Iterator[str]:
                 yield m.group(1)
 
 
+_CODEX_CMD_RE = re.compile(r"\bcmd\s*:\s*(\"(?:\\.|[^\"\\])*\")")
+
+
+def _iter_transcript_commands(trajectory: Path) -> Iterator[str]:
+    """Yield shell commands from any harness that gptme-sessions can read.
+
+    For trajectories :func:`_iter_bash_commands` finds nothing in: Grok Build,
+    Codex and others keep their tool calls in a shape of their own.
+    """
+    from gptme_sessions.transcript import read_transcript
+
+    for message in read_transcript(trajectory).messages:
+        args = message.tool_input
+        if message.role != "assistant" or not isinstance(args, dict):
+            continue
+        cmd = args.get("command") or args.get("cmd")
+        if isinstance(cmd, list):  # ["bash", "-lc", "..."]
+            cmd = cmd[-1] if cmd else None
+        if isinstance(cmd, str):
+            yield cmd
+        elif message.tool_name == "exec" and isinstance(args.get("raw"), str):
+            # Codex code mode: JavaScript that calls exec_command({cmd: "..."})
+            for literal in _CODEX_CMD_RE.findall(args["raw"]):
+                try:
+                    yield json.loads(literal)
+                except json.JSONDecodeError:
+                    continue
+
+
+def _worker_commands(trajectory: Path) -> list[str]:
+    with trajectory.open(encoding="utf-8", errors="replace") as fh:
+        commands = list(_iter_bash_commands(fh))
+    return commands or list(_iter_transcript_commands(trajectory))
+
+
 def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
     """Derive a PM worker outcome subtype from executed Bash commands.
 
@@ -227,13 +262,12 @@ def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
         return "observe"
     has_engage = False
     try:
-        with trajectory.open(encoding="utf-8", errors="replace") as fh:
-            for cmd in _iter_bash_commands(fh):
-                if _WORKER_SHIP_CMD_RE.search(cmd):
-                    return "ship"
-                if _WORKER_ENGAGE_CMD_RE.search(cmd):
-                    has_engage = True
-    except OSError:
+        for cmd in _worker_commands(trajectory):
+            if _WORKER_SHIP_CMD_RE.search(cmd):
+                return "ship"
+            if _WORKER_ENGAGE_CMD_RE.search(cmd):
+                has_engage = True
+    except (OSError, ValueError):
         return "observe"
     return "engage" if has_engage else "observe"
 
