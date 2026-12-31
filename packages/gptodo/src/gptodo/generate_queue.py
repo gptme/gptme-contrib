@@ -247,7 +247,12 @@ class QueueGenerator:
     @staticmethod
     def _title(task: TaskInfo) -> str:
         """The first heading of the task file, or its name."""
-        for line in frontmatter.load(task.path).content.splitlines():
+        try:
+            content = frontmatter.load(task.path).content
+        except Exception:
+            # Another agent moved or is rewriting the file since it was listed.
+            return task.name
+        for line in content.splitlines():
             if line.strip().startswith("# "):
                 return cast(str, line.strip()[2:].strip())
         return task.name

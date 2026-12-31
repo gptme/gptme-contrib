@@ -88,6 +88,17 @@ class TestFileTasks:
         assert queued(workspace) == []
 
 
+def test_a_file_that_moves_away_while_queueing_does_not_stop_the_queue(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_task(workspace / "tasks", "task-a", state="active", priority="high")
+    gen = QueueGenerator(workspace)
+    live = gen._load_live_tasks()
+    (workspace / "tasks" / "task-a.md").unlink()
+    monkeypatch.setattr(gen, "_load_live_tasks", lambda: live)
+    assert [task.title for task in gen.get_file_tasks()] == ["task-a"]
+
+
 def test_github_issues_are_asked_for_by_label(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
