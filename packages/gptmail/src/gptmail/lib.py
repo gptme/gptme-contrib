@@ -1349,7 +1349,10 @@ class AgentEmail:
             path = self.email_dir / folder / filename
             if path.is_file():
                 stored = path.read_text(encoding="utf-8")
-                exported = message_from_bytes(as_mime(stored).encode(), policy=IMPORT_POLICY)
+                exported = message_from_bytes(
+                    as_mime(stored, markdown_body=folder == "drafts").encode(),
+                    policy=IMPORT_POLICY,
+                )
                 if _stored_form(exported) == content:
                     return stored
         return None
@@ -2961,7 +2964,7 @@ class AgentEmail:
 
                 # Write to maildir cur/ directory (for read messages)
                 dest_file = dest_maildir / "cur" / filename
-                write_private_text(dest_file, as_mime(content))
+                write_private_text(dest_file, as_mime(content, markdown_body=folder == "drafts"))
 
                 success += 1
 

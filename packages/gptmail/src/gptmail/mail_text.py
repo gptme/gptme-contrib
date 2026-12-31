@@ -127,11 +127,16 @@ def _split_head(stored: str) -> tuple[str, str, str]:
     return stored[:position], separator, stored[position + len(separator) :]
 
 
-def as_mime(stored: str) -> str:
+def as_mime(stored: str, *, markdown_body: bool = False) -> str:
     """A stored mail with headers that describe the text it now has.
 
     The stored ``Content-Type`` is the original's. ``gptmail receive`` keeps a mail
     as it came, still encoded, and such a mail is returned unchanged.
+
+    A mail the original typed as one text part keeps that part's subtype: the
+    body is the same text it was. Only drafts are written by gptmail itself as
+    Markdown under ``text/html``, so ``markdown_body`` says to describe what the
+    body is rather than repeat that header.
     """
     head, separator, body = _split_head(stored)
     line_ending = "\r\n" if separator == "\r\n\r\n" else "\n"
@@ -148,7 +153,11 @@ def as_mime(stored: str) -> str:
     if boundary and f"\n--{boundary[1] or boundary[2]}" in f"\n{body}":
         return stored
     kept = [f for f in fields if not f.lower().startswith(_BODY_FORMAT_HEADERS)]
-    subtype = "html" if _looks_like_html(body) else "plain"
+    declared = re.match(r"content-type:\s*text/(plain|html)\b", ctype, re.IGNORECASE)
+    if declared and not markdown_body:
+        subtype = declared[1].lower()
+    else:
+        subtype = "html" if _looks_like_html(body) else "plain"
     kept += [
         "MIME-Version: 1.0",
         f"Content-Type: text/{subtype}; charset=utf-8",

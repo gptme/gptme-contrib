@@ -254,10 +254,12 @@ def test_a_copy_stored_before_the_notes_is_the_same_message() -> None:
         ('multipart/alternative; boundary="b"', "Vi ses på mötet\n", "plain"),
         ('multipart/alternative; boundary="b"', "<div>på mötet</div>\n", "html"),
         ("text/html", "<!-- a --> " * 5000 + "<p>x</p>\n", "html"),
-        ("text/html", "<!-- a --> " * 5000 + "text\n", "plain"),
-        # Drafts are Markdown under this type.
-        ("text/html; charset=utf-8", "# På mötet\n\n- ett\n", "plain"),
+        # A mail typed as one text part keeps that part's subtype: the body is
+        # the same text it was, whether or not a sniff agrees with the sender.
+        ("text/html", "<!-- a --> " * 5000 + "text\n", "html"),
+        ("text/html", "Vi ses på mötet<br>och igen\n", "html"),
         ("text/plain", "<a@example.com> wrote about mötet\n", "plain"),
+        ("text/plain", "<div>quoted</div>\n", "plain"),
     ],
 )
 def test_exported_mail_is_readable(
@@ -273,6 +275,21 @@ def test_exported_mail_is_readable(
     assert msg.get_content_type() == f"text/{subtype}"
     assert msg.get_content() == body
     assert len(msg.get_all("Content-Type")) == len(msg.get_all("MIME-Version")) == 1
+
+
+def test_a_draft_is_exported_as_the_markdown_it_is(mail: AgentEmail, tmp_path: Path) -> None:
+    """``compose`` writes drafts as Markdown under ``text/html``, so the export
+    describes the body instead of repeating that header: mutt reads the text."""
+    stored = (
+        "MIME-Version: 1.0\nSubject: S\nMessage-ID: <d@example.com>\n"
+        "Content-Type: text/html; charset=utf-8\n\n# På mötet\n\n- ett\n"
+    )
+    (mail.email_dir / "drafts" / "d.md").write_text(stored, encoding="utf-8")
+    mail.export_to_maildir("drafts", tmp_path / "out")
+    (exported,) = (tmp_path / "out" / "cur").iterdir()
+    msg = message_from_bytes(exported.read_bytes(), policy=policy.default)
+    assert msg.get_content_type() == "text/plain"
+    assert msg.get_content() == "# På mötet\n\n- ett\n"
 
 
 @pytest.mark.parametrize(
