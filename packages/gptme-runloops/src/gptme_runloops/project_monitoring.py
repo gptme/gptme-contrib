@@ -648,6 +648,65 @@ class ProjectMonitoringRun(BaseRunLoop):
                 return False
         return True
 
+    def _head_is_own_latest_activity(
+        self, repo: str, pr_number: int, last_comment_at: str
+    ) -> bool:
+        """Is the PR's head commit the agent's own and newer than all else?
+
+        True only when every author of the head commit is the agent and no
+        comment, review or inline review comment is newer than it. Anything
+        unclear (gh failing, head commit not in the 100 gh lists, no
+        timestamps) is False, so an update stays inbound work.
+        """
+        if not self.author:
+            return False
+        try:
+            result = subprocess.run(
+                [
+                    "gh",
+                    "pr",
+                    "view",
+                    str(pr_number),
+                    "--repo",
+                    repo,
+                    "--json",
+                    "commits,reviews,headRefOid",
+                    "--jq",
+                    '{"head": (.headRefOid as $head | '
+                    "[.commits[] | select(.oid == $head)] | last | "
+                    "if . == null then null else "
+                    '{authors: [.authors[].login], at: (.committedDate // "")} end), '
+                    '"reviews": [.reviews[] | '
+                    '{login: (.author.login // ""), at: (.submittedAt // "")}]}',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if result.returncode != 0 or not result.stdout.strip():
+                return False
+            info = json.loads(result.stdout)
+            head = info.get("head")
+            if not isinstance(head, dict):
+                return False
+            authors = head.get("authors") or []
+            pushed_at = head.get("at") or ""
+            if not pushed_at or not authors or any(a != self.author for a in authors):
+                return False
+            # ISO-8601 UTC "Z" timestamps compare correctly as strings.
+            if last_comment_at > pushed_at:
+                return False
+            for review in info.get("reviews") or []:
+                if (review.get("at") or "") > pushed_at and review.get(
+                    "login"
+                ) != self.author:
+                    return False
+            inline = self._latest_inline_review_comment(repo, pr_number)
+            return not (inline and inline["createdAt"] > pushed_at)
+        except Exception as e:
+            self.logger.warning(f"Error checking who pushed {repo}#{pr_number}: {e}")
+            return False
+
     def _is_last_activity_by_self(self, repo: str, pr_number: int) -> bool:
         """Check if the last activity on the PR was by the agent.
 
@@ -934,6 +993,18 @@ class ProjectMonitoringRun(BaseRunLoop):
                 marker_body=pr_info.get("aiReviewMarker") or "",
                 head_sha=pr_info.get("headSha") or "",
             )
+
+            # A session's own push moves updatedAt too. Like its own comment,
+            # that is not inbound work: without this a session that pushes and
+            # then fails would find its own push as new activity every run.
+            if (
+                comment_type == "update"
+                and not last_activity_by_self
+                and self._head_is_own_latest_activity(
+                    repo, pr_number, last_comment.get("createdAt") or ""
+                )
+            ):
+                last_activity_by_self = True
 
             # Exclusive lock serializes concurrent sessions on this PR's state.
             # flock is released automatically when the file handle is closed.
