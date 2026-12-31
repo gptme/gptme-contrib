@@ -211,3 +211,60 @@ def test_fetch_tweets_impossible_yaml_timestamp_does_not_abort(tmp_path: Path) -
 
     tweets = fetch_tweets(date(2026, 12, 20), date(2026, 12, 20), tmp_path)
     assert [t.text for t in tweets] == ["valid tweet"]
+
+
+def _post(workspace: Path, name: str, **fields: str) -> None:
+    posted = workspace / "tweets" / "posted"
+    posted.mkdir(parents=True, exist_ok=True)
+    (posted / name).write_text("".join(f"{k}: '{v}'\n" for k, v in fields.items()))
+
+
+def test_fetch_tweets_finds_a_post_whatever_its_file_is_called(tmp_path: Path) -> None:
+    """Only tweet_DATE and reply_DATE files used to be read; the others were left out."""
+    at = "2026-12-16T02:54:51+00:00"
+    for name in ("blog_tweet_20261216_025451.yml", "blog-the-test-b902.yml", "2026-12-16-a.yml"):
+        _post(tmp_path, name, created_at=at, text=name, type="tweet")
+    _post(tmp_path, "blog-older.yml", created_at="2026-12-15T10:00:00", text="older")
+
+    tweets = fetch_tweets(date(2026, 12, 16), date(2026, 12, 16), tmp_path)
+
+    assert {t.text for t in tweets} == {
+        "blog_tweet_20261216_025451.yml",
+        "blog-the-test-b902.yml",
+        "2026-12-16-a.yml",
+    }
+
+
+def test_fetch_tweets_counts_a_post_on_the_day_it_was_posted(tmp_path: Path) -> None:
+    """A tweet written on one day and posted on the next belongs to the next."""
+    _post(
+        tmp_path,
+        "tweet_20261215_late.yml",
+        text="late",
+        created_at="2026-12-15T23:50:00+00:00",
+        posted_at="2026-12-16T08:00:00+00:00",
+    )
+
+    assert fetch_tweets(date(2026, 12, 15), date(2026, 12, 15), tmp_path) == []
+    (tweet,) = fetch_tweets(date(2026, 12, 16), date(2026, 12, 16), tmp_path)
+    assert tweet.created_at.day == 16
+
+
+def test_format_shows_every_kind_of_post(tmp_path: Path) -> None:
+    """Blog promotions, threads and quotes were fetched and then not shown or counted."""
+    kinds = ("tweet", "blog_promotion", "original", "thread", "quote")
+    for kind in kinds:
+        _post(
+            tmp_path,
+            f"tweet_20261216_{kind}.yml",
+            created_at="2026-12-16T10:00:00",
+            text=f"a {kind}",
+            type=kind,
+        )
+    day = date(2026, 12, 16)
+
+    shown = format_workspace_activity_for_prompt(fetch_workspace_activity(day, day, tmp_path))
+
+    assert "**Tweets posted**: 5, **Replies**: 0" in shown
+    for kind in kinds:
+        assert f"- **Tweet**: a {kind}" in shown
