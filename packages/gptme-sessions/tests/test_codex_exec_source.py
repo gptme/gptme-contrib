@@ -88,6 +88,11 @@ def test_several_calls_keep_their_order_and_own_arguments() -> None:
     assert calls == [{"cmd": "a", "workdir": "/x"}, {}, {"cmd": "c"}]
 
 
+def test_part_of_a_command_is_not_the_command() -> None:
+    source = 'tools.exec_command({cmd: "tee /tmp/" + name, workdir: "/x" /* here */})'
+    assert list(exec_command_calls(source)) == [{"workdir": "/x"}]
+
+
 def test_a_nested_property_is_not_the_command() -> None:
     assert list(exec_command_calls('tools.exec_command({env: {cmd: "a"}})')) == [{}]
 

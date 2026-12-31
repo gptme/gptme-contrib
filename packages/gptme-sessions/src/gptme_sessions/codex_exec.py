@@ -133,7 +133,9 @@ def _properties(source: str, masked: str, start: int) -> dict[str, str] | None:
                 break
         if key := _KEY.match(source, entry, bracket.start()):
             values.pop(key[2], None)  # as in JavaScript, the last one counts
-            if literal := _JSON_STRING.match(source, key.end(), bracket.start()):
+            literal = _JSON_STRING.match(source, key.end(), bracket.start())
+            # ``"tee /tmp/" + name`` is not the whole value.
+            if literal and not masked[literal.end() : bracket.start()].strip():
                 try:
                     values[key[2]] = json.loads(literal.group())
                 except ValueError:
