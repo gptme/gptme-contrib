@@ -763,6 +763,8 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Put on jacket" [ref=e1]\n', "put jacket in the box"),
         ('- button "Put on jacket" [ref=e1]\n', "put the jacket into the box"),
         ('- button "Put it on" [ref=e1]\n', "put it in"),
+        ('- button "Check guests in" [ref=e1]\n', "check on guests"),
+        ('- button "Check on guests" [ref=e1]\n', "check the guests in on this page"),
         (
             '- button "Put on jacket" [ref=e1]\n',
             "put the jacket in the box on this page",

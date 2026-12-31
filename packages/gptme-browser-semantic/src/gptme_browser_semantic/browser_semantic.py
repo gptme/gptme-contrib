@@ -309,6 +309,12 @@ def _requested_label(words: list[str]) -> list[str]:
     return words[start:end]
 
 
+def _first_in_or_on(words: list[str], shared: set[str]) -> str:
+    start = next((i for i, w in enumerate(words) if w in shared), len(words))
+    same = {"in": "in", "into": "in", "on": "on", "onto": "on"}
+    return next((same[w] for w in words[start:] if w in same), "")
+
+
 def _means_otherwise(query: str, name: str) -> bool:
     """True unless ``query`` and ``name`` agree on negation and direction.
 
@@ -349,21 +355,14 @@ def _means_otherwise(query: str, name: str) -> bool:
         if first and set(n_words[:first]).isdisjoint(q_words):
             return True
 
-    # "in" and "on" mostly say where. Only the first one after a shared word belongs
-    # to it: neither "turn on" nor "turn it on in this page" is "Turn in assignment".
-    # For logins they are the same.
-    if quoted:
+    # "in" and "on" mostly say where. Only the first one after the first shared word
+    # belongs to the action: neither "turn on" nor "turn it on in this page" is
+    # "Turn in assignment". For logins they are the same.
+    shared = set(q_words) & set(n_words) - generic - {"in", "on"}
+    if quoted or shared & {"log", "sign"}:
         return False
-    q_words = [{"into": "in", "onto": "on"}.get(w, w) for w in q_words]
-    verb = ""
-    for word in n_words:
-        if word not in ("in", "on"):
-            verb = verb if word in _FILLER_WORDS else word
-        elif verb in q_words and verb not in {"log", "sign"}:
-            after = q_words[q_words.index(verb) :]
-            if word != next((w for w in after if w in ("in", "on")), word):
-                return True
-    return False
+    asked, named = _first_in_or_on(q_words, shared), _first_in_or_on(n_words, shared)
+    return bool(asked and named and asked != named)
 
 
 def _act_target_matches(
