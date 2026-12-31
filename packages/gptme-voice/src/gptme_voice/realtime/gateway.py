@@ -256,7 +256,9 @@ async def report_call_end(
             result = await _attempt(c)
             if result is not None:
                 return result
-            if loop.time() + delay > give_up_at:
+            # >=, not >: uvloop's clock stands still within a tick, so with a zero
+            # delay a closed window would otherwise allow more attempts.
+            if loop.time() + delay >= give_up_at:
                 logger.error(
                     "Gateway call end for %s unconfirmed after retrying; its hold "
                     "stays until it expires",
