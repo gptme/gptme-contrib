@@ -1,0 +1,96 @@
+"""`sync` follows all tracked issues of a task together; `fetch` reads what a task waits for."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptodo.cli import cli
+from gptodo.utils import load_tasks
+
+U = "https://github.com/o/r"
+STATES = {"1": "CLOSED", "2": "OPEN", "3": "MERGED", "4": "CLOSED"}  # 9 can't be read
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "tasks").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    def details(repo: str, number: str) -> dict[str, str] | None:
+        state = STATES.get(number)
+        return {"state": state, "updatedAt": "2026-12-12T10:30:00Z"} if state else None
+
+    monkeypatch.setattr("gptodo.utils.fetch_github_issue_details", details)
+    monkeypatch.setattr("gptodo.cli.fetch_github_issue_details", details)
+    return tmp_path
+
+
+def _task(repo: Path, state: str, field: str) -> None:
+    (repo / "tasks/t.md").write_text(
+        f"---\nstate: {state}\ncreated: 2026-12-01\n{field}\n---\n# T\n"
+    )
+
+
+def _state(repo: Path) -> str | None:
+    return load_tasks(repo / "tasks")[0].state
+
+
+def _sync(*args: str) -> dict:
+    result = CliRunner().invoke(cli, ["sync", "--json", *args])
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(
+    ("refs", "before", "after"),
+    [
+        (["issues/1", "issues/2"], "active", "active"),
+        (["issues/2", "issues/1"], "active", "active"),
+        (["issues/1", "issues/2"], "done", "todo"),
+        (["issues/1", "issues/4"], "active", "done"),
+        (["pull/3"], "active", "done"),
+        (["pull/3", "issues/2"], "active", "active"),
+        (["pull/3"], "cancelled", "cancelled"),
+        (["issues/1", "issues/9"], "active", "active"),
+        (["issues/1", "issues/9"], "done", "done"),
+        (["issues/2"], "ready_for_review", "ready_for_review"),
+    ],
+)
+def test_update_decides_once_and_a_second_run_changes_nothing(
+    repo: Path, refs: list[str], before: str, after: str
+) -> None:
+    _task(repo, before, f"tracking: [{', '.join(f'{U}/{r}' for r in refs)}]")
+    first = _sync("--update")
+    assert _state(repo) == after
+    assert first["updated"] == (before != after)
+    known = [row for row in first["synced_tasks"] if not row.get("error")]
+    assert all(row["in_sync"] or row["new_state"] == after for row in known)
+
+    second = _sync("--update")
+    assert _state(repo) == after
+    assert second["updated"] == 0
+    assert all(row["in_sync"] for row in second["synced_tasks"] if not row.get("error"))
+
+
+def test_a_merged_pull_request_from_the_cache_closes_the_task(repo: Path) -> None:
+    _task(repo, "active", f"tracking: {U}/pull/3")
+    assert CliRunner().invoke(cli, ["fetch"]).exit_code == 0
+    assert _sync("--update", "--use-cache")["updated"] == 1
+    assert _state(repo) == "done"
+
+
+@pytest.mark.parametrize("field", ["requires", "depends"])
+@pytest.mark.parametrize(("number", "ready"), [("2", False), ("1", True)])
+def test_fetch_reads_the_issues_a_task_waits_for(
+    repo: Path, field: str, number: str, ready: bool
+) -> None:
+    _task(repo, "todo", f"{field}: [{U}/issues/{number}]")
+    fetched = CliRunner().invoke(cli, ["fetch"])
+    assert "No external URLs" not in fetched.output
+    result = CliRunner().invoke(cli, ["ready", "--use-cache", "--json"])
+    assert ('"id": "t"' in result.stdout) is ready

@@ -2743,8 +2743,15 @@ def extract_tracking_urls(task: TaskInfo) -> List[str]:
 
 
 def extract_external_urls(task: TaskInfo) -> List[str]:
-    """Extract external URLs from task's tracking, blocks, and related fields."""
+    """Extract external URLs from task's tracking, requires/depends, blocks and related fields."""
     urls = extract_tracking_urls(task)
+
+    # What the task waits for: ``ready --use-cache`` reads these states
+    urls.extend(
+        req
+        for req in task.requires or []
+        if isinstance(req, str) and req.startswith(("http://", "https://"))
+    )
 
     # Check blocks field
     blocks = task.metadata.get("blocks")

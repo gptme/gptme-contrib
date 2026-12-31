@@ -1147,7 +1147,7 @@ def test_edit_can_repair_a_state_with_markup(tmp_path: Path, monkeypatch) -> Non
     assert _meta(path)["state"] == "todo"
 
 
-@pytest.mark.parametrize("tracking", ["ref[/]x", "o/r#1"], ids=["bad-ref", "out-of-sync"])
+@pytest.mark.parametrize("tracking", ["ref[/]x", "o/r#1"], ids=["bad-ref", "open-issue"])
 def test_sync_table_keeps_markup_from_task_files(
     tmp_path: Path, monkeypatch, tracking: str
 ) -> None:
@@ -1163,7 +1163,6 @@ def test_sync_table_keeps_markup_from_task_files(
     assert tracking in result.output
     assert "st[/]x" in result.output
     if tracking == "o/r#1":
-        assert "expected: st[/]x" in result.output
         assert "since on[/]x" in result.output
 
 

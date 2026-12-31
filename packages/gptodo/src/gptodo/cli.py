@@ -4902,6 +4902,65 @@ def archive_cmd(
         raise SystemExit(1)
 
 
+def _tracked_issue_state(
+    issue_info: Dict[str, str], use_cache: bool, cache: Dict[str, Any]
+) -> str | None:
+    """Return the state of one tracked issue or PR, or None when it is unknown."""
+    # Fetch issue state (from cache or live API)
+    issue_state = None
+    source = issue_info.get("source", "github")
+
+    if source == "github":
+        if use_cache:
+            # Try to find state in cache using URL format
+            # Construct URL from parsed info
+            issue_type = "issues"  # Default to issues
+            cache_url = (
+                f"https://github.com/{issue_info['repo']}/{issue_type}/{issue_info['number']}"
+            )
+            cached = cache.get(cache_url)
+
+            # Also try pull request URL
+            if not cached:
+                cache_url = f"https://github.com/{issue_info['repo']}/pull/{issue_info['number']}"
+                cached = cache.get(cache_url)
+
+            if cached:
+                issue_state = cached.get("state")
+
+        if issue_state is None and not use_cache:
+            # Fetch from GitHub API
+            issue_state = fetch_github_issue_state(issue_info["repo"], issue_info["number"])
+
+    elif source == "linear":
+        identifier = issue_info.get("identifier", "")
+        team = issue_info.get("team", "")
+
+        if use_cache:
+            # Try to find state in cache using Linear URL format
+            cache_url = f"https://linear.app/{team}/issue/{identifier}"
+            cached = cache.get(cache_url)
+            if cached:
+                # Linear states need normalization to OPEN/CLOSED
+                raw_state = cached.get("state")
+                if raw_state in ("completed", "canceled"):
+                    issue_state = "CLOSED"
+                elif raw_state:
+                    issue_state = "OPEN"
+
+        if issue_state is None and not use_cache:
+            # Fetch from Linear API
+            raw_state = fetch_linear_issue_state(identifier)
+            if raw_state:
+                # Normalize Linear states to OPEN/CLOSED
+                if raw_state in ("completed", "canceled"):
+                    issue_state = "CLOSED"
+                else:
+                    issue_state = "OPEN"
+
+    return issue_state
+
+
 @cli.command("sync")
 @click.option(
     "--update",
@@ -4952,8 +5011,8 @@ def sync(update, output_json, use_cache, light, full, changes_only):
     Use --use-cache to check cached states (faster, run 'fetch' first).
 
     GitHub state mapping:
-    - OPEN issue -> task should be active/new
-    - CLOSED issue -> task should be done
+    - An OPEN issue -> the task is not done
+    - Every tracked issue closed, every tracked PR merged or closed -> the task is done
     """
     from .lib import extract_urls_from_notification, poll_github_notifications
 
@@ -5059,7 +5118,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         return
 
     # Find tasks with tracking field
-    tasks_with_tracking = []
+    tasks_with_tracking: list[tuple[TaskInfo, Any]] = []
     for task in all_tasks:
         tracking = task.metadata.get("tracking")
         if tracking:
@@ -5087,11 +5146,24 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         )
         return
 
+    # Read every state first: a task follows all of its tracked issues together,
+    # so none of them may be judged alone.
+    states: Dict[str, str | None] = {}
+    for _, tracking_ref in tasks_with_tracking:
+        ref = str(tracking_ref)
+        if ref not in states:
+            info = parse_tracking_ref(ref)
+            states[ref] = _tracked_issue_state(info, use_cache, cache) if info else None
+    task_states: Dict[str, List[str | None]] = {}
+    for task, tracking_ref in tasks_with_tracking:
+        task_states.setdefault(task.name, []).append(states[str(tracking_ref)])
+
     # Check each task against GitHub
-    results = []
+    results: List[Dict[str, Any]] = []
+    updates_made: Dict[str, Dict[str, Any]] = {}  # one write per task, shown on each of its rows
     for task, tracking_ref in tasks_with_tracking:
         # Parse tracking reference (supports owner/repo#123 or full URL)
-        issue_info = parse_tracking_ref(tracking_ref)
+        issue_info = parse_tracking_ref(str(tracking_ref))
         if not issue_info:
             results.append(
                 {
@@ -5105,59 +5177,8 @@ def sync(update, output_json, use_cache, light, full, changes_only):
             )
             continue
 
-        # Fetch issue state (from cache or live API)
-        issue_state = None
         source = issue_info.get("source", "github")
-
-        if source == "github":
-            if use_cache:
-                # Try to find state in cache using URL format
-                # Construct URL from parsed info
-                issue_type = "issues"  # Default to issues
-                cache_url = (
-                    f"https://github.com/{issue_info['repo']}/{issue_type}/{issue_info['number']}"
-                )
-                cached = cache.get(cache_url)
-
-                # Also try pull request URL
-                if not cached:
-                    cache_url = (
-                        f"https://github.com/{issue_info['repo']}/pull/{issue_info['number']}"
-                    )
-                    cached = cache.get(cache_url)
-
-                if cached:
-                    issue_state = cached.get("state")
-
-            if issue_state is None and not use_cache:
-                # Fetch from GitHub API
-                issue_state = fetch_github_issue_state(issue_info["repo"], issue_info["number"])
-
-        elif source == "linear":
-            identifier = issue_info.get("identifier", "")
-            team = issue_info.get("team", "")
-
-            if use_cache:
-                # Try to find state in cache using Linear URL format
-                cache_url = f"https://linear.app/{team}/issue/{identifier}"
-                cached = cache.get(cache_url)
-                if cached:
-                    # Linear states need normalization to OPEN/CLOSED
-                    raw_state = cached.get("state")
-                    if raw_state in ("completed", "canceled"):
-                        issue_state = "CLOSED"
-                    elif raw_state:
-                        issue_state = "OPEN"
-
-            if issue_state is None and not use_cache:
-                # Fetch from Linear API
-                raw_state = fetch_linear_issue_state(identifier)
-                if raw_state:
-                    # Normalize Linear states to OPEN/CLOSED
-                    if raw_state in ("completed", "canceled"):
-                        issue_state = "CLOSED"
-                    else:
-                        issue_state = "OPEN"
+        issue_state = states[str(tracking_ref)]
 
         if issue_state is None:
             source_name = "Linear" if source == "linear" else "GitHub"
@@ -5178,26 +5199,25 @@ def sync(update, output_json, use_cache, light, full, changes_only):
             )
             continue
 
-        # Determine expected task state based on issue state
-        expected_state = "done" if issue_state == "CLOSED" else (task.state or "active")
-        if issue_state == "OPEN" and task.state == "done":
+        # Finished when every tracked issue is closed; an unknown state is not closed.
+        all_closed = all(state in ("CLOSED", "MERGED") for state in task_states[task.name])
+        any_open = "OPEN" in task_states[task.name]
+
+        # Determine expected task state based on the issue states
+        expected_state = "done" if all_closed else (task.state or "active")
+        if any_open and task.state == "done":
             expected_state = "todo"  # Reopened issue: work again, but nobody is on it yet
         if task.state == "cancelled":
             expected_state = "cancelled"  # External sync never revives cancellation.
 
         recurring_closed_issue = (
-            issue_state == "CLOSED"
+            all_closed
             and task.state == "waiting"
             and bool(task.metadata.get("recur"))
             and task.wait is not None
             and not task.metadata.get("waiting_for")
         )
-        in_sync = (
-            task.state == "cancelled"
-            or recurring_closed_issue
-            or (issue_state == "CLOSED" and task.state == "done")
-            or (issue_state == "OPEN" and task.state in ["backlog", "todo", "active", "waiting"])
-        )
+        in_sync = recurring_closed_issue or task.state == expected_state
 
         # Check for new activity since waiting_since (Issue #241 feature)
         updated_at = None
@@ -5238,26 +5258,32 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         }
 
         # Update task if requested and out of sync
-        if update and not in_sync:
+        if update and not in_sync and task.name in updates_made:
+            result.update(updates_made[task.name])
+        elif update and not in_sync:
             from gptodo.lifecycle import mutate_task, TransitionError
 
-            def prepare(post):
+            def prepare(post, all_closed=all_closed, any_open=any_open):
                 fresh_state = normalize_state(post.metadata.get("state", "backlog"), warn=False)
                 if fresh_state == "cancelled":
                     return []
                 target = (
                     "done"
-                    if issue_state == "CLOSED"
-                    else ("todo" if fresh_state == "done" else fresh_state)
+                    if all_closed
+                    else ("todo" if any_open and fresh_state == "done" else fresh_state)
                 )
                 return [("set", "state", target)]
 
             try:
                 mutation = mutate_task(task.path, prepare=prepare, intent="sync_reopen")
-                result["updated"] = mutation.written
-                result["new_state"] = mutation.effective_state
+                outcome: Dict[str, Any] = {
+                    "updated": mutation.written,
+                    "new_state": mutation.effective_state,
+                }
             except (TransitionError, OSError) as exc:
-                result["error"] = f"Failed to update task file: {exc}"
+                outcome = {"error": f"Failed to update task file: {exc}"}
+            updates_made[task.name] = outcome
+            result.update(outcome)
 
         results.append(result)
 
@@ -5288,7 +5314,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
             "with_new_activity": sum(1 for r in results if r.get("new_activity", False)),
         }
         if update:
-            output["updated"] = sum(1 for r in results if r.get("updated", False))
+            output["updated"] = len({r["task"] for r in results if r.get("updated", False)})
         print(json.dumps(output, indent=2))
         return
 
