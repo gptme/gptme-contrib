@@ -70,8 +70,12 @@ def test_one_task_with_the_old_spelling_does_not_spread_it(tasks: Path) -> None:
     assert depends(tasks) == ["beta"]
 
 
-def test_a_dependency_on_an_archived_task_file(tasks: Path) -> None:
-    edit("--add", "depends", "old.md")
+@pytest.mark.parametrize(
+    "given", ["old.md", "tasks/archive/2026/old.md", "archive/2026/old.md", "ABS"]
+)
+def test_a_dependency_on_an_archived_task_file(tasks: Path, given: str) -> None:
+    given = str(tasks / "archive/2026/old.md") if given == "ABS" else given
+    edit("--add", "depends", given)
     assert depends(tasks) == ["old"]
 
 
@@ -85,7 +89,10 @@ def test_other_dependencies_are_stored_as_given(tasks: Path, given: str) -> None
 
 @pytest.mark.parametrize("given", ["beta", "tasks/beta.md"])
 @pytest.mark.parametrize("stored", ["beta", "beta.md", "tasks/beta.md"])
-def test_remove_drops_every_spelling(tasks: Path, stored: str, given: str) -> None:
+@pytest.mark.parametrize("gone", [False, True])
+def test_remove_drops_every_spelling(tasks: Path, stored: str, given: str, gone: bool) -> None:
+    if gone:
+        (tasks / "beta.md").unlink()
     (tasks / "alpha.md").write_text(
         f"---\nstate: todo\ncreated: 2026-12-01\ndepends: [{stored}]\n---\n# T\n"
     )

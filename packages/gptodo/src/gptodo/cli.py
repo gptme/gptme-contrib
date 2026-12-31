@@ -3040,7 +3040,8 @@ def edit(
             if op == "add" and not value.strip():
                 refuse(f"Cannot add an empty value to {field}")
             if field in ("depends", "requires"):
-                value = dependency_id(value, tasks_dir)
+                # A task that is gone can still be removed, in any spelling.
+                value = dependency_id(value, tasks_dir, must_exist=op == "add")
                 if op == "remove":  # older versions stored other spellings of it
                     stored = {
                         str(dep)
@@ -3050,7 +3051,7 @@ def edit(
                     changes += [
                         (op, field, d)
                         for d in sorted(stored - {value})
-                        if dependency_id(d, tasks_dir) == value
+                        if dependency_id(d, tasks_dir, must_exist=False) == value
                     ]
             changes.append((op, field, value))
 
