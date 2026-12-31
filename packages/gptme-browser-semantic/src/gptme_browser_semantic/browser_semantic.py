@@ -286,7 +286,7 @@ _POINTING_WORDS = frozenset({"click", "press", "tap", "select", "choose", "hover
 _CLAUSE_END = re.compile(r"[.,;:!?\n]|\b(?:but|then)\b", re.IGNORECASE)
 # "not"/"never"/"cannot" plus every -n't contraction (don't, can't, won't,
 # shouldn't, isn't): they all mean the same to the reader.
-_NEGATION = re.compile(r"\b(?:not|never|cannot|\w+n['’]t)\b", re.IGNORECASE)
+_NEGATION = re.compile(r"\b(?:not|never|cannot|dont|\w+n['’]t)\b", re.IGNORECASE)
 
 
 def _words(text: str) -> list[str]:

@@ -758,6 +758,7 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Account" [ref=e1]\n', "do not delete the account"),
         ('- button "Project" [ref=e1]\n', "never delete the project"),
         # Every -n't contraction carries the same negation.
+        ('- button "File" [ref=e1]\n', "dont delete the file"),
         ('- button "File" [ref=e1]\n', "can't delete the file"),
         ('- button "File" [ref=e1]\n', "won't delete the file"),
         ('- button "Account" [ref=e1]\n', "shouldn't delete the account"),
