@@ -11,6 +11,24 @@ def is_attached(part: Message) -> bool:
     return disposition.lower() == "attachment" or part.get_filename() is not None
 
 
+def carries_more_than_text(msg: Message) -> bool:
+    """Whether a message holds anything besides plain/HTML renderings of its text.
+
+    True for attachments, inline images, embedded messages and other non-text
+    leaves. The ``multipart/alternative`` copy of a Markdown send (plain plus
+    HTML) is not one.
+    """
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        if ctype.startswith("message/") or is_attached(part):
+            return True
+        if part.is_multipart():
+            continue
+        if ctype not in ("text/plain", "text/html"):
+            return True
+    return False
+
+
 def _has_text(part: Message) -> bool:
     payload = part.get_payload(decode=True)
     if not isinstance(payload, bytes):
@@ -69,7 +87,7 @@ def body_parts(msg: Message) -> list[Message]:
 
 
 def mime_digest(msg: Message) -> str:
-    """Fingerprint multipart content independently of transport Message-ID.
+    """Fingerprint MIME content independently of transport Message-ID.
 
     Storage contains only the selected body, so preserve a local digest of all
     MIME content to distinguish deliveries with different attachments. Boundary
@@ -103,6 +121,9 @@ def mime_digest(msg: Message) -> str:
         except (LookupError, UnicodeError):  # a charset Python doesn't know
             return [[k, str(v)] for k, v in message.raw_items()], content(message)
 
-    if not msg.is_multipart():
+    # Plain/HTML text can be compared on its stored body. A single-part file
+    # cannot: storage keeps only a note, not the payload (even equal-size files
+    # can differ). Give it the same content-based protection as multipart mail.
+    if not msg.is_multipart() and not carries_more_than_text(msg):
         return ""
     return hashlib.sha256(json.dumps(content(msg), ensure_ascii=True).encode()).hexdigest()

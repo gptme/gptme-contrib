@@ -65,7 +65,7 @@ from typing import Any, Dict, NamedTuple, Tuple
 
 import markdown
 
-from gptmail.body_parts import body_parts, is_attached, mime_digest
+from gptmail.body_parts import body_parts, carries_more_than_text, is_attached, mime_digest
 from gptmail.communication_utils.outbound_redact import guard_outbound
 from gptmail.communication_utils.private_io import open_private, write_private_text
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
@@ -2636,7 +2636,17 @@ class AgentEmail:
         # Check each candidate for actual duplicate
         for existing in candidates:
             # Body-only comparison cannot distinguish different attachments.
-            if folder != "sent" or existing.get("mime_digest"):
+            # A sent copy stored without a digest is our own Markdown send; the
+            # Sent copy the server returns is multipart/alternative, so that
+            # echo is compared on its text alone. Anything that carries more
+            # (an attachment) is not that echo: an attachment-only mail must
+            # not be dropped because a plain mail with the same envelope and
+            # an empty body was stored first (gptme/gptme-contrib#4401).
+            if (
+                folder != "sent"
+                or existing.get("mime_digest")
+                or (digest and carries_more_than_text(email_msg))
+            ):
                 if (digest or existing.get("mime_digest")) and digest != existing.get(
                     "mime_digest"
                 ):
