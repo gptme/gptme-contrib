@@ -103,7 +103,10 @@ def _iter_bash_commands(lines: Iterable[str]) -> Iterator[str]:
 
         # CC format: type='assistant', message.content is a list of content blocks.
         if entry.get("type") == "assistant":
-            content = entry.get("message", {}).get("content", [])
+            message = entry.get("message")
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content", [])
             if not isinstance(content, list):
                 continue
             for item in content:
@@ -158,6 +161,31 @@ def _codex_cmd_string(literal: str) -> str:
         return literal[1:-1]
 
 
+def _without_quoted(text: str) -> str:
+    """Drop quoted spans, which a shell passes to the command as data.
+
+    :data:`_WORKER_CMD_PREFIX` treats every ``;``, ``&`` or ``|`` as a segment
+    boundary, so ``git commit -m "fix; gh pr create"`` matched a ship command
+    inside the quoted message. Quotes are stateful, so this scans rather than
+    splitting.
+    """
+    out: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in text:
+        if quote is None:
+            out.append(" " if ch in "'\"" else ch)
+            if ch in "'\"":
+                quote = ch
+        elif escaped:
+            escaped = False
+        elif ch == "\\" and quote == '"':
+            escaped = True
+        elif ch == quote:
+            quote = None
+    return "".join(out)
+
+
 def _command_from_arg(cmd: object) -> str | None:
     """Return the command a tool-call argument describes, or ``None``.
 
@@ -172,10 +200,14 @@ def _command_from_arg(cmd: object) -> str | None:
     if not parts:
         return None
     if Path(parts[0]).name in _SHELL_WRAPPERS:
-        flags = [i for i, part in enumerate(parts) if _SHELL_INLINE_FLAG_RE.match(part)]
-        # After the script's flag, the rest are positional parameters, not run.
-        if flags and flags[0] + 1 < len(parts):
-            return parts[flags[0] + 1]
+        # The inline-script flag must come before a script path. In
+        # `bash script.sh -lc "gh pr create"` the `-lc` belongs to the script,
+        # and `gh pr create` is a positional parameter that never runs.
+        for i in range(1, len(parts)):
+            if _SHELL_INLINE_FLAG_RE.match(parts[i]):
+                return parts[i + 1] if i + 1 < len(parts) else None
+            if not parts[i].startswith("-"):
+                return None
     # A direct argv has no shell syntax: `;`, `&` and `|` inside an element
     # (e.g. `-m "fix; gh pr create"`) must not be read as separators that start
     # a second command. The program is still the first element, so `git push`
@@ -235,11 +267,16 @@ def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
     has_engage = False
     try:
         for cmd in _worker_commands(trajectory):
-            if _WORKER_SHIP_CMD_RE.search(cmd):
+            # A separator inside quotes is data, not a new command.
+            scannable = _without_quoted(cmd)
+            if _WORKER_SHIP_CMD_RE.search(scannable):
                 return "ship"
-            if _WORKER_ENGAGE_CMD_RE.search(cmd):
+            if _WORKER_ENGAGE_CMD_RE.search(scannable):
                 has_engage = True
-    except OSError:
+    except Exception:  # noqa: BLE001
+        # The label is an extra: a malformed trajectory line must not stop the
+        # caller from writing the session record.
+        logger.warning("could not label %s", trajectory, exc_info=True)
         return "observe"
     return "engage" if has_engage else "observe"
 

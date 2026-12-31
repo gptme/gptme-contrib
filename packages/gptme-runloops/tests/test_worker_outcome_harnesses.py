@@ -118,6 +118,43 @@ def test_codex_command_lists_are_not_reduced_to_the_last_arg(
     assert _label(tmp_path, _codex_shell(command)) == label
 
 
+@pytest.mark.parametrize(
+    ("cmd", "label"),
+    [
+        # The separator is inside quotes: the shell never runs a second command.
+        ('git commit -m "fix; gh pr create"', "observe"),
+        ('echo "a; git push"', "observe"),
+        ("echo 'a && gh pr create'", "observe"),
+        # A real separator outside quotes is still a command.
+        ("cd /repo && gh pr create --fill", "ship"),
+        ("git commit -m done && git push", "engage"),
+    ],
+)
+def test_separators_inside_quotes_are_not_commands(tmp_path, cmd, label) -> None:
+    assert _label(tmp_path, _claude_code(cmd)) == label
+
+
+@pytest.mark.parametrize(
+    ("command", "label"),
+    [
+        (["bash", "-lc", "cd /repo && gh pr create --fill"], "ship"),
+        # `-c` after a script path belongs to the script; the command is a
+        # positional parameter that never runs.
+        (["bash", "script.sh", "-lc", "gh pr create"], "observe"),
+        # Option flags may precede the inline-script flag.
+        (["bash", "-e", "-c", "git push origin HEAD"], "engage"),
+    ],
+)
+def test_a_wrapper_reads_only_its_inline_script(tmp_path, command, label) -> None:
+    assert _label(tmp_path, _codex_shell(command)) == label
+
+
+def test_a_malformed_assistant_entry_is_observe(tmp_path) -> None:
+    """One odd line must not abort the session-record write."""
+    assert _label(tmp_path, {"type": "assistant", "message": "not-a-dict"}) == "observe"
+    assert _label(tmp_path, {"type": "assistant", "message": None}) == "observe"
+
+
 def _codex_exec_source(source: str) -> dict:
     """Codex code mode: the raw JavaScript passed to the ``exec`` tool."""
     payload = {
