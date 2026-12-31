@@ -64,8 +64,21 @@ The agent may create files outside the selection at paths absent from the base
 commit, under the normal patch rules. Writing an existing tracked path outside
 the selection produces an add-patch that publication refuses.
 
-The reusable workflow does not yet expose this CLI option; callers need a tools
-pin containing it before adding the flag to their generation step.
+The reusable workflow exposes the same selection as the optional `export-paths`
+string input: one literal repository path per line, with blank lines ignored.
+Omitting it (or passing an empty string) keeps full-tree export. For example,
+a caller that only needs the README and docs can set:
+
+```yaml
+with:
+  export-paths: |
+    README.md
+    docs
+```
+
+This selects the initial workspace, not a patch allowlist; the publication
+rules above still apply. Pin the reusable workflow to a commit containing
+this input before using it.
 
 ## Verification
 
