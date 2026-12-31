@@ -730,6 +730,26 @@ def test_a_dependency_added_during_the_run_keeps_the_task(tasks_dir: Path, monke
     assert {task.name: task.state for task in load_tasks(tasks_dir)}["base"] == "backlog"
 
 
+def test_a_restored_task_brings_back_what_it_depends_on_now(tasks_dir: Path, monkeypatch) -> None:
+    """``mid`` starts to depend on ``base`` during the run, then ``new`` on ``mid``."""
+    created = OLD.isoformat()
+    _write(tasks_dir, "base", "backlog", created)
+    _write(tasks_dir, "mid", "backlog", created)
+
+    def add_dependencies() -> None:
+        _write(tasks_dir, "mid", "backlog", created, extra="depends: [base]")
+        _write(tasks_dir, "new", "todo", NOW.isoformat(), extra="depends: [mid]")
+
+    _before_write(monkeypatch, "base", add_dependencies)
+
+    assert _expire_at(monkeypatch, NOW) == []
+    assert {t.name: t.state for t in load_tasks(tasks_dir)} == {
+        "base": "backlog",
+        "mid": "backlog",
+        "new": "todo",
+    }
+
+
 def test_kept_tasks(tasks_dir: Path, monkeypatch) -> None:
     created = OLD.isoformat()
     _write(tasks_dir, "urgent", "todo", created, extra="priority: urgent")

@@ -41,14 +41,9 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _needed_by_open(tasks: Iterable[TaskInfo]) -> Set[str]:
-    """Names of the tasks that an unfinished one of ``tasks`` depends on."""
-    return {
-        str(dep)
-        for task in tasks
-        if task.state not in _CLOSED_STATES
-        for dep in [*task.requires, *task.depends]
-    }
+def _dependencies(tasks: Iterable[TaskInfo]) -> Set[str]:
+    """Names of what ``tasks`` depend on."""
+    return {str(dep) for task in tasks for dep in [*task.requires, *task.depends]}
 
 
 def restore_needed(tasks_dir: Path, expired: List[TaskInfo]) -> Set[str]:
@@ -64,10 +59,11 @@ def restore_needed(tasks_dir: Path, expired: List[TaskInfo]) -> Set[str]:
 
     left = {task.name: task for task in expired}
     restored: Set[str] = set()
-    needed = _needed_by_open(load_tasks(tasks_dir)) if left else set()
+    # Read again: a dependency can be added to any task during the run.
+    fresh = load_tasks(tasks_dir) if left else []
+    needed = _dependencies(task for task in fresh if task.state not in _CLOSED_STATES)
     while names := needed & left.keys():
-        back = [left.pop(name) for name in names]
-        for task in back:
+        for task in [left.pop(name) for name in names]:
             # A task that is no longer `expired` was already revived by someone else.
             with suppress(TransitionError, FileNotFoundError, YAMLError):
                 mutate_task(
@@ -76,7 +72,7 @@ def restore_needed(tasks_dir: Path, expired: List[TaskInfo]) -> Set[str]:
                     expected_state="expired",
                 )
         restored |= names
-        needed = _needed_by_open(back)
+        needed = _dependencies(task for task in fresh if task.name in names)
     return restored
 
 
