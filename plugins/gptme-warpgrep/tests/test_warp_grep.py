@@ -74,6 +74,14 @@ class TestParseToolCalls:
             {"path": "c.md", "lines": []},
         ]
 
+    def test_parse_finish_with_spaces_after_commas(self):
+        text = "<tool_call>finish a.py:1-15, 25-50, 60 b.py, 3d.py:7</tool_call>"
+        assert parse_tool_calls(text)[0].arguments["files"] == [
+            {"path": "a.py", "lines": [[1, 15], [25, 50], [60, 60]]},
+            {"path": "b.py", "lines": []},
+            {"path": "3d.py", "lines": [[7, 7]]},
+        ]
+
     def test_parse_multiple_calls(self):
         text = """<think>
 This is my reasoning.
@@ -291,7 +299,13 @@ class TestLocalProvider:
         subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
         subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
 
-        if not perl_regexes:
+        if perl_regexes:
+            probe = subprocess.run(
+                ["git", "grep", "-P", "def"], cwd=tmp_path, capture_output=True
+            )
+            if probe.returncode:
+                pytest.skip("this git was built without Perl regexes")
+        else:
             if r"\d" in pattern:
                 pytest.skip("extended regexes have no \\d")
             real_run = subprocess.run

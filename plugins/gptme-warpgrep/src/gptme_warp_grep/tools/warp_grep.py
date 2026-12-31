@@ -288,8 +288,11 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
 def _parse_finish_files(text: str) -> list[dict]:
     """Parse finish command file specifications. A file without ranges is whole."""
     files: list[dict] = []
+    # "a.py:1-15, 25-50" is one file with two ranges
+    text = re.sub(r",\s+(?=\d+(?:-\d+)?(?:[,\s]|$))", ",", text)
     for spec in text.split():
-        match = re.fullmatch(r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*),?", spec)
+        spec = spec.rstrip(",")
+        match = re.fullmatch(r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)", spec)
         if not match:
             files.append({"path": spec, "lines": []})
             continue
