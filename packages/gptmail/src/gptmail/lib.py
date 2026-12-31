@@ -606,6 +606,10 @@ def _stored_body(email_msg: EmailMessage) -> str:
     """The text to store for a mail: its body, and a line for each part left out."""
     if email_msg.is_multipart():
         body = _body_text(email_msg) or ""
+    elif email_msg.get_content_maintype() == "multipart":
+        # A multipart header without its boundary: the parser leaves the whole
+        # mail as text in the payload. Keep that text, it is the mail itself.
+        return _decoded_text(email_msg)
     elif email_msg.get_content_maintype() == "text":
         return _part_text(email_msg)
     else:

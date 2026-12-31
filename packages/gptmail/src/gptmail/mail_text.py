@@ -32,7 +32,11 @@ def _leaves(part: Message, *, rendering: bool = False) -> Iterator[Message]:
         for child in payload:
             if isinstance(child, Message):
                 yield from _leaves(child, rendering=rendering)
-    elif not (rendering and part.get_content_maintype() == "text" and not is_attached(part)):
+    elif not (
+        rendering
+        and part.get_content_type() in ("text/plain", "text/html")
+        and not is_attached(part)
+    ):
         yield part
 
 

@@ -115,6 +115,44 @@ def test_plain_and_html_of_the_same_text_get_no_note(mail: AgentEmail, tmp_path:
     assert "not stored" not in _imported(mail, tmp_path, msg, "sync")
 
 
+def test_a_calendar_rendering_is_named_not_dropped_silently(
+    mail: AgentEmail, tmp_path: Path
+) -> None:
+    """multipart/alternative(plain, html, calendar): the invite is a part left out."""
+    msg = _message("invite", "Come to the meeting.\n")
+    msg.add_alternative("<p>Come to the meeting.</p>", subtype="html")
+    calendar = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Meeting\nEND:VEVENT\nEND:VCALENDAR\n"
+    msg.add_alternative(calendar, subtype="calendar")
+    body = _imported(mail, tmp_path, msg, "sync").partition("\n\n")[2]
+    assert body == (
+        "Come to the meeting.\n"
+        "\n"
+        "[attachment not stored: no name, text/calendar, "
+        f"{len(calendar)} bytes]\n"
+    )
+
+
+def test_a_mail_with_a_multipart_header_and_no_boundary_keeps_its_text(
+    mail: AgentEmail, tmp_path: Path
+) -> None:
+    raw = (
+        b"From: Erik <erik@example.com>\n"
+        b"To: test@example.com\n"
+        b"Subject: Broken\n"
+        b"Date: Wed, 30 Dec 2026 10:00:00 +0100\n"
+        b"Message-ID: <broken@example.com>\n"
+        b"Content-Type: multipart/mixed\n"
+        b"\n"
+        b"This is what the mail said, before the header lost its boundary.\n"
+    )
+    source = _maildir(tmp_path / "source", raw)
+    mail.external_maildir_folders["inbox"] = source
+    mail.sync_from_maildir("inbox")
+    (stored,) = (mail.email_dir / "inbox").glob("*.md")
+    body = stored.read_text(encoding="utf-8").partition("\n\n")[2]
+    assert body == "This is what the mail said, before the header lost its boundary.\n"
+
+
 def test_an_html_rendering_with_pictures_is_not_an_attachment(
     mail: AgentEmail, tmp_path: Path
 ) -> None:
