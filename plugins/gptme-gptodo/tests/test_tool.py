@@ -422,13 +422,51 @@ def test_delegate_reports_what_went_wrong(workspace):
     assert "empty" in gptodo_tool.delegate("  \n ")
     assert "not found" in gptodo_tool.delegate("x", task_id="nope", background=False)
 
-    # The task made for it is not left waiting for an agent that never started.
-    output = gptodo_tool.delegate("Some work", agent_type="nope", background=False)
-    assert "Error" in output
-    assert "task_id='some-work'" in output
+    # Bad options are refused before any task is made for them.
+    assert "unknown agent_type" in gptodo_tool.delegate("Some work", agent_type="nope")
+    assert "unknown backend" in gptodo_tool.delegate("Some work", backend="nope")
+    assert not list((workspace / "tasks").glob("*.md"))
+
+
+def test_delegate_keeps_a_prompt_that_opens_with_frontmatter(workspace):
+    prompt = "---\nstate: todo\npriority: high\n---\nImplement X"
+    output = gptodo_tool.delegate(prompt, background=False)
+    assert "Status: completed" in output
+    assert "Implement X" in (workspace / "tasks" / "task.md").read_text()
+
+
+def test_a_failed_foreground_agent_leaves_its_task_waiting(workspace):
+    agent = workspace.parent / "bin" / "gptme"
+    agent.write_text("#!/bin/sh\necho 'edited a file, then died'\nexit 1\n")
+    output = gptodo_tool.delegate("Some work", background=False)
+    assert "partial changes" in output
+    assert "is in the backlog" not in output
     task = (workspace / "tasks" / "some-work.md").read_text()
-    assert "state: backlog" in task
-    assert "waiting_for" not in task
+    assert "state: waiting" in task
+
+
+def test_a_refused_spawn_returns_the_task_to_the_backlog(workspace, monkeypatch):
+    monkeypatch.setenv("PATH", str(workspace.parent / "bin"))  # no tmux
+    output = gptodo_tool.delegate("Some work")
+    assert "is in the backlog" in output
+    assert "state: backlog" in (workspace / "tasks" / "some-work.md").read_text()
+
+
+def test_delegate_to_a_numeric_task_file_among_stores(workspace, monkeypatch):
+    work, team = workspace / "tasks", workspace / "team-tasks"
+    team.mkdir()
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={work}{os.pathsep}team={team}")
+    for tasks, name, created in (
+        (work, "1", "2022"),
+        (work, "other", "2020"),
+        (team, "x", "2021"),
+    ):
+        (tasks / f"{name}.md").write_text(
+            f"---\nstate: backlog\ncreated: {created}-01-01T00:00:00+00:00\n---\nbody of {name}\n"
+        )
+    output = gptodo_tool.delegate("Go", task_id="1", background=False)
+    # The file 1.md, not row 1 of the merged list (which is `other`).
+    assert "for task: 1\n" in output
 
 
 def test_add_task_stores_the_description(workspace):

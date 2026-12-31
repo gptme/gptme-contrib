@@ -6457,6 +6457,9 @@ def _execute_task_agent(
             (store, tasks_dir), (task_id,) = route_task_ids([task_id], stores)
         except ValueError as e:
             raise click.UsageError(str(e)) from e
+        # The routed id is a task name; bare digits below would be read as a row.
+        if task_id.isdigit():
+            task_id += ".md"
 
     # Check concurrency limit for background spawns
     if background and max_concurrent > 0:

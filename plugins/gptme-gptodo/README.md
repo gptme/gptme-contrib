@@ -97,9 +97,11 @@ what to do next:
   `gptodo edit the-task-id --set state backlog --set waiting_for none`.
 - To finish it, verify the result and close the task through the normal task workflow.
 
-If spawning fails immediately (or a foreground run returns a failure), `delegate`
-tries to return a task it just created to the backlog and reports whether that
-succeeded. A timeout of the enclosing CLI call is an unknown outcome instead:
+If a background spawn is refused, no agent ran: `delegate` tries to return a task it
+just created to the backlog and reports whether that succeeded. A foreground run
+that fails may have made partial changes, so its task stays waiting like a failed
+background agent. An unknown `backend` or `agent_type` is refused before a task is
+made. A timeout of the enclosing CLI call is an unknown outcome instead:
 its agent may still be running, so the task stays waiting and the coordinator
 must check it before retrying or requeuing. `timeout=0` disables both the agent
 timeout and the enclosing call's deadline. Background failures after a successful

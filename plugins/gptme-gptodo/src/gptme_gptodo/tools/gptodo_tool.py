@@ -138,6 +138,13 @@ def delegate(
         >>> delegate("Analyze the codebase structure", agent_type="explore")
         'Created task: analyze-the-codebase-structure\\n...Agent spawned: agent_def456...'
     """
+    if backend not in ("gptme", "claude"):
+        return f"Error: unknown backend {backend!r}: use 'gptme' or 'claude'"
+    if agent_type not in ("execute", "plan", "explore", "general"):
+        return (
+            f"Error: unknown agent_type {agent_type!r}: "
+            "use 'execute', 'plan', 'explore' or 'general'"
+        )
     created = ""
     if not task_id:
         title = _title_from_prompt(prompt)
@@ -151,6 +158,8 @@ def delegate(
             "--waiting-for",
             "the agent it was delegated to",
             "--body-stdin",
+            # The prompt is free text for an agent, even if it opens with a `---` block.
+            "--allow-frontmatter-body",
             "--",
             title,
             body=prompt,
@@ -181,8 +190,15 @@ def delegate(
             f"\nThe task {task_id!r} is still waiting: its agent may still be running. "
             "Check list_agents() and its output before retrying or requeuing."
         )
+    elif created and not ok and not background:
+        # A foreground run fails after the agent ran as well, and it may have
+        # changed files: the coordinator decides whether the task is retried.
+        output += (
+            f"\nThe task {task_id!r} is still waiting: its agent may have made partial "
+            "changes. Inspect them before retrying or requeuing."
+        )
     elif created and not ok:
-        # No agent works on it, so it must not stay hidden as waiting.
+        # A refused spawn started no agent, so the task must not stay hidden as waiting.
         moved, error = _call_gptodo(
             "edit", task_id, "--set", "state", "backlog", "--set", "waiting_for", "none"
         )
