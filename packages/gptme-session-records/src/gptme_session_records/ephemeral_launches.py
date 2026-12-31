@@ -26,6 +26,12 @@ try:
 except Exception:  # not installed, or a wheel that does not load
     _PARSER = None
 
+
+def parser_available() -> bool:
+    """False when tree-sitter-bash is missing, so that no launch can be counted."""
+    return _PARSER is not None
+
+
 # Shell / command execution tool names across harnesses (lowercased).
 _SHELL_TOOLS = frozenset(
     {
@@ -158,6 +164,9 @@ _MAX_UNWRAP_DEPTH = 6
 _BRANCHES = frozenset(
     {"if_statement", "while_statement", "for_statement", "c_style_for_statement", "case_statement"}
 )
+# Except these parts, which it always runs at least once: a condition, the words
+# of a ``for`` or ``case``, the start of a C-style ``for``.
+_ALWAYS_RUN = frozenset({"condition", "value", "initializer"})
 
 
 @dataclass(frozen=True)
@@ -534,12 +543,13 @@ class _Walk:
                 self.add(self.unwrap(tokens, decides, stdin), conditional)
                 if not own and tokens and _basename(tokens[0]) not in _IGNORES_STDIN:
                     self.stdin = None
-            inner = conditional or kind in _BRANCHES
-            for child in children:
+            branches = kind in _BRANCHES
+            for i, child in enumerate(children):
                 if child.type.endswith("_redirect"):
                     self.redirect(child, conditional)
                 else:
-                    self.visit(child, inner, False)
+                    skipped = branches and node.field_name_for_child(i) not in _ALWAYS_RUN
+                    self.visit(child, conditional or skipped, False)
                 if kind == "pipeline":
                     self.stdin = None  # the next command reads the pipe
 

@@ -156,6 +156,28 @@ def test_backfill_counts_unknown_launches_again_once_the_parser_is_installed(
     assert counted.versions == VERSIONS
 
 
+def test_backfill_does_not_recount_a_transcript_the_launch_parser_fails_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parser is there and would fail again: the row is final, without a value."""
+
+    def fail(*_: object) -> None:
+        raise RecursionError
+
+    history = BehaviorHistory(tmp_path)
+    record = _record("a", CASES / "search-slow.jsonl")
+    monkeypatch.setattr("gptme_session_records.behavior_counters.ephemeral_launches", fail)
+    assert backfill([record], history) == (1, 0)
+    held = history.current()["a"]
+    assert held.counters["ephemeral_launches"] is None
+    assert held.versions == VERSIONS
+    monkeypatch.setattr(
+        "gptme_session_records.behavior_history.count_record",
+        lambda *_: pytest.fail("counted again"),
+    )
+    assert backfill([record], history) == (0, 0)
+
+
 def test_backfill_does_not_report_pruned_transcripts_for_a_newly_added_counter(
     tmp_path: Path,
 ) -> None:

@@ -455,6 +455,14 @@ def test_conditional_launch_is_observable_but_not_confirmed() -> None:
         "test -d x && codex exec --ephemeral task || echo failed",
         "true || (cd repo; codex exec --ephemeral task)",
         "if false; then codex exec --ephemeral task; fi",
+        "if true; then echo ok; elif codex exec --ephemeral task; then echo no; fi",
+        "if true; then echo ok; else codex exec --ephemeral task; fi",
+        "if false && codex exec --ephemeral task; then echo no; fi",
+        "while false; do codex exec --ephemeral task; done",
+        "for x in; do codex exec --ephemeral task; done",
+        "for ((i=0; i<0; i+=$(codex exec --ephemeral task))); do echo no; done",
+        "case a in b) codex exec --ephemeral task;; esac",
+        "false && if codex exec --ephemeral task; then echo no; fi; echo done",
     ):
         got = ephemeral_launches(_shell_call(cmd), "claude-code")
         assert got["count"] == 1, cmd
@@ -470,6 +478,16 @@ def test_successful_and_chain_and_plain_launch_stay_confirmed() -> None:
         "cd repo && codex exec --ephemeral task && echo ok",
         "codex exec --ephemeral task || echo failed",
         "codex exec --ephemeral task; echo done",
+        # The shell always runs a condition and the words it loops or switches on.
+        "if codex exec --ephemeral task; then echo ok; fi",
+        "if ! codex exec --ephemeral task; then echo failed; fi",
+        "if cd repo; codex exec --ephemeral task; then echo ok; fi",
+        "while codex exec --ephemeral task; do break; done",
+        "until codex exec --ephemeral task; do sleep 1; done",
+        "for x in $(codex exec --ephemeral task); do echo $x; done",
+        "for ((i=$(codex exec --ephemeral task); i<1; i++)); do echo $i; done",
+        "for ((i=0; i<$(codex exec --ephemeral task); i++)); do echo $i; done",
+        'case "$(codex exec --ephemeral task)" in a) echo a;; esac',
     ):
         got = ephemeral_launches(_shell_call(cmd), "claude-code")
         assert got["count"] == 1, cmd

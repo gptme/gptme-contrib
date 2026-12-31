@@ -27,6 +27,7 @@ from gptme_sessions.config import BehaviorConfig, load_config
 from gptme_sessions.transcript import read_transcript
 
 from .behavior_counters import VERSIONS, BehaviorCounts, BehaviorSettings, count_messages
+from .ephemeral_launches import parser_available
 from .session_rows import dedupe_monitoring_pairs
 
 if TYPE_CHECKING:
@@ -83,9 +84,10 @@ class BehaviorRow:
         """A row whose every counter value names its own version."""
         body = counts.to_dict()
         versions = body.pop("versions")
-        if body["ephemeral_launches"] is None:
-            # No parser, so the count is unknown, not final: a row that names the
-            # version would be skipped by every later backfill, parser or not.
+        if body["ephemeral_launches"] is None and not parser_available():
+            # The count is open until the parser is installed: a row that names the
+            # version would be skipped by every later backfill. When the parser is
+            # there and failed on this transcript, it would only fail again.
             versions.pop("ephemeral_launches", None)
         counters = {
             name: None if body[name] is None else {**body[name], "version": versions[name]}
