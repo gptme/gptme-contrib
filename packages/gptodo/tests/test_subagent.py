@@ -1086,7 +1086,7 @@ def test_spawn_agent_claude_readonly_types_use_plan_permission_mode(sessions_dir
             workspace=sessions_dir,
         )
 
-    tmux_cmd = captured_bg[-1]
+    tmux_cmd = " ".join(captured_bg)
     assert "--dangerously-skip-permissions" not in tmux_cmd
     assert "--permission-mode plan" in tmux_cmd
 
@@ -1177,7 +1177,7 @@ def test_spawn_agent_claude_readonly_coordination_background_allows_coordination
         )
 
     tmux_cmd = next(c for c in calls if c and c[0] == "tmux")
-    shell_cmd = tmux_cmd[-1]
+    shell_cmd = " ".join(tmux_cmd)
     assert "--permission-mode plan" in shell_cmd
     assert "Bash(coordination *)" in shell_cmd
 
