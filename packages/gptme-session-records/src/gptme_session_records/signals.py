@@ -2555,6 +2555,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
     """
     tool_calls: dict[str, int] = {}
     error_count = 0
+    gh_interactions = 0
     git_commits: list[str] = []
     file_writes: list[str] = []
     journal_paths: list[str] = []
@@ -2640,7 +2641,9 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                             args = {}
                     pr_tracker.call(call_id, tool, args)
 
-                    # Detect file writes from exec_command arguments
+                    # Detect writes from shell commands, not write_stdin chars:
+                    # stdin may feed any process (e.g. cat), or edit an
+                    # unsubmitted shell input buffer without running anything.
                     if tool == "exec_command":
                         args = payload.get("arguments", "")
                         if isinstance(args, str):
@@ -2650,6 +2653,8 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                                 pass
                         if isinstance(args, dict):
                             cmd = args.get("cmd") or ""
+                            if isinstance(cmd, str) and _github_side_write(cmd):
+                                gh_interactions += 1
                             _detect_codex_shell_file_writes(
                                 cmd,
                                 tool_name="exec_command",
@@ -2685,6 +2690,8 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                             cmd = json.loads(cmd_match.group(1))
                         except (json.JSONDecodeError, ValueError):
                             continue
+                        if _github_side_write(cmd):
+                            gh_interactions += 1
                         _detect_codex_shell_file_writes(
                             cmd,
                             tool_name="exec",
@@ -2812,6 +2819,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
         "tool_calls": tool_calls,
         "steps": steps,
         "error_count": error_count,
+        "gh_interactions": gh_interactions,
         "git_commits": git_commits,
         "file_writes": file_writes,
         "journal_paths": list(dict.fromkeys(journal_paths)),
@@ -2841,6 +2849,7 @@ def extract_signals_copilot(msgs: list[dict]) -> dict:
     """
     tool_calls: dict[str, int] = {}
     error_count = 0
+    gh_interactions = 0
     git_commits: list[str] = []
     file_writes: list[str] = []
     journal_paths: list[str] = []
@@ -2880,8 +2889,9 @@ def extract_signals_copilot(msgs: list[dict]) -> dict:
                 if call_id:
                     call_id_to_name[call_id] = tool
 
-                # Track bash commit commands so the result handler can scan the full output.
-                if tool == "bash" and call_id:
+                # Count GitHub writes, and track commit commands so the result handler
+                # can scan the full output.
+                if tool == "bash":
                     args = req.get("arguments") or {}
                     if isinstance(args, str):
                         try:
@@ -2889,8 +2899,11 @@ def extract_signals_copilot(msgs: list[dict]) -> dict:
                         except (json.JSONDecodeError, ValueError):
                             args = {}
                     bash_cmd = args.get("command", "") if isinstance(args, dict) else ""
-                    if isinstance(bash_cmd, str) and _COMMIT_CMD_RE.search(bash_cmd):
-                        commit_cmd_call_ids.add(call_id)
+                    if isinstance(bash_cmd, str):
+                        if _github_side_write(bash_cmd):
+                            gh_interactions += 1
+                        if call_id and _COMMIT_CMD_RE.search(bash_cmd):
+                            commit_cmd_call_ids.add(call_id)
 
                 # File write detection from edit/write tools
                 if tool in _COPILOT_WRITE_TOOLS:
@@ -2972,6 +2985,7 @@ def extract_signals_copilot(msgs: list[dict]) -> dict:
         "tool_calls": tool_calls,
         "steps": steps,
         "error_count": error_count,
+        "gh_interactions": gh_interactions,
         "git_commits": git_commits,
         "file_writes": file_writes,
         "journal_paths": list(dict.fromkeys(journal_paths)),
@@ -3611,6 +3625,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
     """
     tool_calls: dict[str, int] = {}
     error_count = 0
+    gh_interactions = 0
     git_commits: list[str] = []
     prs_submitted: list[str] = []
     pr_urls: list[str] = []
@@ -3684,6 +3699,10 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
                 current_batch_has_tool = True
             if call_id:
                 call_id_to_input[call_id] = raw_input
+            if tool_name == "run_terminal_command":
+                command = raw_input.get("command")
+                if isinstance(command, str) and _github_side_write(command):
+                    gh_interactions += 1
 
             if tool_name in _GROK_WRITE_TOOLS:
                 path = raw_input.get("path", "")
@@ -3773,6 +3792,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
         "tool_calls": tool_calls,
         "steps": steps,
         "error_count": error_count,
+        "gh_interactions": gh_interactions,
         "git_commits": git_commits,
         "prs_submitted": prs_submitted,
         "file_writes": file_writes,

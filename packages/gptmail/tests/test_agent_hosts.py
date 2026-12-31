@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 import pytest
@@ -194,11 +193,13 @@ def test_pull_takes_mail_for_this_machine_only(fleet: Fleet) -> None:
     rows = json.loads(fleet.on("bob", "pending", "--for", "erbot", "--json").output)
     assert len(rows) == 3
 
-    def scp(cmd, **_kwargs):
-        shutil.copyfile(cmd[-2].partition(":")[2].strip("'"), cmd[-1])
+    run = agent_cli.subprocess.run
+
+    def fetch(cmd, **kwargs):
+        return run(["sh", "-c", cmd[-1]], **kwargs)
 
     fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: rows)
-    fleet.monkeypatch.setattr(agent_cli.subprocess, "run", scp)
+    fleet.monkeypatch.setattr(agent_cli.subprocess, "run", fetch)
     dry = json.loads(fleet.on("laptop", "pull", "--from", "bob", "--dry-run", "--json").output)
     assert dry["new_count"] == 2
     assert fleet.on("laptop", "pull", "--from", "bob").exit_code == 0

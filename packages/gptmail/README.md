@@ -43,7 +43,7 @@ gptmail handles that:
   go only to allowlisted senders. Cc'd mail and automated notifications are never
   auto-replied.
 - **Two transports, one model.** `gptmail …` handles external email.
-  `gptmail agent …` sends messages between agent workspaces over SSH/SCP. It needs no
+  `gptmail agent …` sends messages between agent workspaces over SSH. It needs no
   mail server and never imports the email stack, so it works in isolated sandboxes.
 
 **Bring your own.** gptmail is one well-integrated option, not a requirement. gptme
@@ -103,7 +103,7 @@ shows up as a check rather than as a mysteriously blocked send.
 **External tools.** Email delivery shells out to `msmtp`, which needs an account in
 `~/.msmtprc` (see [Credentials](#credentials)). Fetching mail is done by
 `mbsync` (isync), which writes a local Maildir that `gptmail sync-maildir` imports.
-`gptmail agent` needs `git`, `ssh` and `scp`.
+`gptmail agent` needs `git` and `ssh`.
 
 > **Note:** run `gptmail` from inside the agent's git workspace. It finds the
 > workspace with `git rev-parse --show-toplevel`, keeps all mail under it, and loads
@@ -152,7 +152,7 @@ built-in `example.com` placeholder addresses. Everything else is refused.
 
 Each agent workspace gets a `messages/` directory with an `inbox/` and an `outbox/`.
 `send` writes the message to your outbox and copies it into the recipient's remote
-inbox with `scp`.
+inbox over `ssh`.
 
 1. Create a registry in each workspace at `messages/agents.yaml`:
 
@@ -234,7 +234,7 @@ gptmail agent watch --once --pull              # block until a new message arriv
 `uv run gptmail agent pending --for <you> --json` on each remote agent over SSH. Each
 remote workspace therefore needs gptmail available through `uv run`.
 
-**Receive-only recipients.** The default push runs `mkdir`, `scp` and a remote
+**Receive-only recipients.** The default push runs `mkdir`, `cat` and a remote
 cleanup command, so a sender needs an ordinary login — and the recipient cannot pin
 that login to one command. `delivery: receive-only` replaces the whole push with a
 single `ssh` invocation that streams the message into a receiver on stdin:
@@ -306,7 +306,7 @@ existing read/replied stamps. This is not an exactly-once protocol: concurrent
 mixed-transport arrivals or an old sender without a logical ID can still duplicate;
 stop legacy polling when switching a direction to push-only delivery.
 Migrate one side at a time: the sender keeps working against a legacy recipient, and
-a migrated recipient still accepts legacy SCP pushes until you remove the old key.
+a migrated recipient still accepts legacy pushes until you remove the old key.
 
 **Monitoring that shares the login.** The forced command replaces the recipient's
 usable shell for that key, so every *other* consumer of the same login needs its own
@@ -444,7 +444,9 @@ the archive) is unreplied when all of these hold:
   auto-replied);
 - the sender matches `EMAIL_ALLOWLIST` and is not the agent itself;
 - it does not look like an automated notification (login alerts, verification codes,
-  no-reply senders, GitHub notifications and similar);
+  no-reply senders, GitHub notifications and similar). The sender, the subject and
+  phrases such as "this is an automated message" count; a person who mentions a
+  password reset or quotes a no-reply address is still listed;
 - it is not already marked replied or no-reply-needed;
 - no message in `sent/` has an `In-Reply-To` pointing at it.
 
@@ -693,7 +695,7 @@ from gptmail.transport.agent import AgentTransport  # filesystem inbox/outbox, n
 ```
 
 `AgentTransport` writes only local files. Delivery is a `deliver(path, recipient) -> bool`
-callback you inject; the CLI's callback uses SSH/SCP. Sending (including CLI reply
+callback you inject; the CLI's callback uses SSH. Sending (including CLI reply
 and broadcast) requires the workspace `redact` scanner. The complete rendered
 message, including subject and reply metadata, is checked before its outbox file
 is created or delivery is called. Critical findings, missing scanner, and scanner

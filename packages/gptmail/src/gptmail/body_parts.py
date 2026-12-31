@@ -11,12 +11,23 @@ def is_attached(part: Message) -> bool:
     return disposition.lower() == "attachment" or part.get_filename() is not None
 
 
+def _has_text(part: Message) -> bool:
+    payload = part.get_payload(decode=True)
+    if not isinstance(payload, bytes):
+        return False
+    try:
+        text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+    except LookupError:  # a charset Python doesn't know
+        text = payload.decode("utf-8", "replace")
+    return bool(text.strip())
+
+
 def body_parts(msg: Message) -> list[Message]:
     """The message's own body leaves, in MIME order.
 
     Inline text parts are all kept (Apple Mail splits a body around an inline
     image), ``multipart/alternative`` contributes one rendering (plain
-    preferred), and attachments and embedded ``message/rfc822`` messages are
+    preferred, unless it is blank), and attachments and embedded ``message/rfc822`` messages are
     never body: a forwarded message or a ``.txt`` log is not what the sender
     wrote (gptme/gptme-contrib#3090).
     """
@@ -42,7 +53,13 @@ def body_parts(msg: Message) -> list[Message]:
         children = [body_parts(child) for child in messages]
         if ctype == "multipart/alternative":
             for parts in children:
-                if any(part.get_content_type() == "text/plain" for part in parts):
+                if any(
+                    part.get_content_type() == "text/plain" and _has_text(part) for part in parts
+                ):
+                    return parts
+            # Some senders leave the plain rendering blank and write only HTML.
+            for parts in children:
+                if any(_has_text(part) for part in parts):
                     return parts
             return next((parts for parts in children if parts), [])
         return [part for parts in children for part in parts]

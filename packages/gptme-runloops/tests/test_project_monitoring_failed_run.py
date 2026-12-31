@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 from gptme_runloops.project_monitoring import ProjectMonitoringRun
@@ -49,6 +49,11 @@ def fake_gh(tmp_path, monkeypatch):
             + """
 import json, os, sys
 args = sys.argv[1:]
+if os.environ.get("FAKE_GH_LOG"):
+    with open(os.environ["FAKE_GH_LOG"], "a") as log:
+        log.write(" ".join(args) + "\\n")
+if os.environ.get("FAKE_GH_FAIL") and args[:1] == ["api"] and "issues/" in args[1]:
+    sys.exit(1)
 N = int(os.environ.get("FAKE_GH_COUNT", N))
 stamp = os.environ.get("FAKE_GH_STAMP", "2026-12-31T00:00:00Z")
 if args[:2] in (["issue", "list"], ["pr", "list"]):
@@ -59,6 +64,11 @@ if args[:2] in (["issue", "list"], ["pr", "list"]):
          "statusCheckRollup": [{"conclusion": os.environ.get("FAKE_GH_LIST_CI", os.environ.get("FAKE_GH_CI", "FAILURE")), "status": "COMPLETED"}]}
         for i in range(N, 0, -1)
     ]
+    # Like gh: only open items, and only those assigned to the one asked for.
+    if os.environ.get("FAKE_GH_STATE", "open") != "open":
+        rows = []
+    if "--assignee" in args and args[args.index("--assignee") + 1] != os.environ.get("FAKE_GH_ASSIGNEE", "bot"):
+        rows = []
     print(json.dumps(rows[:limit]))
 elif args[:2] == ["pr", "view"]:
     print(json.dumps({"updatedAt": stamp, "headSha": "", "lastComment": None, "aiReviewMarker": "",
@@ -393,24 +403,196 @@ def test_more_than_30_items_are_seen(workspace, monkeypatch, fake_gh):
     assert len(run.check_pr_updates("o/r")) == 35
 
 
+def _retry_reads(log):
+    """The `gh` reads that only a retry's live check makes."""
+    lines = log.read_text().splitlines() if log.exists() else []
+    return [
+        line
+        for line in lines
+        if (line.startswith("api repos/o/r/issues/") and not line.endswith("/99"))
+        or "isDraft,statusCheckRollup" in line
+    ]
+
+
+def _second_run_reads(workspace, monkeypatch, tmp_path, n, **env):
+    """Fail a session over *n* items of each kind, then count what the retry reads."""
+    log = tmp_path / "gh.log"
+    monkeypatch.setenv("FAKE_GH_LOG", str(log))
+    executor = _FakeExecutor(ExecutionResult(75))
+    assert _monitoring_run(workspace, monkeypatch, executor).run() != 0
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    log.unlink()
+    second = _monitoring_run(workspace, monkeypatch, executor)
+    assert second.has_work()
+    return second, _retry_reads(log)
+
+
+@pytest.mark.parametrize("n", [2, 40])
+def test_retries_the_lists_still_show_need_no_reads(
+    workspace, monkeypatch, fake_gh, tmp_path, n
+):
+    """Every pull request and issue is still open, so discovery already knows."""
+    fake_gh(n)
+    second, reads = _second_run_reads(workspace, monkeypatch, tmp_path, n)
+    types = [i.item_type for i in second._discovered_work]
+    assert types.count("assigned_issue") == n
+    assert types.count("ci_failure") == n
+    assert reads == []
+
+
+@pytest.mark.parametrize("n", [2, 40])
+def test_closed_retries_cost_one_read_per_target(
+    workspace, monkeypatch, fake_gh, tmp_path, n
+):
+    """A closed pull request has three kinds of retry but is read once."""
+    fake_gh(n)
+    second, reads = _second_run_reads(
+        workspace, monkeypatch, tmp_path, n, FAKE_GH_STATE="closed"
+    )
+    assert {i.item_type for i in second._discovered_work} == {"notification"}
+    assert len(reads) == n
+    assert len(set(reads)) == n
+
+
+@pytest.mark.parametrize("n", [2, 40])
+def test_unreadable_live_state_keeps_the_retries(
+    workspace, monkeypatch, fake_gh, tmp_path, n
+):
+    fake_gh(n)
+    second, reads = _second_run_reads(
+        workspace, monkeypatch, tmp_path, n, FAKE_GH_STATE="closed", FAKE_GH_FAIL="1"
+    )
+    types = [i.item_type for i in second._discovered_work]
+    assert types.count("ci_failure") == n
+    assert types.count("pr_update") == n
+    # Each failed read is made once, not once per kind of retry.
+    assert len(reads) == n
+
+
+@pytest.mark.parametrize("n", [2, 40])
+def test_spent_budget_stops_the_reads_and_keeps_the_retries(
+    workspace, monkeypatch, fake_gh, tmp_path, n
+):
+    fake_gh(n)
+    monkeypatch.setattr(ProjectMonitoringRun, "_RETRY_CHECK_BUDGET", 0.0)
+    second, reads = _second_run_reads(
+        workspace, monkeypatch, tmp_path, n, FAKE_GH_STATE="closed"
+    )
+    types = [i.item_type for i in second._discovered_work]
+    assert types.count("assigned_issue") == 0  # the list no longer shows them
+    assert types.count("ci_failure") == n
+    assert types.count("pr_update") == n
+    assert reads == []
+
+
+def test_budget_runs_out_part_way(workspace, monkeypatch, fake_gh, tmp_path):
+    fake_gh(10)
+    clock = [0.0]
+    monkeypatch.setattr(
+        "gptme_runloops.project_monitoring.time.monotonic", lambda: clock[0]
+    )
+    original = ProjectMonitoringRun._live_read
+
+    def slow_read(self, *cmd):
+        value = original(self, *cmd)
+        clock[0] += 30.0  # each read takes as long as its timeout
+        return value
+
+    monkeypatch.setattr(ProjectMonitoringRun, "_live_read", slow_read)
+    second, reads = _second_run_reads(
+        workspace, monkeypatch, tmp_path, 10, FAKE_GH_STATE="closed"
+    )
+    # 120 s of budget at 30 s a read: four targets are read, the rest are kept.
+    assert len(reads) == 4
+    kept = [i for i in second._discovered_work if i.item_type == "ci_failure"]
+    assert len(kept) == 6
+
+
+def test_failing_list_keeps_a_retry_when_dedup_hides_it_from_admission(
+    workspace, monkeypatch, fake_gh
+):
+    """list green -> list failing with comments deduped, while the per-PR read is green."""
+    fake_gh(1)
+    executor = _FakeExecutor(ExecutionResult(75))
+    assert _monitoring_run(workspace, monkeypatch, executor).run() != 0
+    # An earlier green list emptied the admission set.
+    (workspace / "logs/.project-monitoring-state/o-r-ci-failures.state").write_text("")
+    monkeypatch.setattr(
+        ProjectMonitoringRun,
+        "should_post_comment",
+        lambda self, repo, number, kind: kind != "ci_failure",
+    )
+    monkeypatch.setenv("FAKE_GH_LIST_CI", "FAILURE")
+    monkeypatch.setenv("FAKE_GH_CI", "SUCCESS")
+    second = _monitoring_run(workspace, monkeypatch, executor)
+    assert second.has_work()
+    assert "ci_failure" in {i.item_type for i in second._discovered_work}
+    # And the list's green view retires it again.
+    monkeypatch.setenv("FAKE_GH_LIST_CI", "SUCCESS")
+    third = _monitoring_run(workspace, monkeypatch, executor)
+    third.has_work()
+    assert "ci_failure" not in {i.item_type for i in third._discovered_work}
+
+
 # --- a failed session's own push --------------------------------------------
 
 _JQ = shutil.which("jq")
-_BASE = "2026-12-31T08:00:00Z"
-_PUSH = "2026-12-31T09:00:00Z"
-_LATER = "2026-12-31T10:00:00Z"
+_needs_jq = pytest.mark.skipif(_JQ is None, reason="needs jq")
+
+
+class _Pr:
+    """One open PR as GitHub reports it. The code's own `--jq` runs in real jq."""
+
+    def __init__(self, path, clock):
+        self.path, self.clock = path, clock
+        self.commits, self.comments, self.reviews, self.inline = [], [], [], []
+        self.fail = ""
+        self.comment("reviewer", "please fix")
+
+    def _now(self):
+        self.clock[0] += 60
+        now = datetime.fromtimestamp(self.clock[0], timezone.utc)
+        return f"{now:%Y-%m-%dT%H:%M:%SZ}"
+
+    def _save(self, now):
+        self.path.write_text(json.dumps({**vars(self), "path": "", "updatedAt": now}))
+
+    def push(self, by, committer=None):
+        now = self._now()
+        who = {"login": committer or by}
+        self.commits.append(
+            {
+                "author": {"login": by},
+                "committer": who,
+                "commit": {"committer": {"date": now}},
+            }
+        )
+        self._save(now)
+
+    def comment(self, by, body="no"):
+        now = self._now()
+        self.comments.append({"author": {"login": by}, "body": body, "createdAt": now})
+        self._save(now)
+
+    def review(self, by):
+        now = self._now()
+        self.reviews.append({"author": {"login": by}, "body": "", "submittedAt": now})
+        self._save(now)
+
+    def inline_comment(self, by, body="no"):
+        now = self._now()
+        self.inline.append({"user": {"login": by}, "body": body, "created_at": now})
+        self._save(now)
+
+    def label(self):
+        self._save(self._now())
 
 
 @pytest.fixture
-def pr_gh(tmp_path, monkeypatch):
-    """A `gh` with one open PR whose raw `pr view` data is read from pr.json.
-
-    The `--jq` expression the code asks for is run by the real jq, so the
-    expression itself is under test, not only the code that reads its output.
-    """
+def pr(tmp_path, monkeypatch, clock):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    pr_file = tmp_path / "pr.json"
     gh = bin_dir / "gh"
     gh.write_text(
         f"#!{sys.executable} -I\nJQ = {_JQ!r}\n"
@@ -418,352 +600,125 @@ def pr_gh(tmp_path, monkeypatch):
 import json, os, subprocess, sys
 args = sys.argv[1:]
 pr = json.load(open(os.environ["FAKE_PR"]))
+if pr["fail"] and pr["fail"] in " ".join(args):
+    sys.exit(1)
 if args[:2] == ["pr", "list"]:
     print(json.dumps([{"number": 5, "title": "t", "url": "u", "headRefName": "b",
-                       "isDraft": pr.get("isDraft", False), "updatedAt": pr["updatedAt"]}]))
-elif args[:2] == ["pr", "view"]:
-    out = subprocess.run([JQ, "-c", args[args.index("--jq") + 1]],
-                         input=json.dumps(pr), capture_output=True, text=True, check=True)
-    print(out.stdout)
-elif args[:1] == ["api"] and "/pulls/5/comments" in args[1]:
-    if pr.get("inline_failure") == "bad-json":
-        print("{")
-        sys.exit(0)
-    if pr.get("inline_failure"):
-        sys.exit(1)
-    inline = pr.get("inline")
-    raw = ([{"user": {"login": inline["login"]}, "body": inline["body"],
-             "created_at": inline["createdAt"]}] if inline else [])
-    out = subprocess.run([JQ, "-c", args[args.index("--jq") + 1]],
-                         input=json.dumps(raw), capture_output=True, text=True, check=True)
-    print(out.stdout)
-elif args[:1] == ["api"] and "/commits/" in args[1]:
-    out = subprocess.run([JQ, "-r", args[args.index("--jq") + 1]],
-                         input=json.dumps(pr["headCommit"]), capture_output=True, text=True, check=True)
-    print(out.stdout)
+                       "isDraft": False, "updatedAt": pr["updatedAt"]}]))
+    sys.exit()
+if args[:2] == ["pr", "view"]:
+    raw = {**pr, "headRefOid": "head"}
+elif "/pulls/5/commits" in " ".join(args):
+    raw = pr["commits"]
+elif "/pulls/5/comments" in " ".join(args):
+    raw = pr["inline"][::-1]
 else:
-    print("[]")
+    raw = []
+print(subprocess.run([JQ, "-c", args[args.index("--jq") + 1]], input=json.dumps(raw),
+                     capture_output=True, text=True, check=True).stdout)
 """
     )
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
-    monkeypatch.setenv("FAKE_PR", str(pr_file))
-
-    def push(by, at=_PUSH, pushed=None, **extra):
-        """The PR as GitHub reports it after a push by `by` (a reviewer asked first)."""
-        committer = extra.pop("committer", by)
-        oid = f"head-{pushed or at}"
-        pr_file.write_text(
-            json.dumps(
-                {
-                    "updatedAt": at,
-                    "headCommit": {"committer": {"login": committer}},
-                    "headRefOid": oid,
-                    "comments": [
-                        {
-                            "author": {"login": "reviewer"},
-                            "body": "please fix",
-                            "createdAt": _BASE,
-                        }
-                    ],
-                    "commits": [
-                        {
-                            "oid": "old",
-                            "authors": [{"login": "bot"}],
-                            "committedDate": "2026-12-30T00:00:00Z",
-                        },
-                        {
-                            "oid": oid,
-                            "authors": [{"login": by}],
-                            "committedDate": pushed or at,
-                        },
-                    ],
-                    "reviews": [],
-                    **extra,
-                }
-            )
-        )
-
-    return push
+    monkeypatch.setenv("FAKE_PR", str(tmp_path / "pr.json"))
+    return _Pr(tmp_path / "pr.json", clock)
 
 
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
+@pytest.fixture
+def tries(workspace, monkeypatch, pr, clock):
+    """Start a session that fails; returns the PR's count and whether it was handed out."""
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+
+    def start():
+        clock[0] += 60
+        session = run._unfinished.begin(run.check_pr_updates("o/r"))
+        entries = json.loads(run._unfinished.path.read_text())
+        return [e["tries"] for e in entries.values()], len(session)
+
+    return start
+
+
+@_needs_jq
 @pytest.mark.parametrize(
-    "standing_marker", [False, True], ids=["review-output", "standing-findings"]
-)
-def test_own_push_does_not_hide_ai_review(
-    workspace, monkeypatch, pr_gh, standing_marker
-):
-    """The summary may be edited in place, older than the push in createdAt order."""
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE)
-    assert len(run.check_pr_updates("o/r")) == 1
-    marker = (
-        "<!-- bob-ai-review "
-        + json.dumps({"sha": f"head-{_PUSH}", "findings": [{"fp": "p1"}]})
-        + " -->"
-    )
-    comments = [{"author": {"login": "bot"}, "body": marker, "createdAt": _BASE}]
-    if standing_marker:
-        comments.append(
-            {
-                "author": {"login": "bot"},
-                "body": "earlier response",
-                "createdAt": "2026-12-31T08:30:00Z",
-            }
-        )
-    pr_gh(
-        "bot",
-        at=_LATER,
-        pushed=_PUSH,
-        comments=comments,
-        reviews=[{"author": {"login": "bot"}, "submittedAt": _LATER}],
-    )
-    assert len(run.check_pr_updates("o/r")) == 1
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-@pytest.mark.parametrize("committer", ["maintainer", "web-flow", None])
-def test_maintainer_rebase_of_own_commit_stays_inbound(
-    workspace, monkeypatch, pr_gh, committer
-):
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, pushed=_PUSH, committer=committer)
-    assert len(run.check_pr_updates("o/r")) == 1
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-@pytest.mark.parametrize("activity", ["comment", "review", "inline"])
-def test_offset_commit_time_does_not_hide_newer_activity(
-    workspace, monkeypatch, pr_gh, activity
-):
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE)
-    assert len(run.check_pr_updates("o/r")) == 1
-    extra = {}
-    if activity == "comment":
-        extra["comments"] = [
-            {"author": {"login": "reviewer"}, "body": "please fix", "createdAt": _LATER}
-        ]
-    elif activity == "review":
-        extra["reviews"] = [{"author": {"login": "reviewer"}, "submittedAt": _LATER}]
-    else:
-        extra["inline"] = {
-            "login": "reviewer",
-            "body": "please fix",
-            "createdAt": _LATER,
-        }
-    pr_gh("bot", at=_LATER, pushed="2026-12-31T11:00:00+02:00", **extra)
-    assert len(run.check_pr_updates("o/r")) == 1
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-@pytest.mark.parametrize(
-    "pushed", ["2026-12-31T11:00:00Z", "not-a-date", "2026-12-31T09:00:00"]
-)
-def test_uncertain_commit_clock_stays_inbound(workspace, monkeypatch, pr_gh, pushed):
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, pushed=pushed)
-    assert len(run.check_pr_updates("o/r")) == 1
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-def test_own_push_with_offset_still_keeps_its_count(workspace, monkeypatch, pr_gh):
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, pushed="2026-12-31T11:00:00+02:00")
-    assert run.check_pr_updates("o/r") == []
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-def test_pr_gh_uses_jq_resolved_outside_system_path(
-    workspace, monkeypatch, tmp_path, request
-):
-    """The fixture must use the discovered executable, not rediscover it on its reduced PATH."""
-    custom = tmp_path / "custom-jq"
-    used = tmp_path / "used-custom-jq"
-    custom.write_text(
-        f"#!{sys.executable} -I\n"
-        "import pathlib, subprocess, sys\n"
-        f"pathlib.Path({str(used)!r}).touch()\n"
-        f"sys.exit(subprocess.call([{_JQ!r}, *sys.argv[1:]]))\n"
-    )
-    custom.chmod(0o755)
-    monkeypatch.setitem(globals(), "_JQ", str(custom))
-    pr_gh = request.getfixturevalue("pr_gh")
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, pushed=_PUSH)
-    assert run.check_pr_updates("o/r") == []
-    assert used.exists()
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-@pytest.mark.parametrize("failure", ["nonzero", "bad-json"])
-def test_failed_inline_lookup_keeps_own_push_inbound(
-    workspace, monkeypatch, pr_gh, failure
-):
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, pushed=_PUSH, inline_failure=failure)
-    assert len(run.check_pr_updates("o/r")) == 1
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-def test_non_push_update_after_own_push_stays_inbound(workspace, monkeypatch, pr_gh):
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE, isDraft=True)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, pushed=_PUSH, isDraft=True)
-    assert run.check_pr_updates("o/r") == []
-    # Readying the same head changes updatedAt but is not another own push.
-    pr_gh("bot", at="2026-12-31T11:00:00Z", pushed=_PUSH, isDraft=False)
-    assert len(run.check_pr_updates("o/r")) == 1
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-@pytest.mark.parametrize(
-    "change",
-    [{"isDraft": False}, {"baseRefName": "v2"}, {"labels": [{"name": "urgent"}]}],
-    ids=["ready", "base", "label"],
-)
-def test_change_beside_own_push_in_one_poll_stays_inbound(
-    workspace, monkeypatch, pr_gh, change
-):
-    """The new head alone doesn't say that the push was the latest update."""
-    before = {"isDraft": True, "baseRefName": "master", "labels": []}
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE, **before)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, pushed=_PUSH, **{**before, **change})
-    assert len(run.check_pr_updates("o/r")) == 1
-    # The change was seen once; a further own push is its own again.
-    pr_gh("bot", at="2026-12-31T11:00:00Z", **{**before, **change})
-    assert run.check_pr_updates("o/r") == []
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-@pytest.mark.parametrize("activity", ["comment", "review", "inline"])
-def test_activity_in_the_second_of_the_commit_stays_inbound(
-    workspace, monkeypatch, pr_gh, activity
-):
-    by_reviewer = {
-        "comment": {
-            "comments": [
-                {"author": {"login": "reviewer"}, "body": "no", "createdAt": _PUSH}
-            ]
-        },
-        "review": {
-            "reviews": [{"author": {"login": "reviewer"}, "submittedAt": _PUSH}]
-        },
-        "inline": {"inline": {"login": "reviewer", "body": "no", "createdAt": _PUSH}},
-    }
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_BASE)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, pushed=_PUSH, **by_reviewer[activity])
-    assert len(run.check_pr_updates("o/r")) == 1
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-@pytest.mark.parametrize("fields", ["", " old-head"], ids=["no-head", "no-metadata"])
-def test_legacy_comment_state_stays_inbound(workspace, monkeypatch, pr_gh, fields):
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    state = run.state_dir / "o-r-pr-5-comment.state"
-    state.write_text(f"update {datetime.now().isoformat()} {_BASE}{fields}")
-    pr_gh("bot", at=_LATER, pushed=_PUSH)
-    assert len(run.check_pr_updates("o/r")) == 1
-
-
-def _tries(tmp_path_state):
-    data = json.loads(tmp_path_state.read_text())
-    return [e["tries"] for e in data.values()]
-
-
-def _runs(workspace, monkeypatch, pr_gh, by, n=6):
-    """n runs of check_pr_updates + UnfinishedWork.begin where each run's PR
-    shows a fresh push by `by` and the session never succeeds."""
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    counts = []
-    for i in range(n):
-        pr_gh(by, at=f"2026-12-31T09:{i:02d}:00Z")
-        run._unfinished.begin(run.check_pr_updates("o/r"))
-        counts.append(_tries(run._unfinished.path)[0])
-    return counts
-
-
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-@pytest.mark.parametrize(
-    "by, expected",
+    "by, committer, counts",
     [
-        ("bot", [1, 2, 3, 3, 3, 3]),  # its own push: waits after the third try
-        ("human", [1, 1, 1, 1, 1, 1]),  # somebody else's push: new activity
+        ("bot", None, [1, 2, 3, 3, 3, 3]),  # its own push: waits after the third try
+        ("human", None, [1, 1, 1, 1, 1, 1]),
+        ("bot", "human", [1, 1, 1, 1, 1, 1]),  # rebased or amended by somebody else
+        ("bot", "web-flow", [1, 1, 1, 1, 1, 1]),
     ],
 )
-def test_push_by_the_failed_session_keeps_its_count(
-    workspace, monkeypatch, clock, pr_gh, by, expected
-):
-    assert _runs(workspace, monkeypatch, pr_gh, by) == expected
+def test_only_the_agents_own_push_keeps_the_count(pr, tries, by, committer, counts):
+    seen = []
+    for _ in counts:
+        seen.append(tries()[0][0])
+        pr.push(by, committer)
+    assert seen == counts
 
 
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-def test_own_push_does_not_extend_the_week(workspace, monkeypatch, clock, pr_gh):
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at="2026-12-31T09:00:00Z")
-    run._unfinished.begin(run.check_pr_updates("o/r"))
-    clock[0] += 6 * 24 * 3600
-    pr_gh("bot", at="2026-12-31T09:10:00Z")
-    assert run.check_pr_updates("o/r") == []
-    clock[0] += 2 * 24 * 3600
-    pr_gh("bot", at="2026-12-31T09:20:00Z")
-    assert run._unfinished.begin(run.check_pr_updates("o/r")) == []
+@_needs_jq
+def test_own_push_keeps_the_wait_and_the_week(pr, tries, clock):
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    clock[0] += 2 * 3600
+    assert tries() == ([4], 1)
+    clock[0] += 7 * 24 * 3600
+    pr.push("bot")
+    assert tries() == ([], 0)
 
 
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
+@_needs_jq
 @pytest.mark.parametrize(
-    "newer",
+    "act",
     [
-        {
-            "comments": [
-                {"author": {"login": "reviewer"}, "body": "no", "createdAt": _LATER}
-            ]
-        },
-        {"reviews": [{"author": {"login": "reviewer"}, "submittedAt": _LATER}]},
-        {"inline": {"login": "reviewer", "body": "no", "createdAt": _LATER}},
+        lambda pr: pr.push("human"),
+        lambda pr: pr.comment("reviewer"),
+        lambda pr: pr.review("reviewer"),
+        lambda pr: pr.inline_comment("reviewer"),
+        lambda pr: pr.comment("bot", '<!-- bob-ai-review {"sha": "x"} -->'),
+        lambda pr: pr.inline_comment("bot", "<!-- bob-ai-review-finding -->"),
     ],
-    ids=["comment", "review", "inline-comment"],
+    ids=["push", "comment", "review", "inline", "ai-review", "ai-finding"],
 )
-def test_other_activity_after_the_push_is_new(workspace, monkeypatch, pr_gh, newer):
-    """A comment, review or inline comment by somebody else still counts."""
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_PUSH)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, pushed=_PUSH, **newer)
-    assert len(run.check_pr_updates("o/r")) == 1
+@pytest.mark.parametrize("own_push_last", [False, True])
+def test_other_activity_beside_an_own_push_starts_again(pr, tries, act, own_push_last):
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    act(pr)
+    if own_push_last:
+        pr.push("bot")
+    assert tries() == ([1], 1)
 
 
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-def test_head_commit_missing_from_the_list_is_new(workspace, monkeypatch, pr_gh):
-    """gh lists at most 100 commits; a head it can't see is not known to be ours."""
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_PUSH)
-    assert len(run.check_pr_updates("o/r")) == 1
-    pr_gh("bot", at=_LATER, headRefOid="unlisted")
-    assert len(run.check_pr_updates("o/r")) == 1
+@_needs_jq
+def test_a_change_without_a_trace_is_only_delayed(pr, tries, clock):
+    """A label beside an own push isn't told apart, but the next try gets the PR."""
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    pr.label()
+    assert tries() == ([3], 0)
+    clock[0] += 2 * 3600
+    assert tries() == ([4], 1)
 
 
-@pytest.mark.skipif(_JQ is None, reason="needs jq")
-def test_ci_failure_after_own_push_is_still_found(workspace, monkeypatch, pr_gh):
-    """Only an `update` is skipped; failing CI on the pushed head is new work."""
-    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
-    pr_gh("bot", at=_PUSH)
-    assert run.should_post_comment("o/r", 5, "update")
-    pr_gh("bot", at=_LATER)
-    assert run.should_post_comment("o/r", 5, "ci_failure")
+@_needs_jq
+@pytest.mark.parametrize(
+    "fail", ["/commits", "comments,reviews", "/comments?per_page=100"]
+)
+def test_a_failed_lookup_starts_again(pr, tries, fail):
+    tries()
+    pr.push("bot")
+    pr.fail = fail
+    pr.label()
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_own_push_without_a_failed_try_is_found(pr, tries):
+    pr.push("bot")
+    assert tries() == ([1], 1)
