@@ -28,7 +28,12 @@ for ((i = 1; i <= $#; i++)); do
     [ "${!i}" = "--jq" ] && { next=$((i + 1)); filter="${!next}"; }
 done
 case "$*" in
-    "api user -q .login") echo "${AUTH_USER:-bob}" ;;
+    "api user -q .login")
+        if [ -n "$AUTH_LOOKUP_FAIL" ]; then
+            echo "HTTP 503" >&2
+            exit 1
+        fi
+        echo "${AUTH_USER:-bob}" ;;
     *orgs/gptme/repos*) jq -r "$filter" "$FIXTURES/org.json" ;;
     *"user/repos?affiliation=owner&"*) jq -r "$filter" "$FIXTURES/user.json" ;;
     *users/*/repos*) jq -r "$filter" "$FIXTURES/other_user.json" ;;
@@ -64,8 +69,9 @@ USER = [
 @pytest.mark.parametrize(
     ("spent", "personal"), [("", "bob/from-graphql"), ("1", "Bob/private-one")]
 )
+@pytest.mark.parametrize("auth_lookup_fail", ["", "1"])
 def test_lists_repos_whether_or_not_graphql_has_quota(
-    tmp_path: Path, spent: str, personal: str
+    tmp_path: Path, spent: str, personal: str, auth_lookup_fail: str
 ) -> None:
     gh = tmp_path / "bin" / "gh"
     gh.parent.mkdir()
@@ -73,6 +79,7 @@ def test_lists_repos_whether_or_not_graphql_has_quota(
     gh.chmod(0o755)
     (tmp_path / "org.json").write_text(json.dumps(ORG))
     (tmp_path / "user.json").write_text(json.dumps(USER))
+    (tmp_path / "other_user.json").write_text(json.dumps([]))
     result = subprocess.run(
         ["bash", str(SCRIPT)],
         capture_output=True,
@@ -85,6 +92,7 @@ def test_lists_repos_whether_or_not_graphql_has_quota(
             "GH_USER": "bob",
             "FIXTURES": str(tmp_path),
             "GRAPHQL_SPENT": spent,
+            "AUTH_LOOKUP_FAIL": auth_lookup_fail,
         },
     )
     assert result.returncode == 0, result.stderr
@@ -92,8 +100,9 @@ def test_lists_repos_whether_or_not_graphql_has_quota(
     assert checked == {"gptme/gptme", personal}
 
 
+@pytest.mark.parametrize("auth_lookup_fail", ["", "1"])
 def test_rest_fallback_queries_target_user_endpoint_when_gh_user_differs(
-    tmp_path: Path,
+    tmp_path: Path, auth_lookup_fail: str
 ) -> None:
     gh = tmp_path / "bin" / "gh"
     gh.parent.mkdir()
@@ -115,6 +124,7 @@ def test_rest_fallback_queries_target_user_endpoint_when_gh_user_differs(
             "AUTH_USER": "bob",
             "FIXTURES": str(tmp_path),
             "GRAPHQL_SPENT": "1",
+            "AUTH_LOOKUP_FAIL": auth_lookup_fail,
         },
     )
     assert result.returncode == 0, result.stderr

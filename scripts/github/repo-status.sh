@@ -448,22 +448,32 @@ check_repo() {
 
 # The user's recently pushed source repos, as [{nameWithOwner, pushedAt}].
 _personal_repos() {
-    local user="$1" repos auth_user endpoint
+    local user="$1" repos auth_user endpoint filter
     if repos=$(gh repo list "$user" --no-archived --source --json nameWithOwner,pushedAt --limit 10); then
         printf '%s' "$repos"
         return
     fi
     auth_user=$(gh api user -q .login 2>/dev/null || true)
-    if [ -n "$auth_user" ] && [ "${auth_user,,}" = "${user,,}" ]; then
+    if [ -z "$auth_user" ] || [ "${auth_user,,}" = "${user,,}" ]; then
         endpoint='user/repos?affiliation=owner&sort=pushed&per_page=100'
     else
         endpoint="users/${user}/repos?type=owner&sort=pushed&per_page=100"
     fi
-    gh api "$endpoint" \
-        | jq --arg user "$user" '[.[]
-            | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
-            | select((.archived or .fork) | not)
-            | {nameWithOwner: .full_name, pushedAt: .pushed_at}]'
+    # shellcheck disable=SC2016 # $user is a jq variable, not a shell expansion.
+    filter='[.[]
+        | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
+        | select((.archived or .fork) | not)
+        | {nameWithOwner: .full_name, pushedAt: .pushed_at}]'
+    repos=$(gh api "$endpoint" | jq --arg user "$user" "$filter") || return
+    # A failed identity lookup does not mean the target is another user. Try
+    # authenticated owned repos first so private repos remain visible; only
+    # fall back to the public target endpoint if none belong to the target.
+    if [ -z "$auth_user" ] && [ "$(jq 'length' <<< "$repos")" -eq 0 ]; then
+        gh api "users/${user}/repos?type=owner&sort=pushed&per_page=100" \
+            | jq --arg user "$user" "$filter"
+    else
+        printf '%s' "$repos"
+    fi
 }
 
 echo "=== Repository CI Status ==="
@@ -507,8 +517,8 @@ else
     #
     # `gh repo list` is GraphQL. When that quota is spent it lists nothing,
     # although every CI read below is REST and still works, so the org list is
-    # REST and the personal list falls back to it. The fallback asks user/repos,
-    # not users/X/repos: the latter leaves out private repos.
+    # REST and the personal list falls back to it. For the authenticated user's
+    # repos, use user/repos: users/X/repos leaves out private repos.
     gh api --paginate 'orgs/gptme/repos?per_page=100' \
         --jq '.[] | select(.archived | not) | .full_name | select(test("-ghsa(-[a-z0-9]{4}){3}$") | not)' > "$TMPDIR/org_repos.txt" 2>/dev/null &
     _personal_repos "${GH_USER:-ErikBjare}" > "$TMPDIR/personal_repos.json" 2>/dev/null &
