@@ -11,6 +11,24 @@ def is_attached(part: Message) -> bool:
     return disposition.lower() == "attachment" or part.get_filename() is not None
 
 
+def carries_more_than_text(msg: Message) -> bool:
+    """Whether a message holds anything besides plain/HTML renderings of its text.
+
+    True for attachments, inline images, embedded messages and other non-text
+    leaves. The ``multipart/alternative`` copy of a Markdown send (plain plus
+    HTML) is not one.
+    """
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        if ctype.startswith("message/"):
+            return True
+        if part.is_multipart():
+            continue
+        if is_attached(part) or ctype not in ("text/plain", "text/html"):
+            return True
+    return False
+
+
 def _has_text(part: Message) -> bool:
     payload = part.get_payload(decode=True)
     if not isinstance(payload, bytes):
