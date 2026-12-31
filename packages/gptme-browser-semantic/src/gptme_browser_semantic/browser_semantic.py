@@ -323,10 +323,16 @@ def _means_otherwise(query: str, name: str) -> bool:
     """
     q_words, n_words = _words(query), _words(name)
     generic = _FILLER_WORDS | _ROLE_WORDS
-    if set(q_words) <= generic | _ACTION_WORDS and (
-        not set(q_words) & set(n_words) - generic
-        or (set(q_words) & _ROLE_WORDS and not {"in", "on"} & set(q_words))
-    ):
+    same = set(q_words) & set(n_words) - generic
+    # In "click the submit button", "submit" is the label; in "open the link",
+    # "open" is not, unless the name negates it.
+    role_only = (
+        bool(set(q_words) & _ROLE_WORDS)
+        and same <= _POINTING_WORDS | {"open"}
+        and {"in", "on"}.isdisjoint(q_words)
+        and _NEGATIONS.isdisjoint(n_words)
+    )
+    if set(q_words) <= generic | _ACTION_WORDS and (not same or role_only):
         return False  # "open the link" names no part of a label to contradict
     label = _requested_label(q_words)
     # "sign in" for "Sign in or sign up": the label holds the whole request.

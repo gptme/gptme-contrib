@@ -795,6 +795,8 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Delete" [ref=e1]\n', "don’t click the delete button"),
         ('- button "Delete" [ref=e1]\n', "do not click the button"),
         ('- button "Do not disturb" [ref=e1]\n', "do not click the button"),
+        ('- button "Do not submit" [ref=e1]\n', "click the submit button"),
+        ('- link "Don\'t open" [ref=e1]\n', "open the link"),
         ('- button "Don\'t save" [ref=e1]\n', "click save"),
         ('- button "Submit" [ref=e1]\n', "please do not submit"),
         ('- button "Enter" [ref=e1]\n', "press submit, don't press enter"),
