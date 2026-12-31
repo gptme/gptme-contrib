@@ -7,6 +7,7 @@ harness wrote it, and labels the pass by the most mutating command:
     ship    — created or merged a PR (highest mutating signal)
     engage  — pushed code, posted a comment/review (lower mutating signal)
     observe — read-only pass; no mutating commands detected
+    unknown — no trajectory, or none of the agent's turns could be read
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 #   ship    — created or merged a PR (highest mutating signal)
 #   engage  — pushed code, posted a comment/review (lower mutating signal)
 #   observe — read-only pass; no mutating commands detected
+#   unknown — nothing the agent did could be read, so there is no evidence
 #
 # Rules:
 #   - Only inspect agent-authored entries (CC type='assistant' or gptme
@@ -314,15 +316,13 @@ def _command_from_arg(cmd: object) -> str | None:
     return _SHELL_SEPARATORS_RE.sub(" ", " ".join(parts))
 
 
-def _iter_transcript_commands(trajectory: Path) -> Iterator[str]:
-    """Yield shell commands from any harness that gptme-sessions can read.
+def _iter_transcript_commands(messages: Iterable[Any]) -> Iterator[str]:
+    """Yield shell commands from messages normalized by gptme-sessions.
 
     For trajectories :func:`_iter_bash_commands` finds nothing in: Grok Build,
     Codex and others keep their tool calls in a shape of their own.
     """
-    from gptme_sessions.transcript import read_transcript
-
-    for message in read_transcript(trajectory).messages:
+    for message in messages:
         args = message.tool_input
         if message.role != "assistant" or not isinstance(args, dict):
             continue
@@ -354,19 +354,22 @@ def _has_native_assistant_entry(lines: Iterable[str]) -> bool:
     return False
 
 
-def _worker_commands(trajectory: Path) -> list[str]:
+def _worker_commands(trajectory: Path) -> list[str] | None:
+    """Return the commands the agent ran, or ``None`` when no reader found a turn.
+
+    An empty list means the agent's turns were read and none ran a command.
+    """
     with trajectory.open(encoding="utf-8", errors="replace") as fh:
         lines = fh.readlines()
     commands = list(_iter_bash_commands(lines))
     if commands or _has_native_assistant_entry(lines):
         return commands
-    try:
-        return list(_iter_transcript_commands(trajectory))
-    except Exception:  # noqa: BLE001
-        # The label is an extra: neither a missing gptme-sessions nor an odd
-        # transcript may stop the caller from writing the session record.
-        logger.warning("could not read commands from %s", trajectory, exc_info=True)
-        return []
+    from gptme_sessions.transcript import read_transcript
+
+    messages = read_transcript(trajectory).messages
+    if not any(message.role == "assistant" for message in messages):
+        return None
+    return list(_iter_transcript_commands(messages))
 
 
 def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
@@ -376,16 +379,19 @@ def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
     - ``"ship"``    — executed ``gh pr create`` or ``gh pr merge``
     - ``"engage"``  — pushed code or posted a PR/issue comment/review
     - ``"observe"`` — no mutating commands detected (read-only pass)
+    - ``"unknown"`` — no trajectory, or no agent turn in it could be read
 
     Only inspects agent-authored trajectory entries to avoid false positives
-    from injected prompt text. Returns ``"observe"`` when no trajectory is
-    provided or it cannot be read.
+    from injected prompt text.
     """
     if trajectory is None or not trajectory.is_file():
-        return "observe"
+        return "unknown"
     has_engage = False
     try:
-        for cmd in _worker_commands(trajectory):
+        commands = _worker_commands(trajectory)
+        if commands is None:
+            return "unknown"
+        for cmd in commands:
             # A separator inside quotes is data, not a new command.
             scannable = _without_quoted(cmd)
             if _WORKER_SHIP_CMD_RE.search(scannable):
@@ -393,10 +399,10 @@ def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
             if _WORKER_ENGAGE_CMD_RE.search(scannable):
                 has_engage = True
     except Exception:  # noqa: BLE001
-        # The label is an extra: a malformed trajectory line must not stop the
-        # caller from writing the session record.
+        # The label is an extra: neither a missing gptme-sessions nor an odd
+        # transcript may stop the caller from writing the session record.
         logger.warning("could not label %s", trajectory, exc_info=True)
-        return "observe"
+        return "unknown"
     return "engage" if has_engage else "observe"
 
 

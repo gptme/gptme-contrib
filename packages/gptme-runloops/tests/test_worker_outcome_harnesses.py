@@ -236,10 +236,11 @@ def test_codex_code_mode_reads_a_quoted_cmd_key(tmp_path, source, label) -> None
     assert _label(tmp_path, _codex_exec_source(source)) == label
 
 
-def test_an_unreadable_trajectory_is_observe(tmp_path) -> None:
+def test_an_unrecognised_trajectory_is_unknown(tmp_path) -> None:
+    """No agent turn was read, which is not evidence of a read-only pass."""
     path = tmp_path / "trajectory.jsonl"
     path.write_text('not json\n{"type": "something_new"}\n', encoding="utf-8")
-    assert detect_worker_outcome_subtype(path) == "observe"
+    assert detect_worker_outcome_subtype(path) == "unknown"
 
 
 @pytest.mark.parametrize("error", [ModuleNotFoundError, KeyError, AttributeError])
@@ -253,7 +254,7 @@ def test_a_failing_reader_does_not_stop_the_record(
     path = tmp_path / "trajectory.jsonl"
     path.write_text(json.dumps(_grok("git push")) + "\n", encoding="utf-8")
     record = augment_with_outcome_subtype({"outcome": "productive"}, path)
-    assert record == {"outcome": "productive", "outcome_subtype": "observe"}
+    assert record == {"outcome": "productive", "outcome_subtype": "unknown"}
 
 
 @pytest.mark.parametrize(
