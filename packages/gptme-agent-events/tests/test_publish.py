@@ -477,6 +477,8 @@ def test_commit_absent_from_named_checkout_is_not_published(tmp_path):
                 "user.name=Bob",
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
                 "-C",
                 str(repo),
                 *args,
@@ -510,3 +512,18 @@ def test_commit_absent_from_named_checkout_is_not_published(tmp_path):
     pub2.tick()
     assert rows2[-1]["milestone_kind"] is None
     assert rows2[-1]["private_commits_1h"] == 1  # still counted, like any unattributed commit
+
+
+def test_commit_is_not_published_when_git_does_not_answer(tmp_path, monkeypatch):
+    import subprocess
+
+    def timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, 5)
+
+    monkeypatch.setattr("gptme_agent_events.publish.subprocess.run", timeout)
+    pub, rows, _clock, _ = make(public=("example/public-a",))
+    detail = {"repo": "example/public-a", "sha": "0" * 40, "dir": str(tmp_path)}
+    pub.handle(ev("commit", detail=detail))
+    pub.tick()
+    assert rows[-1]["milestone_kind"] is None
+    assert rows[-1]["private_commits_1h"] == 1

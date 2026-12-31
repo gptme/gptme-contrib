@@ -293,7 +293,9 @@ def test_follower_reflog_fallback_cannot_publish_failed_commit(tmp_path, code):
             ["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, env=env, text=True
         ).strip()
 
-    sha = git_out("commit-tree", git_out("hash-object", "-wt", "tree", "--stdin"), "-m", "x")
+    sha = git_out(
+        "commit-tree", "--no-gpg-sign", git_out("hash-object", "-wt", "tree", "--stdin"), "-m", "x"
+    )
     log = tmp_path / "rollout.jsonl"
     log.write_text(
         "\n".join(

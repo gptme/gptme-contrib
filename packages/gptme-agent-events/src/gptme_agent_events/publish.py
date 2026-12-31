@@ -65,7 +65,10 @@ def _commit_in_checkout(directory: object, sha: object) -> bool:
         except (OSError, subprocess.SubprocessError):
             return None
 
-    if git("rev-parse", "--git-dir") != 0:
+    is_checkout = git("rev-parse", "--git-dir")
+    if is_checkout is None:
+        return False  # no answer from git, so nothing to vouch for the SHA
+    if is_checkout != 0:
         return True  # not a checkout we can inspect: do not suppress
     # The directory is a git checkout, so a missing/ambiguous object means the
     # SHA did not come from it.
