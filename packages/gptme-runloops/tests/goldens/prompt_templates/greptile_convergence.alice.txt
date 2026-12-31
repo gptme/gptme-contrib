@@ -12,7 +12,7 @@ then post ONE structured merge recommendation.
 ```bash
 python3 /srv/agents/alice/workspace/scripts/greptile-convergence.py --json ErikBjare/alice 7
 gh pr view 7 --repo ErikBjare/alice --comments
-gh api repos/ErikBjare/alice/pulls/7/comments \
+gh api repos/ErikBjare/alice/pulls/7/comments --paginate \
   --jq '.[] | select(.user.login | test("greptile"; "i")) | {id, path, line, body: (.body | split("\n")[0:5] | join(" "))}'
 gh pr checks 7 --repo ErikBjare/alice
 ```

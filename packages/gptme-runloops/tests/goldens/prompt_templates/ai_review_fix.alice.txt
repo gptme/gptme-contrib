@@ -8,7 +8,7 @@ findings, so the only way forward is to address them.
 
 ```bash
 gh pr view 7 --repo ErikBjare/alice --comments
-gh api repos/ErikBjare/alice/pulls/7/comments \
+gh api repos/ErikBjare/alice/pulls/7/comments --paginate \
   --jq '.[] | {id, path, line, body: (.body | split("\n")[0:5] | join(" "))}'
 gh pr checks 7 --repo ErikBjare/alice
 ```
