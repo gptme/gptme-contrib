@@ -898,6 +898,25 @@ class TestLocalProvider:
             files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
         assert [(f.path, f.content.strip()) for f in files] == expected
 
+    @pytest.mark.parametrize("separator", [",,", ",,,"])
+    @pytest.mark.parametrize("quoted", [False, True])
+    def test_search_finish_consecutive_commas(self, tmp_path, separator, quoted):
+        literal = f"a{separator}b.py"
+        for name in ("a", "b.py", literal):
+            (tmp_path / name).write_text(f"{name} content\n")
+        spec = f"`{literal}`" if quoted else literal
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert len(files) == 1
+        assert files[0].path == literal
+        if quoted:
+            assert files[0].content.strip() == f"{literal} content"
+        else:
+            assert files[0].content.startswith("# Ambiguous finish entry")
+
     @pytest.mark.parametrize("count", [33, 40])
     def test_search_finish_bounds_unquoted_comma_ambiguity(self, tmp_path, count):
         names = [f"f{i:02}" for i in range(count)]

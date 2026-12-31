@@ -424,7 +424,7 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
     for index, token in enumerate(tokens):
         if (
             index + 1 < len(tokens)
-            and token.sep == ","
+            and re.fullmatch(r",+", token.sep)
             and not token.quoted
             and not tokens[index + 1].quoted
         ):
