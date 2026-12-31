@@ -106,6 +106,8 @@ gptme wisdom context-cmd --toml
 The generated `context_cmd` reads the prompt from `GPTME_PROMPT_INITIAL`
 (gptme ≥ 0.33) through the process environment, never by interpolating
 untrusted text into a shell command. Use `--limit` and `--source` to tune it.
+Unlike a typed query, which must match in full, a prompt matches a passage that
+covers enough of its rarer words. An unrelated prompt usually adds nothing.
 For one-off use: `gptme wisdom search --context "amortized complexity"`.
 
 ## Python API

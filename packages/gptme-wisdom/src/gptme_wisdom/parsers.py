@@ -57,7 +57,9 @@ _BOOK_NOISE_RE = re.compile(
 _BOOK_HEADER_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)(?:\s+#+)?\s*$")
 # Numbered section headers like "2.1.3 Foo" (chapter-style "1 Foo" excluded —
 # too easily confused with ordinary numbered prose).
-_BOOK_NUMBERED_RE = re.compile(r"^(\d+(?:\.\d+)+)\s+\S.*$")
+_BOOK_NUMBERED_RE = re.compile(r"^(\d+(?:\.\d+)+)\s+(\S.*)$")
+# Two spaces or a tab inside a title are the column gap of a table row.
+_COLUMN_GAP_RE = re.compile(r"\t|\S {2,}\S")
 # Number words accepted as chapter numbers, so "Chapter One" and "Part Two"
 # stay chapters. A number (digit, Roman, or word) is required so prose like
 # "Part of the problem ..." is not treated as a chapter marker.
@@ -168,6 +170,25 @@ def _is_wrapped_continuation(
     if len(prev_line.strip()) < _WRAP_FILL_RATIO * wrap_width:
         return False
     return _reads_as_sentence(line)
+
+
+def _is_numbered_heading(
+    line: str, prev_line: str | None, prev_body: bool, wrap_width: int
+) -> bool:
+    """True if ``line`` is a section heading like "2.1.3 Foo".
+
+    A wrapped sentence ("... written for Python / 2.7 treat print as ...") or a
+    table row ("0.5   roundrobin   quantum") can start with a decimal too. When
+    in doubt it is body text: a missed heading costs a label, a false one takes
+    the words out of the text.
+    """
+    m = _BOOK_NUMBERED_RE.match(line)
+    if not m:
+        return False
+    title = m.group(2)
+    if title[0].islower() or _COLUMN_GAP_RE.search(title):
+        return False
+    return not _is_wrapped_continuation(line, prev_line, prev_body, wrap_width)
 
 
 def _fence_open(raw_line: str) -> str | None:
@@ -321,6 +342,8 @@ def parse_book_text(
     fresh = 0
     buf_chapter = ""
     buf_section = ""
+    # The section of the newest words in the buffer.
+    last_section = ""
     chapter = ""
     section = ""
     skipping = False
@@ -397,7 +420,7 @@ def parse_book_text(
                 keep_marker_words = prev_body and _continues_unfinished_line(
                     lines[i - 1] if i else None
                 )
-            elif _BOOK_NUMBERED_RE.match(line):
+            elif _is_numbered_heading(line, lines[i - 1] if i else None, prev_body, wrap_width):
                 header_text, is_chapter = line, False
 
         if header_text is not None:
@@ -408,7 +431,9 @@ def parse_book_text(
             else:
                 emit(keep_overlap=True)
                 section = header_text
-            buf_chapter, buf_section = chapter, section
+            if not fresh:
+                buf_chapter, buf_section = chapter, section
+                last_section = section
             prev_body = keep_marker_words and not skipping
             if not prev_body:
                 continue
@@ -421,12 +446,17 @@ def parse_book_text(
 
         if not buf:
             buf_chapter, buf_section = chapter, section
+        elif section != last_section:
+            # The words kept from an earlier section were too few for a chunk
+            # of their own. They share this one, so cite both.
+            buf_section = " / ".join(s for s in (buf_section, section) if s)
+        last_section = section
         for word in body_words:
             buf.append(word)
             fresh += 1
             if len(buf) >= target_words:
                 emit(keep_overlap=True)
-                if not buf:
+                if not fresh:
                     buf_chapter, buf_section = chapter, section
 
     emit(keep_overlap=False)
