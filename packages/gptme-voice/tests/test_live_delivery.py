@@ -596,6 +596,33 @@ def test_a_drop_keeps_only_the_confirmed_prefix_of_a_continuous_run(
     ).is_file() == confirmed
 
 
+@pytest.mark.parametrize("endpoint", ["speech", "stop"])
+def test_a_cut_in_the_playout_lag_does_not_credit_the_whole_reply(
+    run, tmp_path, short_lag, endpoint, monkeypatch
+):
+    monkeypatch.setattr("gptme_voice.realtime.playback.PLAYOUT_LAG_SECONDS", 1.0)
+
+    async def scenario(h):
+        async with h.call() as client:
+            assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            await _until(lambda: client.injected)
+            await client.speak_queued(BRIEF, seconds=1, audible=True)
+            # Estimated audio is over, but with the default 1 s lag only its
+            # first 10% has reached the caller. Exercise both endpoint callbacks.
+            short_lag.now += 1.1
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            assert not playback.is_playing()
+            assert playback.is_delivery_pending()
+            if endpoint == "speech":
+                await _speak_over(client)
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "not delivered"}
+        _no_receipt(h, tmp_path)
+        assert playback.cuts[-1].heard == 0
+        assert playback.cuts[-1].partial == pytest.approx(0.1)
+
+    run(scenario)
+
+
 @pytest.mark.parametrize("next_reply", [False, True])
 def test_a_poll_after_estimated_playout_keeps_a_dropped_brief_owed(
     run, tmp_path, short_lag, next_reply

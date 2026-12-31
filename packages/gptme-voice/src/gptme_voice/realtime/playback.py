@@ -176,9 +176,7 @@ class TwilioPlayback:
         )
 
     def cancel_hangup(self) -> None:
-        if self.is_playing() or (
-            self.disconnected and self._run_playouts and self.is_delivery_pending()
-        ):
+        if self.is_playing() or (self._run_playouts and self.is_delivery_pending()):
             now = utc_now_iso()
             at = time.monotonic()
             # A dropped stream may be detected long after audio stopped reaching
@@ -188,8 +186,8 @@ class TwilioPlayback:
             # while later ones are pending. Keep only that confirmed prefix on
             # disconnect; detection time must not credit the later replies.
             confirmed_until = (
-                self._last_media_at - PLAYOUT_LAG_SECONDS if self.disconnected else at
-            )
+                self._last_media_at if self.disconnected else at
+            ) - PLAYOUT_LAG_SECONDS
             heard = sum(end <= confirmed_until for _, end in self._run_playouts)
             self.cuts.append(
                 Cut(
