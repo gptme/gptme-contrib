@@ -89,6 +89,8 @@ from gptme_sessions.shell_parse import (
     shell_cwd_at,
 )
 from gptme_sessions.shell_parse import _gh_api_parse as _gh_api_parse
+from gptme_sessions.shell_parse import _command_words as _command_words
+from gptme_sessions.shell_parse import _split_shell_segments as _split_shell_segments
 from gptme_sessions.shell_parse import _COMMIT_CMD_RE as _COMMIT_CMD_RE
 from gptme_sessions.shell_parse import _PUSH_CMD_RE as _GIT_PUSH_CMD_RE
 from gptme_sessions.shell_parse import has_pr_create_command as _has_pr_create_command
