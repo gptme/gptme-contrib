@@ -304,8 +304,8 @@ def _particles_by_word(words: list[str]) -> dict[str, set[str]]:
 def _negated_words(text: str) -> set[str]:
     """What each negation in ``text`` is about, looked for in its own clause.
 
-    That is the first identifying word ("do not click delete"), else the first
-    action word that can be a label ("don't press enter"). A negation without
+    These are the identifying words ("do not delete the file"), else the
+    action words that can be labels ("don't press enter"). A negation without
     either gives "" when the text asks for nothing before it ("do not click the
     button"), and nothing when it does ("click Save, not the link").
     """
@@ -316,7 +316,7 @@ def _negated_words(text: str) -> set[str]:
         labels = [w for w in clause if w not in generic]
         named = [w for w in labels if w not in _ACTION_WORDS]
         if labels:
-            found.add((named or labels)[0])
+            found.update(named or labels)
         elif set(_words(text[: m.start()])) <= _FILLER_WORDS | {"do"}:
             found.add("")
     return found

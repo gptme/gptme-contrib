@@ -753,6 +753,14 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Check out" [ref=e1]\n', "log out"),
         # A negated word is not a request for it.
         ('- button "Delete" [ref=e1]\n', "do not delete"),
+        # Every identifying word in a negated clause stays excluded.
+        ('- button "File" [ref=e1]\n', "don't delete the file"),
+        ('- button "Account" [ref=e1]\n', "do not delete the account"),
+        ('- button "Project" [ref=e1]\n', "never delete the project"),
+        # A role mentioned only in an exclusion cannot supply a fallback target.
+        ('- link "Home" [ref=e1]\n', "click Save, not the link"),
+        # "Check out" is not the instruction to check a box in a drawer.
+        ('- button "Check out" [ref=e1]\n', "check the box in the drawer"),
         ('- button "Delete" [ref=e1]\n', "don’t click the delete button"),
         ('- button "Delete" [ref=e1]\n', "do not click the button"),
         ('- button "Do not disturb" [ref=e1]\n', "do not click the button"),
