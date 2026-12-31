@@ -104,6 +104,9 @@ def test_every_harness_gets_the_same_label(tmp_path, entry, cmd, label) -> None:
     [
         (["bash", "-lc", "cd /repo && gh pr create --fill"], "ship"),
         (["/bin/sh", "-c", "git push origin HEAD"], "engage"),
+        # `bash -c <script> [arg...]`: the extras are positional parameters.
+        (["bash", "-c", "echo hi", ";", "gh", "pr", "create"], "observe"),
+        (["bash", "-c", "echo hi", "bash", "gh", "pr", "create"], "observe"),
         (["git", "push", "origin", "HEAD"], "engage"),
         (["gh", "pr", "create", "--fill"], "ship"),
         (["gh", "pr", "view", "5", "--comments"], "observe"),

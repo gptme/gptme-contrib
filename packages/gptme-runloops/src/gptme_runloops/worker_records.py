@@ -236,9 +236,10 @@ def _command_from_arg(cmd: object) -> str | None:
     if not parts:
         return None
     if Path(parts[0]).name in _SHELL_WRAPPERS:
-        for index, part in enumerate(parts[1:], start=1):
-            if _SHELL_INLINE_FLAG_RE.match(part):
-                return " ".join(parts[index + 1 :]) or None
+        flags = [i for i, part in enumerate(parts) if _SHELL_INLINE_FLAG_RE.match(part)]
+        # After the script's flag, the rest are positional parameters, not run.
+        if flags and flags[0] + 1 < len(parts):
+            return parts[flags[0] + 1]
     return " ".join(parts)
 
 
