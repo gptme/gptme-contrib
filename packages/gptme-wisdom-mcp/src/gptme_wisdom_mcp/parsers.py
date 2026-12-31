@@ -87,6 +87,10 @@ def parse_journal_entry(path: Path) -> SessionDocument | None:
     )
 
 
+# Enough of a tool result to recognise it, not the whole file it printed.
+_MAX_RESULT_CHARS = 300
+
+
 def parse_gptme_log(log_dir: Path) -> SessionDocument | None:
     """Parse a gptme conversation log directory into a SessionDocument.
 
@@ -190,10 +194,20 @@ def parse_claude_code_session(path: Path) -> SessionDocument | None:
 
         # Process user messages
         if entry_type == "user":
-            msg = entry.get("message", {})
-            content = _extract_message_text(msg.get("content", ""))
-            if content:
-                messages.append(f"[user] {content}")
+            # Claude Code also stores tool results as user messages. They are not
+            # what the user said, and they can be whole files.
+            content = entry.get("message", {}).get("content", "")
+            parts = content if isinstance(content, list) else [content]
+            said = []
+            for part in parts:
+                text = _extract_message_text(part)
+                if isinstance(part, dict) and part.get("type") == "tool_result":
+                    if text:
+                        messages.append(f"[result] {text[:_MAX_RESULT_CHARS]}")
+                elif text:
+                    said.append(text)
+            if said:
+                messages.append("[user] " + "\n".join(said))
 
         # Process assistant messages
         elif entry_type == "assistant":
@@ -361,7 +375,7 @@ def parse_codex_session(path: Path) -> SessionDocument | None:
         elif message.role == "tool_result":
             output = message.tool_result or message.content
             if output:
-                messages.append(f"[result] {output[:300]}")
+                messages.append(f"[result] {output[:_MAX_RESULT_CHARS]}")
         elif message.role in ("user", "assistant") and message.content.strip():
             messages.append(f"[{message.role}] {message.content.strip()}")
     if not messages:

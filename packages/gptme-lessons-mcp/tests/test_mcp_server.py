@@ -34,6 +34,7 @@ def _make_mock_lesson(
     lesson.metadata.keywords = keywords or ["test", "example"]
     lesson.metadata.status = "active"
     lesson.metadata.name = None
+    lesson.metadata.description = None
     return lesson
 
 
@@ -320,3 +321,15 @@ def test_list_categories(mock_index):
     assert "patterns" in cats
     assert "workflow" in cats
     assert cats == sorted(cats)
+
+
+def test_list_lessons_uses_the_frontmatter_description(tmp_path, monkeypatch):
+    skill = tmp_path / "billing"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: billing\ndescription: Generate invoices and reconcile payments\n---\n"
+        "# Billing\n\nRun the steps below.\n"
+    )
+    monkeypatch.setattr("gptme_lessons_mcp.mcp_server._extra_lesson_dirs", [tmp_path])
+    found = list_lessons(search="reconcile payments")
+    assert [r["description"] for r in found] == ["Generate invoices and reconcile payments"]

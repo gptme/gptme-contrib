@@ -123,13 +123,22 @@ def _is_boundary_path_suffix(lesson_path: Path, query: str) -> bool:
     return False
 
 
+def _description(lesson) -> str:
+    """The frontmatter description, which says when to use a skill, if it has one.
+
+    ``lesson.description`` is only the first paragraph of the body.
+    """
+    description: str = getattr(lesson.metadata, "description", None) or lesson.description
+    return description
+
+
 def _lesson_to_dict(lesson, include_body: bool = True, max_body: int = 2000) -> dict:
     """Serialize a Lesson to a plain dict for MCP return."""
     result = {
         "path": str(lesson.path),
         "title": lesson.title,
         "category": lesson.category,
-        "description": lesson.description,
+        "description": _description(lesson),
         "keywords": lesson.metadata.keywords,
         "status": lesson.metadata.status,
     }
@@ -210,7 +219,7 @@ def list_lessons(
             lesson
             for lesson in lessons
             if q in lesson.title.lower()
-            or q in lesson.description.lower()
+            or q in _description(lesson).lower()
             or any(q in kw.lower() for kw in lesson.metadata.keywords)
         ]
 
