@@ -112,13 +112,17 @@ def test_person_writing_about_notifications_is_not_one(agent: AgentEmail, body: 
         "no_reply@email.example.com",
         "do_not_reply@example.com",
         "noreply+abc@example.com",
+        "mail@noreply.example.com",
+        "updates@eu.no-reply.example.com",
     ],
 )
 def test_notification_sender_is_detected(agent: AgentEmail, sender: str):
     assert agent._is_notification_email("Hello", "Something happened.", sender)
 
 
-@pytest.mark.parametrize("sender", ["erik@noreply-tools.com", "norepley@example.com"])
+@pytest.mark.parametrize(
+    "sender", ["erik@noreply-tools.com", "norepley@example.com", "anna@noreplysoft.com"]
+)
 def test_similar_sender_is_not_a_notification(agent: AgentEmail, sender: str):
     assert not agent._is_notification_email("Hello", "Something happened.", sender)
 
@@ -163,6 +167,8 @@ def test_automated_message_subject_is_detected(agent: AgentEmail):
         "<p>Do not reply to this email.</p>",
         "Please do not reply to this\nemail.",
         "This is an\u00a0automated  message",
+        "<p>Please <b>do not reply</b> to this email.</p>",
+        "<p>This is an <i>automated</i>&nbsp;message.</p>",
     ],
 )
 def test_phrase_is_found_in_html_and_across_lines(agent: AgentEmail, body: str):

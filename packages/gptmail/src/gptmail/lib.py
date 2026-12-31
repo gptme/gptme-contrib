@@ -520,7 +520,8 @@ def fix_list_spacing(markdown_text: str) -> str:
 
 
 _NOTIFICATION_SENDER = re.compile(
-    r"(?:^|[._+-])(?:no[-_]?reply|do[-_]?not[-_]?reply)(?:[._+-][^@]*)?@|^notifications@github\.com$",
+    r"(?:^|[._+-])(?:no[-_]?reply|do[-_]?not[-_]?reply)(?:[._+-][^@]*)?@"
+    r"|@(?:[^@]+\.)?(?:no[-_]?reply|do[-_]?not[-_]?reply)\.|^notifications@github\.com$",
     re.IGNORECASE,
 )
 _NOTIFICATION_SUBJECT = re.compile(
@@ -537,6 +538,7 @@ _NOTIFICATION_BODY = re.compile(
     r"|\byour (?:\w+ ){0,3}verification code is\b",
     re.IGNORECASE,
 )
+_HTML_TAG = re.compile(r"</?[a-z][^<>]*>", re.IGNORECASE)
 # Where a reply starts to quote: Gmail/Apple attribution (which may wrap onto a
 # second line), Outlook's quoted header block, or a forwarded-message rule. A mail
 # without a plain part is stored as HTML, where a quote is an element.
@@ -1161,7 +1163,8 @@ class AgentEmail:
         quote = _QUOTE_START.search(body)
         own = body[: quote.start()] if quote else body
         own = "\n".join(line for line in own.split("\n") if not line.lstrip().startswith(">"))
-        # A phrase may wrap onto the next line or hold a no-break space.
+        # A phrase may hold markup, wrap onto the next line or hold a no-break space.
+        own = html.unescape(_HTML_TAG.sub(" ", own))
         return bool(_NOTIFICATION_BODY.search(" ".join(own.split())))
 
     def process_unreplied_emails(self, callback_func, folders: list[str] | None = None) -> int:
