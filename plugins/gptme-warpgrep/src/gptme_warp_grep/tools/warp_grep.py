@@ -300,6 +300,8 @@ def _to_extended_regex(pattern: str) -> str:
     inside_token = re.compile(r"\\.|\[:[a-z]+:\]|.", re.DOTALL)
     pos = 0
     while pos < len(pattern):
+        if inside and pattern.startswith(("[.", "[="), pos):
+            raise ValueError("unsupported POSIX collation in ERE fallback")
         # Only a class opener can consume an initial literal ']'. Inside a
         # class, '[' is literal unless it starts a POSIX character class.
         match = (inside_token if inside else outside_token).match(pattern, pos)
@@ -443,6 +445,7 @@ class LocalProvider:
             return {"lines": [], "error": f"Path not found: {path}"}
 
         try:
+            fallback_warning = ""
             # Use git grep for git repos (respects .gitignore automatically)
             if self._is_git_repo:
                 # git grep searches from repo root
@@ -488,6 +491,12 @@ class LocalProvider:
                         # If both fail, "no Perl regexes" says nothing about the pattern.
                         if retry.returncode in (0, 1) or "USE_LIBPCRE" in result.stderr:
                             result = retry
+                            if extended_pattern != pattern:
+                                fallback_warning = (
+                                    "search may be incomplete: ERE character classes "
+                                    "differ from PCRE for Unicode; in particular, \\d "
+                                    "matches only ASCII digits in this fallback."
+                                )
             else:
                 # Fall back to ripgrep with excludes
                 exclude_args = []
@@ -532,6 +541,8 @@ class LocalProvider:
                 # Keep the matches, but say the search did not complete: an
                 # unreadable path or a killed child means some hits are missing.
                 return {"lines": lines, "error": f"search incomplete: {detail}"}
+            if fallback_warning:
+                return {"lines": lines, "warning": fallback_warning}
             return {"lines": lines}
         except subprocess.TimeoutExpired:
             return {"lines": [], "error": "Search timed out"}
@@ -892,6 +903,8 @@ def warp_grep_search(
                     output = "\n".join(r["lines"]) + "\n\n" + r["error"]
                 else:
                     output = r.get("error") or "\n".join(r["lines"]) or "no matches"
+                if r.get("warning"):
+                    output += "\n\n" + r["warning"]
             elif call.name == "read":
                 r = provider.read(
                     call.arguments["path"],

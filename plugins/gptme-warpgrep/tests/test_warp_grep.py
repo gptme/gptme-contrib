@@ -480,6 +480,87 @@ class TestLocalProvider:
         assert [int(line.split(":")[1]) for line in result["lines"]] == expected_lines
 
     @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("pattern", [r"^[[.r.]]", r"^[[=a=]]"])
+    def test_grep_rejects_posix_collation(self, tmp_path, pattern):
+        (tmp_path / "app.py").write_text("root\naaa\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert result["lines"] == []
+        assert result["error"].startswith("search failed, results unknown:")
+        assert "unsupported POSIX collation" in result["error"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("contents", ["v١٢\n", "v١٢\nv12\n"])
+    @pytest.mark.parametrize(
+        "pcre_error",
+        [
+            None,
+            "fatal: cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE",
+            "fatal: pcre2_match failed with error code -22",
+        ],
+    )
+    def test_search_reports_fallback_class_limitations(
+        self, tmp_path, monkeypatch, contents, pcre_error
+    ):
+        (tmp_path / "app.py").write_text(contents)
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        real_run = subprocess.run
+
+        if pcre_error is None:
+            probe = real_run(
+                ["git", "grep", "-P", r"^v\d+$"],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode or "v١٢" not in probe.stdout:
+                pytest.skip("this git does not enable Unicode PCRE digit classes")
+
+        def failed_pcre(cmd, **kwargs):
+            if "-P" in cmd and pcre_error is not None:
+                return subprocess.CompletedProcess(cmd, 128, "", pcre_error)
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(
+            "gptme_warp_grep.tools.warp_grep.subprocess.run", failed_pcre
+        )
+        result = LocalProvider(tmp_path).grep(r"^v\d+$", ".")
+        if pcre_error is None:
+            assert "warning" not in result
+            assert [
+                line.split(":", 2)[2] for line in result["lines"]
+            ] == contents.splitlines()
+        else:
+            assert "Unicode" in result["warning"]
+            assert "incomplete" in result["warning"]
+            assert [line.split(":", 2)[2] for line in result["lines"]] == [
+                line for line in contents.splitlines() if line.isascii()
+            ]
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            side_effect=[
+                r"<tool_call>grep '^v\d+$' .</tool_call>",
+                "<tool_call>finish app.py</tool_call>",
+            ],
+        ) as api:
+            files = warp_grep_search(
+                "find versions", repo_root=tmp_path, api_key="test"
+            )
+        feedback = next(
+            m["content"]
+            for m in api.call_args_list[1].args[0]
+            if m["role"] == "user" and "<grep_output" in m["content"]
+        )
+        if pcre_error is None:
+            assert "incomplete" not in feedback
+        else:
+            assert "Unicode" in feedback
+            assert "incomplete" in feedback
+        assert [f.path for f in files] == ["app.py"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
     @pytest.mark.parametrize("pattern", ["a+{2}", "a{1,2}{2}"])
     def test_grep_rejects_stacked_interval_quantifiers(self, tmp_path, pattern):
         (tmp_path / "app.py").write_text("a\naa\naaaa\n")
