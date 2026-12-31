@@ -1668,7 +1668,8 @@ def check_prompt_repeat(
 # A pointer render puts its ``*Source:`` line right after the "(skill pointer)"
 # or "(lesson pointer)" heading; transcripts store that newline raw or JSON-escaped.
 _TRANSCRIPT_SOURCE_RE = re.compile(
-    r"(?P<pointer>\((?:skill|lesson) pointer\)(?:\\n|\n))?\*Source: (?P<path>[^*]+)\*"
+    r"(?P<pointer>\((?P<oversized>oversized )?(?:skill|lesson) pointer\)(?:\\n|\n))?"
+    r"\*Source: (?P<path>[^*]+)\*"
 )
 
 
@@ -1680,10 +1681,9 @@ def get_already_injected(
 ) -> set[str]:
     """Get set of lesson paths already injected in this session.
 
-    Uses session state file as primary source, with transcript fallback.
-    A skill pointer only counts when ``include_pointers`` is set: it suppresses
-    a repeat pointer on tool events, but must not stop a later prompt from
-    delivering the full body.
+    Uses state with transcript fallback. Ordinary pointers require
+    ``include_pointers`` so later prompts can show the full body;
+    oversized pointers are final and always count, even after state loss.
     """
     injected: set[str] = set()
     # In pointer mode every event renders pointers, so a repeat pointer is
@@ -1702,7 +1702,8 @@ def get_already_injected(
             with open(transcript_path, encoding="utf-8") as f:
                 for line in f:
                     for m in _TRANSCRIPT_SOURCE_RE.finditer(line):
-                        if m.group("pointer") and not include_pointers:
+                        provisional = m.group("pointer") and not m.group("oversized")
+                        if provisional and not include_pointers:
                             continue
                         injected.add(m.group("path").strip())
         except TimeoutError:
@@ -1872,11 +1873,14 @@ def _render_lesson(m: dict, event_type: str) -> list[str]:
     without an extractable Rule, and every memory, keep the full body. A lesson
     or skill over the event byte budget renders as its pointer in either mode.
     """
+    oversized = "oversized " if m.get("oversized") else ""
     if _renders_as_lesson_pointer(m):
-        return _lp.render_lesson_pointer(m, _lp.extract_rule(m["body"]) or "")
+        lines = _lp.render_lesson_pointer(m, _lp.extract_rule(m["body"]) or "")
+        lines[0] = f"### {m['title']} ({oversized}lesson pointer)"
+        return lines
     if _renders_as_pointer(m, event_type):
         desc = m.get("description", "").strip()
-        lines = [f"### {m['title']} (skill pointer)"]
+        lines = [f"### {m['title']} ({oversized}skill pointer)"]
         lines.append(f"*Source: {m['path']}*")
         if desc:
             lines.append(f"*Description: {desc}*")
@@ -1938,10 +1942,8 @@ def _context_bytes(matches: list[dict], event_type: str) -> int:
 def mark_oversized_lessons(matches: list[dict], budget: int) -> list[dict]:
     """Flag lessons and skills whose body never fits, even in a fresh session.
 
-    They render as their pointer; without it nobody sees that they exist. A
-    memory and a lesson without an extractable Rule have none and are dropped.
-    The body is measured as a prompt would show it, on tool events too: a skill's
-    pointer there is then final, and the next prompt does not repeat it.
+    Only lessons with a Rule and skills have a fallback pointer. Measure the
+    prompt body even on tool events, so an oversized skill's pointer is final.
     """
     full = "UserPromptSubmit"
     return [
