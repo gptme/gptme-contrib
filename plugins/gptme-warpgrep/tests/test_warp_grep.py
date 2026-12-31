@@ -488,7 +488,7 @@ class TestLocalProvider:
         result = LocalProvider(tmp_path).grep(pattern, ".")
         assert result["lines"] == []
         assert result["error"].startswith("search failed, results unknown:")
-        assert "unsupported POSIX collation" in result["error"]
+        assert "collating" in result["error"] or "collation" in result["error"]
 
     @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
     @pytest.mark.parametrize("contents", ["v١٢\n", "v١٢\nv12\n"])
@@ -561,6 +561,26 @@ class TestLocalProvider:
         assert [f.path for f in files] == ["app.py"]
 
     @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
+    @pytest.mark.parametrize("pattern", ["root)", "root)|original"])
+    def test_grep_preserves_pcre_syntax_errors(self, tmp_path, pattern):
+        (tmp_path / "app.py").write_text("root)\noriginal\n")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        primary = subprocess.run(
+            ["git", "grep", "-P", "-e", pattern, "--", "."],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        if "USE_LIBPCRE" in primary.stderr:
+            pytest.skip("this git was built without Perl regexes")
+        assert primary.returncode > 1
+        result = LocalProvider(tmp_path).grep(pattern, ".")
+        assert result["lines"] == []
+        assert result["error"].startswith("search failed, results unknown:")
+        assert primary.stderr.strip() in result["error"]
+
+    @pytest.mark.skipif(not shutil.which("git"), reason="runs the real git grep")
     @pytest.mark.parametrize("pattern", ["a+{2}", "a{1,2}{2}"])
     def test_grep_rejects_stacked_interval_quantifiers(self, tmp_path, pattern):
         (tmp_path / "app.py").write_text("a\naa\naaaa\n")
@@ -569,7 +589,7 @@ class TestLocalProvider:
         result = LocalProvider(tmp_path).grep(pattern, ".")
         assert result["lines"] == []
         assert result["error"].startswith("search failed, results unknown:")
-        assert "unsupported quantifier modifier" in result["error"]
+        assert "quantifier" in result["error"]
 
     @pytest.mark.parametrize("suffix", [".", ")", ";", "]", "'", '"', "`,"])
     @pytest.mark.parametrize("ranges", ["2-3", "1,3", "1, 3"])
@@ -634,6 +654,24 @@ class TestLocalProvider:
             files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
         assert [(f.path, f.content.strip()) for f in files] == [
             ("src/a,b.py", "a1\na2\na3")
+        ]
+
+    @pytest.mark.parametrize(
+        "spec", ["a.py:1, `2024`", "a.py:1,`2024`", "a.py:1, `2024`:2"]
+    )
+    def test_search_finish_keeps_quoted_numeric_files_after_ranges(
+        self, tmp_path, spec
+    ):
+        (tmp_path / "a.py").write_text("a1\na2\n")
+        (tmp_path / "2024").write_text("year1\nyear2\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [(f.path, f.content.strip()) for f in files] == [
+            ("a.py", "a1"),
+            ("2024", "year2" if spec.endswith(":2") else "year1\nyear2"),
         ]
 
     def test_finish_with_a_number_as_file_name(self):

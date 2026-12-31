@@ -341,6 +341,7 @@ def _parse_finish_files(text: str) -> list[dict]:
         spec = token[1].strip("`")
         if (
             "," in separator
+            and not token[1].startswith("`")
             and specs
             and re.fullmatch(r".+?:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", specs[-1])
             and re.fullmatch(r"\d+(?:-\d+)?[.;:)\]'\"`]*", spec)
@@ -479,7 +480,12 @@ class LocalProvider:
                 # The model writes ripgrep patterns. In git's default basic
                 # regexes, "a|b" and "(a)" are literal text and match nothing.
                 result = git_grep("-P", pattern)
-                if result.returncode > 1:
+                # ERE can accept invalid PCRE with a different meaning. Retry
+                # only an unavailable or runtime-failed engine, not syntax errors.
+                if result.returncode > 1 and (
+                    "USE_LIBPCRE" in result.stderr
+                    or "pcre2_match failed" in result.stderr
+                ):
                     # Git without Perl regexes, or a file they can't read (older git
                     # stops at invalid UTF-8).
                     try:
