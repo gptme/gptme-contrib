@@ -338,6 +338,8 @@ def test_list_lessons_uses_the_frontmatter_description(tmp_path, monkeypatch):
 
 
 def test_list_lessons_search_survives_a_non_string_description(mock_index):
-    mock_index.lessons[0].metadata.description = 2024
-    results = list_lessons(search="git")
-    assert results and all(isinstance(r["description"], str) for r in results)
+    _, lessons = mock_index
+    lessons[0].metadata.description = 2024
+    # Not in the first lesson's title, so its description is read.
+    assert [r["title"] for r in list_lessons(search="exception")] == ["Error Handling"]
+    assert all(isinstance(r["description"], str) for r in list_lessons())
