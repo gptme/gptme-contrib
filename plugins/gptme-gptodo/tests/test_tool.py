@@ -1,5 +1,15 @@
 """Tests for gptodo tool plugin."""
 
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from gptme_gptodo.tools import gptodo_tool
 from gptme_gptodo.tools.gptodo_tool import tool
 
 
@@ -32,8 +42,6 @@ def test_list_tasks_requests_unbounded_output(monkeypatch):
     `gptodo list` now bounds its table to the newest 50 tasks by default, which
     would silently hide older tasks from an agent using this tool.
     """
-    from gptme_gptodo.tools import gptodo_tool
-
     calls: list[tuple[str, ...]] = []
 
     def fake_run(*args: str, timeout: int = 30) -> str:
@@ -47,3 +55,94 @@ def test_list_tasks_requests_unbounded_output(monkeypatch):
         ("list", "--limit", "0"),
         ("list", "--limit", "0", "--active-only"),
     ]
+
+
+# --- Against the real gptodo CLI, with a stand-in for the agent it starts ---
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    """An empty task workspace, this checkout's `gptodo`, and a `gptme` that only
+    prints its last argument."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    source = Path(__file__).parents[3] / "packages" / "gptodo" / "src"
+    scripts = {
+        "gptodo": f'PYTHONPATH={shlex.quote(str(source))} exec {shlex.quote(sys.executable)} -m gptodo "$@"',
+        "gptme": 'for last; do :; done\necho "agent got: $last"',
+    }
+    for name, script in scripts.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{script}\n")
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.delenv("GPTODO_TASKS_PATH", raising=False)
+
+    repo = tmp_path / "repo"
+    (repo / "tasks").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.chdir(repo)
+    return repo
+
+
+def _session_id(output: str) -> str:
+    match = re.search(r"agent_[0-9a-f]{8}", output)
+    assert match, output
+    return match.group()
+
+
+def test_delegate_without_a_task_creates_one_and_runs_it(workspace):
+    prompt = "Fix the login test\n\n--- keep [this] line ---"
+    output = gptodo_tool.delegate(prompt, background=False)
+
+    task = workspace / "tasks" / "fix-the-login-test.md"
+    assert "Created task: fix-the-login-test\n" in output
+    assert "--- keep [this] line ---" in task.read_text()
+    assert "state: active" in task.read_text()
+
+    session_id = _session_id(output)
+    status = gptodo_tool.check_agent(session_id)
+    assert "Status: completed" in status
+    assert "agent got: " in status
+    assert prompt in status
+
+    (session,) = json.loads(gptodo_tool.list_agents())
+    assert (session["session_id"], session["status"]) == (session_id, "completed")
+
+
+def test_delegate_for_an_existing_task(workspace):
+    gptodo_tool.add_task("Some task")
+    # A prompt that starts with a dash is still a prompt.
+    output = gptodo_tool.delegate("- do it", task_id="some-task", background=False)
+
+    assert "Created task" not in output
+    assert "\n- do it" in gptodo_tool.check_agent(_session_id(output))
+    assert len(list((workspace / "tasks").glob("*.md"))) == 1
+
+
+def test_delegate_reports_what_went_wrong(workspace):
+    assert "empty" in gptodo_tool.delegate("  \n ")
+    assert "not found" in gptodo_tool.delegate("x", task_id="nope", background=False)
+    assert "Error" in gptodo_tool.delegate("x", agent_type="nope", background=False)
+
+
+def test_add_task_stores_the_description(workspace):
+    output = gptodo_tool.add_task("Fix auth", "The login returns 500", priority="high")
+
+    assert output == "Created task: fix-auth"
+    text = (workspace / "tasks" / "fix-auth.md").read_text()
+    assert "The login returns 500" in text
+    assert "priority: high" in text
+
+
+def test_list_tasks_filters_by_state(workspace):
+    assert gptodo_tool.list_tasks("done") == "0 done tasks"
+
+    gptodo_tool.add_task("Open one")
+    (workspace / "tasks" / "old-one.md").write_text(
+        "---\nstate: done\ncreated: 2026-01-01T00:00:00+00:00\n---\n\n# Old one\n"
+    )
+
+    assert gptodo_tool.list_tasks("done") == "1 done tasks\nold-one (no priority)"
+    assert gptodo_tool.list_tasks("new") == "1 backlog tasks\nopen-one (medium)"
+    both = gptodo_tool.list_tasks("all")
+    assert "open-one" in both and "old-one" in both

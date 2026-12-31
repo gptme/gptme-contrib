@@ -1,5 +1,6 @@
 """Tests for subagent session management."""
 
+import json
 import os
 import re
 import shlex
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from click.testing import CliRunner
 
 from gptodo._auth import DEFAULT_MAX_BYTES
 from gptodo.cli import cli
@@ -1241,3 +1243,23 @@ def test_readonly_coordination_prompt_permits_claim_and_complete(
     assert "is allowed" in note
     assert "read-only" in note
     assert "without modifying files or committing changes" in prompt
+
+
+def test_sessions_command_notices_that_an_agent_ended(sessions_dir, monkeypatch):
+    """`gptodo sessions` kept showing "running" until `output` was called."""
+    output = sessions_dir / "agent.output"
+    output.write_text("done\nEXIT_CODE=0\n")
+    save_session(
+        _make_session(tmux_session="gptodo_no_such_session", output_file=str(output)),
+        sessions_dir,
+    )
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: sessions_dir)
+
+    def listed(*args: str) -> list[str]:
+        result = CliRunner().invoke(cli, ["sessions", "--json", *args])
+        assert result.exit_code == 0, result.output
+        return [s["status"] for s in json.loads(result.output)]
+
+    assert listed("--status", "running") == []
+    assert listed("--status", "completed") == ["completed"]
+    assert listed() == ["completed"]

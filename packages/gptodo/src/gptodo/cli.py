@@ -6948,7 +6948,13 @@ def sessions_cmd(status: str | None, as_json: bool):
     Shows active and recent sub-agent sessions spawned via 'gptodo spawn'.
     """
     repo_root = find_repo_root(Path.cwd())
-    sessions = list_sessions(repo_root, status)
+    # The stored status stays "running" until somebody looks whether the agent ended.
+    sessions = [
+        (check_session(s.session_id, repo_root) or s) if s.status == "running" else s
+        for s in list_sessions(repo_root)
+    ]
+    if status:
+        sessions = [s for s in sessions if s.status == status]
 
     if as_json:
         data = [

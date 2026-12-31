@@ -11,9 +11,11 @@ shell commands or modify code.
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 
 from gptme.tools.base import ToolSpec
@@ -42,42 +44,64 @@ def _check_gptodo_available() -> bool:
     return gptodo_pkg.exists() and shutil.which("uv") is not None
 
 
-def _run_gptodo(*args: str, timeout: int = 30) -> str:
-    """Run a gptodo CLI command and return output."""
-    cmd = None
-    cwd = None
+def _call_gptodo(
+    *args: str, body: str | None = None, timeout: int = 30
+) -> tuple[bool, str]:
+    """Run a gptodo CLI command in the current directory.
 
+    Returns whether it succeeded, and its output (with stderr after a failure).
+    """
     if shutil.which("gptodo") is not None:
         cmd = ["gptodo", *args]
     else:
         contrib_root = _find_gptme_contrib_root()
         gptodo_pkg = (contrib_root / "packages" / "gptodo") if contrib_root else None
-        if gptodo_pkg and gptodo_pkg.exists() and shutil.which("uv") is not None:
-            cmd = ["uv", "run", "python3", "-m", "gptodo", *args]
-            cwd = str(gptodo_pkg)
-
-    if cmd is None:
-        return (
-            "Error: gptodo CLI not found. Install with: uv pip install gptodo\n"
-            "Or ensure gptme-contrib is present with packages/gptodo and uv is available."
-        )
+        if not (gptodo_pkg and gptodo_pkg.exists() and shutil.which("uv") is not None):
+            return False, (
+                "Error: gptodo CLI not found. Install with: uv pip install gptodo\n"
+                "Or ensure gptme-contrib is present with packages/gptodo and uv is available."
+            )
+        # --project, not cwd: gptodo finds the tasks through the current directory.
+        cmd = [
+            "uv",
+            "run",
+            "--project",
+            str(gptodo_pkg),
+            "python3",
+            "-m",
+            "gptodo",
+            *args,
+        ]
 
     try:
         result = subprocess.run(
             cmd,
-            cwd=cwd,
+            # Never inherit stdin: `gptodo add` reads a task body from it.
+            input=body or "",
             capture_output=True,
             text=True,
             timeout=timeout,
         )
-        output = result.stdout.strip()
-        if result.returncode != 0 and result.stderr:
-            output += f"\nError: {result.stderr.strip()}"
-        return output
     except subprocess.TimeoutExpired:
-        return f"Error: gptodo command timed out after {timeout}s"
+        return False, f"Error: gptodo command timed out after {timeout}s"
     except Exception as e:
-        return f"Error running gptodo: {e}"
+        return False, f"Error running gptodo: {e}"
+
+    output = result.stdout.strip()
+    if result.returncode != 0 and result.stderr:
+        output += f"\nError: {result.stderr.strip()}"
+    return result.returncode == 0, output
+
+
+def _run_gptodo(*args: str, timeout: int = 30) -> str:
+    """Run a gptodo CLI command and return output."""
+    return _call_gptodo(*args, timeout=timeout)[1]
+
+
+def _title_from_prompt(prompt: str) -> str:
+    """The first line of the prompt, short enough for a task title."""
+    lines = prompt.strip().splitlines()
+    return textwrap.shorten(lines[0], width=80, placeholder="...") if lines else ""
 
 
 def delegate(
@@ -109,29 +133,37 @@ def delegate(
 
     Example:
         >>> delegate("Fix the failing test in tests/test_auth.py by updating the mock")
-        'Spawned agent abc123 for task fix-failing-test (background)'
+        'Created task: fix-the-failing-test-...\\n...Agent spawned: agent_abc123...'
         >>> delegate("Analyze the codebase structure", agent_type="explore")
-        'Spawned agent def456 for exploration task (background)'
+        'Created task: analyze-the-codebase-structure\\n...Agent spawned: agent_def456...'
     """
-    args = []
+    created = ""
+    if not task_id:
+        title = _title_from_prompt(prompt)
+        if not title:
+            return "Error: the prompt is empty"
+        # Active, not backlog: nobody else should pick it up while the agent works on it.
+        ok, output = _call_gptodo(
+            "add", "--state", "active", "--body-stdin", "--", title, body=prompt
+        )
+        if not ok:
+            return output
+        task_id = output
+        created = f"Created task: {task_id}\n"
 
-    if background:
-        args.extend(["spawn"])
-    else:
-        args.extend(["run"])
-
-    if task_id:
-        args.append(task_id)
-        args.extend(["--prompt", prompt])
-    else:
-        # Create inline task from prompt
-        args.extend(["--inline", prompt])
-
-    args.extend(["--backend", backend])
-    args.extend(["--type", agent_type])
-    args.extend(["--timeout", str(timeout)])
-
-    return _run_gptodo(*args, timeout=timeout + 30)
+    return created + _run_gptodo(
+        "spawn" if background else "run",
+        f"--prompt={prompt}",
+        "--backend",
+        backend,
+        "--type",
+        agent_type,
+        "--timeout",
+        str(timeout),
+        "--",
+        task_id,
+        timeout=timeout + 30,
+    )
 
 
 def check_agent(session_id: str) -> str:
@@ -141,33 +173,34 @@ def check_agent(session_id: str) -> str:
         session_id: The session ID returned by delegate().
 
     Returns:
-        Status information including state, output, and any errors.
+        The agent's task, its status and its output so far.
 
     Example:
         >>> check_agent("agent_abc123")
-        'Status: completed\\nOutput: Fixed test by updating mock...'
+        'Session: agent_abc123\\nTask: fix-tests\\nStatus: completed\\n...'
     """
-    return _run_gptodo("status", session_id)
+    return _run_gptodo("output", "--", session_id)
 
 
 def list_agents() -> str:
     """List all active and recent agent sessions.
 
     Returns:
-        Table of agent sessions with status, task, and timing info.
+        JSON list of agent sessions with status, task and start time.
 
     Example:
         >>> list_agents()
-        'ID          Status     Task                Duration\\nagent_abc   completed  fix-tests           2m30s\\n...'
+        '[{"session_id": "agent_abc123", "task_id": "fix-tests", "status": "completed", ...}]'
     """
-    return _run_gptodo("agents", "--json")
+    return _run_gptodo("sessions", "--json")
 
 
 def list_tasks(state: str = "active") -> str:
     """List tasks in the workspace.
 
     Args:
-        state: Filter by state ('active', 'new', 'all', 'done').
+        state: A task state such as 'backlog', 'waiting' or 'done', or 'all'.
+            'active' (default) lists the open work: backlog, todo and active.
 
     Returns:
         List of tasks with their status and priority.
@@ -180,10 +213,19 @@ def list_tasks(state: str = "active") -> str:
     # unbounded behaviour that `gptodo list` has by default for machine use.
     args = ["list", "--limit", "0"]
     if state == "active":
-        args.append("--active-only")
-    # For other states, just list all and let user filter
-    # The CLI doesn't support --state directly
-    return _run_gptodo(*args)
+        return _run_gptodo(*args, "--active-only")
+    if state == "all":
+        return _run_gptodo(*args)
+
+    # The CLI has no --state option.
+    ok, output = _call_gptodo("list", "--json")
+    if not ok:
+        return output
+    # gptodo reads the old names 'new' and 'paused' as backlog.
+    wanted = "backlog" if state in ("new", "paused") else state
+    tasks = [t for t in json.loads(output)["tasks"] if t["state"] == wanted]
+    lines = [f"{t['name']} ({t['priority'] or 'no priority'})" for t in tasks]
+    return "\n".join([f"{len(tasks)} {wanted} tasks", *lines])
 
 
 def task_status(compact: bool = True) -> str:
@@ -223,14 +265,13 @@ def add_task(
 
     Example:
         >>> add_task("Fix auth bug", "The login endpoint returns 500", priority="high")
-        'Created task: fix-auth-bug (high priority)'
+        'Created task: fix-auth-bug'
     """
-    args = ["add", title]
+    args = ["add", "--priority", priority, "--type", task_type]
     if description:
-        args.extend(["--description", description])
-    args.extend(["--priority", priority])
-    args.extend(["--type", task_type])
-    return _run_gptodo(*args)
+        args.append("--body-stdin")
+    ok, output = _call_gptodo(*args, "--", title, body=description)
+    return f"Created task: {output}" if ok else output
 
 
 instructions = """\
@@ -248,7 +289,7 @@ Use these Python functions to delegate work to subagents and manage tasks.
 # Delegate work to a subagent
 delegate(prompt, task_id=None, backend="gptme", agent_type="execute", timeout=600, background=True)
 
-# Check agent status
+# Check agent status and read its output
 check_agent(session_id)
 
 # List all agents
@@ -264,7 +305,8 @@ add_task(title, description="", priority="medium", task_type="action")
 - Write clear, specific prompts with file paths and success criteria
 - Use `agent_type="execute"` for code changes, `"explore"` for research
 - Use `background=True` (default) for parallel work
-- Use `background=False` for sequential tasks where you need the result
+- Use `background=False` to wait for the agent, then read its result with `check_agent`
+- `delegate` without `task_id` creates an active task, which stays open until someone closes it
 - Check agent status before synthesizing results
 
 **Example workflow:**
@@ -291,13 +333,13 @@ examples = """\
 result = delegate("Fix failing test in tests/test_auth.py - update mock to match new API response format", agent_type="execute")
 print(result)
 ```
-> System: Spawned agent agent_a1b2c3 (background, timeout=600s)
+> System: ✓ Agent spawned: agent_a1b2c3
 > Assistant: Now the documentation update:
 ```ipython
 result = delegate("Update README.md authentication section to reflect new OAuth2 flow", agent_type="execute")
 print(result)
 ```
-> System: Spawned agent agent_d4e5f6 (background, timeout=600s)
+> System: ✓ Agent spawned: agent_d4e5f6
 > Assistant: Both tasks delegated. Let me check their progress:
 ```ipython
 print(list_agents())
