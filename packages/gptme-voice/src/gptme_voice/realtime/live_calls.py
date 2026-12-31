@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Collection, Sequence
@@ -102,16 +102,21 @@ def _brings_up(transcript: Sequence[object], purpose: str) -> bool:
     return False
 
 
-def _unheard_turns(
+def _heard_shares(
     transcript: Sequence[object], cuts: Sequence[Cut], ended: str | None
-) -> set[int]:
-    """Indices of the assistant turns whose speech the caller did not hear.
+) -> dict[int, float]:
+    """The share of each assistant turn the caller did not hear in full.
 
-    That is a reply started after the phone transport closed (the teardown
-    still drains replies the model generates), and every reply started in a run
-    that the caller spoke over: the clear drops the audio queued for all of
-    them, except the first ``cut.heard`` replies of the run, which had finished
-    playing. Turns without a start time are never cut.
+    Maps the index of a turn to the share of its opening that was heard, for each
+    turn that was not heard in full; 0 is none of it. A turn missing from the map
+    was heard in full.
+
+    That is a reply started after the phone transport closed (the teardown still
+    drains replies the model generates), and every reply started in a run that
+    the caller spoke over: the clear drops the audio queued for all of them,
+    except the first ``cut.heard`` replies of the run, which had finished
+    playing, and the opening of the next, which had played by then
+    (``cut.partial``). Turns without a start time are never cut.
     """
     starts = [
         (index, start)
@@ -119,13 +124,23 @@ def _unheard_turns(
         if getattr(turn, "role", None) == "assistant"
         and (start := getattr(turn, "at", None)) is not None
     ]
-    unheard = {index for index, start in starts if ended is not None and start > ended}
+    shares = {
+        index: 0.0 for index, start in starts if ended is not None and start > ended
+    }
     for cut in cuts:
         run = sorted(
             (start, index) for index, start in starts if cut.since <= start <= cut.at
         )
-        unheard.update(index for _, index in run[cut.heard :])
-    return unheard
+        for position, (_, index) in enumerate(run[cut.heard :]):
+            share = cut.partial if position == 0 else 0.0
+            shares[index] = min(shares.get(index, 1.0), share)
+    return shares
+
+
+def _heard(turn: object, share: float) -> object:
+    """``turn`` as far as the caller heard it: its first ``share`` of the words."""
+    words = (getattr(turn, "text", "") or "").split()
+    return replace(turn, text=" ".join(words[: int(len(words) * share)]))  # type: ignore[type-var]
 
 
 @dataclass
@@ -156,20 +171,25 @@ class _Injected:
         at = self.at
         if at is None:
             return False
-        # What the caller heard: not a reply they spoke over, whenever it began.
-        cut = _unheard_turns(transcript, cuts, ended)
-        heard = [turn for index, turn in enumerate(transcript) if index not in cut]
+        # What the caller heard: not a reply they spoke over, whenever it began,
+        # except the opening of the one that was playing when they did.
+        shares = _heard_shares(transcript, cuts, ended)
+        turns = [
+            _heard(turn, shares[index]) if index in shares else turn
+            for index, turn in enumerate(transcript)
+        ]
+        heard = [turn for index, turn in enumerate(turns) if shares.get(index) != 0.0]
         before = [
             turn
-            for index, turn in enumerate(transcript[: self.turns_before])
-            if index not in cut
+            for index, turn in enumerate(turns[: self.turns_before])
+            if shares.get(index) != 0.0
         ]
         after = [
             turn
-            for index, turn in enumerate(transcript)
+            for index, turn in enumerate(turns)
             if index >= self.turns_before
-            and index not in cut
-            and (getattr(turn, "at", None) or at) >= at
+            and shares.get(index) != 0.0
+            and (getattr(transcript[index], "at", None) or at) >= at
         ]
         if not any(turn.strip() for turn in _turns(after, "assistant")):
             return False

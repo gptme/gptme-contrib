@@ -12,6 +12,7 @@ import json
 import socket
 import time
 import urllib.error
+from types import SimpleNamespace
 
 import pytest
 import uvicorn
@@ -34,10 +35,10 @@ TOKEN = "test-token"
 BRIEF = "Release shipped yesterday. Decide pricing experiment before Friday."
 
 
-def _cut(since: str, at: str, heard: int = 0):
+def _cut(since: str, at: str, heard: int = 0, partial: float = 0.0):
     from gptme_voice.realtime.playback import Cut
 
-    return Cut(f"2026-12-30T{since}", f"2026-12-30T{at}", heard)
+    return Cut(f"2026-12-30T{since}", f"2026-12-30T{at}", heard, partial)
 
 
 class _Client:
@@ -55,19 +56,26 @@ class _Client:
     async def connect(self):
         pass
 
+    async def send_audio(self, _audio):
+        pass
+
     async def disconnect(self, **_kwargs):
         if self.on_disconnect is not None:
             await self.on_disconnect()
 
-    async def speak_queued(self, text, seconds):
+    async def speak_queued(self, text, seconds, *, audible=False):
         """A reply generated at once whose audio then plays for ``seconds``.
+
+        ``audible`` audio is speech, not silence: only that can be counted as
+        heard part by part.
 
         Generation outruns playback: the transcript holds the whole text while
         Twilio has played only the opening, until the stream is cleared or ends.
         """
         self.callbacks["on_response_start"]()
         await self.speak(text)
-        await self.callbacks["on_audio"](b"\0\0" * 24000 * seconds)  # 24 kHz PCM16
+        sample = b"\xff\x3f" if audible else b"\0\0"
+        await self.callbacks["on_audio"](sample * 24000 * seconds)  # 24 kHz PCM16
         self.callbacks["on_response_end"]()
 
     async def inject_message(self, text, *, label, wait_until_idle, on_send, abandon):
@@ -100,6 +108,7 @@ class _Harness:
         ) as stream:
             await stream.send(json.dumps({"event": "start", "start": start}))
             await _until(lambda: sid in self.server._connections)
+            self.clients[-1].stream = stream
             yield self.clients[-1]
             if stop:
                 await stream.send(json.dumps({"event": "stop"}))
@@ -341,6 +350,358 @@ def test_teardown_with_audio_still_queued_does_not_deliver(run, tmp_path, stop):
         _no_receipt(h, tmp_path)
         # A retry (the next scheduler poll) is still owed, not delivered.
         assert await h.schedule() == "no_live_call"
+
+    run(scenario)
+
+
+def _speak_over(client):
+    """The caller speaks: what the real model reports as speech starting."""
+    return client.callbacks["on_speech_started"]()
+
+
+@pytest.fixture
+def short_lag(monkeypatch):
+    from gptme_voice.realtime import playback
+
+    monkeypatch.setattr(playback, "PLAYOUT_LAG_SECONDS", 0.1)
+    clock = SimpleNamespace(now=time.monotonic())
+    monkeypatch.setattr(playback, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    return clock
+
+
+def test_a_backchannel_near_the_end_of_a_brief_keeps_it_delivered(
+    run, tmp_path, short_lag
+):
+    """The brief plays for 3 s, the caller says "mm-hmm" after 2.5 s of it."""
+
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(
+                f"Your standup is due. {BRIEF}", seconds=3, audible=True
+            )
+            short_lag.now += 2.5
+            await _speak_over(client)
+            assert await scheduled == "delivered"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "delivered"}
+
+    run(scenario)
+    assert (tmp_path / "state/voice-calls/delivered/standup-1.json").is_file()
+
+
+def test_an_interruption_early_in_a_brief_leaves_it_owed(run, tmp_path, short_lag):
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(
+                f"Your standup is due. {BRIEF}", seconds=3, audible=True
+            )
+            short_lag.now += 0.5
+            await _speak_over(client)
+            await asyncio.sleep(0.3)
+            assert not scheduled.done()
+        assert await scheduled == "no_live_call"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "not delivered"}
+        _no_receipt(h, tmp_path)
+
+    run(scenario)
+
+
+def test_an_earlier_reply_played_in_a_continuous_run_stays_delivered(
+    run, tmp_path, short_lag
+):
+    """The brief (1 s) plays out, the next reply (10 s) is cut after 0.5 s."""
+
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(
+                f"Your standup is due. {BRIEF}", seconds=1, audible=True
+            )
+            await client.speak_queued(
+                "Anything else you want to know?", seconds=10, audible=True
+            )
+            short_lag.now += 1.5
+            await _speak_over(client)
+            assert await scheduled == "delivered"
+
+    run(scenario)
+    assert (tmp_path / "state/voice-calls/delivered/standup-1.json").is_file()
+
+
+def test_the_caller_leaving_near_the_end_of_a_brief_keeps_it_delivered(
+    run, tmp_path, short_lag
+):
+    """Teardown cuts what is queued, but the caller heard most of the brief."""
+
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(
+                f"Your standup is due. {BRIEF}", seconds=3, audible=True
+            )
+            short_lag.now += 2.5
+        assert await scheduled == "delivered"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "delivered"}
+
+    run(scenario)
+    assert (tmp_path / "state/voice-calls/delivered/standup-1.json").is_file()
+
+
+def test_an_unclean_disconnect_near_the_estimated_end_leaves_the_brief_owed(
+    run, tmp_path, short_lag
+):
+    """No stop or incoming media confirms how long the queued audio played."""
+
+    async def scenario(h):
+        h.server._twilio_body_grant_idle_s = 0.3
+        async with h.call(stop=False) as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(
+                f"Your standup is due. {BRIEF}", seconds=3, audible=True
+            )
+            # The server detects the missing stream late. Elapsed time is not
+            # proof that the caller heard the audio before the link failed.
+            short_lag.now += 2.5
+            assert not scheduled.done()
+        assert await scheduled == "no_live_call"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "not delivered"}
+        _no_receipt(h, tmp_path)
+        assert await h.schedule() == "no_live_call"
+
+    run(scenario)
+
+
+def test_an_unclean_disconnect_reinjects_the_unconfirmed_brief_on_reconnect(
+    run, tmp_path, short_lag
+):
+    async def scenario(h):
+        async with h.call(stop=False) as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(
+                f"Your standup is due. {BRIEF}", seconds=3, audible=True
+            )
+            short_lag.now += 2.5
+        assert not scheduled.done()
+        _no_receipt(h, tmp_path)
+        async with h.call() as client:
+            await _until(lambda: client.injected)
+            await client.speak(BRIEF)
+            assert await scheduled == "delivered"
+
+    run(scenario)
+
+
+def test_a_poll_after_estimated_playout_waits_for_live_media(run, tmp_path, short_lag):
+    async def scenario(h):
+        async with h.call() as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(BRIEF, seconds=3, audible=True)
+            short_lag.now += 1
+            await client.stream.send(
+                json.dumps({"event": "media", "media": {"payload": "/w=="}})
+            )
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            await _until(lambda: playback._last_media_at == short_lag.now)
+            short_lag.now += 3.5
+            # The scheduler polls while a drop is still undetected. Wall-clock
+            # playout alone must not write an irrevocable delivery receipt.
+            await asyncio.sleep(0.2)
+            assert not scheduled.done()
+            _no_receipt(h, tmp_path)
+            await client.stream.send(
+                json.dumps({"event": "media", "media": {"payload": "/w=="}})
+            )
+            assert await scheduled == "delivered"
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("settled_before_drop", [False, True])
+def test_a_confirmed_brief_stays_delivered_after_an_unclean_disconnect(
+    run, tmp_path, short_lag, settled_before_drop
+):
+    async def scenario(h):
+        async with h.call(stop=False) as client:
+            # Hand over the real HTTP request, then stop polling until after
+            # teardown unless this case explicitly settles before the drop.
+            assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            await _until(lambda: client.injected)
+            await client.speak_queued(BRIEF, seconds=3, audible=True)
+            short_lag.now += 4.5
+            await client.stream.send(
+                json.dumps({"event": "media", "media": {"payload": "/w=="}})
+            )
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            await _until(lambda: playback._last_media_at == short_lag.now)
+            if settled_before_drop:
+                assert await h.schedule() == "delivered"
+                assert (
+                    tmp_path / "state/voice-calls/delivered/standup-1.json"
+                ).is_file()
+            else:
+                _no_receipt(h, tmp_path)
+            # The caller stays silent for a minute, then the socket closes
+            # without a Twilio stop. Earlier media confirmed the brief already.
+            short_lag.now += 60
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "delivered"}
+        assert await h.schedule() == "delivered"
+        assert playback.cuts == []
+
+    run(scenario)
+    assert (tmp_path / "state/voice-calls/delivered/standup-1.json").is_file()
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_a_drop_keeps_only_the_confirmed_prefix_of_a_continuous_run(
+    run, tmp_path, short_lag, confirmed
+):
+    async def scenario(h):
+        async with h.call(stop=False) as client:
+            assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            await _until(lambda: client.injected)
+            await client.speak_queued(BRIEF, seconds=3, audible=True)
+            await client.speak_queued(
+                "Anything else you want to know?", seconds=10, audible=True
+            )
+            # Media at 5 s confirms A, but B (queued behind it) is pending.
+            # Media at 1 s confirms neither; detection at 6 s is not evidence.
+            short_lag.now += 5 if confirmed else 1
+            await client.stream.send(
+                json.dumps({"event": "media", "media": {"payload": "/w=="}})
+            )
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            await _until(lambda: playback._last_media_at == short_lag.now)
+            short_lag.now += 1 if confirmed else 5
+            assert playback.is_delivery_pending()
+        outcome = "delivered" if confirmed else "not delivered"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": outcome}
+        assert playback.cuts[-1].heard == int(confirmed)
+        assert playback.cuts[-1].partial == 0.0
+        if confirmed:
+            assert await h.schedule() == "delivered"
+        else:
+            _no_receipt(h, tmp_path)
+
+    run(scenario)
+    assert (
+        tmp_path / "state/voice-calls/delivered/standup-1.json"
+    ).is_file() == confirmed
+
+
+@pytest.mark.parametrize("acknowledged", [False, True], ids=["timeout", "mark"])
+def test_a_graceful_hangup_credits_only_mark_confirmed_playback(
+    run, tmp_path, short_lag, monkeypatch, acknowledged
+):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("gptme_voice.realtime.playback.PLAYOUT_LAG_SECONDS", 1.0)
+    monkeypatch.setattr(
+        "gptme_voice.realtime.playback.HANGUP_DRAIN_TIMEOUT_SECONDS",
+        2.0 if acknowledged else 0.1,
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "_get_config_env",
+        {"TWILIO_AUTH_TOKEN": TOKEN, "TWILIO_ACCOUNT_SID": "ACtest"}.get,
+    )
+    rest = Mock()
+    monkeypatch.setattr("twilio.rest.Client", rest)
+
+    async def scenario(h):
+        async with h.call(stop=False) as client:
+            assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            await _until(lambda: client.injected)
+            client.callbacks["on_user_transcript"]("Goodbye", "bye-1")
+            client.caller_speech_generation = 0
+            await client.speak_queued(BRIEF, seconds=1, audible=True)
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            result = await client.on_function_call("hangup", {"reason": "goodbye"})
+            assert result["status"] == "hanging_up"
+            while True:
+                message = json.loads(await client.stream.recv())
+                if message["event"] == "mark":
+                    break
+            # No inbound media after playout + lag. Only the matching mark can
+            # confirm the farewell; merely timing out must not credit the brief.
+            short_lag.now += 1.1
+            assert not playback.is_playing()
+            assert playback.is_delivery_pending()
+            if acknowledged:
+                await client.stream.send(json.dumps(message))
+            await _until(lambda: h.ended)
+            assert playback.terminating and playback.disconnected
+        outcome = "delivered" if acknowledged else "not delivered"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": outcome}
+        rest.return_value.calls.return_value.update.assert_called_once_with(
+            status="completed"
+        )
+        if acknowledged:
+            assert await h.schedule() == "delivered"
+        else:
+            _no_receipt(h, tmp_path)
+
+    run(scenario)
+    assert (
+        tmp_path / "state/voice-calls/delivered/standup-1.json"
+    ).is_file() == acknowledged
+
+
+@pytest.mark.parametrize("endpoint", ["speech", "stop"])
+def test_a_cut_in_the_playout_lag_does_not_credit_the_whole_reply(
+    run, tmp_path, short_lag, endpoint, monkeypatch
+):
+    monkeypatch.setattr("gptme_voice.realtime.playback.PLAYOUT_LAG_SECONDS", 1.0)
+
+    async def scenario(h):
+        async with h.call() as client:
+            assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            await _until(lambda: client.injected)
+            await client.speak_queued(BRIEF, seconds=1, audible=True)
+            # Estimated audio is over, but with the default 1 s lag only its
+            # first 10% has reached the caller. Exercise both endpoint callbacks.
+            short_lag.now += 1.1
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            assert not playback.is_playing()
+            assert playback.is_delivery_pending()
+            if endpoint == "speech":
+                await _speak_over(client)
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": "not delivered"}
+        _no_receipt(h, tmp_path)
+        assert playback.cuts[-1].heard == 0
+        assert playback.cuts[-1].partial == pytest.approx(0.1)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("next_reply", [False, True])
+def test_a_poll_after_estimated_playout_keeps_a_dropped_brief_owed(
+    run, tmp_path, short_lag, next_reply
+):
+    async def scenario(h):
+        h.server._twilio_body_grant_idle_s = 0.3
+        async with h.call(stop=False) as client:
+            scheduled = h.schedule()
+            await _until(lambda: client.injected)
+            await client.speak_queued(BRIEF, seconds=3, audible=True)
+            short_lag.now += 4.5
+            if next_reply:
+                # A provider can generate more speech while the stream silently
+                # fails. Starting it must not forget the unconfirmed prior run.
+                await client.speak_queued("Anything else?", seconds=1, audible=True)
+                short_lag.now += 2
+            await asyncio.sleep(0.2)
+            assert not scheduled.done()
+            _no_receipt(h, tmp_path)
+        assert await scheduled == "no_live_call"
+        _no_receipt(h, tmp_path)
 
     run(scenario)
 
@@ -749,6 +1110,105 @@ def test_a_reply_that_finished_playing_before_the_cut_stays_delivered():
     assert not injected.was_spoken(
         [a, b], set(), [_cut("09:00:00.900", "09:00:06.000")]
     )
+
+
+def test_a_reply_cut_near_its_end_is_still_the_delivery():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    # A 40 s brief; the caller says "mm-hmm" at second 38 (a share of 0.9 heard).
+    brief = TranscriptTurn(
+        role="assistant",
+        text=f"Your standup is due. {BRIEF}",
+        at="2026-12-30T09:00:01.000",
+    )
+    late = _cut("09:00:00.900", "09:00:39.000", partial=0.9)
+    assert injected.was_spoken([brief], set(), [late])
+    # The same cut with no playout evidence stays conservative.
+    assert not injected.was_spoken(
+        [brief], set(), [_cut("09:00:00.900", "09:00:39.000")]
+    )
+
+
+def test_a_reply_cut_early_is_not_the_delivery_even_with_some_of_it_heard():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    brief = TranscriptTurn(
+        role="assistant",
+        text=f"Your standup is due. {BRIEF}",
+        at="2026-12-30T09:00:01.000",
+    )
+    # Most of the brief is the part the caller did not hear: not even the words
+    # that bring it up count, once the share is less than most of the brief.
+    for partial in (0.0, 0.1, 0.3, 0.5):
+        assert not injected.was_spoken(
+            [brief], set(), [_cut("09:00:00.900", "09:00:09.000", partial=partial)]
+        )
+
+
+def test_only_the_heard_opening_of_a_cut_reply_is_credited():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    # The opening is all the caller heard: the words that are left of the brief
+    # in the generated text must not count.
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    brief = TranscriptTurn(
+        role="assistant",
+        text="Your standup is due. Release shipped yesterday. "
+        "Decide pricing experiment before Friday.",
+        at="2026-12-30T09:00:01.000",
+    )
+    cut = _cut("09:00:00.900", "09:00:09.000", partial=0.5)
+    assert not injected.was_spoken([brief], set(), [cut])
+    # Once the agent judged it covered, what was heard is the evidence, not the
+    # generated text: half of the words are not enough for a paraphrase either.
+    assert injected.was_spoken(
+        [brief], {"r"}, [_cut("09:00:00.900", "09:00:09.000", partial=0.9)]
+    )
+
+
+def test_a_late_backchannel_leaves_the_partly_heard_reply_before_it_delivered():
+    from gptme_voice.realtime.live_calls import LiveRequest, _Injected
+
+    injected = _Injected(
+        LiveRequest("r", PHONE, "daily standup", BRIEF), 0, at="2026-12-30T09:00:00.000"
+    )
+    a = TranscriptTurn(
+        role="assistant",
+        text=f"Your standup is due. {BRIEF}",
+        at="2026-12-30T09:00:01.000",
+    )
+    b = TranscriptTurn(
+        role="assistant", text="Anything else?", at="2026-12-30T09:00:01.500"
+    )
+    # A finished playing (heard=1); B, queued behind it, was the one cut, and
+    # none of B is credited.
+    cut = _cut("09:00:00.900", "09:00:40.000", heard=1, partial=0.4)
+    assert injected.was_spoken([a, b], set(), [cut])
+    # The share of the cut applies to the first reply that was not heard in full:
+    # a reply after it is unheard whatever the share is.
+    again = TranscriptTurn(role="assistant", text=BRIEF, at="2026-12-30T09:00:02.000")
+    assert not injected.was_spoken(
+        [b, again], set(), [_cut("09:00:00.900", "09:00:40.000", partial=0.1)]
+    )
+
+
+def test_the_smaller_share_of_two_cuts_is_what_was_heard():
+    from gptme_voice.realtime.live_calls import _heard_shares
+
+    reply = TranscriptTurn(role="assistant", text="x y", at="2026-12-30T09:00:01.000")
+    cuts = [
+        _cut("09:00:00.900", "09:00:03.000", partial=0.9),
+        _cut("09:00:00.900", "09:00:05.000", partial=0.2),
+    ]
+    assert _heard_shares([reply], cuts, None) == {0: 0.2}
 
 
 def test_a_resumed_leg_is_told_to_cover_what_the_dropped_leg_may_not_have_said():
