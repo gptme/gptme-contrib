@@ -356,7 +356,8 @@ def spawn_agent(
 
         # Start tmux session
         result = subprocess.run(
-            ["tmux", "new-session", "-d", "-s", tmux_name, full_cmd],
+            # -c records the workspace as the session's path; cleanup_sessions relies on it.
+            ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd],
             capture_output=True,
             text=True,
         )
@@ -652,21 +653,35 @@ def cleanup_sessions(
                 if prompt_file.exists():
                     prompt_file.unlink()
 
-    # Phase 3: Kill orphaned tmux sessions (gptodo_ prefix, no state file)
+    # Phase 3: Kill this workspace's orphaned tmux sessions (gptodo_ prefix, no
+    # state file). The tmux server is shared by every repository of the user, so
+    # an agent of another one is unknown here but not an orphan.
     # Re-read sessions to avoid race: a new spawn between Phase 1 and now
-    # would create a tmux session not in our earlier snapshot.
+    # would create a tmux session not in our earlier snapshot. A spawn writes its
+    # state file only after its tmux session started, so a session younger than
+    # a minute is left for the next cleanup.
     try:
         result = subprocess.run(
-            ["tmux", "list-sessions", "-F", "#{session_name}"],
+            ["tmux", "list-sessions", "-F", "#{session_name} #{session_created} #{session_path}"],
             capture_output=True,
             text=True,
         )
         if result.returncode == 0:
             fresh_sessions = list_sessions(workspace)
             known_tmux = {s.tmux_session for s in fresh_sessions if s.tmux_session}
-            for tmux_name in result.stdout.strip().split("\n") if result.stdout.strip() else []:
-                tmux_name = tmux_name.strip()
-                if tmux_name.startswith("gptodo_") and tmux_name not in known_tmux:
+            own_path = (workspace or Path.cwd()).resolve()
+            newest = datetime.now(timezone.utc).timestamp() - 60
+            for line in result.stdout.splitlines():
+                tmux_name, _, rest = line.partition(" ")
+                created, _, session_path = rest.partition(" ")
+                if (
+                    tmux_name.startswith("gptodo_")
+                    and tmux_name not in known_tmux
+                    and created.isdigit()
+                    and int(created) < newest
+                    and session_path
+                    and Path(session_path).resolve() == own_path
+                ):
                     subprocess.run(
                         ["tmux", "kill-session", "-t", tmux_name],
                         capture_output=True,

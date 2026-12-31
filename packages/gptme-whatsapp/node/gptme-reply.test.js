@@ -70,3 +70,23 @@ test('a fence line with trailing text does not close the block', () => {
     const example = 'Example:\n```txt\n@shell(call_1): {\n  "command": "echo 4"\n}\n```text';
     assert.equal(extractReply(msg('assistant', example)), example);
 });
+
+test('a leading <think> block with its signature is not part of the reply', () => {
+    const think = '<think>\nThe user asks a simple question.\n'
+        + '<!-- think-sig: AAAA== -->\n<!-- think-sig: chars=40 crc32=1a2b3c4d -->\n</think>';
+    assert.equal(extractReply(msg('assistant', `${think}Hello! The answer is 42.`)),
+        'Hello! The answer is 42.');
+    assert.equal(extractReply(msg('assistant', `${think}\nHello!\n@complete`)), 'Hello!');
+    assert.equal(extractReply(msg('assistant', 'Earlier answer.') + msg('assistant', think)),
+        'Earlier answer.');
+    assert.equal(extractReply(msg('assistant', '<thinking>\nhmm\n</thinking>Done.')), 'Done.');
+});
+
+test('an unterminated leading <think> block is reasoning, not a reply', () => {
+    assert.equal(extractReply(msg('assistant', '<think>\ncut off mid thought')), null);
+});
+
+test('<think> later in the message is ordinary text', () => {
+    const text = 'Use the <think> tag to wrap reasoning.';
+    assert.equal(extractReply(msg('assistant', text)), text);
+});

@@ -31,6 +31,22 @@ function jsonEnd(content, start) {
     return null;
 }
 
+/**
+ * Drop the model's reasoning. gptme keeps Anthropic thinking in the message
+ * content as a leading `<think>…</think>` span, including a `think-sig`
+ * signature comment, so it must not reach the contact. A `<think>` later in
+ * the text is ordinary prose; an unterminated leading one is cut-off reasoning.
+ */
+function withoutThinking(content) {
+    const leading = /^\s*<(think|thinking)>/;
+    let text = content;
+    for (let m = leading.exec(text); m; m = leading.exec(text)) {
+        const end = text.indexOf(`</${m[1]}>`, m[0].length);
+        text = end === -1 ? '' : text.slice(end + m[1].length + 3);
+    }
+    return text;
+}
+
 /** Strip complete structured calls, not their argument lines or code examples. */
 function withoutToolCalls(content) {
     // Match the upstream call-id syntax, including MCP tool names. Bare @handles
@@ -79,7 +95,7 @@ export function extractReply(stdout) {
         }
         if (!event || event.type !== 'message' || event.role !== 'assistant') continue;
         if (typeof event.content !== 'string') continue;
-        const text = withoutToolCalls(event.content);
+        const text = withoutToolCalls(withoutThinking(event.content));
         if (text) return text;
     }
     return null;

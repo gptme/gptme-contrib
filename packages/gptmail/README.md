@@ -136,6 +136,7 @@ gptmail sync-maildir                             # imports inbox + sent
 gptmail check-unreplied                          # exits 1 if anything is unreplied, 2 on unreadable state
 
 # Answer a message (threads correctly and quotes the original), then send it
+# (a reply to a mail you sent goes to the people you sent it to)
 gptmail reply "<message-id>" "Thanks, on it."
 gptmail send "<reply-draft-id>"
 
