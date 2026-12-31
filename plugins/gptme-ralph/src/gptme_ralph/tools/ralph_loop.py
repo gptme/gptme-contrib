@@ -37,6 +37,13 @@ else:
 logger = logging.getLogger(__name__)
 
 
+# "- [ ] step", "* [x] step" or "1. [ ] step"
+_CHECKBOX_STEP = re.compile(
+    r"^\s*(?:[-*]|\d+[.)])\s*\[(?P<check>[ xX])\]\s*(?P<desc>.+)$"
+)
+_NUMBERED_STEP = re.compile(r"^(?P<marker>\s*\d+[.)])\s*(?P<desc>.+)$")
+
+
 @dataclass
 class LoopResult:
     """Result from a Ralph Loop execution."""
@@ -84,22 +91,20 @@ class Plan:
                 title = line.lstrip("#").strip()
                 break
 
-        # Extract steps - look for numbered items or checkbox items
+        # Steps are the checkbox items. Only a plan without any checkbox is read
+        # as a numbered list: otherwise a numbered note would be a step that
+        # nobody can tick.
         steps: list[PlanStep] = []
-        step_pattern = re.compile(
-            r"^(?:\s*)?(?:(?P<num>\d+)[\.\)]\s*|[-*]\s*\[(?P<check>[ xX])\]\s*)(?P<desc>.+)$"
-        )
+        step_pattern = _CHECKBOX_STEP
+        if not any(step_pattern.match(line) for line in lines):
+            step_pattern = _NUMBERED_STEP
 
         for line in lines:
             match = step_pattern.match(line)
             if match:
                 desc = match.group("desc").strip()
-                check = match.group("check")
-
-                # Determine status from checkbox
-                status = "pending"
-                if check:
-                    status = "completed" if check.lower() == "x" else "pending"
+                check = match.groupdict().get("check") or " "
+                status = "completed" if check in "xX" else "pending"
 
                 steps.append(
                     PlanStep(
@@ -154,6 +159,16 @@ class Plan:
                     break
             else:
                 self.current_step = len(self.steps) + 1
+
+
+def _add_checkboxes(plan_path: Path) -> None:
+    """Give a plan that is a plain numbered list checkboxes to tick."""
+    lines = plan_path.read_text(encoding="utf-8").split("\n")
+    if any(_CHECKBOX_STEP.match(line) for line in lines):
+        return
+    new = [_NUMBERED_STEP.sub(r"\g<marker> [ ] \g<desc>", line) for line in lines]
+    if new != lines:
+        plan_path.write_text("\n".join(new), encoding="utf-8")
 
 
 def _check_backend_available(backend: str) -> bool:
@@ -327,6 +342,20 @@ def run_loop(
             error=f"Plan file not found: {plan_path}",
         )
 
+    _add_checkboxes(plan_path)
+    if not Plan.from_markdown(plan_path.read_text(encoding="utf-8")).steps:
+        return LoopResult(
+            spec_file=spec_file,
+            plan_file=plan_file,
+            total_steps=0,
+            completed_steps=0,
+            current_step=0,
+            duration_seconds=0,
+            backend=backend,
+            status="failed",
+            error=f"No steps found in {plan_path}: write them as '- [ ] step'",
+        )
+
     if background:
         return _run_background_loop(
             spec_file=spec_file,
@@ -366,7 +395,6 @@ def _run_sync_loop(
     plan_content = plan_path.read_text(encoding="utf-8")
     plan = Plan.from_markdown(plan_content)
 
-    total_steps = len(plan.steps)
     outputs = []
 
     for iteration in range(max_iterations):
@@ -401,7 +429,7 @@ def _run_sync_loop(
             return LoopResult(
                 spec_file=str(spec_path),
                 plan_file=str(plan_path),
-                total_steps=total_steps,
+                total_steps=len(plan.steps),
                 completed_steps=sum(1 for s in plan.steps if s.status == "completed"),
                 current_step=step.number,
                 duration_seconds=time.time() - start_time,
@@ -413,6 +441,8 @@ def _run_sync_loop(
 
     completed_after = sum(1 for s in plan.steps if s.status == "completed")
 
+    # The agents may have added steps, so count the plan as it is now.
+    total_steps = len(plan.steps)
     status = "completed" if completed_after == total_steps else "paused"
 
     return LoopResult(
@@ -452,8 +482,8 @@ def _run_background_loop(
     # We'll use a simple bash loop that calls the backend repeatedly
     script = f"""#!/bin/bash
 cd {shlex.quote(str(work_dir))}
-SPEC_FILE="{spec_file}"
-PLAN_FILE="{plan_file}"
+SPEC_FILE={shlex.quote(spec_file)}
+PLAN_FILE={shlex.quote(plan_file)}
 BACKEND="{backend}"
 MAX_ITER={max_iterations}
 TIMEOUT={step_timeout}
@@ -462,7 +492,7 @@ for i in $(seq 1 $MAX_ITER); do
     echo "=== Ralph Loop iteration $i ==="
 
     # Check if all steps are done (no unchecked boxes)
-    if ! grep -q '\\[ \\]' "$PLAN_FILE" 2>/dev/null; then
+    if ! grep -qE '^\\s*([-*]|[0-9]+[.)])\\s*\\[ \\]' "$PLAN_FILE" 2>/dev/null; then
         echo "All steps completed!"
         break
     fi
@@ -472,11 +502,11 @@ for i in $(seq 1 $MAX_ITER); do
         # Use --dangerously-skip-permissions and --tools default for non-interactive execution
         # Note: claude -p requires input via stdin, not as positional argument
         cat <<PROMPT_EOF | timeout $TIMEOUT claude -p --dangerously-skip-permissions --tools default
-$(cat $SPEC_FILE)
+$(cat "$SPEC_FILE")
 
 Plan file: $PLAN_FILE
 
-$(cat $PLAN_FILE)
+$(cat "$PLAN_FILE")
 
 TASK: Complete the next unchecked step ([ ]) in the plan above.
 
@@ -486,11 +516,11 @@ CRITICAL: After completing the step, you MUST update $PLAN_FILE directly:
 - The loop detects completion by reading checkboxes from the file
 PROMPT_EOF
     else
-        timeout $TIMEOUT gptme -n "$(cat $SPEC_FILE)
+        timeout $TIMEOUT gptme -n "$(cat "$SPEC_FILE")
 
 Plan file: $PLAN_FILE
 
-$(cat $PLAN_FILE)
+$(cat "$PLAN_FILE")
 
 TASK: Complete the next unchecked step ([ ]) in the plan above.
 
@@ -726,6 +756,9 @@ def create_project(
         if not plan_content:
             # Fall back to template if LLM generation fails
             create_plan(task_description, "plan.md", 5, workspace)
+        else:
+            # The claude backend only returns the plan.
+            plan_path.write_text(plan_content + "\n", encoding="utf-8")
     else:
         # Use template-based plan
         create_plan(task_description, "plan.md", 5, workspace)
@@ -868,6 +901,12 @@ def _generate_plan_gptme_direct_save(
 IMPORTANT: Save your plan directly to the file: {output_file}
 Use the save tool to write the plan. Do not just output it - save it to the file."""
 
+    def read_plan() -> str | None:
+        return output_file.read_text(encoding="utf-8") if output_file.exists() else None
+
+    # A plan of an earlier project may still be there.
+    old_plan = read_plan()
+
     cmd = ["gptme", "-n", "-y", "--tools", "save"]
 
     if model:
@@ -890,8 +929,9 @@ Use the save tool to write the plan. Do not just output it - save it to the file
         )
 
         # Check if the file was created
-        if output_file.exists():
-            content = output_file.read_text(encoding="utf-8").strip()
+        new_plan = read_plan()
+        if new_plan is not None and new_plan != old_plan:
+            content = new_plan.strip()
             # Validate it looks like a plan (has checkboxes)
             if "- [ ]" in content or "- [x]" in content:
                 logger.info(f"Plan saved directly to {output_file}")
@@ -933,7 +973,7 @@ def _generate_plan_claude(
 
     cmd = ["claude", "-p"]
     if model:
-        cmd.extend(["-m", model])
+        cmd.extend(["--model", model])
 
     try:
         result = subprocess.run(

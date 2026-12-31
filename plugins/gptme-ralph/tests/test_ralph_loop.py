@@ -1,11 +1,17 @@
 """Tests for the Ralph Loop plugin."""
 
+import os
+import sys
+from pathlib import Path
+
 import pytest
 from gptme_ralph.tools.ralph_loop import (
     Plan,
     PlanStep,
     _build_prompt,
     create_plan,
+    create_project,
+    run_loop,
 )
 
 
@@ -204,29 +210,133 @@ class TestCreatePlan:
         assert "Step" in content
 
 
-class TestIntegration:
-    """Integration tests (require backend to be available)."""
-
-    @pytest.mark.skip(reason="Requires claude or gptme CLI")
-    def test_run_loop_simple(self, tmp_path):
-        """Test running a simple loop."""
-        # Create spec
-        spec_path = tmp_path / "spec.md"
-        spec_path.write_text("Build a hello world script.")
-
-        # Create plan
-        plan_path = tmp_path / "plan.md"
-        plan_path.write_text(
-            """# Plan
-
-- [ ] Create hello.py
-- [ ] Test it works
+# Asked for a plan, prints one. Asked to do a step, ticks the first open checkbox.
+FAKE_CLAUDE = """
+import pathlib, re, sys
+prompt = sys.stdin.read()
+if "--model" not in sys.argv and "-m" in sys.argv:
+    sys.exit("error: unknown option '-m'")
+if "Generate an implementation plan" in prompt:
+    print("# Implementation Plan: Demo\\n\\n- [ ] First\\n- [ ] Second")
+else:
+    plan = next(pathlib.Path().glob("*plan.md"))
+    text = plan.read_text().replace("[ ]", "[x]", 1)
+    if "ADD A STEP" in prompt and "Extra" not in text:
+        text += "- [ ] Extra\\n"
+    plan.write_text(text)
+    print("did a step")
 """
+
+
+@pytest.fixture
+def fake_cli(tmp_path, monkeypatch):
+    """Put a stand-in for a command on PATH."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def add(name: str, python_code: str) -> None:
+        (bin_dir / name).write_text(f"#!{sys.executable}\n{python_code}")
+        (bin_dir / name).chmod(0o755)
+
+    return add
+
+
+@pytest.fixture
+def workspace(tmp_path, fake_cli):
+    fake_cli("claude", FAKE_CLAUDE)
+    path = tmp_path / "work space"
+    path.mkdir()
+    (path / "spec.md").write_text("Build a hello world script.")
+    return path
+
+
+def _run(workspace, plan: str, **kwargs):
+    (workspace / "plan.md").write_text(plan)
+    return run_loop(
+        "spec.md", "plan.md", workspace=str(workspace), backend="claude", **kwargs
+    )
+
+
+class TestRunLoop:
+    """The loop with a stand-in for the agent."""
+
+    @pytest.mark.parametrize(
+        "plan",
+        [
+            "# Plan\n\n- [ ] One\n- [ ] Two\n",
+            "# Plan\n\n1. [ ] One\n2. [ ] Two\n",
+            "# Plan\n\n1. One\n2. Two\n",
+            # Nobody can tick a numbered note.
+            "- [ ] One\n- [ ] Two\n\n## Notes\n\n1. Keep it short\n",
+        ],
+    )
+    def test_runs_every_step_once(self, workspace, plan):
+        result = _run(workspace, plan)
+
+        assert (result.status, result.completed_steps, result.total_steps) == (
+            "completed",
+            2,
+            2,
+        )
+        assert result.output.count("did a step") == 2
+
+    def test_step_added_by_the_agent_counts(self, workspace):
+        (workspace / "spec.md").write_text("ADD A STEP")
+        result = _run(workspace, "- [ ] One\n")
+
+        assert (result.status, result.completed_steps, result.total_steps) == (
+            "completed",
+            2,
+            2,
         )
 
-        # This would require the actual backend
-        # from gptme_ralph.tools.ralph_loop import run_loop
-        # result = run_loop("spec.md", "plan.md", workspace=str(tmp_path))
+    @pytest.mark.parametrize("background", [False, True])
+    def test_plan_without_steps_is_an_error(self, workspace, background):
+        result = _run(workspace, "# Plan\n\nJust do it.\n", background=background)
+
+        assert result.status == "failed"
+        assert "No steps found" in result.error
+
+    def test_background_loop_runs_every_step(self, workspace, fake_cli, monkeypatch):
+        # Runs the script right away instead of in a session.
+        fake_cli(
+            "tmux",
+            "import pathlib, subprocess, sys\n"
+            "out = subprocess.run([sys.argv[-1]], capture_output=True, text=True).stdout\n"
+            "pathlib.Path('log').write_text(out)\n",
+        )
+        (workspace / "my plan.md").write_text(
+            "1. One\n2. Two\n\nTick each [ ] when done.\n"
+        )
+        monkeypatch.chdir(workspace)
+        run_loop(
+            "spec.md", "my plan.md", backend="claude", background=True, max_iterations=4
+        )
+
+        log = (workspace / "log").read_text()
+        assert log.count("did a step") == 2
+        assert "All steps completed!" in log
+        assert "1. [x] One\n2. [x] Two" in (workspace / "my plan.md").read_text()
+
+
+class TestGeneratedPlan:
+    """create_project with a stand-in for the model."""
+
+    def test_claude_plan_is_saved(self, workspace):
+        _, plan = create_project(
+            "Demo", str(workspace), backend="claude", model="some-model"
+        )
+
+        assert "- [ ] First" in Path(plan).read_text(encoding="utf-8")
+
+    def test_plan_of_an_earlier_project_is_not_reused(self, workspace, fake_cli):
+        fake_cli("gptme", "raise SystemExit(1)")
+        (workspace / "plan.md").write_text("- [x] Something else\n")
+        _, plan = create_project("Demo", str(workspace), backend="gptme")
+
+        assert "Something else" not in Path(plan).read_text(encoding="utf-8")
+        assert "- [ ] Step 1" in Path(plan).read_text(encoding="utf-8")
 
 
 class TestCreateSpec:
