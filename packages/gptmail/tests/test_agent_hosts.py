@@ -458,13 +458,17 @@ def test_a_plain_name_asks_every_machine_of_the_agent(fleet: Fleet, home_entry: 
 
     fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", rows)
     machines = {"erbot@laptop", "erbot@workstation"}
-    wait = ("--timeout", "0.05s", "--interval", "1")
+
+    def one_round(_seconds: float) -> None:
+        raise SystemExit(0)  # everybody was asked; no deadline that a slow host can miss
+
+    fleet.monkeypatch.setattr(agent_cli.time, "sleep", one_round)
     for args, expected in (
         (("pull", "--dry-run", "--from", "erbot"), machines),
         (("pull", "--dry-run", "--from", "erbot@laptop"), {"erbot@laptop"}),
-        (("watch", "--from", "erbot", *wait), machines),
-        (("watch", "--from", "erbot@laptop", *wait), {"erbot@laptop"}),
-        (("watch", "--thread", sent.name, *wait), machines),
+        (("watch", "--from", "erbot"), machines),
+        (("watch", "--from", "erbot@laptop"), {"erbot@laptop"}),
+        (("watch", "--thread", sent.name), machines),
     ):
         polled.clear()
         result = fleet.on("bob", *args)
@@ -498,3 +502,36 @@ def test_a_pushed_reply_without_a_machine_counts_for_the_plain_name(fleet: Fleet
     )
     result = fleet.on("bob", *watch)
     assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(
+    ("delivery", "asked", "seen"),
+    [
+        ("receive-only", "erbot", True),
+        ("receive-only", "erbot@laptop", False),
+        (None, "erbot", False),  # its outbox is polled, which reports it once
+    ],
+)
+def test_watch_reports_a_push_that_names_no_machine(
+    fleet: Fleet, delivery: str | None, asked: str, seen: bool
+) -> None:
+    fleet.registry.pop("erbot")
+    if delivery:
+        for host in ("laptop", "workstation"):
+            fleet.registry[f"erbot@{host}"]["delivery"] = delivery
+    else:  # another peer pushes, so the inbox is watched
+        fleet.registry["carol"] = {"delivery": "receive-only"}
+        asked += ",carol"
+    fleet.write_registry()
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: [])
+    pushed = fleet.root / "bob/messages/inbox/p.md"
+
+    def arrives(_seconds: float) -> None:
+        if pushed.exists():
+            raise SystemExit(3)
+        pushed.write_text("---\nfrom: erbot\nto: bob\nsubject: Done\n---\n\nb\n")
+
+    fleet.monkeypatch.setattr(agent_cli.time, "sleep", arrives)
+    result = fleet.on("bob", "watch", "--once", "--from", asked)
+    assert ("NEW message from erbot: Done" in result.output) is seen, result.output
+    assert result.exit_code == (0 if seen else 3)

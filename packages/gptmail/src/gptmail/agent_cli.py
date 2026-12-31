@@ -2600,6 +2600,16 @@ def watch(
         key = entry_key(agents, name, meta.get("from_host"))
         return key if key in watch_agents else name
 
+    def _reports_by_push(sender: str) -> bool:
+        """Whether only the local inbox shows this sender's mail. A push that names no
+        listed machine counts for the plain name if one of its machines pushes."""
+        if sender in watch_agents:
+            return sender not in ssh_agents
+        return sender in names and any(
+            base_name(key) == sender and cfg.get("delivery") == "receive-only"
+            for key, cfg in watch_agents.items()
+        )
+
     reported: set[str] = set()
     local_baseline: set[str] = set()
 
@@ -2619,11 +2629,7 @@ def watch(
             sender = _watched_key(meta)
             # SSH-polled peers are reported by their remote baseline below,
             # even if they also SCP-push a local copy during migration.
-            if (
-                sender not in watch_agents
-                or sender in ssh_agents
-                or not _addressed_to(meta, recipient)
-            ):
+            if not _reports_by_push(sender) or not _addressed_to(meta, recipient):
                 continue
             subject = sanitize_single_line(meta.get("subject", ""))
             click.echo(f"NEW message from {sender}: {subject} ({path.name})")
