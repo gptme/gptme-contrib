@@ -562,6 +562,37 @@ def _speak(playback, seconds, *, cue=0.0):
     playback.response_finished()
 
 
+def test_a_farewell_mark_does_not_confirm_a_later_reply(monkeypatch):
+    from types import SimpleNamespace
+
+    from gptme_voice.realtime import playback as playback_module
+
+    async def run():
+        clock = SimpleNamespace(now=1000.0)
+        monkeypatch.setattr(
+            playback_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
+        )
+        ws = PlaybackSocket()
+        playback = playback_module.TwilioPlayback(ws, "MZ-test")
+        _speak(playback, seconds=3)
+        drain = asyncio.create_task(playback.wait_until_played())
+        mark = await next_mark(ws)
+        clock.now += 3.1
+        playback.acknowledge(mark)
+        await asyncio.wait_for(drain, timeout=1)
+        assert not playback.is_delivery_pending()
+        # The next run is not covered by the accepted farewell mark.
+        _speak(playback, seconds=10)
+        assert playback.is_delivery_pending()
+        clock.now += 2
+        playback.disconnected = True
+        playback.cancel_hangup()
+        assert playback.cuts[-1].heard == 0
+        assert playback.cuts[-1].partial == 0.0
+
+    asyncio.run(run())
+
+
 def test_a_cut_names_how_much_of_the_reply_that_was_playing_was_heard(monkeypatch):
     from gptme_voice.realtime.playback import PLAYOUT_LAG_SECONDS, TwilioPlayback
 

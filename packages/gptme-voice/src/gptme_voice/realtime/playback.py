@@ -84,6 +84,9 @@ class TwilioPlayback:
         # only after some quiet audio, and a caller who answers within that has
         # heard the reply.
         self._audible_until = 0.0
+        # A matching, revision-stable farewell mark confirms playout directly;
+        # unlike inbound media it does not need the estimated buffer lag.
+        self._acknowledged_until = 0.0
         self._last_media_at = time.monotonic()
         # When the caller spoke over a reply that was still generating or
         # playing. The transcript holds what was generated, not what was heard.
@@ -169,10 +172,15 @@ class TwilioPlayback:
         A scheduler poll can outlive a silently dropped link. Elapsed time alone
         must not write a receipt before disconnect detection can record its cut.
         Twilio sends inbound media continuously, including silence. This is a
-        liveness check on the estimate, not a playback acknowledgement.
+        liveness check on the estimate, not a playback acknowledgement. A
+        successfully drained farewell mark confirms its audio directly.
         """
         return self.is_playing() or (
-            self._last_media_at < self._audible_until + PLAYOUT_LAG_SECONDS
+            max(
+                self._last_media_at - PLAYOUT_LAG_SECONDS,
+                self._acknowledged_until,
+            )
+            < self._audible_until
         )
 
     def cancel_hangup(self) -> None:
@@ -185,9 +193,11 @@ class TwilioPlayback:
             # In a continuous run, earlier replies may already be confirmed
             # while later ones are pending. Keep only that confirmed prefix on
             # disconnect; detection time must not credit the later replies.
-            confirmed_until = (
-                self._last_media_at if self.disconnected else at
-            ) - PLAYOUT_LAG_SECONDS
+            confirmed_until = max(
+                (self._last_media_at if self.disconnected else at)
+                - PLAYOUT_LAG_SECONDS,
+                self._acknowledged_until,
+            )
             heard = sum(end <= confirmed_until for _, end in self._run_playouts)
             self.cuts.append(
                 Cut(
@@ -205,6 +215,7 @@ class TwilioPlayback:
         self._played_out_at = utc_now_iso()
         self._playing_until = 0.0
         self._audible_until = 0.0
+        self._acknowledged_until = 0.0
         self.interrupted = True
         if self.hangup_task is not None and not self.terminating:
             self.hangup_task.cancel()
@@ -252,6 +263,7 @@ class TwilioPlayback:
                 # wait_for resumes us after its child task finishes: recheck here
                 # too, in case audio arrived during that event-loop handoff.
                 if revision == self._revision and self._response_done.is_set():
+                    self._acknowledged_until = self._playing_until
                     logger.info(
                         "Farewell playback acknowledged: stream=%s mark=%s",
                         self.stream_sid,

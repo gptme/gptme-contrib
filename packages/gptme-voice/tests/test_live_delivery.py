@@ -596,6 +596,64 @@ def test_a_drop_keeps_only_the_confirmed_prefix_of_a_continuous_run(
     ).is_file() == confirmed
 
 
+@pytest.mark.parametrize("acknowledged", [False, True], ids=["timeout", "mark"])
+def test_a_graceful_hangup_credits_only_mark_confirmed_playback(
+    run, tmp_path, short_lag, monkeypatch, acknowledged
+):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("gptme_voice.realtime.playback.PLAYOUT_LAG_SECONDS", 1.0)
+    monkeypatch.setattr(
+        "gptme_voice.realtime.playback.HANGUP_DRAIN_TIMEOUT_SECONDS",
+        2.0 if acknowledged else 0.1,
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "_get_config_env",
+        {"TWILIO_AUTH_TOKEN": TOKEN, "TWILIO_ACCOUNT_SID": "ACtest"}.get,
+    )
+    rest = Mock()
+    monkeypatch.setattr("twilio.rest.Client", rest)
+
+    async def scenario(h):
+        async with h.call(stop=False) as client:
+            assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            await _until(lambda: client.injected)
+            client.callbacks["on_user_transcript"]("Goodbye", "bye-1")
+            client.caller_speech_generation = 0
+            await client.speak_queued(BRIEF, seconds=1, audible=True)
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            result = await client.on_function_call("hangup", {"reason": "goodbye"})
+            assert result["status"] == "hanging_up"
+            while True:
+                message = json.loads(await client.stream.recv())
+                if message["event"] == "mark":
+                    break
+            # No inbound media after playout + lag. Only the matching mark can
+            # confirm the farewell; merely timing out must not credit the brief.
+            short_lag.now += 1.1
+            assert not playback.is_playing()
+            assert playback.is_delivery_pending()
+            if acknowledged:
+                await client.stream.send(json.dumps(message))
+            await _until(lambda: h.ended)
+            assert playback.terminating and playback.disconnected
+        outcome = "delivered" if acknowledged else "not delivered"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": outcome}
+        rest.return_value.calls.return_value.update.assert_called_once_with(
+            status="completed"
+        )
+        if acknowledged:
+            assert await h.schedule() == "delivered"
+        else:
+            _no_receipt(h, tmp_path)
+
+    run(scenario)
+    assert (
+        tmp_path / "state/voice-calls/delivered/standup-1.json"
+    ).is_file() == acknowledged
+
+
 @pytest.mark.parametrize("endpoint", ["speech", "stop"])
 def test_a_cut_in_the_playout_lag_does_not_credit_the_whole_reply(
     run, tmp_path, short_lag, endpoint, monkeypatch
