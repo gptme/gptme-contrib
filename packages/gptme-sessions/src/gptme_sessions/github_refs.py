@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
+from .shell_dirs import _subshell_spans, command_repo_dir
 from .shell_parse import (
     _command_substitution_positions,
     _command_substitutions,
@@ -30,8 +31,6 @@ from .shell_parse import (
     _shell_tokens,
     _split_shell_segments,
     _strip_heredoc_bodies,
-    _subshell_spans,
-    command_repo_dir,
 )
 from .trajectory import _codex_output_metadata
 from .transcript import NormalizedMessage, SessionTranscript

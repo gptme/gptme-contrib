@@ -7,6 +7,7 @@ No live publisher writes or visibility requests are made.
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -267,7 +268,7 @@ def test_unusable_boolean_exit_code_keeps_fallback_text(ex):
 def test_follower_reflog_fallback_cannot_publish_failed_commit(tmp_path, code):
     """Exercise poll -> _with_git -> Publisher past the 5s shell fallback.
 
-    A real empty repo has no commit/reflog to corroborate the shell result.
+    The commit exists as an object only, so no reflog corroborates the shell result.
     The success control demonstrates that the fallback path is really active.
     """
     import subprocess
@@ -281,11 +282,27 @@ def test_follower_reflog_fallback_cannot_publish_failed_commit(tmp_path, code):
         ["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/o/public.git"],
         check=True,
     )
+    env = {
+        **os.environ,
+        **{f"GIT_{who}_NAME": "t" for who in ("AUTHOR", "COMMITTER")},
+        **{f"GIT_{who}_EMAIL": "t@example.com" for who in ("AUTHOR", "COMMITTER")},
+    }
+
+    def git_out(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, env=env, text=True
+        ).strip()
+
+    sha = git_out("commit-tree", git_out("hash-object", "-wt", "tree", "--stdin"), "-m", "x")
     log = tmp_path / "rollout.jsonl"
     log.write_text(
         "\n".join(
             json.dumps(r)
-            for r in [record({"cwd": str(repo)}, "turn_context"), call(), result(code=code)]
+            for r in [
+                record({"cwd": str(repo)}, "turn_context"),
+                call(),
+                result(code=code, text=f"[main {sha[:7]}] x\n"),
+            ]
         )
         + "\n"
     )
