@@ -1226,7 +1226,7 @@ def _reaches_thread(key: str, target: str, parents: dict[str, list[str]]) -> boo
     frontier = list(parents.get(key, []))
     while frontier:
         current = frontier.pop()
-        if current == target:
+        if normalize_message_id(current) == normalize_message_id(target):
             return True
         if current in seen:
             continue
@@ -1258,6 +1258,7 @@ def _local_thread_messages(
                 key = _thread_key(path.name)
                 links = _parent_keys(meta)
                 parents.setdefault(key, links)
+                parents.setdefault(normalize_message_id(key), links)
                 if meta.get("message_id"):
                     parents.setdefault(_thread_key(meta["message_id"]), links)
                 if folder == "inbox":
@@ -1268,12 +1269,29 @@ def _local_thread_messages(
 def _find_thread_root(thread: str) -> tuple[str, dict] | None:
     """Locate the watched message locally; returns ``(mailbox, meta)``."""
     filename = thread.strip().strip("<>")
-    for candidate in dict.fromkeys([filename, f"{_thread_key(filename)}.md"]):
+    key = _thread_key(filename)
+    # Generated bare receipts are an unambiguous prefix of their file;
+    # arbitrary custom IDs must still resolve exactly.
+    bare_receipt = re.fullmatch(r"\d{8}-\d{6}-\d{6}", key) is not None
+    # Only an ID without ".md" is matched as a prefix.
+    for candidate in dict.fromkeys([filename, f"{key}.md", *([key] if bare_receipt else [])]):
         for folder in ("outbox", "inbox"):
-            resolved = _resolve_message(candidate, folder=folder, allow_prefix=False)
+            resolved = _resolve_message(candidate, folder=folder, allow_prefix=bare_receipt)
             if resolved is not None:
                 return resolved[0], meta_of(resolved[1]) or {}
     return None
+
+
+def _session_send_keys(mailboxes: list[str]) -> set[str]:
+    """Session asks, indexed once per scan in the same form as ``answers``."""
+    keys = set()
+    for mailbox in mailboxes:
+        for path in (_mailbox_root(mailbox) / "outbox").glob("*.md"):
+            sent = meta_of(path) or {}
+            if sent.get("to_session"):
+                ids = (path.name, sent.get("message_id"))
+                keys.update(normalize_message_id(value) for value in ids if value)
+    return keys
 
 
 # -- CLI ---------------------------------------------------------------------
@@ -2662,6 +2680,11 @@ def watch(
         parents, inbox_messages = (
             _local_thread_messages(known_mailboxes) if watch_local_inbox else ({}, [])
         )
+        session_sends = _session_send_keys(known_mailboxes) if watch_local_inbox else set()
+
+        def _answers_session_send(meta: dict) -> bool:
+            return any(normalize_message_id(key) in session_sends for key in _parent_keys(meta))
+
         candidates: list[tuple[str, dict, str, bool]] = []
         for key, meta, path in inbox_messages:
             if delivered_before is not None:
@@ -2674,21 +2697,28 @@ def watch(
             sender = _watched_key(meta)
             if (
                 path.parent in local_inboxes
-                and not is_own_message(meta, recipient)
                 and not meta.get("receipt_for")
                 and (from_agents is None or sender in watch_agents or base_name(sender) in names)
                 and _addressed_to(meta, recipient)
-                and for_this_host(meta, recipient)
+                and (not meta.get("to_host") or for_this_host(meta, recipient))
+                and (
+                    _answers_session_send(meta)
+                    if is_own_message(meta, recipient)
+                    else for_this_host(meta, recipient)
+                )
             ):
                 candidates.append((key, meta, sender, True))
         for agent_name, rows in remote.items():
             for row in rows:
                 if not row.get("file") or row.get("receipt_for"):
                     continue
+                if is_own_message(row, recipient) and not _answers_session_send(row):
+                    continue  # As in the local inbox: mail to ourselves is no answer.
                 key = _thread_key(row["file"])
                 if sanitize_single_line(key) != key:
                     continue  # Printed below as a reply ID; a real one is a plain filename.
                 parents.setdefault(key, _parent_keys(row))
+                parents.setdefault(normalize_message_id(key), _parent_keys(row))
                 candidates.append((key, row, agent_name, False))
         for key, meta, sender, is_local in candidates:
             if delivered_before is None:

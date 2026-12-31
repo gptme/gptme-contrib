@@ -1385,6 +1385,78 @@ def test_inbox_watch_follows_an_alias_moved_while_running(workspace: Path) -> No
     assert len(_queued(workspace, "codex", "sess-10")) == 1
 
 
+@pytest.mark.parametrize(
+    "old_session",
+    ["stopped", "running", "ended but running", "stopped after reading", "reads as its last act"],
+)
+def test_unread_mail_follows_an_alias_to_its_new_session(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, old_session: str
+) -> None:
+    """Mail queued for a session that stopped without taking it goes to its replacement."""
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    queued_first = []
+
+    def _reads_then_stops(harness: str, session_id: str) -> bool:
+        """The old session takes the mail and stops while the watcher looks at it."""
+        if session_id == "sess-9" and queued_first:
+            _settle_queued(workspace, "codex", "sess-9", "delivered")
+            _adapters_session(workspace, "codex", "sess-9", pid=_dead_pid())
+        return session_stopped(harness, session_id)
+
+    if old_session == "reads as its last act":
+        session_stopped = agent_sessions.adapters_session_stopped
+        monkeypatch.setattr(agent_sessions, "adapters_session_stopped", _reads_then_stops)
+
+    def _replace_session() -> None:
+        give_up = time.monotonic() + 3
+        while not _queued(workspace, "codex", "sess-9") and time.monotonic() < give_up:
+            time.sleep(0.02)
+        queued_first.extend(_queued(workspace, "codex", "sess-9"))
+        if old_session == "stopped after reading":
+            _settle_queued(workspace, "codex", "sess-9", "delivered")
+        if old_session.startswith("stopped"):
+            _adapters_session(workspace, "codex", "sess-9", pid=_dead_pid())
+        elif old_session == "ended but running":
+            _adapters_session(workspace, "codex", "sess-9", status="ended")
+        _adapters_session(workspace, "codex", "sess-10")
+        args = ["session", "register", "worker", "--harness", "codex", "--session-id", "sess-10"]
+        CliRunner().invoke(agent, [*args, "--force"])
+
+    replacer = threading.Thread(target=_replace_session, daemon=True)
+    replacer.start()
+    try:
+        result = CliRunner().invoke(
+            agent, ["inbox-watch", "--session", "worker", "--interval", "0.05", "--timeout", "2s"]
+        )
+    finally:
+        replacer.join(timeout=5.0)
+
+    assert len(queued_first) == 1, result.output
+    moved = _queued(workspace, "codex", "sess-10")
+    assert len(moved) == (1 if old_session == "stopped" else 0), result.output
+    if old_session == "stopped":
+        # Exercise the actual stdlib-only hook after resuming the old session.
+        _adapters_session(workspace, "codex", "sess-9")
+        hook = (
+            Path(__file__).resolve().parents[2]
+            / "gptme-session-adapters/src/gptme_session_adapters/inbox.py"
+        )
+        resumed = subprocess.run(
+            [sys.executable, "-I", str(hook), "hook", "codex"],
+            input=json.dumps({"hook_event_name": "PostToolUse", "session_id": "sess-9"}),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert resumed.stdout == "", resumed.stdout
+
+
 def _stale_event(workspace: Path) -> dict[str, str]:
     path = _write_msg(
         workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
@@ -1771,3 +1843,71 @@ def test_session_self_send_to_a_pull_only_self_entry_is_refused(workspace: Path)
     assert result.exit_code == 1, result.output
     assert "Sent to" not in result.output
     assert not list((workspace / "messages" / "outbox").glob("*.md"))
+
+
+@pytest.mark.parametrize("winner", ["watcher", "hook"])
+def test_reassignment_and_a_final_hook_claim_the_record_once(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, winner: str
+) -> None:
+    """Use the real hook's drain, paused after it reads but before it claims."""
+    import runpy
+
+    _adapters_session(workspace, "codex", "sess-9")
+    event = _stale_event(workspace)
+    messages = workspace / "messages"
+    assert agent_sessions.queue_event_in_adapters_inbox(messages, "codex", "sess-9", event)
+    hook = (
+        Path(__file__).resolve().parents[2]
+        / "gptme-session-adapters/src/gptme_session_adapters/inbox.py"
+    )
+    drain = runpy.run_path(str(hook))["drain"]
+    settle = drain.__globals__["_settle"]
+    ready, proceed = threading.Event(), threading.Event()
+    delivered = []
+
+    def _paused_settle(*args: object, **kwargs: object) -> bool:
+        ready.set()
+        assert proceed.wait(5)
+        return settle(*args, **kwargs)
+
+    monkeypatch.setitem(drain.__globals__, "_settle", _paused_settle)
+    reader = threading.Thread(target=lambda: delivered.extend(drain("codex", "sess-9", via="test")))
+    reader.start()
+    try:
+        assert ready.wait(5)
+        if winner == "hook":
+            proceed.set()
+            reader.join(5)
+        retired = agent_sessions.retire_replaced_mail(messages, "codex", "sess-9", event)
+    finally:
+        proceed.set()
+        reader.join(5)
+    assert not reader.is_alive()
+    assert retired is (winner == "watcher")
+    assert len(delivered) == (1 if winner == "hook" else 0)
+    assert agent_sessions.mark_settled_mail_read(messages, "codex", "sess-9", event) is (
+        winner == "hook"
+    )
+    archive = workspace / "adapters/inbox/codex/sess-9/superseded"
+    assert len(list(archive.glob("*.json"))) == (1 if winner == "watcher" else 0)
+
+
+@pytest.mark.parametrize(
+    ("archived", "retired"), [("same", True), ("other", False), ("corrupt", False)]
+)
+def test_only_an_archived_copy_of_the_same_mail_counts_as_retired(
+    workspace: Path, archived: str, retired: bool
+) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    event = _stale_event(workspace)
+    messages = workspace / "messages"
+    assert agent_sessions.queue_event_in_adapters_inbox(messages, "codex", "sess-9", event)
+    box = workspace / "adapters/inbox/codex/sess-9"
+    (queued,) = box.glob("*.json")
+    (box / "superseded").mkdir()
+    copy = queued.rename(box / "superseded" / queued.name)
+    if archived == "other":
+        copy.write_text(json.dumps({**json.loads(copy.read_text()), "id": "another"}))
+    elif archived == "corrupt":
+        copy.write_text("{")
+    assert agent_sessions.retire_replaced_mail(messages, "codex", "sess-9", event) is retired

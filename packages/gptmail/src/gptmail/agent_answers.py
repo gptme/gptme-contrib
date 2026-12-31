@@ -8,7 +8,7 @@ from typing import Callable
 
 import click
 
-from gptmail.agent_hosts import is_own_message
+from gptmail.agent_hosts import for_this_host, is_own_message
 from gptmail.transport.agent import meta_of, sanitize_single_line
 
 
@@ -20,22 +20,30 @@ def unread_answers(
 ) -> list[dict]:
     """Unread inbound replies to our outbox, independent of reply obligations."""
     outbox_keys: set[str] = set()
+    session_keys: set[str] = set()  # sends to one session, which may be our own agent's
     for path in (root / "outbox").glob("*.md"):
         sent = meta_of(path) or {}
-        outbox_keys.add(normalize(path.name))
-        if sent.get("message_id"):
-            outbox_keys.add(normalize(sent["message_id"]))
+        keys = {normalize(value) for value in (path.name, sent.get("message_id")) if value}
+        outbox_keys |= keys
+        if sent.get("to_session"):
+            session_keys |= keys
     rows = []
     for path in sorted((root / "inbox").glob("*.md")):
         meta = meta_of(path)
         if not meta or meta.get("read") or meta.get("replied") or meta.get("receipt_for"):
             continue
         sender = str(meta.get("from") or "").strip().lower()
-        if not sender or is_own_message(meta, self_name) or not addressed_to(meta, self_name):
+        if (
+            not sender
+            or not addressed_to(meta, self_name)
+            or (meta.get("to_host") and not for_this_host(meta, self_name))
+        ):
             continue
+        # Our own mail is an answer only when another of our sessions was asked.
+        asked = session_keys if is_own_message(meta, self_name) else outbox_keys
         raw = meta.get("in_reply_to")
         parents = raw if isinstance(raw, list) else [raw]
-        if any(normalize(parent) in outbox_keys for parent in parents if parent):
+        if any(normalize(parent) in asked for parent in parents if parent):
             rows.append({**meta, "file": path.name})
     return rows
 
