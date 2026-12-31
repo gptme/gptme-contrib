@@ -504,8 +504,12 @@ class ProjectMonitoringRun(BaseRunLoop):
             self._AI_REVIEWER_OUTPUT_RE.match(line) for line in body.splitlines()
         )
 
-    def _latest_inline_review_comment(self, repo: str, pr_number: int) -> dict | None:
+    def _latest_inline_review_comment(
+        self, repo: str, pr_number: int, *, strict: bool = False
+    ) -> dict | None:
         """Fetch the newest inline review comment (pulls/{n}/comments).
+
+        With strict=True, failures raise instead of looking like an empty list.
 
         `gh pr view --json comments` returns ISSUE comments only, and the AI
         reviewer's summary issue comment is upserted in place (its createdAt
@@ -523,20 +527,24 @@ class ProjectMonitoringRun(BaseRunLoop):
                     f"repos/{repo}/pulls/{pr_number}/comments"
                     "?sort=created&direction=desc&per_page=1",
                     "--jq",
-                    '.[0] | {login: (.user.login // ""), '
-                    'body: (.body // ""), createdAt: (.created_at // "")}',
+                    'if length == 0 then null else .[0] | {login: (.user.login // ""), '
+                    'body: (.body // ""), createdAt: (.created_at // "")} end',
                 ],
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
             if result.returncode != 0 or not result.stdout.strip():
-                return None
+                raise ValueError("inline review lookup failed")
             comment = json.loads(result.stdout)
-            if not isinstance(comment, dict) or not comment.get("createdAt"):
+            if comment is None:
                 return None
+            if not isinstance(comment, dict) or not comment.get("createdAt"):
+                raise ValueError("inline review lookup returned no timestamp")
             return comment
         except Exception as e:
+            if strict:
+                raise
             self.logger.warning(f"Error fetching inline review comments: {e}")
             return None
 
@@ -729,7 +737,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                     not review.get("at") or timestamp(review["at"]) > committed_at
                 ):
                     return False
-            inline = self._latest_inline_review_comment(repo, pr_number)
+            inline = self._latest_inline_review_comment(repo, pr_number, strict=True)
             return not (inline and timestamp(inline["createdAt"]) > committed_at)
         except Exception as e:
             self.logger.warning(f"Error checking who pushed {repo}#{pr_number}: {e}")
@@ -1025,7 +1033,7 @@ class ProjectMonitoringRun(BaseRunLoop):
             # A session's own push moves updatedAt too. Like its own comment,
             # that is not inbound work: without this a session that pushes and
             # then fails would find its own push as new activity every run.
-            if (
+            own_push_candidate = (
                 comment_type == "update"
                 and not last_activity_by_self
                 and not self._is_ai_reviewer_output(last_comment.get("body"))
@@ -1038,8 +1046,9 @@ class ProjectMonitoringRun(BaseRunLoop):
                     last_comment.get("createdAt") or "",
                     current_updated,
                 )
-            ):
-                last_activity_by_self = True
+            )
+            head_sha = pr_info.get("headSha") or ""
+            state_record = f"{comment_type} {datetime.now().isoformat()} {current_updated} {head_sha}"
 
             # Exclusive lock serializes concurrent sessions on this PR's state.
             # flock is released automatically when the file handle is closed.
@@ -1057,6 +1066,17 @@ class ProjectMonitoringRun(BaseRunLoop):
                             state_data[2],
                         )
 
+                        # A ready/label/body edit at an already seen own head is
+                        # not another push. Legacy records without a head stay
+                        # inbound once, then gain the fourth field on write.
+                        if (
+                            own_push_candidate
+                            and head_sha
+                            and len(state_data) >= 4
+                            and head_sha != state_data[3]
+                        ):
+                            last_activity_by_self = True
+
                         # Rule 1: PR updated since last comment (new commits/reviews)
                         if current_updated > pr_updated:
                             # Check if last activity was by agent (skip own comments)
@@ -1065,19 +1085,13 @@ class ProjectMonitoringRun(BaseRunLoop):
                                     f"PR {repo}#{pr_number} updated by self, skipping"
                                 )
                                 # Update state to avoid repeated checks
-                                state_file.write_text(
-                                    f"{comment_type} {datetime.now().isoformat()} {current_updated}",
-                                    encoding="utf-8",
-                                )
+                                state_file.write_text(state_record, encoding="utf-8")
                                 return False
 
                             self.logger.info(
                                 f"PR {repo}#{pr_number} updated since last comment"
                             )
-                            state_file.write_text(
-                                f"{comment_type} {datetime.now().isoformat()} {current_updated}",
-                                encoding="utf-8",
-                            )
+                            state_file.write_text(state_record, encoding="utf-8")
                             return True
 
                         # Rule 2: Comment type changed
@@ -1085,10 +1099,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                             self.logger.info(
                                 f"Comment type changed for {repo}#{pr_number}: {prev_type} -> {comment_type}"
                             )
-                            state_file.write_text(
-                                f"{comment_type} {datetime.now().isoformat()} {current_updated}",
-                                encoding="utf-8",
-                            )
+                            state_file.write_text(state_record, encoding="utf-8")
                             return True
 
                         # Rule 3: Comment stale (24+ hours)
@@ -1098,10 +1109,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                             self.logger.info(
                                 f"Comment stale for {repo}#{pr_number} (age: {age})"
                             )
-                            state_file.write_text(
-                                f"{comment_type} {datetime.now().isoformat()} {current_updated}",
-                                encoding="utf-8",
-                            )
+                            state_file.write_text(state_record, encoding="utf-8")
                             return True
 
                         # Don't post duplicate
@@ -1112,10 +1120,7 @@ class ProjectMonitoringRun(BaseRunLoop):
 
                 # No previous comment: post it (Rule 0)
                 self.logger.info(f"First comment for {repo}#{pr_number}")
-                state_file.write_text(
-                    f"{comment_type} {datetime.now().isoformat()} {current_updated}",
-                    encoding="utf-8",
-                )
+                state_file.write_text(state_record, encoding="utf-8")
                 return True
 
         except Exception as e:

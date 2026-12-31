@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 import pytest
 from gptme_runloops.project_monitoring import ProjectMonitoringRun
@@ -419,14 +420,23 @@ args = sys.argv[1:]
 pr = json.load(open(os.environ["FAKE_PR"]))
 if args[:2] == ["pr", "list"]:
     print(json.dumps([{"number": 5, "title": "t", "url": "u", "headRefName": "b",
-                       "isDraft": False, "updatedAt": pr["updatedAt"]}]))
+                       "isDraft": pr.get("isDraft", False), "updatedAt": pr["updatedAt"]}]))
 elif args[:2] == ["pr", "view"]:
     out = subprocess.run([JQ, "-c", args[args.index("--jq") + 1]],
                          input=json.dumps(pr), capture_output=True, text=True, check=True)
     print(out.stdout)
 elif args[:1] == ["api"] and "/pulls/5/comments" in args[1]:
+    if pr.get("inline_failure") == "bad-json":
+        print("{")
+        sys.exit(0)
+    if pr.get("inline_failure"):
+        sys.exit(1)
     inline = pr.get("inline")
-    print(json.dumps(inline) if inline else "null")
+    raw = ([{"user": {"login": inline["login"]}, "body": inline["body"],
+             "created_at": inline["createdAt"]}] if inline else [])
+    out = subprocess.run([JQ, "-c", args[args.index("--jq") + 1]],
+                         input=json.dumps(raw), capture_output=True, text=True, check=True)
+    print(out.stdout)
 elif args[:1] == ["api"] and "/commits/" in args[1]:
     out = subprocess.run([JQ, "-r", args[args.index("--jq") + 1]],
                          input=json.dumps(pr["headCommit"]), capture_output=True, text=True, check=True)
@@ -442,12 +452,13 @@ else:
     def push(by, at=_PUSH, pushed=None, **extra):
         """The PR as GitHub reports it after a push by `by` (a reviewer asked first)."""
         committer = extra.pop("committer", by)
+        oid = f"head-{pushed or at}"
         pr_file.write_text(
             json.dumps(
                 {
                     "updatedAt": at,
                     "headCommit": {"committer": {"login": committer}},
-                    "headRefOid": "new",
+                    "headRefOid": oid,
                     "comments": [
                         {
                             "author": {"login": "reviewer"},
@@ -462,7 +473,7 @@ else:
                             "committedDate": "2026-12-30T00:00:00Z",
                         },
                         {
-                            "oid": "new",
+                            "oid": oid,
                             "authors": [{"login": by}],
                             "committedDate": pushed or at,
                         },
@@ -487,7 +498,11 @@ def test_own_push_does_not_hide_ai_review(
     run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
     pr_gh("bot", at=_BASE)
     assert len(run.check_pr_updates("o/r")) == 1
-    marker = '<!-- bob-ai-review {"sha": "new", "findings": [{"fp": "p1"}]} -->'
+    marker = (
+        "<!-- bob-ai-review "
+        + json.dumps({"sha": f"head-{_PUSH}", "findings": [{"fp": "p1"}]})
+        + " -->"
+    )
     comments = [{"author": {"login": "bot"}, "body": marker, "createdAt": _BASE}]
     if standing_marker:
         comments.append(
@@ -587,6 +602,39 @@ def test_pr_gh_uses_jq_resolved_outside_system_path(
     pr_gh("bot", at=_LATER, pushed=_PUSH)
     assert run.check_pr_updates("o/r") == []
     assert used.exists()
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+@pytest.mark.parametrize("failure", ["nonzero", "bad-json"])
+def test_failed_inline_lookup_keeps_own_push_inbound(
+    workspace, monkeypatch, pr_gh, failure
+):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE)
+    assert len(run.check_pr_updates("o/r")) == 1
+    pr_gh("bot", at=_LATER, pushed=_PUSH, inline_failure=failure)
+    assert len(run.check_pr_updates("o/r")) == 1
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+def test_non_push_update_after_own_push_stays_inbound(workspace, monkeypatch, pr_gh):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE, isDraft=True)
+    assert len(run.check_pr_updates("o/r")) == 1
+    pr_gh("bot", at=_LATER, pushed=_PUSH, isDraft=True)
+    assert run.check_pr_updates("o/r") == []
+    # Readying the same head changes updatedAt but is not another own push.
+    pr_gh("bot", at="2026-12-31T11:00:00Z", pushed=_PUSH, isDraft=False)
+    assert len(run.check_pr_updates("o/r")) == 1
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+def test_legacy_comment_state_without_head_stays_inbound(workspace, monkeypatch, pr_gh):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    state = run.state_dir / "o-r-pr-5-comment.state"
+    state.write_text(f"update {datetime.now().isoformat()} {_BASE}")
+    pr_gh("bot", at=_LATER, pushed=_PUSH)
+    assert len(run.check_pr_updates("o/r")) == 1
 
 
 def _tries(tmp_path_state):
