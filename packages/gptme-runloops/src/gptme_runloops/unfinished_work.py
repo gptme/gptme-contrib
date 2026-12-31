@@ -75,7 +75,10 @@ class UnfinishedWork:
         self.path = path
 
     def begin(self, found: list[WorkItem]) -> list[WorkItem]:
-        """The work for this session: *found*, plus earlier items due for a retry."""
+        """The work for this session: *found*, plus earlier items due for a retry.
+
+        Pass the returned list, which includes the retries, to :meth:`finish`.
+        """
         now = time.time()
         entries = self._load()
         # Discovery finds a stored item again only when something new happened to
@@ -105,6 +108,8 @@ class UnfinishedWork:
             if item.item_type in _FOUND_AGAIN:
                 session.append(item)
                 continue
+            # Count the try before the session starts: a killed run can't do it
+            # afterwards. finish() removes the entry when the session succeeds.
             key = _key(item)
             earlier = entries.get(key)
             tries = earlier.tries if earlier else 0

@@ -683,6 +683,18 @@ def test_codex_timeout_keeps_the_thread_id(resume):
     assert not r.agent_output
 
 
+def test_codex_timeout_of_a_real_process_keeps_the_thread_id(tmp_path, monkeypatch):
+    codex = tmp_path / "codex"
+    codex.write_text(
+        "#!/bin/sh\n"
+        """echo '{"type":"thread.started","thread_id":"THREAD-1"}'\n"""
+        "exec sleep 20\n"
+    )
+    codex.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert ro.codex_run_once("hi", tmp_path, 1).session_id == "THREAD-1"
+
+
 def test_codex_timeout_after_a_command_counts_as_agent_output():
     partial = json.dumps({"type": "item.completed", "item": {"type": "command"}})
     timeout = subprocess.TimeoutExpired("codex", 5, output=partial)
