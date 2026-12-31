@@ -84,6 +84,7 @@ class TwilioPlayback:
         # only after some quiet audio, and a caller who answers within that has
         # heard the reply.
         self._audible_until = 0.0
+        self._last_media_at = time.monotonic()
         # When the caller spoke over a reply that was still generating or
         # playing. The transcript holds what was generated, not what was heard.
         self.cuts: list[Cut] = []
@@ -122,7 +123,7 @@ class TwilioPlayback:
         self._reply_sent_audio = False
 
     def _mark_playing_since(self) -> None:
-        if not self.is_playing():
+        if not self.is_delivery_pending():
             self._playing_since = max(self._generated_at, self._played_out_at)
             self._run_playouts = []
 
@@ -159,6 +160,21 @@ class TwilioPlayback:
             not self._response_done.is_set() or time.monotonic() < self._playing_until
         )
 
+    def media_received(self) -> None:
+        self._last_media_at = time.monotonic()
+
+    def is_delivery_pending(self) -> bool:
+        """Wait for live media after estimated speech playout before settling.
+
+        A scheduler poll can outlive a silently dropped link. Elapsed time alone
+        must not write a receipt before disconnect detection can record its cut.
+        Twilio sends inbound media continuously, including silence. This is a
+        liveness check on the estimate, not a playback acknowledgement.
+        """
+        return self.is_playing() or (
+            self._last_media_at < self._audible_until + PLAYOUT_LAG_SECONDS
+        )
+
     def cancel_hangup(self) -> None:
         if self.is_playing() or (self.disconnected and self._run_playouts):
             now = utc_now_iso()
@@ -186,6 +202,7 @@ class TwilioPlayback:
         # The clear emptied the buffer: nothing is left to play out.
         self._played_out_at = utc_now_iso()
         self._playing_until = 0.0
+        self._audible_until = 0.0
         self.interrupted = True
         if self.hangup_task is not None and not self.terminating:
             self.hangup_task.cancel()
