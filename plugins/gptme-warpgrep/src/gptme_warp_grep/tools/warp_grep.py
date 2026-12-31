@@ -291,7 +291,7 @@ def _parse_finish_files(text: str) -> list[dict]:
     # "a.py:1-15, 25-50" is one file with two ranges
     text = re.sub(r",\s+(?=\d+(?:-\d+)?(?:[,\s]|$))", ",", text)
     for spec in text.split():
-        spec = spec.rstrip(",")
+        spec = spec.strip("`,")
         match = re.fullmatch(r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)", spec)
         if not match:
             files.append({"path": spec, "lines": []})
@@ -394,7 +394,9 @@ class LocalProvider:
                     else Path(".")
                 )
 
-                def git_grep(regex_type: str) -> subprocess.CompletedProcess[str]:
+                def git_grep(
+                    regex_type: str, pattern: str
+                ) -> subprocess.CompletedProcess[str]:
                     return subprocess.run(
                         [
                             "git",
@@ -415,10 +417,16 @@ class LocalProvider:
 
                 # The model writes ripgrep patterns. In git's default basic
                 # regexes, "a|b" and "(a)" are literal text and match nothing.
-                result = git_grep("-P")
-                if result.returncode > 1 and "USE_LIBPCRE" in result.stderr:
-                    # This git was built without Perl regexes.
-                    result = git_grep("-E")
+                result = git_grep("-P", pattern)
+                if result.returncode > 1:
+                    # Git without Perl regexes, or a file they can't read (older git
+                    # stops at invalid UTF-8). Extended regexes have no \d.
+                    extended = re.sub(
+                        r"\\(.)", lambda m: "[0-9]" if m[1] == "d" else m[0], pattern
+                    )
+                    retry = git_grep("-E", extended)
+                    if retry.returncode in (0, 1):
+                        result = retry
             else:
                 # Fall back to ripgrep with excludes
                 exclude_args = []
@@ -691,6 +699,8 @@ class LocalProvider:
                     )
                 )
                 continue
+            if not ranges and not file_path.is_file():
+                continue  # a stray word after "finish", not a file
             if not file_path.exists():
                 resolved.append(
                     ResolvedFile(path=path, content=f"# File not found: {path}")

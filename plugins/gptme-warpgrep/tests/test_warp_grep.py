@@ -306,8 +306,6 @@ class TestLocalProvider:
             if probe.returncode:
                 pytest.skip("this git was built without Perl regexes")
         else:
-            if r"\d" in pattern:
-                pytest.skip("extended regexes have no \\d")
             real_run = subprocess.run
 
             def without_pcre(cmd, **kwargs):
@@ -337,6 +335,14 @@ class TestLocalProvider:
             [{"path": "small.py", "lines": []}, {"path": "big.py", "lines": []}]
         )
         assert small.content == "a = 1\nb = 2"
+
+        calls = parse_tool_calls(
+            "<tool_call>finish `small.py` (the whole file)</tool_call>"
+        )
+        files = LocalProvider(tmp_path).resolve_finish_files(
+            calls[0].arguments["files"]
+        )
+        assert [f.path for f in files] == ["small.py"]
         assert big.content.endswith("x\n... (100 more lines)")
 
     def test_read_file(self, tmp_path):
