@@ -1313,7 +1313,12 @@ def attach_session_commands(
             return True
 
         def _settle_in_flight() -> None:
-            """Stamp mail ``read`` once the session's hook has drained its record."""
+            """Stamp mail ``read`` once the session's hook has drained its record.
+
+            Mail the session never took goes to the alias's new session once the
+            old one has stopped, as it would after a restart of this watcher. A
+            session that still runs keeps it, so no two sessions act on it.
+            """
             for msg_id, (target, event) in list(in_flight.items()):
                 try:
                     done = mark_settled_mail_read(messages_dir, *target, event)
@@ -1322,6 +1327,9 @@ def attach_session_commands(
                     continue
                 if done:
                     in_flight.pop(msg_id, None)
+                elif adapters_target not in (None, target) and not adapters_session_live(*target):
+                    in_flight.pop(msg_id, None)
+                    awaiting_live[msg_id] = event
 
         def _queue_pending() -> None:
             """Queue messages that arrived before the session was running.
@@ -1358,8 +1366,8 @@ def attach_session_commands(
         def _emit_events() -> bool:
             if normalized_session is not None:
                 _load_registration(startup=False)
-            _queue_pending()
             _settle_in_flight()
+            _queue_pending()
             events = scan_unread_messages(
                 inbox_dir,
                 mailbox=target_mailbox,

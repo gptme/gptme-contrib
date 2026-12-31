@@ -1385,6 +1385,45 @@ def test_inbox_watch_follows_an_alias_moved_while_running(workspace: Path) -> No
     assert len(_queued(workspace, "codex", "sess-10")) == 1
 
 
+@pytest.mark.parametrize("old_session", ["stopped", "running", "stopped after reading"])
+def test_unread_mail_follows_an_alias_to_its_new_session(workspace: Path, old_session: str) -> None:
+    """Mail queued for a session that stopped without taking it goes to its replacement."""
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    queued_first = []
+
+    def _replace_session() -> None:
+        give_up = time.monotonic() + 3
+        while not _queued(workspace, "codex", "sess-9") and time.monotonic() < give_up:
+            time.sleep(0.02)
+        queued_first.extend(_queued(workspace, "codex", "sess-9"))
+        if old_session == "stopped after reading":
+            _settle_queued(workspace, "codex", "sess-9", "delivered")
+        if old_session != "running":
+            _adapters_session(workspace, "codex", "sess-9", pid=_dead_pid())
+        _adapters_session(workspace, "codex", "sess-10")
+        args = ["session", "register", "worker", "--harness", "codex", "--session-id", "sess-10"]
+        CliRunner().invoke(agent, [*args, "--force"])
+
+    replacer = threading.Thread(target=_replace_session, daemon=True)
+    replacer.start()
+    try:
+        result = CliRunner().invoke(
+            agent, ["inbox-watch", "--session", "worker", "--interval", "0.05", "--timeout", "2s"]
+        )
+    finally:
+        replacer.join(timeout=5.0)
+
+    assert len(queued_first) == 1, result.output
+    moved = _queued(workspace, "codex", "sess-10")
+    assert len(moved) == (1 if old_session == "stopped" else 0), result.output
+
+
 def _stale_event(workspace: Path) -> dict[str, str]:
     path = _write_msg(
         workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
