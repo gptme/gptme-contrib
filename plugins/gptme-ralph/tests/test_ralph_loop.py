@@ -330,6 +330,37 @@ class TestRunLoop:
         assert saved == context + "## Steps\n\n1. [x] Add endpoint\n2. [x] Add tests\n"
 
     @pytest.mark.parametrize("background", [False, True])
+    @pytest.mark.parametrize("ticks", ["```", "````"])
+    def test_inline_code_span_does_not_hide_steps(
+        self, workspace, fake_cli, monkeypatch, background, ticks
+    ):
+        plan = f"# Plan\n\n{ticks}plan.md{ticks}\n\n1. Build\n2. Test\n"
+        if background:
+            fake_cli(
+                "tmux",
+                "import pathlib, subprocess, sys\n"
+                "out = subprocess.run([sys.argv[-1]], capture_output=True, text=True, check=True).stdout\n"
+                "pathlib.Path('log').write_text(out)\n",
+            )
+            monkeypatch.chdir(workspace)
+        result = _run(workspace, plan, background=background, max_iterations=2)
+        if background:
+            assert isinstance(result, str)
+            assert "Background Ralph Loop started" in result
+            log = (workspace / "log").read_text(encoding="utf-8")
+            assert log.count("did a step") == 2
+            assert "All steps completed!" in log
+        else:
+            assert (result.status, result.completed_steps, result.total_steps) == (
+                "completed",
+                2,
+                2,
+            )
+        assert (workspace / "plan.md").read_text(encoding="utf-8") == plan.replace(
+            "1. Build\n2. Test", "1. [x] Build\n2. [x] Test"
+        )
+
+    @pytest.mark.parametrize("background", [False, True])
     def test_completed_plan_with_fenced_example_never_runs_agent(
         self, workspace, fake_cli, monkeypatch, background
     ):
@@ -639,6 +670,48 @@ class TestGeneratedPlan:
         saved = Path(plan).read_text(encoding="utf-8")
         assert "Example" not in saved
         assert len(Plan.from_markdown(saved).steps) == 5
+
+    @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
+    @pytest.mark.parametrize("fence", ["```markdown", "~~~markdown"])
+    def test_separate_fences_are_not_a_whole_answer_wrapper(
+        self, workspace, fake_cli, backend, fence
+    ):
+        closing = fence[:3]
+        output = (
+            f"Example:\n{fence}\n- [ ] Example\n{closing}\n"
+            f"Actual plan:\n{fence}\n- [ ] Build\n{closing}"
+        )
+        fake_cli(backend.split("-")[0], f"print({output!r})")
+        if backend == "claude":
+            _, plan = create_project("Demo", str(workspace), backend=backend)
+            saved = Path(plan).read_text(encoding="utf-8")
+            assert "Example" not in saved
+            assert len(Plan.from_markdown(saved).steps) == 5
+        else:
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            assert _generate_plan_gptme("Generate a plan", None, workspace) is None
+
+    @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
+    def test_fully_indented_generated_list_is_not_partially_accepted(
+        self, workspace, fake_cli, backend
+    ):
+        output = "  1. Build\n  2. Test\n"
+        code = (
+            f"open('plan.md', 'w').write({output!r})"
+            if backend == "gptme"
+            else f"print({output!r})"
+        )
+        fake_cli(backend.split("-")[0], code)
+        if backend == "gptme-stdout":
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            assert _generate_plan_gptme("Generate a plan", None, workspace) is None
+        else:
+            _, plan = create_project("Demo", str(workspace), backend=backend)
+            saved = Path(plan).read_text(encoding="utf-8")
+            assert "Build" not in saved
+            assert len(Plan.from_markdown(saved).steps) == 5
 
     def test_identical_regenerated_plan_is_kept(self, workspace, fake_cli):
         generated = "# Plan\n\n- [ ] Add endpoint\n- [ ] Add tests\n"

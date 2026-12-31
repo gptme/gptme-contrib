@@ -168,7 +168,9 @@ def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
                 fence = ""
             continue
         match = re.match(r"(`{3,}|~{3,})", stripped)
-        if match:
+        if match and (
+            match.group().startswith("~") or "`" not in stripped[match.end() :]
+        ):
             fence = match.group()
             continue
         result.append((i, line))
@@ -1002,7 +1004,7 @@ Use the save tool to write the plan. Do not just output it - save it to the file
             != (old_stat.st_ino, old_stat.st_mtime_ns, old_stat.st_ctime_ns)
         )
         if new_plan is not None and (new_plan != old_plan or rewritten):
-            content = new_plan.strip()
+            content = new_plan.strip("\r\n")
             # Accept exactly the step formats that run_loop can execute.
             if Plan.from_markdown(content).steps:
                 logger.info(f"Plan saved directly to {output_file}")
@@ -1080,7 +1082,7 @@ def _extract_plan_from_output(output: str) -> str | None:
     Looks for markdown plan format with checkboxes.
     Filters out gptme subprocess noise (token counts, context loading, etc).
     """
-    lines = output.strip().split("\n")
+    lines = output.strip("\r\n").split("\n")
 
     # Filter out gptme-specific noise patterns
     def is_noise_line(line: str) -> bool:
@@ -1135,10 +1137,16 @@ def _extract_plan_from_output(output: str) -> str | None:
                 opening = re.fullmatch(r"\s*(`{3,}|~{3,})(?:markdown|md)?\s*", line)
                 if opening:
                     fence = opening.group(1)
-                    closing = re.fullmatch(
-                        rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*", lines[last]
+                    closing_pattern = rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*"
+                    closing = next(
+                        (
+                            i
+                            for i in range(first + 1, len(lines))
+                            if re.fullmatch(closing_pattern, lines[i])
+                        ),
+                        None,
                     )
-                    if closing:
+                    if closing == last:
                         return _extract_plan_from_output(
                             "\n".join(lines[first + 1 : last])
                         )
@@ -1227,7 +1235,7 @@ def _extract_plan_from_output(output: str) -> str | None:
     if not plan_lines:
         return None
 
-    plan_content = "\n".join(plan_lines).strip()
+    plan_content = "\n".join(plan_lines).strip("\r\n")
 
     # Accept exactly the step formats that run_loop can execute.
     if not Plan.from_markdown(plan_content).steps:
