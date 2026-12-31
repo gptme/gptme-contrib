@@ -525,8 +525,10 @@ _NOTIFICATION_SENDER = re.compile(
     re.IGNORECASE,
 )
 _NOTIFICATION_SUBJECT = re.compile(
-    r"new login to|security alert|verification code|password reset|account activity"
-    r"|github.*notification|accepted your.*invite"
+    r"^\W*new login to|accepted your.*invite"
+    # Only as the whole subject: "Password reset page is broken" is a person's.
+    r"|^\W*(?:your )?(?:\w+ ){0,2}(?:security alert|verification code|password reset|account activity"
+    r"|github notifications?)(?: request(?:s|ed)?| is| for your account)?[^a-z]*$"
     r"|^\W*automat(?:ed|ic) (?:e-?mail|message|notification)\b",
     re.IGNORECASE,
 )

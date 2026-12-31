@@ -151,10 +151,31 @@ def test_reply_or_forward_about_a_notification_is_a_persons(agent: AgentEmail, s
 
 @pytest.mark.parametrize(
     "subject",
-    ["Question about our no-reply address", "Can we stop the automated status message?"],
+    [
+        "Question about our no-reply address",
+        "Can we stop the automated status message?",
+        "Password reset flow is broken",
+        "Verification code never arrives",
+        "Question about the security alert on our repo",
+        "GitHub sends me every notification twice",
+        "Anyone else see a new login to the server?",
+    ],
 )
 def test_subject_about_automated_mail_is_a_persons(agent: AgentEmail, subject: str):
     assert not agent._is_notification_email(subject, "What do you think?", "erik@example.com")
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        "New login to X from FirefoxDesktop on Mac",
+        "Security alert",
+        "Your Example verification code is 123456",
+        "Password reset request",
+    ],
+)
+def test_subject_a_machine_writes_is_detected(agent: AgentEmail, subject: str):
+    assert agent._is_notification_email(subject, "See above.", "verify@example.com")
 
 
 def test_automated_message_subject_is_detected(agent: AgentEmail):
