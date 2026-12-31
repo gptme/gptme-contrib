@@ -144,6 +144,13 @@ def _properties(source: str, masked: str, start: int) -> dict[str, str] | None:
                     values[key[2]] = json.loads(literal.group())
                 except ValueError:
                     pass
+        elif unknown := masked[entry : bracket.start()].strip():
+            if re.fullmatch(r"[A-Za-z_$][\w$]*", unknown):
+                values.pop(unknown, None)  # shorthand overrides only its own key
+            else:
+                # A spread or computed key can override any earlier literal.
+                # Forget them rather than guessing; later explicit keys count.
+                values.clear()
         entry = bracket.end()
         if depth <= 0:
             return values

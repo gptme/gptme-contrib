@@ -35,6 +35,7 @@ RUN = {
     "after-template-with-braces": f"text(`${{ {{a: `}}`}}.a }} it's`); await {CALL};",
     "second-key": f'await tools.exec_command({{workdir: f("/a", {{b: 1}}), "cmd": {json.dumps(CMD)}}});',
     "commented-key": f"await tools.exec_command({{ // run, now\n cmd: {json.dumps(CMD)},}});",
+    "unrelated-shorthand": f'const workdir = "/work"; await tools.exec_command({{cmd: {json.dumps(CMD)}, workdir}});',
 }
 
 
@@ -123,6 +124,28 @@ def test_several_calls_keep_their_order_and_own_arguments() -> None:
 def test_part_of_a_command_is_not_the_command() -> None:
     source = 'tools.exec_command({cmd: "tee /tmp/" + name, workdir: "/x" /* here */})'
     assert list(exec_command_calls(source)) == [{"workdir": "/x"}]
+
+
+@pytest.mark.parametrize(
+    "override",
+    ["cmd", "...{cmd}", '["cmd"]: cmd'],
+    ids=["shorthand", "spread", "computed"],
+)
+@pytest.mark.parametrize("literal_last", [False, True], ids=["overridden", "literal-last"])
+@pytest.mark.parametrize("command", ["gh pr comment 7 --repo o/r --body x", CMD])
+def test_an_overridden_literal_is_not_the_command(
+    tmp_path: Path, override: str, literal_last: bool, command: str
+) -> None:
+    literal = f"cmd: {json.dumps(command)}"
+    entries = f"{override}, {literal}" if literal_last else f"{literal}, {override}"
+    source = f'const cmd = "echo noop"; await tools.exec_command({{{entries}}});'
+    expected = [{"cmd": command}] if literal_last else [{}]
+    assert list(exec_command_calls(source)) == expected
+    signals = _signals(tmp_path, source)
+    assert signals["gh_interactions"] == int(literal_last)
+    assert signals["file_writes"] == (["/work/out.md"] if literal_last and command == CMD else [])
+    assert signals["productive"] is literal_last
+    assert bool(_refs(source)) is literal_last
 
 
 def test_a_nested_property_is_not_the_command() -> None:
