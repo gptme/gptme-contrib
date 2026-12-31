@@ -169,7 +169,6 @@ def test_globs_and_matching_shallow_searches_are_refused(
         "grep -rc TOKEN .",
         "rg TOKEN app.py",
         "cat *.py",
-        "cd sub && grep -rn TOKEN .",
         "grep -rn TOKEN missing-directory",
         "timeout 2 grep -c TOKEN .env",
         "env cat app.py",
@@ -477,3 +476,43 @@ def test_option_terminator_preserves_literal_file_operands() -> None:
     assert parsed.patterns == ["needle"]
     assert parsed.files == ["-c"]
     assert "c" not in parsed.letters
+
+
+def test_background_separator_and_descriptor_tokens() -> None:
+    assert guard._split_pipelines("echo one & echo two") == [
+        ["echo one "],
+        [" echo two"],
+    ]
+    assert len(guard._split_pipelines("echo one 2>&1")) == 1
+    assert len(guard._split_pipelines("echo one &> output.txt")) == 1
+
+
+@pytest.mark.parametrize(
+    "prefix", ["then ", "do ", "! ", "{ ", "(", "time -p ", "timeout --signal TERM 3 "]
+)
+def test_ordinary_command_positions(prefix: str) -> None:
+    tokens = guard._command_tokens(prefix + "cat ordinary.txt")
+    assert tokens and tokens[:2] == ["cat", "ordinary.txt"]
+
+
+def test_compact_stdin_and_output_operands() -> None:
+    assert guard._command_tokens("cat<ordinary.txt") == ["cat", "ordinary.txt"]
+    assert guard._command_tokens("cat ordinary.txt>output.txt") == [
+        "cat",
+        "ordinary.txt",
+    ]
+
+
+def test_cwd_possibilities_preserve_start_and_visited_targets(tree: Path) -> None:
+    assert decision("cd missing-directory; grep -rn TOKEN .", tree)
+    assert decision("cd sub; cd -; grep -rn TOKEN .", tree)
+    assert decision("pushd sub; popd; grep -rn TOKEN .", tree)
+    assert decision("cd sub; grep -rn TOKEN .", tree)
+
+
+def test_executable_message_substitutions_remain_available_to_analysis() -> None:
+    double = 'git commit -m "$(printf ordinary)"'
+    single = "git commit -m '$(printf ordinary)'"
+    assert "$(printf ordinary)" in guard._strip_prose(double)
+    assert "$(printf ordinary)" not in guard._strip_prose(single)
+    assert guard._substitution_bodies(guard._strip_prose(double)) == ["printf ordinary"]

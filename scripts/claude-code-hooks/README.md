@@ -496,7 +496,7 @@ an installed gptme. The removed `--secret-policy contrib` adapter depended on an
 unreleased policy; its port was closed in
 [gptme/gptme#7695](https://github.com/gptme/gptme/pull/7695).
 
-A bounded replay over 3,000 saved command/cwd pairs refused 4 (0.13%) with
+A bounded replay over 3,000 saved command/cwd pairs refused 5 (0.17%) with
 this checker, compared with 725 (24.2%) using the former strict evaluator on
 the same sample. No replay command executed; both evaluators completed with
 zero errors and no missing-cwd fallbacks. These are sample refusal counts,
@@ -518,7 +518,8 @@ Quoted prose and quoted heredoc file contents are data. Literal command
 substitutions passed to printing commands, and expansions in unquoted heredocs,
 are inspected with bounded nesting.
 
-Globs are resolved against the payload's `cwd`. Recursive grep discovery checks
+Globs are resolved against possible cwd contexts, retaining the starting
+directory and resolvable visited targets when shell transitions are uncertain. Recursive grep discovery checks
 credential files in the search root and one child level; it does not maintain
 a host-specific path index or walk the entire workspace. A discovered credential
 file matters only when the search pattern could print a value line, including

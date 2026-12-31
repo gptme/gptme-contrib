@@ -151,7 +151,16 @@ def _strip_prose(command: str) -> str:
                     and operation[0] in {"pr", "issue", "release"}
                     and operation[1] in {"create", "comment", "edit", "review"}
                 )
-            cleaned.append(_PROSE_ARG_RE.sub(" ", stage) if prose else stage)
+            cleaned.append(
+                _PROSE_ARG_RE.sub(
+                    lambda match: match.group(0)
+                    if _substitution_bodies(match.group(0))
+                    else " ",
+                    stage,
+                )
+                if prose
+                else stage
+            )
         segments.append("|".join(cleaned))
     return ";".join(segments)
 
@@ -176,11 +185,19 @@ def _split_pipelines(command: str) -> list[list[str]]:
         elif ch in "'\"":
             quote = ch
             buf.append(ch)
-        elif command.startswith(("&&", "||"), i) or ch in ";\n":
+        elif (
+            command.startswith(("&&", "||"), i)
+            or ch in ";\n"
+            or (
+                ch == "&"
+                and command[i - 1 : i] not in {">", "<"}
+                and command[i + 1 : i + 2] != ">"
+            )
+        ):
             stages.append("".join(buf))
             segments.append(stages)
             stages, buf = [], []
-            i += 2 if ch in "&|" else 1
+            i += 2 if command.startswith(("&&", "||"), i) else 1
             continue
         elif ch == "|":
             stages.append("".join(buf))
@@ -338,11 +355,63 @@ def _grep_parts(tokens: list[str]) -> tuple[str, str | None, list[str]]:
 
 def _command_tokens(stage: str) -> list[str] | None:
     try:
-        tokens = shlex.split(stage)
+        lexer = shlex.shlex(stage, posix=True, punctuation_chars="()<>{}")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
     except ValueError:
         return None
-    while tokens and (re.match(r"^\w+=", tokens[0]) or tokens[0] in {"(", "timeout"}):
-        tokens = tokens[2:] if tokens[0] == "timeout" else tokens[1:]
+    while tokens:
+        if re.match(r"^\w+=", tokens[0]) or tokens[0] in {
+            "(",
+            "{",
+            "!",
+            "then",
+            "do",
+            "if",
+            "while",
+            "until",
+        }:
+            tokens = tokens[1:]
+            continue
+        wrapper = os.path.basename(tokens[0])
+        if wrapper not in {"time", "timeout"}:
+            break
+        args = tokens[1:]
+        while args and args[0].startswith("-"):
+            option = args.pop(0)
+            if option == "--":
+                break
+            if (
+                option
+                in {
+                    "-s",
+                    "--signal",
+                    "-k",
+                    "--kill-after",
+                    "-f",
+                    "--format",
+                    "-o",
+                    "--output",
+                }
+                and args
+            ):
+                args.pop(0)
+        tokens = args[1:] if wrapper == "timeout" and args else args
+    # Input redirection names an input operand; output redirection does not.
+    operands = []
+    skip_output = False
+    for token in tokens:
+        if skip_output:
+            skip_output = False
+            continue
+        if token in {">", ">>", ">|"}:
+            skip_output = True
+            continue
+        if token in {"<", "(", ")", "{", "}"}:
+            continue
+        operands.append(token)
+    tokens = operands
     if tokens:
         tokens[0] = os.path.basename(tokens[0])
     return tokens
@@ -353,8 +422,10 @@ def _stage_reads_cred_file(stage: str) -> bool:
     if not _CRED_FILE_RE.search(stage):
         return False
     tokens = _command_tokens(stage)
-    if not tokens or tokens[0] not in _GREP_COMMANDS:
-        return True
+    if not tokens:
+        return False
+    if tokens[0] not in _GREP_COMMANDS:
+        return any(_CRED_FILE_RE.search(token) for token in tokens[1:])
     _letters, _pattern, files = _grep_parts(tokens[1:])
     return any(_CRED_FILE_RE.search(f) for f in files)
 
@@ -630,6 +701,7 @@ def _find_prints_credential_values(stage: str) -> bool:
 
 def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
     cwd = cwd or os.getcwd()
+    possible_cwds = {cwd}
     for stages in _split_pipelines(command):
         segment = "|".join(stages)
         # `cd dir && grep -rn KEY .` resolves against dir, not the payload cwd.
@@ -638,7 +710,11 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
             args = [t for t in cd_tokens[1:] if t == "-" or not t.startswith("-")]
             target = args[0] if args else "~"
             if target != "-":  # `cd -` goes somewhere unknowable; keep cwd
-                cwd = _abspath(os.path.expandvars(target), cwd)
+                targets = {
+                    _abspath(os.path.expandvars(target), possible)
+                    for possible in possible_cwds
+                }
+                possible_cwds.update(path for path in targets if os.path.isdir(path))
             continue
         if _CAPTURE_RE.search(segment):
             continue
@@ -653,7 +729,10 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
                 continue
             if not (
                 (literal and _stage_reads_cred_file(stage))
-                or _stage_reaches_cred_file(stage, cwd)
+                or any(
+                    _stage_reaches_cred_file(stage, possible)
+                    for possible in possible_cwds
+                )
             ):
                 continue
             if _grep_is_names_only(stage):
@@ -759,8 +838,10 @@ def _substitution_bodies(text: str) -> list[str]:
 def _printed_substitution_values(stage: str, cwd: str, level: int = 0) -> bool:
     if level >= 32:
         return False
+    if re.match(r"^\s*\w+=\$\(", stage):
+        return False
     tokens = _command_tokens(stage)
-    if not tokens or tokens[0] not in _READERS | {"echo", "printf"}:
+    if not tokens or tokens[0] not in _READERS | {"echo", "printf", "git", "gh"}:
         return False
     return any(
         _prints_credential_values(body, cwd)
@@ -783,6 +864,7 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
         ):
             return READ_REASON
     command = _strip_prose(command)
+    possible_cwds = {current_cwd}
     for stages in _split_pipelines(command):
         segment = "|".join(stages)
         if not segment.strip():
@@ -794,12 +876,17 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
         if _leading_override(stages[0], _READ_OVERRIDE_RE):
             continue
         if any(
-            _printed_substitution_values(stage, current_cwd)
+            any(
+                _printed_substitution_values(stage, possible)
+                for possible in possible_cwds
+            )
             and not _names_only_after(stages[i + 1 :])
             for i, stage in enumerate(stages)
         ):
             return READ_REASON
-        if _prints_credential_values(segment, current_cwd):
+        if any(
+            _prints_credential_values(segment, possible) for possible in possible_cwds
+        ):
             return READ_REASON
         if _dumps_environment(segment):
             return _ENV_DUMP_REASON
@@ -808,7 +895,11 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
             args = [t for t in tokens[1:] if t == "-" or not t.startswith("-")]
             target = args[0] if args else "~"
             if target != "-":
-                current_cwd = _abspath(os.path.expandvars(target), current_cwd)
+                targets = {
+                    _abspath(os.path.expandvars(target), possible)
+                    for possible in possible_cwds
+                }
+                possible_cwds.update(path for path in targets if os.path.isdir(path))
     return None
 
 
