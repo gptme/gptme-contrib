@@ -1264,7 +1264,7 @@ def _find_thread_root(thread: str) -> tuple[str, dict] | None:
 
 
 def _answers_session_send(meta: dict) -> bool:
-    """Whether ``meta`` replies to a send to one session (``bob/review``).
+    """Whether ``meta`` replies to a send to one session (``agent/session``).
 
     Such a reply can come from another session of this same agent.
     """

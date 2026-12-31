@@ -9,7 +9,7 @@ from click.testing import CliRunner
 
 from gptmail import agent_cli
 
-from .test_agent_cli import _write_local
+from .test_agent_cli import _scripted_rows, _write_local
 
 ASK = "20261209-093847-779137-bob-Deployment-plan.md"
 
@@ -145,18 +145,20 @@ REVIEW_REPLY = "20261231-002003-056161-bob-Re--Check-PR.md"
 
 @pytest.mark.parametrize("to_session", ["review", None])
 def test_reply_from_another_session_of_the_same_agent(
-    workspace: Path, to_session: str | None
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, to_session: str | None
 ) -> None:
     """``send bob/review`` from bob: the answer is mail from bob to bob.
 
     Without a session in the send, mail to ourselves stays no answer.
     """
-    (workspace / "messages/agents.yaml").write_text("bob: {delivery: pull-only}\n")
+    (workspace / "messages/agents.yaml").write_text("bob: {ssh: localhost, workspace: /ws}\n")
     ask = {"from": "bob", "to": "bob", **({"to_session": to_session} if to_session else {})}
     _write_local(workspace / "messages/outbox", REVIEW_ASK, ask)
     reply = {"from": "bob", "to": "bob", "subject": "Re: Check PR", "in_reply_to": REVIEW_ASK}
     for folder in ("outbox", "inbox"):  # both sessions share this workspace
         _write_local(workspace / "messages" / folder, REVIEW_REPLY, reply)
+    # Polling ourselves over SSH finds the reply in our own outbox.
+    _scripted_rows(monkeypatch, [[{**reply, "file": REVIEW_REPLY}]])
 
     runner = CliRunner()
     answers = runner.invoke(agent_cli.agent, ["answers", "--json"])
@@ -172,4 +174,6 @@ def test_reply_from_another_session_of_the_same_agent(
         (0, REVIEW_REPLY) if to_session else (agent_cli.WATCH_TIMEOUT_EXIT, "")
     ), watch.output
     # An answer is no obligation to reply.
-    assert REVIEW_REPLY not in runner.invoke(agent_cli.agent, ["pending"]).output
+    pending = runner.invoke(agent_cli.agent, ["pending"])
+    assert pending.exit_code == 0, pending.output
+    assert REVIEW_REPLY not in pending.output
