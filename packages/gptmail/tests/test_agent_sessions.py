@@ -1385,8 +1385,12 @@ def test_inbox_watch_follows_an_alias_moved_while_running(workspace: Path) -> No
     assert len(_queued(workspace, "codex", "sess-10")) == 1
 
 
-@pytest.mark.parametrize("old_session", ["stopped", "running", "stopped after reading"])
-def test_unread_mail_follows_an_alias_to_its_new_session(workspace: Path, old_session: str) -> None:
+@pytest.mark.parametrize(
+    "old_session", ["stopped", "running", "stopped after reading", "reads as its last act"]
+)
+def test_unread_mail_follows_an_alias_to_its_new_session(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, old_session: str
+) -> None:
     """Mail queued for a session that stopped without taking it goes to its replacement."""
     _adapters_session(workspace, "codex", "sess-9")
     _alias(workspace)
@@ -1396,6 +1400,17 @@ def test_unread_mail_follows_an_alias_to_its_new_session(workspace: Path, old_se
         mailbox="session-worker",
     )
     queued_first = []
+    session_live = agent_sessions.adapters_session_live
+
+    def _reads_then_stops(harness: str, session_id: str) -> bool:
+        """The old session takes the mail and stops while the watcher looks at it."""
+        if session_id == "sess-9" and queued_first:
+            _settle_queued(workspace, "codex", "sess-9", "delivered")
+            return False
+        return session_live(harness, session_id)
+
+    if old_session == "reads as its last act":
+        monkeypatch.setattr(agent_sessions, "adapters_session_live", _reads_then_stops)
 
     def _replace_session() -> None:
         give_up = time.monotonic() + 3
@@ -1404,7 +1419,7 @@ def test_unread_mail_follows_an_alias_to_its_new_session(workspace: Path, old_se
         queued_first.extend(_queued(workspace, "codex", "sess-9"))
         if old_session == "stopped after reading":
             _settle_queued(workspace, "codex", "sess-9", "delivered")
-        if old_session != "running":
+        if old_session.startswith("stopped"):
             _adapters_session(workspace, "codex", "sess-9", pid=_dead_pid())
         _adapters_session(workspace, "codex", "sess-10")
         args = ["session", "register", "worker", "--harness", "codex", "--session-id", "sess-10"]

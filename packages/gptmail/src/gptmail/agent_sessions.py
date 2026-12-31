@@ -1320,6 +1320,11 @@ def attach_session_commands(
             session that still runs keeps it, so no two sessions act on it.
             """
             for msg_id, (target, event) in list(in_flight.items()):
+                # Ask this first: a session that has stopped takes no more mail, so
+                # what the check below finds still queued was never read.
+                replaced = adapters_target not in (None, target) and not adapters_session_live(
+                    *target
+                )
                 try:
                     done = mark_settled_mail_read(messages_dir, *target, event)
                 except OSError as exc:
@@ -1327,7 +1332,7 @@ def attach_session_commands(
                     continue
                 if done:
                     in_flight.pop(msg_id, None)
-                elif adapters_target not in (None, target) and not adapters_session_live(*target):
+                elif replaced:
                     in_flight.pop(msg_id, None)
                     awaiting_live[msg_id] = event
 
