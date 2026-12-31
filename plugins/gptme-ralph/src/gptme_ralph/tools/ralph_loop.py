@@ -1009,8 +1009,11 @@ Use the save tool to write the plan. Do not just output it - save it to the file
         )
         if new_plan is not None and (new_plan != old_plan or rewritten):
             content = new_plan.strip("\r\n")
+            # Direct saves must reject the same ambiguous, unclosed fences as
+            # stdout plans; otherwise a malformed wrapper can expose only B.
+            _, unclosed = _scan_fences(content.split("\n"))
             # Accept exactly the step formats that run_loop can execute.
-            if Plan.from_markdown(content).steps:
+            if not unclosed and Plan.from_markdown(content).steps:
                 logger.info(f"Plan saved directly to {output_file}")
                 return content
             else:

@@ -834,7 +834,7 @@ class TestGeneratedPlan:
             fake_cli("gptme", f"print({output!r})")
             assert _generate_plan_gptme("Generate a plan", None, workspace) is None
 
-    @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
+    @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
     @pytest.mark.parametrize("fence", ["```", "~~~"])
     def test_nested_wrapper_with_same_length_fences_is_rejected(
         self, workspace, fake_cli, backend, fence
@@ -845,9 +845,14 @@ class TestGeneratedPlan:
             f"Here is the plan:\n{fence}markdown\n# Plan\n- [ ] A\n"
             f"{fence}python\nx=1\n{fence}\n- [ ] B\n{fence}\n"
         )
-        fake_cli(backend.split("-")[0], f"print({output!r})")
-        if backend == "claude":
-            _, plan = create_project("Demo", str(workspace), backend="claude")
+        code = (
+            f"open('plan.md', 'w').write({output!r})"
+            if backend == "gptme"
+            else f"print({output!r})"
+        )
+        fake_cli(backend.split("-")[0], code)
+        if backend != "gptme-stdout":
+            _, plan = create_project("Demo", str(workspace), backend=backend)
             saved = Path(plan).read_text(encoding="utf-8")
             assert "- [ ] B" not in saved
             assert len(Plan.from_markdown(saved).steps) == 5
@@ -855,6 +860,46 @@ class TestGeneratedPlan:
             from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
 
             assert _generate_plan_gptme("Generate a plan", None, workspace) is None
+
+    @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    @pytest.mark.parametrize("closed", [False, True])
+    def test_generated_trailing_fence_policy(
+        self, workspace, fake_cli, backend, fence, closed
+    ):
+        generated = "# Implementation Plan\n- [ ] A\n- [ ] B\n"
+        output = generated + fence + "\n"
+        if closed:
+            output += f"1. Example, not a task\n{fence}\n"
+        code = (
+            f"open('plan.md', 'w').write({output!r})"
+            if backend == "gptme"
+            else f"print({output!r})"
+        )
+        fake_cli(backend.split("-")[0], code)
+        if backend == "gptme-stdout":
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            saved = _generate_plan_gptme("Generate a plan", None, workspace)
+            if not closed:
+                assert saved is None
+                return
+        else:
+            _, plan = create_project("Demo", str(workspace), backend=backend)
+            saved = Path(plan).read_text(encoding="utf-8")
+        assert saved is not None
+        if closed:
+            assert saved.rstrip("\n") == output.rstrip("\n")
+            assert [s.description for s in Plan.from_markdown(saved).steps] == [
+                "A",
+                "B",
+            ]
+        else:
+            # Intentional conservative fallback: a dangling delimiter cannot
+            # distinguish a stray artifact from truncated additional tasks.
+            assert "- [ ] A" not in saved
+            assert "- [ ] B" not in saved
+            assert len(Plan.from_markdown(saved).steps) == 5
 
     def test_fenced_example_without_actual_steps_uses_fallback(
         self, workspace, fake_cli
