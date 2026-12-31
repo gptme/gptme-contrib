@@ -91,7 +91,7 @@ def test_merge_leaves_an_operation_in_progress_alone(
 @pytest.mark.parametrize("conflict", [False, True])
 @pytest.mark.parametrize("detached", [False, True])
 def test_merge_returns_to_where_you_were(
-    repo: Path, worktree: Path, conflict: bool, detached: bool
+    repo: Path, worktree: Path, conflict: bool, detached: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     _commit(worktree, "f", "x\n")
     if conflict:
@@ -109,6 +109,8 @@ def test_merge_returns_to_where_you_were(
     # The branch goes with the worktree, although "mine" does not contain it.
     assert ("task-x" in _git(repo, "branch")) == conflict
     assert worktree.exists() == conflict
+    if conflict:
+        assert "CONFLICT" in caplog.text
 
 
 def test_merge_says_when_the_worktree_could_not_be_removed(repo: Path, worktree: Path) -> None:
@@ -119,6 +121,56 @@ def test_merge_says_when_the_worktree_could_not_be_removed(repo: Path, worktree:
     assert "Merged worktree into master" in result.output
     assert "could not be removed" in result.output
     assert "Worktree removed" not in result.output
+    assert worktree.exists()
+
+
+def test_merge_reports_branch_deletion_failure(repo: Path, worktree: Path, tmp_path: Path) -> None:
+    _commit(worktree, "x", "x\n")
+    other = tmp_path / "other-checkout"
+    _git(repo, "worktree", "add", "--force", str(other), "task-x")
+
+    result = _merge(worktree)
+
+    assert result.exit_code == 1, result.output
+    assert "Merged worktree into master" in result.output
+    assert "branch task-x could not be deleted" in result.output
+    assert not worktree.exists()
+    assert other.exists()
+    assert "task-x" in _git(repo, "branch")
+    assert _git(repo, "show", "master:x") == "x"
+
+
+def test_merge_leaves_failed_abort_for_recovery(
+    repo: Path, worktree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    _commit(worktree, "f", "theirs\n")
+    _commit(repo, "f", "ours\n")
+    _git(repo, "checkout", "-b", "mine")
+    real_git = shutil.which("git")
+    assert real_git is not None
+    shim = tmp_path / "bin" / "git"
+    shim.parent.mkdir()
+    shim.write_text(
+        '#!/bin/sh\nif [ "$1" = merge ] && [ "$2" = --abort ]; then\n'
+        '  echo "abort unavailable" >&2; exit 1\nfi\n'
+        f'exec "{real_git}" "$@"\n'
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim.parent}{os.pathsep}{os.environ['PATH']}")
+
+    result = _merge(worktree)
+
+    assert result.exit_code == 1, result.output
+    assert "Not merged" in result.output
+    assert "could not abort" in result.output
+    assert "abort unavailable" in result.output
+    assert "left on master for recovery" in result.output
+    assert "could not return" not in result.output
+    assert _git(repo, "branch", "--show-current") == "master"
+    assert (repo / ".git" / "MERGE_HEAD").exists()
+    assert "<<<<<<< HEAD" in (repo / "f").read_text()
     assert worktree.exists()
 
 

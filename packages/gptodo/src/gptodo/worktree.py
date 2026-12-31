@@ -341,14 +341,21 @@ def merge_worktree(
         return False
 
     merged = False
+    restore_checkout = True
     try:
         result = _run_git(
             ["merge", branch, "--no-ff", "-m", f"Merge branch '{branch}'"], cwd=workspace
         )
         if result.returncode != 0:
-            logger.error(f"Merge failed (conflict?): {result.stderr}")
-            # Abort the merge
-            _run_git(["merge", "--abort"], cwd=workspace)
+            logger.error(f"Merge failed (conflict?): {result.stderr}{result.stdout}")
+            # If abort fails, leave the checkout untouched for manual recovery.
+            result = _run_git(["merge", "--abort"], cwd=workspace)
+            if result.returncode != 0:
+                restore_checkout = False
+                raise RuntimeError(
+                    f"Not merged: could not abort the merge: {result.stderr}. "
+                    f"Checkout left on {target_branch} for recovery."
+                )
             return False
 
         merged = True
@@ -362,11 +369,16 @@ def merge_worktree(
                     f"Merged worktree into {target_branch}, but the worktree "
                     "could not be removed (reason above). The branch was kept."
                 )
-            _run_git(["branch", "-d", branch], cwd=workspace)
+            result = _run_git(["branch", "-d", branch], cwd=workspace)
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"Merged worktree into {target_branch}, but the branch {branch} "
+                    f"could not be deleted: {result.stderr}"
+                )
 
         return True
     finally:
-        if original != target_branch:
+        if restore_checkout and original != target_branch:
             result = _run_git(["checkout", original], cwd=workspace)
             if result.returncode != 0:
                 outcome = f"Merged worktree into {target_branch}" if merged else "Not merged"
