@@ -167,6 +167,7 @@ from gptodo.utils import (
     get_cache_path,
     has_new_activity,
     SELECTABLE_STATES,
+    is_selectable,
     is_task_ready,
     is_valid_recur_value,
     resets_on_done,
@@ -647,6 +648,8 @@ def explain_readiness(task_id: str) -> None:
         check("state", False, "someday — explicitly deferred, not in ready pool")
     elif state == "draft":
         check("state", False, "draft — in-progress plan, not released to the ready pool")
+    elif state == "waiting" and is_selectable(task):
+        check("state", True, "waiting, but its wait date has passed")
     elif state == "waiting":
         waiting_for = str(task.metadata.get("waiting_for") or "").strip()
         detail = f"waiting_for={waiting_for!r}" if waiting_for else "state=waiting"
@@ -3787,12 +3790,7 @@ def ready(
             if task.state in ["backlog", "todo", "active", "ready_for_review"]
         ]
     else:  # both
-        filtered_tasks = [
-            task
-            for task in all_tasks
-            if task.state in SELECTABLE_STATES
-            or (task.state == "waiting" and not task_has_waiting_blocker(task))
-        ]
+        filtered_tasks = [task for task in all_tasks if is_selectable(task)]
 
     # Apply pool filter (default: general only; --pool all to see every pool)
     filtered_tasks = [
@@ -4054,12 +4052,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order, skip_
         issue_cache = load_cache(cache_path)
 
     # Filter for new or active tasks; include waiting tasks whose machine time-gate has expired
-    workable_tasks = [
-        task
-        for task in all_tasks
-        if task.state in SELECTABLE_STATES
-        or (task.state == "waiting" and not task_has_waiting_blocker(task))
-    ]
+    workable_tasks = [task for task in all_tasks if is_selectable(task)]
 
     # Apply pool filter (default: general only; --pool all to see every pool)
     workable_tasks = [
@@ -6820,9 +6813,9 @@ def loop_cmd(
 ):
     """Process ready tasks in a loop.
 
-    Finds backlog, todo and active tasks that are ready (no unmet
-    dependencies) and executes them one by one until max-tasks is reached
-    or no ready tasks remain.
+    Finds the tasks that 'gptodo ready' offers (including recurring tasks that
+    are due) and executes them one by one until max-tasks is reached or no
+    ready tasks remain.
 
     This command is designed to be called by autonomous runs to churn
     through ready work without manual intervention.
@@ -6841,14 +6834,10 @@ def loop_cmd(
 
     # Find ready tasks
     all_tasks_list = load_tasks(tasks_dir)
-    # Convert to dict for is_task_ready
-    all_tasks_dict: Dict[str, TaskInfo] = {t.name: t for t in all_tasks_list if t.name}
+    # Archived tasks still resolve as dependencies, as in ready/next
+    dep_universe = build_dependency_universe({t.name: t for t in all_tasks_list}, tasks_dir)
     # is_task_ready ignores the task's own state, so filter on that first
-    ready_tasks = [
-        t
-        for t in all_tasks_list
-        if t.name and t.state in SELECTABLE_STATES and is_task_ready(t, all_tasks_dict)
-    ]
+    ready_tasks = [t for t in all_tasks_list if is_selectable(t) and is_task_ready(t, dep_universe)]
 
     # Apply pool filter (default: general only; --pool all to see every pool)
     ready_tasks = [
