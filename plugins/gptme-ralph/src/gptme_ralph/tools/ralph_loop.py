@@ -157,8 +157,8 @@ class Plan:
                 self.current_step = len(self.steps) + 1
 
 
-def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
-    """Return source lines outside backtick or tilde code fences."""
+def _scan_fences(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
+    """Split lines into those outside code fences and whether a fence is left open."""
     result = []
     fence = ""
     for i, line in enumerate(lines):
@@ -173,7 +173,12 @@ def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
             fence = match.group(1)
             continue
         result.append((i, line))
-    return result
+    return result, bool(fence)
+
+
+def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Return source lines outside backtick or tilde code fences."""
+    return _scan_fences(lines)[0]
 
 
 def _with_checkboxes(lines: list[str]) -> list[str]:
@@ -1155,7 +1160,15 @@ def _extract_plan_from_output(output: str) -> str | None:
                 if re.match(r"\s*(?:#|[-*+>]\s|\d+[.)]\s|`{3,}|~{3,})", line):
                     break
 
-    outside_fences = dict(_unfenced_lines(lines))
+    outside, unclosed = _scan_fences(lines)
+    if unclosed:
+        # Output that ends inside a code fence is truncated, or a wrapper whose
+        # same-length inner fence closed it early (CommonMark ends a fence at the
+        # first matching line). Either way the intended plan is unknowable, and
+        # taking the lines after the apparent close would save a partial plan.
+        return None
+
+    outside_fences = dict(outside)
     # Find the start of the plan - look for plan-specific heading patterns
     plan_start = None
     for i, line in outside_fences.items():

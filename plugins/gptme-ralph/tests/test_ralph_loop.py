@@ -834,6 +834,28 @@ class TestGeneratedPlan:
             fake_cli("gptme", f"print({output!r})")
             assert _generate_plan_gptme("Generate a plan", None, workspace) is None
 
+    @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_nested_wrapper_with_same_length_fences_is_rejected(
+        self, workspace, fake_cli, backend, fence
+    ):
+        # The inner closing fence ends the wrapper under CommonMark, which
+        # would expose step B alone and drop the title and step A.
+        output = (
+            f"Here is the plan:\n{fence}markdown\n# Plan\n- [ ] A\n"
+            f"{fence}python\nx=1\n{fence}\n- [ ] B\n{fence}\n"
+        )
+        fake_cli(backend.split("-")[0], f"print({output!r})")
+        if backend == "claude":
+            _, plan = create_project("Demo", str(workspace), backend="claude")
+            saved = Path(plan).read_text(encoding="utf-8")
+            assert "- [ ] B" not in saved
+            assert len(Plan.from_markdown(saved).steps) == 5
+        else:
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            assert _generate_plan_gptme("Generate a plan", None, workspace) is None
+
     def test_fenced_example_without_actual_steps_uses_fallback(
         self, workspace, fake_cli
     ):
