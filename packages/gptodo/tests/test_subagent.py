@@ -826,3 +826,38 @@ def test_check_session_reads_output_cut_inside_a_character(sessions_dir):
     assert updated is not None
     assert updated.status == "failed"
     assert "EXIT_CODE=124" in output
+
+
+def test_cleanup_sessions_kills_only_orphans_of_this_workspace(sessions_dir, tmp_path):
+    """The tmux server is shared: other repositories' agents must survive."""
+    other = tmp_path / "other repo"
+    now = int(datetime.now(timezone.utc).timestamp())
+    old = now - 3600
+    listing = (
+        f"gptodo_agent_orphan {old} {sessions_dir}\n"
+        f"gptodo_agent_starting {now} {sessions_dir}\n"
+        f"gptodo_agent_other {old} {other}\n"
+        f"gptodo_agent_nested {old} {sessions_dir}/.worktrees/x\n"
+        f"gptodo_agent_unknown {old} \n"
+        f"editor {old} {sessions_dir}\n"
+    )
+    killed = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1] == "kill-session":
+            killed.append(cmd[-1])
+        return MagicMock(returncode=0, stdout=listing if cmd[1] == "list-sessions" else "")
+
+    with patch("gptodo.subagent.subprocess.run", side_effect=fake_run):
+        count = cleanup_sessions(sessions_dir, older_than_hours=24)
+
+    assert killed == ["gptodo_agent_orphan"]
+    assert count == 1
+
+
+def test_spawn_records_the_workspace_on_the_tmux_session(sessions_dir):
+    with patch("gptodo.subagent.subprocess.run", return_value=MagicMock(returncode=0)) as run:
+        spawn_agent(task_id="t", prompt="hi", background=True, workspace=sessions_dir)
+
+    cmd = run.call_args_list[-1].args[0]
+    assert cmd[cmd.index("-c") + 1] == str(sessions_dir)
