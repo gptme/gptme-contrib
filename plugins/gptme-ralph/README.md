@@ -53,7 +53,16 @@ run_loop(spec, plan)
 
 ### Plan format
 
-Steps are Markdown checkboxes (numbered `1.` items are also recognised). The first unchecked step is the current one:
+Only top-level list items (without leading whitespace) are executable steps,
+including explicit checkboxes. Indented checkbox sub-items remain step details;
+they neither count as steps nor suppress conversion of a plain numbered plan.
+Foreground and background iterations use the same prompt, naming the selected
+top-level step and its original checkbox line rather than the next checkbox anywhere.
+Generated output wrapped in a Markdown fence must include its closing fence;
+an unclosed wrapper is rejected as potentially truncated, using the existing
+fallback plan rather than executing the partial output.
+
+Steps are Markdown checkboxes (`- [ ]` or `1. [ ]`). A plan without any checkbox may be a plain numbered list; `run_loop` adds the checkboxes to the file. Numbered steps may be a bare list, follow the document's title, or appear under headings starting with `Plan`, `Implementation`, `Step(s)`, `Task(s)` or `Phase`. Other sections (such as Context, Requirements or Notes), indented sub-items and fenced code samples are not converted. For other heading names, use explicit checkboxes. Generated plans accept the same step formats. The first unchecked step is the current one:
 
 ```markdown
 # Implementation Plan
