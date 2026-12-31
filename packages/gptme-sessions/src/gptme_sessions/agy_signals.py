@@ -12,6 +12,7 @@ from .agy import agy_command_results
 from .signals import (
     _COMMIT_FAILED_RE,
     _COMMIT_RE,
+    _github_side_write,
     _has_pr_create_command,
     _ordered_deliverable_details,
     _record_created_prs,
@@ -200,12 +201,15 @@ def _stated_subject_lines(
 
 
 def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
-    """Add commits and created PRs found in agy shell output to *signals*."""
+    """Add commits, created PRs and GitHub writes found in agy shell steps to *signals*."""
     git_commits: list[str] = []
     prs_submitted: list[str] = []
     pr_urls: list[str] = []
     detail_by_value: dict[str, dict[str, object]] = {}
+    gh_interactions = 0
     for command, output, exit_code in agy_command_results(msgs):
+        if _github_side_write(command):
+            gh_interactions += 1
         if exit_code == 0 and _has_pr_create_command(command):
             _record_created_prs(output, "run_command", prs_submitted, pr_urls, detail_by_value)
         if not has_git_commit_command(command) or not _steps(command):
@@ -257,6 +261,7 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
                 provenance_class="session_committed",
                 evidence={"source": "trajectory", "tool_name": "run_command"},
             )
+    signals["gh_interactions"] = gh_interactions
     signals["git_commits"] = list(dict.fromkeys(git_commits))
     signals["prs_submitted"] = prs_submitted
     signals["deliverables"] = list(
