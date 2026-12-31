@@ -774,6 +774,33 @@ class TestLocalProvider:
             expected.append(("c.py", "c.py one\nc.py two"))
         assert [(f.path, f.content.strip()) for f in files[1:]] == expected
 
+    @pytest.mark.parametrize("name", ["b:2.py", "b:2.py:1", "b:2-3.py", "b:2x"])
+    @pytest.mark.parametrize("literal_exists", [False, True])
+    def test_search_finish_colon_digit_in_filename(
+        self, tmp_path, name, literal_exists
+    ):
+        path = name.removesuffix(":1")
+        (tmp_path / "a").write_text("first file\n", encoding="utf-8")
+        (tmp_path / path).write_text("second file\n", encoding="utf-8")
+        # A range-like prefix is not an alternative to the actual filename.
+        (tmp_path / "a,b").write_text("wrong candidate\n", encoding="utf-8")
+        if literal_exists:
+            (tmp_path / f"a,{path}").write_text("literal file\n", encoding="utf-8")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish a,{name}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        if literal_exists:
+            assert [f.path for f in files] == [f"a,{path}"]
+            assert files[0].content.startswith("# Ambiguous finish entry")
+            assert f"`a,{path}`" in files[0].content
+        else:
+            assert [(f.path, f.content.strip()) for f in files] == [
+                ("a", "first file"),
+                (path, "second file"),
+            ]
+
     @pytest.mark.parametrize("suffix", list(".;:)]'\""))
     def test_search_finish_literal_name_preserves_final_punctuation(
         self, tmp_path, suffix

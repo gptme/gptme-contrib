@@ -409,6 +409,13 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
             ranges.append([start, end])
         files.append({"path": match.group(1).strip("`"), "lines": ranges})
 
+    # Reuse the parsed range boundaries: a colon-digit inside a filename
+    # (e.g. b:2.py) is not a range suffix and must remain in literal candidates.
+    range_ends = {
+        spec.tokens[0]: tokens[spec.tokens[0]].start + len(file["path"])
+        for spec, file in zip(specs, files)
+        if file["lines"]
+    }
     # Runs of unquoted tokens joined by a bare comma (no space) are the ones
     # whose unsplit text could be a single filename containing commas.
     ambiguities: list[dict] = []
@@ -433,9 +440,11 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
                 continue  # inside a range list: "3,b.py" was never a name
             # A literal may end before the run does: a,b.py,c.py could
             # contain a,b.py as well as a,b.py,c.py or b.py,c.py.
+            range_end = range_ends.get(first)
             for last in range(first + 1, index + 1):
-                literal = text[tokens[first].start : tokens[last].end]
-                literal = re.split(r":\d", literal, maxsplit=1)[0]
+                if range_end is None:
+                    range_end = range_ends.get(last)
+                literal = text[tokens[first].start : range_end or tokens[last].end]
                 # Preserve actual filename punctuation as well as accepting
                 # punctuation appended by the model after a finish entry.
                 for candidate in (literal, literal.rstrip(".;:)]'\"`")):
