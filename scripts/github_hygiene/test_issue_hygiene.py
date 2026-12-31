@@ -218,6 +218,49 @@ def test_post_refuses_a_malformed_result(github, tmp_path, raw):
     assert github == []
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"A fixed version is here: http://example.com/fix",
+        b"A fixed version is here: HTTPS://example.com/fix",
+        b"- #12: [the duplicate](example.com/x)",
+        b"- #12: [the duplicate] (example.com/x) see ](x",
+        b"See www.example.com for details",
+        b"See WWW.Example.com for details",
+        b"- No version <a href=x>fix</a>",
+        b"- No version <IMG src=x>",
+        b"- No version </b>",
+    ],
+    ids=[
+        "scheme",
+        "scheme-caps",
+        "md-link",
+        "md-link-tail",
+        "www",
+        "www-caps",
+        "tag",
+        "tag-caps",
+        "close-tag",
+    ],
+)
+def test_post_refuses_a_link_or_html(github, tmp_path, raw):
+    result = tmp_path / "result.txt"
+    result.write_bytes(raw)
+
+    assert post(result) == 1
+    assert github == []
+
+
+def test_post_keeps_a_plain_issue_reference(github, tmp_path):
+    result = tmp_path / "result.txt"
+    result.write_text(
+        "**Likely duplicate?**\n\n- #12: same crash on start (v0.3 < v0.4)\n"
+    )
+
+    assert post(result) == 0
+    assert len(github) == 1
+
+
 def test_post_does_not_follow_a_link(github, tmp_path):
     (tmp_path / "other").write_text("secret")
     result = tmp_path / "result.txt"

@@ -46,6 +46,9 @@ PROMPT_FILE = Path(__file__).parent / "prompts" / "issue-hygiene.md"
 # How gptme writes a tool call that the model made: "@save(call_1): {...}".
 TOOL_CALL = re.compile(r"^\s*@[\w.-]+\([^)\n]*\):", re.MULTILINE)
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+# The sections need nothing but "#N". A link or HTML in text that the model wrote
+# after reading a stranger's issue would stand under our bot's name.
+LINK_OR_HTML = re.compile(r"://|\]\(|www\.|<[a-z/]", re.IGNORECASE)
 
 # Key prefix -> (gptme provider, its key variable, default model)
 PROVIDERS = {
@@ -107,6 +110,8 @@ def check_result(raw: bytes) -> str:
         raise Refused("contains control characters")
     if TOOL_CALL.search(text):
         raise Refused("contains a tool call")
+    if LINK_OR_HTML.search(text):
+        raise Refused("contains a link or HTML")
     # The prompt shows the token in backticks, and models copy that.
     if text.strip("`*. \n") == SKIP_TOKEN:
         return SKIP_TOKEN

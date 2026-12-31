@@ -31,6 +31,8 @@ can write. `issue_hygiene.py` has three steps, in two jobs:
   from the workflow's trigger.
 - **A tool call is refused, never run.** `generate` calls gptme's model adapter
   directly, so there is no chat loop, hook, plugin or local config.
+- **No links or HTML.** The sections need nothing but `#N`, so text with `://`,
+  `](`, `www.` or a tag is refused.
 - **A failure posts nothing.** An empty, broken or late answer fails the job.
 - **Comments can't ping anyone:** `@name` is broken up before posting.
 
