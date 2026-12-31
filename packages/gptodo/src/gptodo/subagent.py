@@ -236,8 +236,9 @@ def spawn_agent(
         task_id: The task ID being worked on
         prompt: The prompt/instructions for the agent
         agent_type: Type of agent (general, explore, plan, execute). plan and
-            explore are read-only: the claude backend enforces it with plan
-            mode, every other backend only gets the instruction in the prompt.
+            explore are read-only: every backend except gptme launches the
+            claude CLI, so it enforces plan mode; the gptme backend only gets
+            the instruction in the prompt.
         backend: Which backend to use (gptme or claude)
         background: If True, run in tmux session
         workspace: Working directory for the agent
