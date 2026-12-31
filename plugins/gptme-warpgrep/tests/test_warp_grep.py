@@ -284,6 +284,8 @@ class TestLocalProvider:
             ("def (load|save)", [1, 2]),
             (r"def \w+_all", [3]),
             (r"v\d+", [1]),
+            (r"v[\d.]+'", [1]),
+            (r"def [\w]+_all\(\)[\s:]", [3]),
             (r"load\(", [1]),
             ("load(", None),
         ],
@@ -328,6 +330,16 @@ class TestLocalProvider:
         else:
             assert "error" not in result
             assert [int(line.split(":")[1]) for line in result["lines"]] == lines
+
+    def test_finish_with_only_commas_between_files(self):
+        calls = parse_tool_calls(
+            "<tool_call>finish a.py:1-10,25,b.py:5-20,3d.py:7</tool_call>"
+        )
+        assert calls[0].arguments["files"] == [
+            {"path": "a.py", "lines": [[1, 10], [25, 25]]},
+            {"path": "b.py", "lines": [[5, 20]]},
+            {"path": "3d.py", "lines": [[7, 7]]},
+        ]
 
     def test_finish_with_a_number_as_file_name(self):
         calls = parse_tool_calls("<tool_call>finish a.py, 2024</tool_call>")

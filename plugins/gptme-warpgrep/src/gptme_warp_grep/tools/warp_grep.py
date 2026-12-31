@@ -285,6 +285,27 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
     return None
 
 
+def _to_extended_regex(pattern: str) -> str:
+    """Write a pattern without \\d, and without \\w and \\s in brackets.
+
+    POSIX extended regexes don't have these; in brackets a backslash is itself.
+    """
+    in_class = {"d": "0-9", "w": "[:alnum:]_", "s": "[:space:]"}
+    out = ""
+    inside = False
+    for token in re.findall(r"\\.|\[\^?\]?|.", pattern, re.DOTALL):
+        if inside:
+            if token[0] == "\\" and token[1:] in in_class:
+                token = in_class[token[1:]]
+            inside = token != "]"
+        elif token == "\\d":
+            token = "[0-9]"
+        else:
+            inside = token[0] == "["
+        out += token
+    return out
+
+
 def _parse_finish_files(text: str) -> list[dict]:
     """Parse finish command file specifications. A file without ranges is whole."""
     files: list[dict] = []
@@ -293,6 +314,10 @@ def _parse_finish_files(text: str) -> list[dict]:
         r":\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)+(?=[,\s`]|$)",
         lambda m: re.sub(r"\s+", "", m[0]),
         text,
+    )
+    # "a.py:1-10,b.py:5-20" is two files
+    text = re.sub(
+        r"(:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*`?),(?=[^\s,]*[^\s,\d`-])", r"\1 ", text
     )
     for spec in text.split():
         spec = spec.strip("`,")
@@ -424,11 +449,8 @@ class LocalProvider:
                 result = git_grep("-P", pattern)
                 if result.returncode > 1:
                     # Git without Perl regexes, or a file they can't read (older git
-                    # stops at invalid UTF-8). Extended regexes have no \d.
-                    extended = re.sub(
-                        r"\\(.)", lambda m: "[0-9]" if m[1] == "d" else m[0], pattern
-                    )
-                    retry = git_grep("-E", extended)
+                    # stops at invalid UTF-8).
+                    retry = git_grep("-E", _to_extended_regex(pattern))
                     # If both fail, "no Perl regexes" says nothing about the pattern.
                     if retry.returncode in (0, 1) or "USE_LIBPCRE" in result.stderr:
                         result = retry
