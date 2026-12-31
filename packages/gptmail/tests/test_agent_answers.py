@@ -137,3 +137,39 @@ def test_text_output_is_read_only(workspace: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "1 unread answer(s):" in result.output
     assert "answer.md  from erbot: Approved" in result.output
+
+
+REVIEW_ASK = "20261231-002002-877043-bob-Check-PR.md"
+REVIEW_REPLY = "20261231-002003-056161-bob-Re--Check-PR.md"
+
+
+@pytest.mark.parametrize("to_session", ["review", None])
+def test_reply_from_another_session_of_the_same_agent(
+    workspace: Path, to_session: str | None
+) -> None:
+    """``send bob/review`` from bob: the answer is mail from bob to bob.
+
+    Without a session in the send, mail to ourselves stays no answer.
+    """
+    (workspace / "messages/agents.yaml").write_text("bob: {delivery: pull-only}\n")
+    ask = {"from": "bob", "to": "bob", **({"to_session": to_session} if to_session else {})}
+    _write_local(workspace / "messages/outbox", REVIEW_ASK, ask)
+    reply = {"from": "bob", "to": "bob", "subject": "Re: Check PR", "in_reply_to": REVIEW_ASK}
+    for folder in ("outbox", "inbox"):  # both sessions share this workspace
+        _write_local(workspace / "messages" / folder, REVIEW_REPLY, reply)
+
+    runner = CliRunner()
+    answers = runner.invoke(agent_cli.agent, ["answers", "--json"])
+    assert answers.exit_code == 0, answers.output
+    assert [row["file"] for row in json.loads(answers.output)] == (
+        [REVIEW_REPLY] if to_session else []
+    )
+    watch = runner.invoke(
+        agent_cli.agent,
+        ["watch", "--thread", REVIEW_ASK, "--once", "--interval", "1", "--timeout", "1s"],
+    )
+    assert (watch.exit_code, watch.stdout.strip()) == (
+        (0, REVIEW_REPLY) if to_session else (agent_cli.WATCH_TIMEOUT_EXIT, "")
+    ), watch.output
+    # An answer is no obligation to reply.
+    assert REVIEW_REPLY not in runner.invoke(agent_cli.agent, ["pending"]).output

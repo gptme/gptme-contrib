@@ -1263,6 +1263,15 @@ def _find_thread_root(thread: str) -> tuple[str, dict] | None:
     return None
 
 
+def _answers_session_send(meta: dict) -> bool:
+    """Whether ``meta`` replies to a send to one session (``bob/review``).
+
+    Such a reply can come from another session of this same agent.
+    """
+    found = (_find_thread_root(parent) for parent in _parent_keys(meta))
+    return any(root is not None and bool(root[1].get("to_session")) for root in found)
+
+
 # -- CLI ---------------------------------------------------------------------
 
 
@@ -2646,11 +2655,14 @@ def watch(
             sender = _watched_key(meta)
             if (
                 path.parent in local_inboxes
-                and not is_own_message(meta, recipient)
                 and not meta.get("receipt_for")
                 and (from_agents is None or sender in watch_agents)
                 and _addressed_to(meta, recipient)
-                and for_this_host(meta, recipient)
+                and (
+                    _answers_session_send(meta)
+                    if is_own_message(meta, recipient)
+                    else for_this_host(meta, recipient)
+                )
             ):
                 candidates.append((key, meta, sender, True))
         for agent_name, rows in remote.items():
