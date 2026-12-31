@@ -117,8 +117,12 @@ def _run(
         return run_captured(cmd, cwd=workspace, env=clean_env(env), timeout=timeout)
     except subprocess.TimeoutExpired as e:
         if partial_stdout is not None and e.stdout:
-            # run_captured decodes the output; typeshed only knows bytes here.
-            partial_stdout.append(str(e.stdout))
+            # run_captured normally decodes this; also tolerate raw subprocess
+            # timeout output rather than turning bytes into a Python repr.
+            output = e.stdout
+            partial_stdout.append(
+                output.decode(errors="replace") if isinstance(output, bytes) else output
+            )
         for text in (e.stdout, e.stderr):
             if text:
                 print(text, end="", file=sys.stderr)

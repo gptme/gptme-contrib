@@ -52,7 +52,8 @@ if args[:2] in (["issue", "list"], ["pr", "list"]):
     limit = int(args[args.index("--limit") + 1]) if "--limit" in args else 30
     rows = [
         {"number": i, "title": f"t{i}", "url": "u", "updatedAt": stamp,
-         "statusCheckRollup": [{"conclusion": "FAILURE", "status": "COMPLETED"}]}
+         "isDraft": os.environ.get("FAKE_GH_DRAFT") == "1",
+         "statusCheckRollup": [{"conclusion": os.environ.get("FAKE_GH_LIST_CI", os.environ.get("FAKE_GH_CI", "FAILURE")), "status": "COMPLETED"}]}
         for i in range(N, 0, -1)
     ]
     print(json.dumps(rows[:limit]))
@@ -64,7 +65,7 @@ elif args[:2] == ["api", "notifications"]:
     print(json.dumps([{"id": "1", "reason": "mention", "unread": True, "updated_at": "2026-12-31T00:00:00Z",
         "repository": {"full_name": "o/r"},
         "subject": {"title": "n", "type": "Issue", "url": "https://api/repos/o/r/issues/99"}}]))
-elif args[:1] == ["api"] and args[1] == "repos/o/r/issues/1":
+elif args[:1] == ["api"] and args[1].startswith("repos/o/r/issues/"):
     print(json.dumps({"state": os.environ.get("FAKE_GH_STATE", "open"),
         "assignees": [{"login": os.environ.get("FAKE_GH_ASSIGNEE", "bot")}]}))
 elif "--slurp" in args:
@@ -341,6 +342,24 @@ def test_retry_rechecks_live_reason(
     assert second.run() != 0
     assert dropped not in {i.item_type for i in second._discovered_work}
     assert "notification" in {i.item_type for i in second._discovered_work}
+
+
+def test_ci_failure_can_be_found_again_after_a_stale_live_read(
+    workspace, monkeypatch, fake_gh
+):
+    fake_gh(1)
+    executor = _FakeExecutor(ExecutionResult(75))
+    assert _monitoring_run(workspace, monkeypatch, executor).run() != 0
+    # The per-PR read says green while the list still reports failure.
+    monkeypatch.setenv("FAKE_GH_LIST_CI", "FAILURE")
+    monkeypatch.setenv("FAKE_GH_CI", "SUCCESS")
+    second = _monitoring_run(workspace, monkeypatch, executor)
+    assert second.run() != 0
+    assert "ci_failure" in {i.item_type for i in second._discovered_work}
+    monkeypatch.setenv("FAKE_GH_CI", "FAILURE")
+    third = _monitoring_run(workspace, monkeypatch, executor)
+    assert third.run() != 0
+    assert "ci_failure" in {i.item_type for i in third._discovered_work}
 
 
 def test_discovery_review_does_not_bypass_failed_work(

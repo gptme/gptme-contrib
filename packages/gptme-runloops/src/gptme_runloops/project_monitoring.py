@@ -182,9 +182,24 @@ class ProjectMonitoringRun(BaseRunLoop):
                 if result.returncode != 0:
                     return False
                 pr = json.loads(result.stdout)
-                return bool(pr["isDraft"]) or not any(
+                obsolete = bool(pr["isDraft"]) or not any(
                     _is_failed_check(check) for check in pr["statusCheckRollup"]
                 )
+                if obsolete:
+                    # Keep a retry if discovery still sees a failure: the list
+                    # and per-PR API may disagree while a check is rerunning.
+                    state_file = (
+                        self.state_dir
+                        / f"{item.repo.replace('/', '-')}-ci-failures.state"
+                    )
+                    with locked_state_file(state_file):
+                        if state_file.exists():
+                            admitted = state_file.read_text(
+                                encoding="utf-8"
+                            ).splitlines()
+                            if str(item.number) in admitted:
+                                return False
+                return obsolete
             return False
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             return False
