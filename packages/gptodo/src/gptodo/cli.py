@@ -4584,6 +4584,7 @@ def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool)
     expired_at_str = now.strftime("%Y-%m-%d")
 
     expired_records: List[Dict[str, Any]] = []
+    written: List[TaskInfo] = []
     for task in candidates:
         # Fall back to the parsed value when `created` is missing or malformed.
         created = _to_utc(task.metadata.get("created") or "") or task.created.astimezone(
@@ -4622,7 +4623,11 @@ def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool)
                 mutate_task(task.path, prepare=prepare, expected_state=task.state)
             except (TransitionError, FileNotFoundError, YAMLError):
                 continue
+            written.append(task)
         expired_records.append(record)
+
+    if restored := expiry.restore_needed(tasks_dir, written):
+        expired_records = [r for r in expired_records if r["id"] not in restored]
 
     if output_json:
         print(

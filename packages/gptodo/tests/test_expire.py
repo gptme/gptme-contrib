@@ -32,6 +32,7 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -676,6 +677,57 @@ def test_edit_between_selection_and_write_protects_the_task(tasks_dir: Path, mon
 
     assert _expire_at(monkeypatch, NOW) == []
     assert load_tasks(tasks_dir)[0].state == "todo"
+
+
+def _before_write(monkeypatch, name: str, act: Callable[[], None]) -> None:
+    """Run ``act`` once, right before the run writes the task ``name``."""
+    from gptodo import lifecycle
+
+    mutate = lifecycle.mutate_task
+    pending = [act]
+
+    def act_then_mutate(path: Path, *args, **kwargs):
+        if path.stem == name and pending:
+            pending.pop()()
+        return mutate(path, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "mutate_task", act_then_mutate)
+
+
+@pytest.mark.parametrize("edited", ["a", "b", "c"])
+def test_an_edit_during_the_run_keeps_the_whole_circle(
+    tasks_dir: Path, monkeypatch, edited: str
+) -> None:
+    """Also the tasks of the circle that were already written when the edit came."""
+    created = OLD.isoformat()
+    _write(tasks_dir, "a", "backlog", created, extra="depends: [b]")
+    _write(tasks_dir, "b", "todo", created, extra="depends: [c]")
+    _write(tasks_dir, "c", "backlog", created, extra="depends: [a]")
+    _write(tasks_dir, "other", "backlog", created)
+    now = NOW.timestamp()
+    _before_write(monkeypatch, edited, lambda: os.utime(tasks_dir / f"{edited}.md", (now, now)))
+
+    assert _expire_at(monkeypatch, NOW) == ["other"]
+    tasks = {task.name: task for task in load_tasks(tasks_dir)}
+    assert {name: task.state for name, task in tasks.items()} == {
+        "a": "backlog",
+        "b": "todo",
+        "c": "backlog",
+        "other": "expired",
+    }
+    assert not {"expired_from", "expired_at"} & tasks["b"].metadata.keys()
+
+
+def test_a_dependency_added_during_the_run_keeps_the_task(tasks_dir: Path, monkeypatch) -> None:
+    _write(tasks_dir, "base", "backlog", OLD.isoformat())
+    _before_write(
+        monkeypatch,
+        "base",
+        lambda: _write(tasks_dir, "new", "todo", NOW.isoformat(), extra="depends: [base]"),
+    )
+
+    assert _expire_at(monkeypatch, NOW) == []
+    assert {task.name: task.state for task in load_tasks(tasks_dir)}["base"] == "backlog"
 
 
 def test_kept_tasks(tasks_dir: Path, monkeypatch) -> None:

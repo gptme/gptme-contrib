@@ -25,7 +25,7 @@ It skips:
   quiet chain of dependencies goes one task per run, so nothing loses its prerequisite.
   A `someday` or `draft` task counts as unfinished too. Tasks that depend on each other in
   a circle don't keep each other: the circle expires as a whole once nothing else holds
-  one of them
+  one of them. If one of them is edited during the run, all of them stay
 
 The clock is the latest of `created`, the task's last change (the `modified` field, file
 mtime or last git commit) and a `wait:` date that has passed, all in UTC. So a task that

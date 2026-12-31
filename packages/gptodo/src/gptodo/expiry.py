@@ -15,12 +15,13 @@ shift the boundary by the machine's UTC offset.
 
 from __future__ import annotations
 
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Collection, Dict, Iterable, List, Optional, Set
 
 from gptodo.archive import _git, _git_commit_times, _last_change, _to_utc
-from gptodo.utils import TaskInfo
+from gptodo.utils import TaskInfo, load_tasks
 
 # States `expire --state` accepts. Live states (active, waiting, ready_for_review)
 # are never reaped: age there is a symptom, not queue rot.
@@ -38,6 +39,45 @@ _CLOSED_STATES = ("done", "cancelled", "expired")
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _needed_by_open(tasks: Iterable[TaskInfo]) -> Set[str]:
+    """Names of the tasks that an unfinished one of ``tasks`` depends on."""
+    return {
+        str(dep)
+        for task in tasks
+        if task.state not in _CLOSED_STATES
+        for dep in [*task.requires, *task.depends]
+    }
+
+
+def restore_needed(tasks_dir: Path, expired: List[TaskInfo]) -> Set[str]:
+    """Put back the tasks this run ``expired`` that an unfinished task depends on after all.
+
+    Each task is written under its own lock, so one of a circle can be edited, and
+    thereby kept, while the others expire. A dependency can also be added meanwhile.
+    Returns the names of the tasks that did not stay expired.
+    """
+    from yaml import YAMLError
+
+    from gptodo.lifecycle import TransitionError, mutate_task
+
+    left = {task.name: task for task in expired}
+    restored: Set[str] = set()
+    needed = _needed_by_open(load_tasks(tasks_dir)) if left else set()
+    while names := needed & left.keys():
+        back = [left.pop(name) for name in names]
+        for task in back:
+            # A task that is no longer `expired` was already revived by someone else.
+            with suppress(TransitionError, FileNotFoundError, YAMLError):
+                mutate_task(
+                    task.path,
+                    patch={"state": task.state, "expired_from": None, "expired_at": None},
+                    expected_state="expired",
+                )
+        restored |= names
+        needed = _needed_by_open(back)
+    return restored
 
 
 def without_needed(candidates: List[TaskInfo], all_tasks: Iterable[TaskInfo]) -> List[TaskInfo]:

@@ -133,7 +133,8 @@ VALID_TRANSITIONS: dict[str, list[str]] = {
     ],  # Can be revived back to actionable lanes
     "done": [],  # Terminal state
     "cancelled": [],  # Terminal state
-    # Soft-terminal: revive without --force, also to a ``someday`` in ``expired_from``
+    # Soft-terminal: revive without --force, whatever ``expired_from`` says. ``someday``
+    # is here because `expire --state someday` can reap one.
     "expired": ["backlog", "todo", "someday", "cancelled"],
 }
 
