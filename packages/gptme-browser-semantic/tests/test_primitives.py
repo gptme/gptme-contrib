@@ -752,6 +752,13 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Don\'t save" [ref=e1]\n', "click save"),
         ('- button "Submit" [ref=e1]\n', "please do not submit"),
         ('- button "Enter" [ref=e1]\n', "press submit, don't press enter"),
+        # If only the excluded variant exists, do not fall back to it.
+        ('- button "Save as draft" [ref=e1]\n', "click Save, not Save as draft"),
+        ('- button "Save" [ref=e1]\n', "click Save as draft, not Save"),
+        ('- button "Save" [ref=e1]\n', "click Save, not Save"),
+        ('- button "Delete" [ref=e1]\n', "do not delete, not Save"),
+        ('- button "Delete account" [ref=e1]\n', "click the button, not Delete"),
+        ('- button "Save and publish" [ref=e1]\n', "click Save, not Save"),
     ],
 )
 def test_act_string_form_refuses_unnamed_element(
@@ -797,6 +804,33 @@ def test_act_string_form_refuses_unnamed_element(
         (
             '- button "Cancel" [ref=e1]\n- button "Save" [ref=e2]\n',
             "click save, not cancel",
+            "[ref=e2]",
+        ),
+        # A trailing exclusion names the whole variant, not its shared verb.
+        (
+            '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
+            "click Save, not Save as draft",
+            "[ref=e2]",
+        ),
+        (
+            '- button "Save" [ref=e1]\n- button "Save as draft" [ref=e2]\n',
+            "click Save as draft, not Save",
+            "[ref=e2]",
+        ),
+        ('- button "Save" [ref=e1]\n', "click Save, not Save as draft", "[ref=e1]"),
+        (
+            '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
+            "click Save; not Save as draft",
+            "[ref=e2]",
+        ),
+        (
+            '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
+            "click Save but not Save as draft",
+            "[ref=e2]",
+        ),
+        (
+            '- button "Sign out" [ref=e1]\n- button "Sign in" [ref=e2]\n',
+            "click Sign in, not Sign out",
             "[ref=e2]",
         ),
         ('- button "Save" [ref=e1]\n', "click Save, not the link", "[ref=e1]"),

@@ -377,6 +377,24 @@ def _act_target_matches(
     and exactly one element has that role. A name that says the opposite of the
     request ("Log out" for "log in") never matches.
     """
+    # A trailing contrast names an excluded label in full: "Save, not Save as
+    # draft" must not negate every occurrence of "Save". Match the affirmative
+    # clause on its own, after refusing that excluded label. An exact affirmative
+    # label distinguishes "Save as draft, not Save"; otherwise an exclusion also
+    # bars longer labels containing all its words. Leave other
+    # negations (including role-only exclusions) to the conservative check below.
+    contrast = re.split(r"(?:[,;]|\bbut)\s+not\s+", query, maxsplit=1, flags=re.I)
+    if len(contrast) == 2 and not _CLAUSE_END.search(contrast[1]):
+        generic = _FILLER_WORDS | _ROLE_WORDS | _POINTING_WORDS
+        excluded = [w for w in _words(contrast[1]) if w not in generic]
+        if excluded:
+            name_words = [w for w in _words(element["name"]) if w not in generic]
+            affirmative = [w for w in _words(contrast[0]) if w not in generic]
+            if name_words == excluded or (
+                set(excluded) <= set(name_words) and name_words != affirmative
+            ):
+                return False
+            query = contrast[0]
     if _means_otherwise(query, element["name"]):
         return False
     q_tokens = {t.lower() for t in re.findall(r"\w+", query)}
