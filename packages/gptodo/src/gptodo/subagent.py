@@ -360,7 +360,7 @@ def spawn_agent(
         key_file = sessions_dir.resolve() / f"{session_id}.env"
         if key_exports:
             safe_key_file = shlex.quote(str(key_file))
-            env_commands.append(". /dev/fd/3; exec 3<&-")
+            env_commands.append('eval "$GPTODO_AGENT_KEY_EXPORTS"; unset GPTODO_AGENT_KEY_EXPORTS')
         env_setup = "; ".join(env_commands) + "; " if env_commands else ""
 
         # Use bash -l to ensure login shell behavior (sources .profile/.bashrc)
@@ -369,9 +369,12 @@ def spawn_agent(
         safe_workspace = shlex.quote(str(workspace))
         full_cmd = f"bash -l -c {shlex.quote(f'cd {safe_workspace} && {env_setup}{shell_cmd}')}"
         if key_exports:
-            # Unlink before login-shell initialization: a failing profile must
-            # not leave keys on disk. The inherited descriptor survives unlink.
-            launcher = f"exec 3< {safe_key_file} && rm -f {safe_key_file} && exec {full_cmd}"
+            # Capture and unlink before login initialization. Carry the quoted
+            # exports in the environment: profiles may reuse/close shell fds.
+            launcher = (
+                f"GPTODO_AGENT_KEY_EXPORTS=$(cat {safe_key_file}) && "
+                f"rm -f {safe_key_file} && export GPTODO_AGENT_KEY_EXPORTS && exec {full_cmd}"
+            )
             full_cmd = f"bash -c {shlex.quote(launcher)}"
 
         # Start tmux session

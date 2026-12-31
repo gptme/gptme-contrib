@@ -896,7 +896,8 @@ def test_spawn_keeps_keys_off_the_command_line(sessions_dir, monkeypatch):
     assert key_file.stat().st_mode & 0o777 == 0o600
 
 
-def test_spawned_agent_gets_the_keys_and_the_file_is_gone(tmp_path, monkeypatch):
+@pytest.mark.parametrize("close_profile_fd", [False, True])
+def test_spawned_agent_gets_the_keys_and_the_file_is_gone(tmp_path, monkeypatch, close_profile_fd):
     """Runs the command tmux would run, with an agent that reports what it sees."""
     workspace = tmp_path / "it's a repo"
     workspace.mkdir()
@@ -905,6 +906,7 @@ def test_spawned_agent_gets_the_keys_and_the_file_is_gone(tmp_path, monkeypatch)
     stub.write_text(
         "#!/bin/sh\n"
         'printf "%s\\n" "$OPENAI_API_KEY" "$ANTHROPIC_API_KEY" "$OPENROUTER_API_KEY"\n'
+        'if [ "${GPTODO_AGENT_KEY_EXPORTS+x}" ]; then echo unexpected-handoff-variable; fi\n'
         "ls state/sessions/*.env 2>/dev/null; exit 0\n"
     )
     stub.chmod(0o755)
@@ -914,7 +916,10 @@ def test_spawned_agent_gets_the_keys_and_the_file_is_gone(tmp_path, monkeypatch)
         monkeypatch.delenv(key)
     monkeypatch.setenv("HOME", str(tmp_path))
     # Restore the stub path after /etc/profile, which may replace PATH.
-    (tmp_path / ".bash_profile").write_text(f"export PATH={shlex.quote(os.environ['PATH'])}\n")
+    (tmp_path / ".bash_profile").write_text(
+        f"export PATH={shlex.quote(os.environ['PATH'])}\n"
+        + ("exec 3<&-\n" if close_profile_fd else "")
+    )
 
     subprocess.run(args[-1], shell=True, check=False, capture_output=True, timeout=20)
 
