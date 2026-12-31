@@ -57,10 +57,10 @@ def test_output_context_and_capture_are_distinct(monkeypatch, tmp_path):
 def test_heredoc_delimiter_controls_expansion(monkeypatch, tmp_path, quote, inspected):
     calls = []
 
-    def inspect(text, cwd):
-        calls.append(text)
+    def inspect(text, cwd, heredocs=()):
+        calls.extend(heredocs)
         return False
 
     monkeypatch.setattr(guard, "_printed_substitution_values", inspect)
     guard.evaluate(f"cat <<{quote}EOF{quote}\n$(printf marker)\nEOF", str(tmp_path))
-    assert any("\n" in call for call in calls) is inspected
+    assert calls == (["$(printf marker)"] if inspected else [])

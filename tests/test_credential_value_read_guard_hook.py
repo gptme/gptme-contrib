@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import itertools
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -418,7 +420,7 @@ def test_message_prose_is_removed_only_for_message_operations(command: str) -> N
     ],
 )
 def test_required_option_values_are_not_reinterpreted_as_flags(option: str) -> None:
-    parsed = guard._parse_grep([option, "-c", "needle", "ordinary.txt"])
+    parsed = guard._parse_grep(["grep", option, "-c", "needle", "ordinary.txt"])
     assert "c" not in parsed.letters
     assert parsed.patterns == ["needle"]
     assert parsed.files == ["ordinary.txt"]
@@ -449,7 +451,7 @@ def test_explicit_pattern_collection_and_names_only_classification() -> None:
 def test_grep_option_spellings_normalize_to_semantics(
     options: list[str], letters: str
 ) -> None:
-    parsed = guard._parse_grep([*options, "needle", "ordinary.txt"])
+    parsed = guard._parse_grep(["grep", *options, "needle", "ordinary.txt"])
     assert all(letter in parsed.letters for letter in letters)
     assert parsed.patterns == ["needle"]
     assert parsed.files == ["ordinary.txt"]
@@ -472,7 +474,7 @@ def test_long_and_directory_search_options_share_content_semantics(
 
 
 def test_option_terminator_preserves_literal_file_operands() -> None:
-    parsed = guard._parse_grep(["--", "needle", "-c"])
+    parsed = guard._parse_grep(["grep", "--", "needle", "-c"])
     assert parsed.patterns == ["needle"]
     assert parsed.files == ["-c"]
     assert "c" not in parsed.letters
@@ -516,3 +518,173 @@ def test_executable_message_substitutions_remain_available_to_analysis() -> None
     assert "$(printf ordinary)" in guard._strip_prose(double)
     assert "$(printf ordinary)" not in guard._strip_prose(single)
     assert guard._substitution_bodies(guard._strip_prose(double)) == ["printf ordinary"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<'EOF' > note.txt && cat .env\ntext\nEOF",
+        "cat <<EOF && head .env\ntext\nEOF",
+        "git commit -F - <<'EOF' && cat .env\ntext\nEOF",
+        "cat <<'EOF' | python3 - && head -5 config.local.toml\ntext\nEOF",
+        "cat <<'A' <<'B'; cat .env\none\nA\ntwo\nB",
+        "cat <<'EOF'\ntext\nEOF\ncat .env",
+        "echo '<<EOF'\ncat .env\nEOF",
+        'echo "<<EOF"\ncat .env\nEOF',
+        "cat <<< word\ncat .env\nword",
+        "bash <<'EOF'\ncat .env\nEOF",
+        "cat <<'EOF' | bash\ncat .env\nEOF",
+        "bash <<'EOF'\ncat <<X\n$(cat .env)\nX\nEOF",
+        "cat <<EOF\nit's $(cat .env)\nEOF",
+        "cat <<-EOF\n\t$(cat .env)\n\tEOF",
+        'git commit -m "$(cat <<EOF\n$(cat .env)\nEOF\n)"',
+    ],
+)
+def test_heredoc_removal_keeps_every_command(command: str) -> None:
+    assert decision(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<'EOF' > note.txt && echo done\ncat .env\nEOF",
+        "cat > run.sh <<'EOF' && bash run.sh\ncat .env\nEOF",
+        "cat <<'A' <<'B'\ncat .env\nA\ncat .env\nB",
+        "cat <<-'EOF'\n\tcat .env\n\tEOF",
+        "cat <<'END-1'\ncat .env\nEOF\nEND-1",
+        "cat <<\\EOF\n$(cat .env)\nEOF",
+        "# don't\ncat > note.txt <<'EOF'\ncat .env\nEOF",
+        "cat <<EOF\n$(grep -c KEY .env) keys\nEOF",
+        "cat <<EOF\n\\$(cat .env)\nEOF",
+        "text=$(cat <<EOF\n$(cat .env)\nEOF\n)",
+    ],
+)
+def test_heredoc_data_stays_data(command: str) -> None:
+    assert decision(command) is None
+
+
+def test_override_does_not_reach_another_commands_heredoc() -> None:
+    heredoc = "cat <<EOF\n$(cat .env)\nEOF"
+    override = "AGENT_ALLOW_CREDENTIAL_READ=1"
+    assert decision(heredoc)
+    assert decision(f"{override} true; {heredoc}")
+    assert decision(f"{override} true && {heredoc}")
+    assert decision(f"{override} {heredoc}") is None
+    assert decision(f"true; {override} {heredoc}") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "FOO=$(pwd) cat .env",
+        "FOO=$(pwd) BAR=1 head .env",
+        "cat .env # x=$(",
+        "FOO=$(pwd) env",
+        'FOO=$(pwd) echo "$(cat .env)"',
+        "cat .env.example.local",
+        "cat .env.dist-prod",
+    ],
+)
+def test_capture_and_template_exemptions_are_narrow(command: str) -> None:
+    assert decision(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "KEY=$(grep KEY .env | cut -d= -f2) ./run.sh",
+        "A=1 KEY=$(cat .env) python3 app.py",
+        "export KEY=$(grep KEY .env)",
+        "local KEY=$(grep KEY .env | tail -1)",
+        'KEY="$(grep KEY .env | tail -1)"',
+        "if KEY=$(grep KEY .env); then echo set; fi",
+        "for f in a b; do KEY=$(grep $f .env); done",
+        "KEY=`cat .env`",
+        "(KEY=$(cat .env); ./run.sh)",
+        "KEY=$(env | grep KEY)",
+        "cat .env.staging.example",
+        "cat .env.example .env.dist",
+    ],
+)
+def test_captured_reads_and_templates_remain_allowed(command: str) -> None:
+    assert decision(command) is None
+
+
+@pytest.fixture
+def rg_tree(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    for name in [".env", "sub/.env", "ign/.env", "config.local.toml"]:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("TOKEN=synthetic-fixture-only\n")
+    if request.param != "plain":
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    if request.param == "ignored":
+        (tmp_path / ".gitignore").write_text(".env\nign/\nconfig.local.toml\n")
+    return tmp_path
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="compares with the real ripgrep")
+@pytest.mark.parametrize("rg_tree", ["plain", "repo", "ignored"], indirect=True)
+def test_ripgrep_reach_matches_the_real_program(rg_tree: Path) -> None:
+    access = [[], ["-."], ["--hidden"], ["-u"], ["-uu"], ["--hidden", "--no-ignore"]]
+    filters = [
+        [],
+        ["-g", ".env"],
+        ["-g.env"],
+        ["--glob=.env"],
+        ["-g", "*"],
+        ["-g", "*.toml"],
+        ["-g", "*.py"],
+        ["-g", "!*.md"],
+        ["-g", "!.env"],
+        ["-g", ".env", "-g", "!sub"],
+        ["-g", ".env", "-g", "!.env"],
+        ["-g", "!.env", "-g", ".env"],
+        ["-g", "sub/**"],
+        ["-g", "**/sub/.env"],
+        ["-g", "/.env"],
+        ["-g", ".{env,x}"],
+        ["--iglob", ".ENV"],
+        ["-t", "py"],
+        ["-t", "toml"],
+        ["-T", "toml"],
+        ["-g", ".env", "-t", "py"],
+    ]
+    for flags, extra, where in itertools.product(access, filters, [[], ["sub"]]):
+        argv = ["rg", *flags, *extra, "TOKEN", *(where or ["."])]
+        found = subprocess.run(
+            [argv[0], "--no-config", "-l", *argv[1:]],
+            cwd=rg_tree,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        candidates = guard._recursive_candidates(str(rg_tree / (where or ["."])[0]))
+        start = str(rg_tree / where[0]) if where else str(rg_tree)
+        modelled = [
+            path
+            for path in candidates
+            if guard._rg_searches(guard._parse_grep(argv), path, start, str(rg_tree))
+        ]
+        assert sorted(Path(p).resolve() for p in modelled) == sorted(
+            (rg_tree / p).resolve() for p in found
+        ), argv
+        command = guard.shlex.join(argv)
+        assert bool(decision(command, rg_tree)) is bool(found), argv
+
+
+@pytest.mark.parametrize("rg_tree", ["plain"], indirect=True)
+def test_ripgrep_value_free_and_replacement_forms(rg_tree: Path) -> None:
+    assert decision("rg --files --hidden -g '.env*'", rg_tree) is None
+    assert decision("rg --hidden -l TOKEN", rg_tree) is None
+    assert decision("rg --hidden unrelated", rg_tree) is None
+    assert decision("rg --hidden -r X TOKEN", rg_tree)
+    assert decision("rg --hidden -S token", rg_tree)
+
+
+def test_apostrophes_outside_quotes_do_not_hide_later_commands() -> None:
+    assert decision("# don't\ncat .env")
+    assert decision("echo it\\'s\ncat .env")
+    assert decision("true # don't; cat .env") is None
+    assert decision("echo a#b; cat .env")
+    assert decision('echo "$(true && echo $(cat .env))"')
+    assert decision('echo "$(true && echo $(grep -c KEY .env))"') is None

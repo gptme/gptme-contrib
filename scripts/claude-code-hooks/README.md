@@ -516,7 +516,13 @@ reducing pipelines and captured reads. A pattern mentioning a credential name
 while searching an ordinary source file is data, not a credential read.
 Quoted prose and quoted heredoc file contents are data. Literal command
 substitutions passed to printing commands, and expansions in unquoted heredocs,
-are inspected with bounded nesting.
+are inspected with bounded nesting. Commands that share a line with a heredoc
+are still checked, and a heredoc fed to a shell is checked as commands. A capture
+exempts only the assignment: in `X=$(pwd) cat .env` the read is still printed.
+
+For recursive `rg`, each path is judged by ripgrep's own order: a `-g`/`--iglob`
+glob first, then hidden, ignored and type rules. Git is asked whether a path is
+ignored; `.ignore`, `.rgignore` and ripgrep's config file are not modelled.
 
 Globs are resolved against possible cwd contexts, retaining the starting
 directory and resolvable visited targets when shell transitions are uncertain. Recursive grep discovery checks

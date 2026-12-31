@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -29,7 +30,7 @@ _READ_OVERRIDE_RE = re.compile(r"^(?:AGENT|BOB)_ALLOW_CREDENTIAL_READ=1$")
 _XTRACE_OVERRIDE_RE = re.compile(r"^(?:AGENT|BOB)_ALLOW_XTRACE=1$")
 _CRED_FILE_RE = re.compile(
     r"(?<![*\w])(?:\.env(?![\w.])"
-    r"|\.env(?=\.)(?!(?:\.[\w-]+)*\.(?:example|sample|template|dist)\b)"
+    r"|\.env(?=\.)(?!(?:\.[\w-]+)*\.(?:example|sample|template|dist)(?![\w.-]))"
     r"|config\.local\.toml\b)"
 )
 _READERS = {
@@ -88,12 +89,21 @@ _GREP_COMMANDS = {"grep", "egrep", "fgrep", "rg"}
 
 _NAME_PATTERN_RE = re.compile(r"^\^[A-Za-z0-9_\[\]+*?\-]*=?$")
 
-_CAPTURE_RE = re.compile(r"\b\w+=\$\(")
-
-_HEREDOC_RE = re.compile(
-    r"^([^\n]*?)<<-?\s*(['\"]?)(\w+)\2[^\n]*\n.*?^\s*\3\s*$",
-    re.DOTALL | re.MULTILINE,
+_CAPTURE_PREFIX_RE = re.compile(
+    r"\s*(?:(?:if|elif|while|until|then|else|do|time|!|\{|export|local|readonly"
+    r"|declare|typeset)(?=[\s(])\s*|\(\s*|-\w+\s+)*"
 )
+
+_ASSIGNMENT_RE = re.compile(r"\s*[A-Za-z_]\w*(?:\[[^\]\s]*\])?\+?=")
+
+# Marks where a heredoc was, so that its body is judged with its own command.
+_HEREDOC_MARK_RE = re.compile("\0(\\d+)\0")
+
+_HEREDOC_OPERATOR_RE = re.compile(
+    r"<<(-?)[ \t]*((?:\\.|'[^'\n]*'|\"[^\"\n]*\"|[^\s;&|<>()'\"\\`])+)"
+)
+
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 
 _SHELL_CONSUMER_RE = re.compile(
     r"(?<![\w.\-])(?:(?:ba|z|da|k)?sh|ssh|sudo|su|xargs|source|exec|eval)\b"
@@ -123,14 +133,127 @@ def _strip_quoted_data(command: str) -> str:
     return _QUOTED_RE.sub(lambda m: m.group(0) if m.group(1) else " ", command)
 
 
-def _strip_heredoc(match: re.Match[str]) -> str:
-    if _SHELL_CONSUMER_RE.search(match.group(1)):
-        return match.group(0)
-    return match.group(1) + " "
+def _heredoc_operators(command: str) -> list[tuple[re.Match[str], int]]:
+    """Find active ``<<WORD`` operators and the newline after which bodies start.
+
+    Tracks quotes, comments and nesting, because a heredoc is active inside
+    ``"$(cat <<EOF`` but not inside a plain string. Only the operators of the
+    first line that has any are returned; the caller continues after the bodies.
+    """
+    found: list[re.Match[str]] = []
+    context = ["$("]
+    i = 0
+    while i < len(command):
+        char = command[i]
+        top = context[-1]
+        if char == "\\":
+            i += 2
+            continue
+        if command.startswith("$(", i):
+            context.append("$(")
+            i += 2
+            continue
+        if top == '"':
+            if char == '"':
+                context.pop()
+        elif char == "'":
+            end = command.find("'", i + 1)
+            i = len(command) if end < 0 else end
+        elif char == '"':
+            context.append('"')
+        elif char == "(":
+            context.append("(")
+        elif char == ")" and len(context) > 1:
+            context.pop()
+        elif char == "#" and (i == 0 or command[i - 1] in " \t\n;&|("):
+            end = command.find("\n", i)
+            i = len(command) if end < 0 else end
+            continue
+        elif char == "\n" and found:
+            return [(match, i) for match in found]
+        elif command.startswith("<<<", i):
+            i += 3
+            continue
+        elif char == "<" and (match := _HEREDOC_OPERATOR_RE.match(command, i)):
+            found.append(match)
+            i = match.end()
+            continue
+        i += 1
+    return []
+
+
+def _feeds_shell(line: str, position: int) -> bool:
+    """True when the pipeline around ``position`` runs its input as commands."""
+    offset = 0
+    for stages in _split_pipelines(line):
+        start = line.find("|".join(stages), offset)
+        offset = start + len("|".join(stages))
+        if not start <= position <= offset:
+            continue
+        if _SHELL_CONSUMER_RE.search(line[start:position]):
+            return True
+        later = line[position:offset].split("|")[1:]
+        return any((_command_tokens(stage) or [""])[0] in _SHELLS for stage in later)
+    return False
+
+
+def _extract_heredocs(
+    command: str, bodies: list[str] | None = None
+) -> tuple[str, list[str]]:
+    """Take heredoc data out of a command, keeping everything else in place.
+
+    The rest of the opening line stays, since it can hold further commands. A
+    body fed to a shell stays too: it is commands. An unquoted body is returned
+    separately, with a mark at its operator, because its substitutions run. An
+    unterminated heredoc is left alone and therefore inspected as commands.
+    """
+    out: list[str] = []
+    bodies = [] if bodies is None else bodies
+    rest = command
+    while operators := _heredoc_operators(rest):
+        newline = operators[0][1]
+        line_start = rest.rfind("\n", 0, operators[0][0].start()) + 1
+        position, cursor = newline + 1, 0
+        head: list[str] = []
+        shell_input: list[str] = []
+        terminated = True
+        for match, _newline in operators:
+            word = match.group(2)
+            delimiter = re.sub(r"\\(.)|['\"]", r"\1", word)
+            lines: list[str] = []
+            while True:
+                if position > len(rest):
+                    terminated = False
+                    break
+                end = rest.find("\n", position)
+                end = len(rest) if end < 0 else end
+                text = rest[position:end]
+                position = end + 1
+                if (text.lstrip("\t") if match.group(1) else text) == delimiter:
+                    break
+                lines.append(text)
+            if not terminated:
+                break
+            body = "\n".join(lines)
+            head.append(rest[cursor : match.start()])
+            cursor = match.end()
+            if _feeds_shell(rest[line_start:newline], match.start() - line_start):
+                shell_input.append(_extract_heredocs(body, bodies)[0])
+            elif word == delimiter:
+                head.append(f"\0{len(bodies)}\0")
+                bodies.append(body)
+            head.append(" ")
+        if not terminated:
+            out.append(rest[: newline + 1])
+            rest = rest[newline + 1 :]
+            continue
+        head.append(rest[cursor:newline])
+        out.append("".join(head) + "\n" + "".join(t + "\n" for t in shell_input))
+        rest = rest[position:]
+    return "".join(out) + rest, bodies
 
 
 def _strip_prose(command: str) -> str:
-    command = _HEREDOC_RE.sub(_strip_heredoc, command)
     segments = []
     for stages in _split_pipelines(command):
         cleaned = []
@@ -166,7 +289,7 @@ def _strip_prose(command: str) -> str:
 
 
 def _split_pipelines(command: str) -> list[list[str]]:
-    """Split on ; && || newline and |, ignoring separators inside quotes."""
+    """Split on ; && || newline and |, ignoring quoted separators and comments."""
     segments: list[list[str]] = []
     stages: list[str] = []
     buf: list[str] = []
@@ -182,6 +305,15 @@ def _split_pipelines(command: str) -> list[list[str]]:
             if ch == quote:
                 quote = None
             buf.append(ch)
+        elif ch == "\\":
+            buf.append(command[i : i + 2])
+            i += 2
+            continue
+        elif ch == "#" and (i == 0 or command[i - 1] in " \t\n;&|("):
+            # An apostrophe in a comment must not hide the lines after it.
+            end = command.find("\n", i)
+            i = len(command) if end < 0 else end
+            continue
         elif ch in "'\"":
             quote = ch
             buf.append(ch)
@@ -234,13 +366,17 @@ class _Grep:
         self.files: list[str] = []
         self.long_opts: list[str] = []
         self.pattern_file = False
+        self.globs: list[tuple[str, bool]] = []  # rg overrides, ignoring case?
+        self.types: list[str] = []
+        self.types_not: list[str] = []
 
     @property
     def pattern(self) -> str | None:
         return self.patterns[0] if self.patterns else None
 
 
-_GREP_VALUE_OPTS = set("ABCmefdDgtM")
+_GREP_VALUE_OPTS = set("ABCmefdD")
+_RG_VALUE_OPTS = set("ABCmefdgtTMrEj")
 
 _GREP_LONG_VALUE_OPTS = {
     "--include",
@@ -299,12 +435,14 @@ _GREP_LONG_FLAGS = {
 }
 
 
-def _parse_grep(tokens: list[str]) -> _Grep:
-    """Parse a grep/rg argv tail into flags, patterns and file args."""
+def _parse_grep(argv: list[str]) -> _Grep:
+    """Parse a grep/rg argv into flags, patterns and file args."""
     g = _Grep()
+    is_rg = argv[0] == "rg"
+    value_opts = _RG_VALUE_OPTS if is_rg else _GREP_VALUE_OPTS
     explicit_pattern = False
     options = True
-    args = iter(tokens)
+    args = iter(argv[1:])
     for tok in args:
         if options and tok == "--":
             options = False
@@ -322,11 +460,21 @@ def _parse_grep(tokens: list[str]) -> _Grep:
                 explicit_pattern = True
             elif name == "--file":
                 g.pattern_file = True
+            elif name in {"--glob", "--iglob"}:
+                g.globs.append((value, name == "--iglob"))
+            elif name == "--type":
+                g.types.append(value)
+            elif name == "--type-not":
+                g.types_not.append(value)
+            elif name == "--unrestricted":
+                g.letters += "u"
+            elif name == "--smart-case":
+                g.letters += "S"
             continue
         if options and tok.startswith("-") and len(tok) > 1:
             cluster = tok[1:]
             for idx, letter in enumerate(cluster):
-                if letter not in _GREP_VALUE_OPTS:
+                if letter not in value_opts:
                     g.letters += letter
                     continue
                 g.letters += letter
@@ -336,6 +484,12 @@ def _parse_grep(tokens: list[str]) -> _Grep:
                     explicit_pattern = True
                 elif letter == "f":
                     g.pattern_file = True
+                elif is_rg and letter == "g":
+                    g.globs.append((value, False))
+                elif is_rg and letter == "t":
+                    g.types.append(value)
+                elif is_rg and letter == "T":
+                    g.types_not.append(value)
                 elif letter == "d" and value == "recurse":
                     g.letters += "r"
                 break
@@ -345,12 +499,6 @@ def _parse_grep(tokens: list[str]) -> _Grep:
         else:
             g.files.append(tok)
     return g
-
-
-def _grep_parts(tokens: list[str]) -> tuple[str, str | None, list[str]]:
-    """Return (flag letters, pattern, file args) for a grep/rg argv tail."""
-    g = _parse_grep(tokens)
-    return g.letters, g.pattern, g.files
 
 
 def _command_tokens(stage: str) -> list[str] | None:
@@ -426,8 +574,7 @@ def _stage_reads_cred_file(stage: str) -> bool:
         return False
     if tokens[0] not in _GREP_COMMANDS:
         return any(_CRED_FILE_RE.search(token) for token in tokens[1:])
-    _letters, _pattern, files = _grep_parts(tokens[1:])
-    return any(_CRED_FILE_RE.search(f) for f in files)
+    return any(_CRED_FILE_RE.search(f) for f in _parse_grep(tokens).files)
 
 
 def _stage_dumps_env(stage: str) -> bool:
@@ -461,10 +608,51 @@ def _stage_dumps_env(stage: str) -> bool:
     return cmd == "set" and not args
 
 
+def _word_end(text: str, i: int) -> int:
+    """End of the shell word at ``i``; an unclosed part runs to the end."""
+    quote = None
+    while i < len(text):
+        char = text[i]
+        if char == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote == "'":
+            quote = None if char == quote else quote
+        elif text.startswith("$(", i) or (char == "(" and quote is None):
+            end = _substitution_end(text, i + (2 if char == "$" else 1))
+            if end is None:
+                return len(text)
+            i = end
+        elif char == "`":
+            end = text.find("`", i + 1)
+            if end < 0:
+                return len(text)
+            i = end
+        elif quote:
+            quote = None if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char.isspace() or char in ";&|<>)":
+            break
+        i += 1
+    return min(i, len(text))
+
+
+def _without_captures(segment: str) -> str:
+    """Drop leading assignments: ``X=$(cat .env)`` stores the read, unprinted.
+
+    What follows them stays: in ``X=$(pwd) cat .env`` the read is printed.
+    """
+    prefix = _CAPTURE_PREFIX_RE.match(segment)
+    position = prefix.end() if prefix else 0
+    start = position
+    while match := _ASSIGNMENT_RE.match(segment, position):
+        position = _word_end(segment, match.end())
+    return segment if position == start else segment[position:]
+
+
 def _dumps_environment(command: str) -> bool:
     for stages in _split_pipelines(command):
-        if _CAPTURE_RE.search("|".join(stages)):
-            continue
         for i, stage in enumerate(stages):
             if _stage_dumps_env(stage) and not _names_only_after(stages[i + 1 :]):
                 return True
@@ -476,7 +664,9 @@ def _grep_is_names_only(stage: str) -> bool:
     tokens = _command_tokens(stage)
     if not tokens or tokens[0] not in _GREP_COMMANDS:
         return False
-    parsed = _parse_grep(tokens[1:])
+    parsed = _parse_grep(tokens)
+    if tokens[0] == "rg" and {"--files", "--type-list"} & set(parsed.long_opts):
+        return True
     if set(parsed.letters) & (
         set("lcq") | ({"L"} if tokens[0] != "rg" else set())
     ) or any(
@@ -594,12 +784,112 @@ def _pattern_hits_values(g: _Grep, path: str) -> bool:
         return False  # grep cannot read it either
     value_lines = _value_lines(lines)
     for pattern in g.patterns:
-        regexes = _python_regexes(pattern, g.letters)
+        smart_case = "S" in g.letters and pattern == pattern.lower()
+        regexes = _python_regexes(pattern, g.letters + ("i" if smart_case else ""))
         if regexes is None:
             return True
         if any(rx.search(ln) for rx in regexes for ln in value_lines):
             return True
     return False
+
+
+def _segments_match(pattern: list[str], parts: list[str]) -> bool:
+    if not pattern:
+        return not parts
+    if pattern[0] == "**":
+        if len(pattern) == 1:
+            return bool(parts)
+        return any(_segments_match(pattern[1:], parts[i:]) for i in range(len(parts)))
+    return (
+        bool(parts)
+        and fnmatch.fnmatchcase(parts[0], pattern[0])
+        and _segments_match(pattern[1:], parts[1:])
+    )
+
+
+def _expand_braces(pattern: str) -> list[str]:
+    match = re.search(r"\{([^{}]*)\}", pattern)
+    if not match:
+        return [pattern]
+    before, after = pattern[: match.start()], pattern[match.end() :]
+    return [
+        expanded
+        for option in match.group(1).split(",")
+        for expanded in _expand_braces(before + option + after)
+    ]
+
+
+def _rg_glob_verdict(g: _Grep, path: str, cwd: str) -> bool | None:
+    """Whether rg's -g overrides select (True) or exclude (False) a path."""
+    is_dir = os.path.isdir(path)
+    relative = os.path.relpath(path, cwd)
+    for raw, ignore_case in reversed(g.globs):
+        excluded = raw.startswith("!")
+        name = relative.lower() if ignore_case else relative
+        for pattern in _expand_braces(raw.lower() if ignore_case else raw):
+            pattern = pattern.removeprefix("!")
+            if pattern.endswith("/") and not is_dir:
+                continue
+            pattern = pattern.rstrip("/")
+            parts = pattern.lstrip("/").split("/")
+            if "/" not in pattern:
+                parts = ["**", *parts]
+            if _segments_match(parts, name.split("/")):
+                return not excluded
+    if not is_dir and any(not raw.startswith("!") for raw, _ignore_case in g.globs):
+        return False
+    return None
+
+
+def _git_ignored(path: str) -> bool:
+    """Ask git, not rg: .ignore/.rgignore files are not modelled."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        return (
+            subprocess.run(
+                ["git", "check-ignore", "-q", "--no-index", "--", path],
+                cwd=os.path.dirname(path),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).returncode
+            == 0
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _rg_searches(g: _Grep, candidate: str, directory: str, cwd: str) -> bool:
+    """Whether a recursive rg opens a file, by its rules for each path level.
+
+    An override glob decides first. Without one, hidden paths need --hidden,
+    ignored paths need --no-ignore, and a file must pass the type filters.
+    """
+    unrestricted = g.letters.count("u")
+    hidden = unrestricted >= 2 or "." in g.letters or "--hidden" in g.long_opts
+    no_ignore = unrestricted >= 1 or bool(
+        {"--no-ignore", "--no-ignore-vcs"} & set(g.long_opts)
+    )
+    path = directory
+    for part in os.path.relpath(candidate, directory).split(os.sep):
+        path = os.path.join(path, part)
+        verdict = _rg_glob_verdict(g, path, cwd)
+        if verdict is False:
+            return False
+        if verdict:
+            continue
+        if part.startswith(".") and not hidden:
+            return False
+        if not no_ignore and _git_ignored(path):
+            return False
+        custom_types = any(o.startswith("--type-add") for o in g.long_opts)
+        if path == candidate and not custom_types:
+            types = {"toml", "all"} if part.endswith(".toml") else set()
+            if g.types and not types & set(g.types) or types & set(g.types_not):
+                return False
+    return True
 
 
 def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
@@ -616,7 +906,7 @@ def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
     if not tokens:
         return False
     is_grep = tokens[0] in _GREP_COMMANDS
-    g = _parse_grep(tokens[1:]) if is_grep else None
+    g = _parse_grep(tokens) if is_grep else None
     if g is not None:
         args = g.files
     else:
@@ -627,25 +917,11 @@ def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
         if _GLOB_CHARS_RE.search(arg):
             reached += [p for p in glob.glob(path) if _is_cred_path(p)]
     if g is not None:
+        is_rg = tokens[0] == "rg"
         recursive = (
-            (tokens[0] != "rg" and bool(set(g.letters) & set("rR")))
+            is_rg
+            or bool(set(g.letters) & set("rR"))
             or any(o.split("=")[0] == "--recursive" for o in g.long_opts)
-            or (
-                tokens[0] == "rg"
-                # rg skips hidden and gitignored files unless told both.
-                and (
-                    g.letters.count("u") >= 2
-                    or (
-                        ("." in g.letters or "--hidden" in g.long_opts)
-                        and (
-                            "u" in g.letters
-                            or bool(
-                                {"--no-ignore", "--no-ignore-vcs"} & set(g.long_opts)
-                            )
-                        )
-                    )
-                )
-            )
         )
         if recursive:
             includes, excludes, exclude_dirs = _grep_filters(g)
@@ -654,6 +930,10 @@ def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
                 if not os.path.isdir(directory):
                     continue
                 for cand in _recursive_candidates(directory):
+                    if is_rg:
+                        if _rg_searches(g, cand, directory, cwd):
+                            reached.append(cand)
+                        continue
                     name = os.path.basename(cand)
                     rel_dirs = os.path.relpath(os.path.dirname(cand), directory).split(
                         os.sep
@@ -715,8 +995,6 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
                     for possible in possible_cwds
                 }
                 possible_cwds.update(path for path in targets if os.path.isdir(path))
-            continue
-        if _CAPTURE_RE.search(segment):
             continue
         literal = bool(_CRED_FILE_RE.search(segment))
         for i, stage in enumerate(stages):
@@ -796,8 +1074,11 @@ def _substitution_end(text: str, start: int, level: int = 0) -> int | None:
     return None
 
 
-def _substitution_bodies(text: str) -> list[str]:
-    """Extract literal command substitutions, preserving quoted data as data."""
+def _substitution_bodies(text: str, heredoc: bool = False) -> list[str]:
+    """Extract literal command substitutions, preserving quoted data as data.
+
+    Quotes are ordinary characters in a heredoc body.
+    """
     bodies: list[str] = []
     quote, i = None, 0
     while i < len(text):
@@ -829,24 +1110,38 @@ def _substitution_bodies(text: str) -> list[str]:
                 continue
         elif char == quote:
             quote = None
-        elif quote is None and char in "'\"":
+        elif quote is None and char in "'\"" and not heredoc:
             quote = char
         i += 1
     return bodies
 
 
-def _printed_substitution_values(stage: str, cwd: str, level: int = 0) -> bool:
+def _drop_captures(command: str) -> str:
+    return ";".join(
+        _without_captures("|".join(stages)) for stages in _split_pipelines(command)
+    )
+
+
+def _printed_substitution_values(
+    stage: str, cwd: str, level: int = 0, heredocs: tuple[str, ...] = ()
+) -> bool:
     if level >= 32:
         return False
-    if re.match(r"^\s*\w+=\$\(", stage):
-        return False
+    stage = _without_captures(stage)
     tokens = _command_tokens(stage)
     if not tokens or tokens[0] not in _READERS | {"echo", "printf", "git", "gh"}:
         return False
     return any(
-        _prints_credential_values(body, cwd)
-        or _printed_substitution_values(body, cwd, level + 1)
-        for body in _substitution_bodies(stage)
+        _prints_credential_values(_drop_captures(body), cwd)
+        or any(
+            _printed_substitution_values(inner, cwd, level + 1)
+            for stages in _split_pipelines(_drop_captures(body))
+            for inner in stages
+        )
+        for body in [
+            *_substitution_bodies(stage),
+            *(b for text in heredocs for b in _substitution_bodies(text, True)),
+        ]
     )
 
 
@@ -856,16 +1151,11 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
         current_cwd = cwd or os.getcwd()
     except OSError:
         current_cwd = "/"
-    for match in _HEREDOC_RE.finditer(command):
-        if (
-            not match.group(2)
-            and not _leading_override(match.group(1), _READ_OVERRIDE_RE)
-            and _printed_substitution_values(match.group(0), current_cwd)
-        ):
-            return READ_REASON
+    command, bodies = _extract_heredocs(command.replace("\0", ""))
     command = _strip_prose(command)
     possible_cwds = {current_cwd}
-    for stages in _split_pipelines(command):
+    for marked_stages in _split_pipelines(command):
+        stages = [_HEREDOC_MARK_RE.sub("", stage) for stage in marked_stages]
         segment = "|".join(stages)
         if not segment.strip():
             continue
@@ -875,9 +1165,20 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
             return _XTRACE_REASON
         if _leading_override(stages[0], _READ_OVERRIDE_RE):
             continue
+        # Judge what runs besides captures such as X=$(cat .env | tail -1).
+        marked = _without_captures("|".join(marked_stages))
+        marked_stages = [
+            stage for pipeline in _split_pipelines(marked) for stage in pipeline
+        ]
+        stages = [_HEREDOC_MARK_RE.sub("", stage) for stage in marked_stages]
+        segment = "|".join(stages)
+        heredocs = [
+            tuple(bodies[int(n)] for n in _HEREDOC_MARK_RE.findall(stage))
+            for stage in marked_stages
+        ]
         if any(
             any(
-                _printed_substitution_values(stage, possible)
+                _printed_substitution_values(stage, possible, heredocs=heredocs[i])
                 for possible in possible_cwds
             )
             and not _names_only_after(stages[i + 1 :])
