@@ -7,7 +7,7 @@ harness wrote it, and labels the pass by the most mutating command:
     ship    — created or merged a PR (highest mutating signal)
     engage  — pushed code, posted a comment/review (lower mutating signal)
     observe — read-only pass; no mutating commands detected
-    unknown — no trajectory, or none of the agent's turns could be read
+    unknown — no trajectory, or what the agent ran could not be (fully) read
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 #   ship    — created or merged a PR (highest mutating signal)
 #   engage  — pushed code, posted a comment/review (lower mutating signal)
 #   observe — read-only pass; no mutating commands detected
-#   unknown — nothing the agent did could be read, so there is no evidence
+#   unknown — not enough of what the agent ran could be read to say "observe"
 #
 # Rules:
 #   - Only inspect agent-authored entries (CC type='assistant' or gptme
@@ -144,14 +144,17 @@ def _iter_bash_commands(lines: Iterable[str]) -> Iterator[str]:
 
 
 # Models write the code-mode object key either bare (``{cmd: ...}``) or
-# JSON-style (``{"cmd": ...}``), and the value double- or single-quoted.
+# JSON-style (``{"cmd": ...}``), and the value in any of the three quotes.
 _CODEX_CMD_RE = re.compile(
-    r"""\bcmd["']?\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+    r"""\bcmd["']?\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)""",
+    re.DOTALL,
 )
 
 # The call whose argument object holds the command that runs. A ``cmd`` key
 # anywhere else in the script (a comment, a data object) runs nothing.
 _CODEX_EXEC_CALL_RE = re.compile(r"exec_command\s*\(\s*\{")
+_CODEX_EXEC_NAME_RE = re.compile(r"(?<![\w$])exec_command(?![\w$])")
+_CODEX_BRACKET_ACCESS_RE = re.compile(r"""(["'`])exec_command\1\s*\]""")
 
 _SHELL_WRAPPERS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 _SHELL_INLINE_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
@@ -162,16 +165,21 @@ _SHELL_SEPARATORS_RE = re.compile(r"[;&|\r\n]+")
 
 def _codex_cmd_string(literal: str) -> str:
     """Decode the quoted ``cmd`` value found in code-mode JavaScript."""
-    if literal.startswith("'"):
-        return literal[1:-1].replace("\\'", "'").replace('\\"', '"')
+    if literal[0] in "'`":
+        body = literal[1:-1].replace("\\'", "'").replace('\\"', '"')
+        return body.replace("\\`", "`")
     try:
         return json.loads(literal)
     except json.JSONDecodeError:
         return literal[1:-1]
 
 
-def _codex_cmd_literals(source: str) -> Iterator[str]:
+def _codex_cmd_literals(source: str) -> Iterator[str | None]:
     """Yield each quoted ``cmd`` value in an ``exec_command({...})`` argument.
+
+    Yields ``None`` for a use of ``exec_command`` whose command is not written
+    there (``exec_command(args)``, ``exec_command({cmd})``): something ran, but
+    finding out what would take evaluating the script.
 
     Scans the JavaScript so that comments, and strings that merely contain the
     call, are not read as code. Inside the argument object, comments are
@@ -187,17 +195,22 @@ def _codex_cmd_literals(source: str) -> Iterator[str]:
             end = source.find("*/", i + 2)
             i = n if end < 0 else end + 2
         elif ch in "'\"`":
-            i = _js_string_end(source, i)
-        elif (
-            source.startswith("exec_command", i)
-            and not (i and (source[i - 1].isalnum() or source[i - 1] in "_$"))
-            and (call := _CODEX_EXEC_CALL_RE.match(source, i))
-        ):
-            start = call.end() - 1  # the opening brace
-            end, obj = _js_object_end(source, start)
-            for literal in _CODEX_CMD_RE.findall(obj):
-                yield _codex_cmd_string(literal)
+            end = _js_string_end(source, i)
+            if _CODEX_BRACKET_ACCESS_RE.match(source, i):  # tools["exec_command"]
+                yield None
             i = end
+        elif name := _CODEX_EXEC_NAME_RE.match(source, i):
+            call = _CODEX_EXEC_CALL_RE.match(source, i)
+            if call is None:
+                yield None
+                i = name.end()
+                continue
+            i, obj = _js_object_end(source, call.end() - 1)  # from the brace
+            literals = _CODEX_CMD_RE.findall(obj)
+            for literal in literals:
+                yield _codex_cmd_string(literal)
+            if not literals:
+                yield None
         else:
             i += 1
 
@@ -316,8 +329,10 @@ def _command_from_arg(cmd: object) -> str | None:
     return _SHELL_SEPARATORS_RE.sub(" ", " ".join(parts))
 
 
-def _iter_transcript_commands(messages: Iterable[Any]) -> Iterator[str]:
+def _iter_transcript_commands(messages: Iterable[Any]) -> Iterator[str | None]:
     """Yield shell commands from messages normalized by gptme-sessions.
+
+    ``None`` stands for a command that ran but could not be read.
 
     For trajectories :func:`_iter_bash_commands` finds nothing in: Grok Build,
     Codex and others keep their tool calls in a shape of their own.
@@ -354,10 +369,11 @@ def _has_native_assistant_entry(lines: Iterable[str]) -> bool:
     return False
 
 
-def _worker_commands(trajectory: Path) -> list[str] | None:
-    """Return the commands the agent ran, or ``None`` when no reader found a turn.
+def _worker_commands(trajectory: Path) -> Sequence[str | None]:
+    """Return the commands the agent ran, with ``None`` for each unread one.
 
-    An empty list means the agent's turns were read and none ran a command.
+    An empty list means the agent's turns were read and none ran a command. A
+    trajectory in which no agent turn was found counts as one unread command.
     """
     with trajectory.open(encoding="utf-8", errors="replace") as fh:
         lines = fh.readlines()
@@ -368,7 +384,7 @@ def _worker_commands(trajectory: Path) -> list[str] | None:
 
     messages = read_transcript(trajectory).messages
     if not any(message.role == "assistant" for message in messages):
-        return None
+        return [None]
     return list(_iter_transcript_commands(messages))
 
 
@@ -379,19 +395,20 @@ def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
     - ``"ship"``    — executed ``gh pr create`` or ``gh pr merge``
     - ``"engage"``  — pushed code or posted a PR/issue comment/review
     - ``"observe"`` — no mutating commands detected (read-only pass)
-    - ``"unknown"`` — no trajectory, or no agent turn in it could be read
+    - ``"unknown"`` — no trajectory, no agent turn in it could be read, or no
+      mutating command was found but at least one command could not be read
 
     Only inspects agent-authored trajectory entries to avoid false positives
     from injected prompt text.
     """
     if trajectory is None or not trajectory.is_file():
         return "unknown"
-    has_engage = False
+    has_engage = has_unread = False
     try:
-        commands = _worker_commands(trajectory)
-        if commands is None:
-            return "unknown"
-        for cmd in commands:
+        for cmd in _worker_commands(trajectory):
+            if cmd is None:
+                has_unread = True
+                continue
             # A separator inside quotes is data, not a new command.
             scannable = _without_quoted(cmd)
             if _WORKER_SHIP_CMD_RE.search(scannable):
@@ -403,7 +420,9 @@ def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
         # transcript may stop the caller from writing the session record.
         logger.warning("could not label %s", trajectory, exc_info=True)
         return "unknown"
-    return "engage" if has_engage else "observe"
+    if has_engage:
+        return "engage"
+    return "unknown" if has_unread else "observe"
 
 
 def augment_with_outcome_subtype(

@@ -236,6 +236,38 @@ def test_codex_code_mode_reads_a_quoted_cmd_key(tmp_path, source, label) -> None
     assert _label(tmp_path, _codex_exec_source(source)) == label
 
 
+@pytest.mark.parametrize(
+    ("source", "label"),
+    [
+        # The command is not written in the call: it ran, but was not read.
+        ('const a = {cmd: "git push"}; await tools.exec_command(a);', "unknown"),
+        (
+            'for (const cmd of ["gh pr create"]) await tools.exec_command({cmd});',
+            "unknown",
+        ),
+        ('await tools["exec_command"]({cmd: "git push"});', "unknown"),
+        ("await Promise.all(cmds.map(tools.exec_command));", "unknown"),
+        # A command that was read decides, whatever else is in the script.
+        (
+            'await tools.exec_command(a); await tools.exec_command({cmd: "git push"});',
+            "engage",
+        ),
+        # Template strings are read like the other quotes.
+        ("await tools.exec_command({cmd: `git push origin ${b}`});", "engage"),
+        ("await tools.exec_command({cmd: `cd x\ngh pr create`});", "ship"),
+        ("await tools.exec_command({cmd: `gh pr view ${n}`});", "observe"),
+        # Mentions that run nothing.
+        ("// tools.exec_command(a)\ntext(1);", "observe"),
+        ("text('tools.exec_command(a)');", "observe"),
+        ("text('exec_command'); my_exec_command(a);", "observe"),
+    ],
+)
+def test_a_code_mode_command_that_cannot_be_read_is_not_observe(
+    tmp_path, source, label
+) -> None:
+    assert _label(tmp_path, _codex_exec_source(source)) == label
+
+
 def test_an_unrecognised_trajectory_is_unknown(tmp_path) -> None:
     """No agent turn was read, which is not evidence of a read-only pass."""
     path = tmp_path / "trajectory.jsonl"
