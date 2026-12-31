@@ -559,6 +559,43 @@ def test_a_confirmed_brief_stays_delivered_after_an_unclean_disconnect(
     assert (tmp_path / "state/voice-calls/delivered/standup-1.json").is_file()
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_a_drop_keeps_only_the_confirmed_prefix_of_a_continuous_run(
+    run, tmp_path, short_lag, confirmed
+):
+    async def scenario(h):
+        async with h.call(stop=False) as client:
+            assert await h.schedule(wait_seconds=0) == "unconfirmed"
+            await _until(lambda: client.injected)
+            await client.speak_queued(BRIEF, seconds=3, audible=True)
+            await client.speak_queued(
+                "Anything else you want to know?", seconds=10, audible=True
+            )
+            # Media at 5 s confirms A, but B (queued behind it) is pending.
+            # Media at 1 s confirms neither; detection at 6 s is not evidence.
+            short_lag.now += 5 if confirmed else 1
+            await client.stream.send(
+                json.dumps({"event": "media", "media": {"payload": "/w=="}})
+            )
+            playback = h.server._live_calls._calls[0].is_playing.__self__
+            await _until(lambda: playback._last_media_at == short_lag.now)
+            short_lag.now += 1 if confirmed else 5
+            assert playback.is_delivery_pending()
+        outcome = "delivered" if confirmed else "not delivered"
+        assert json.loads(h.ended[0]["live_requests"]) == {"standup-1": outcome}
+        assert playback.cuts[-1].heard == int(confirmed)
+        assert playback.cuts[-1].partial == 0.0
+        if confirmed:
+            assert await h.schedule() == "delivered"
+        else:
+            _no_receipt(h, tmp_path)
+
+    run(scenario)
+    assert (
+        tmp_path / "state/voice-calls/delivered/standup-1.json"
+    ).is_file() == confirmed
+
+
 @pytest.mark.parametrize("next_reply", [False, True])
 def test_a_poll_after_estimated_playout_keeps_a_dropped_brief_owed(
     run, tmp_path, short_lag, next_reply
