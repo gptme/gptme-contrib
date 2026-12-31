@@ -338,7 +338,9 @@ def _means_otherwise(query: str, name: str) -> bool:
     # "sign in" for "Sign in or sign up": the label holds the whole request.
     quoted = _contains(n_words, label)
 
-    if not _NEGATIONS.isdisjoint(q_words + n_words):
+    # A note in brackets says nothing about the action: "Email (not required)".
+    unnoted = _words(re.sub(r"\([^()]*\)", " ", name)) or n_words
+    if not _NEGATIONS.isdisjoint(q_words + unnoted):
         # A negation is only ever part of a label ("click don't save"), which
         # may be followed by where it is ("click not now in the header").
         rest = label[len(n_words) :]
