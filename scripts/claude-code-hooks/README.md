@@ -541,7 +541,8 @@ include command text or file contents. Malformed payloads remain no-ops.
 A deliberate scoped read can prefix `AGENT_ALLOW_CREDENTIAL_READ=1` (the
 `BOB_ALLOW_CREDENTIAL_READ=1` alias is retained). A deliberate trace of a
 secret-free command can use `AGENT_ALLOW_XTRACE=1` or `BOB_ALLOW_XTRACE=1`.
-Overrides apply only to their command/pipeline, not a later command.
+An override applies only to its own command, not to a later one or to another
+stage of the same pipeline.
 
 ### Disposition of the former strict corpus
 

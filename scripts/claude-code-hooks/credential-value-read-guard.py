@@ -80,9 +80,11 @@ _SET_XTRACE_RE = re.compile(
 
 _XTRACEFD_RE = re.compile(r"\bBASH_XTRACEFD\b")
 
-_NAMES_ONLY_STAGE_RE = re.compile(
-    r"^\s*(?:cut\s+-d\s*['\"]?=['\"]?\s+-f\s*1(?![\d,\-])|wc\b"
-    r"|sed\s+(?:-E\s+)?['\"]s([/|#])=\.\*\1)"
+_NAMES_ONLY_SED_RE = re.compile(r"s([/|#])=\.\*\1[^&\\;\n/|#]*\1g?")
+
+# Output that a later pipeline stage never sees.
+_TO_TERMINAL_RE = re.compile(
+    r"(?<!\d)1?>\s*&\s*2\b|(?<!\d)1?>{1,2}\s*/dev/(?:stderr|tty|fd/2)\b"
 )
 
 _GREP_COMMANDS = {"grep", "egrep", "fgrep", "rg"}
@@ -501,6 +503,46 @@ def _parse_grep(argv: list[str]) -> _Grep:
     return g
 
 
+# Programs that run the command after their options, with the options that take
+# a separate value.
+_WRAPPERS = {
+    "builtin": set(),
+    "command": set(),
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "exec": {"-a"},
+    "ionice": {"-c", "--class", "-n", "--classdata"},
+    "nice": {"-n", "--adjustment"},
+    "nohup": set(),
+    "setsid": set(),
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt"}
+    | {"-C", "--close-from", "-D", "--chdir", "-T", "--command-timeout"},
+    "time": {"-f", "--format", "-o", "--output"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+}
+
+
+def _unwrapped(tokens: list[str]) -> list[str] | None:
+    """The command a wrapper runs, or None when ``tokens`` is not a wrapper call."""
+    name = os.path.basename(tokens[0])
+    if name not in _WRAPPERS:
+        return None
+    args = tokens[1:]
+    while args and args[0].startswith("-"):
+        option = args.pop(0)
+        if option == "--":
+            break
+        if name == "command" and option in {"-v", "-V"}:
+            return None  # describes the command instead of running it
+        if option in _WRAPPERS[name] and args:
+            args.pop(0)
+    if name == "timeout":
+        args = args[1:]
+    while args and re.match(r"^\w+=", args[0]):
+        args.pop(0)
+    return args or None
+
+
 def _command_tokens(stage: str) -> list[str] | None:
     try:
         lexer = shlex.shlex(stage, posix=True, punctuation_chars="()<>{}")
@@ -522,30 +564,10 @@ def _command_tokens(stage: str) -> list[str] | None:
         }:
             tokens = tokens[1:]
             continue
-        wrapper = os.path.basename(tokens[0])
-        if wrapper not in {"time", "timeout"}:
+        inner = _unwrapped(tokens)
+        if inner is None:
             break
-        args = tokens[1:]
-        while args and args[0].startswith("-"):
-            option = args.pop(0)
-            if option == "--":
-                break
-            if (
-                option
-                in {
-                    "-s",
-                    "--signal",
-                    "-k",
-                    "--kill-after",
-                    "-f",
-                    "--format",
-                    "-o",
-                    "--output",
-                }
-                and args
-            ):
-                args.pop(0)
-        tokens = args[1:] if wrapper == "timeout" and args else args
+        tokens = inner
     # Input redirection names an input operand; output redirection does not.
     operands = []
     skip_output = False
@@ -567,8 +589,6 @@ def _command_tokens(stage: str) -> list[str] | None:
 
 def _stage_reads_cred_file(stage: str) -> bool:
     """A grep pattern that mentions `.env` is not a read of `.env`."""
-    if not _CRED_FILE_RE.search(stage):
-        return False
     tokens = _command_tokens(stage)
     if not tokens:
         return False
@@ -654,7 +674,7 @@ def _without_captures(segment: str) -> str:
 def _dumps_environment(command: str) -> bool:
     for stages in _split_pipelines(command):
         for i, stage in enumerate(stages):
-            if _stage_dumps_env(stage) and not _names_only_after(stages[i + 1 :]):
+            if _stage_dumps_env(stage) and not _names_only_after(stages, i):
                 return True
     return False
 
@@ -774,6 +794,23 @@ def _value_lines(lines: list[str]) -> list[str]:
     return out
 
 
+def _prints_neighbours(g: _Grep) -> bool:
+    """True for context, whole-file and multiline modes."""
+    return bool(set(g.letters) & set("ABCzU0123456789")) or any(
+        option.partition("=")[0]
+        in {
+            "--context",
+            "--after-context",
+            "--before-context",
+            "--null-data",
+            "--multiline",
+            "--passthru",
+            "--passthrough",
+        }
+        for option in g.long_opts
+    )
+
+
 def _pattern_hits_values(g: _Grep, path: str) -> bool:
     """True when grep would print a NAME=value line of a credential file."""
     if g.pattern_file or "v" in g.letters or not g.patterns:
@@ -783,6 +820,8 @@ def _pattern_hits_values(g: _Grep, path: str) -> bool:
     except OSError:
         return False  # grep cannot read it either
     value_lines = _value_lines(lines)
+    if value_lines and _prints_neighbours(g):
+        value_lines = lines  # a match on any line can print a value beside it
     for pattern in g.patterns:
         smart_case = "S" in g.letters and pattern == pattern.lower()
         regexes = _python_regexes(pattern, g.letters + ("i" if smart_case else ""))
@@ -983,7 +1022,6 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
     cwd = cwd or os.getcwd()
     possible_cwds = {cwd}
     for stages in _split_pipelines(command):
-        segment = "|".join(stages)
         # `cd dir && grep -rn KEY .` resolves against dir, not the payload cwd.
         cd_tokens = _command_tokens(stages[0]) if len(stages) == 1 else None
         if cd_tokens and cd_tokens[0] in {"cd", "pushd"}:
@@ -996,17 +1034,16 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
                 }
                 possible_cwds.update(path for path in targets if os.path.isdir(path))
             continue
-        literal = bool(_CRED_FILE_RE.search(segment))
         for i, stage in enumerate(stages):
             tokens = _command_tokens(stage)
             if _find_prints_credential_values(stage) and not _names_only_after(
-                stages[i + 1 :]
+                stages, i
             ):
                 return True
             if not tokens or tokens[0] not in _READERS:
                 continue
             if not (
-                (literal and _stage_reads_cred_file(stage))
+                _stage_reads_cred_file(stage)
                 or any(
                     _stage_reaches_cred_file(stage, possible)
                     for possible in possible_cwds
@@ -1015,17 +1052,45 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
                 continue
             if _grep_is_names_only(stage):
                 continue
-            if _names_only_after(stages[i + 1 :]):
+            if _names_only_after(stages, i):
                 continue
             return True
     return False
 
 
-def _names_only_after(later_stages: list[str]) -> bool:
-    return any(
-        _NAMES_ONLY_STAGE_RE.search(later) or _grep_is_names_only(later)
-        for later in later_stages
-    )
+def _reduces_to_names(stage: str) -> bool:
+    """True when a filter stage prints only names or counts of its input."""
+    if _grep_is_names_only(stage):
+        return True
+    tokens = _command_tokens(stage)
+    if not tokens:
+        return False
+    args = tokens[1:]
+    if tokens[0] == "wc":
+        return True
+    if tokens[0] == "sed":
+        scripts = [a for a in args if a not in {"-E", "-r", "-e"}]
+        return len(scripts) == 1 and bool(_NAMES_ONLY_SED_RE.fullmatch(scripts[0]))
+    if tokens[0] == "cut":
+        text = " ".join(args)
+        text = re.sub(r"--delimiter[= ]|-d ", "-d", text)
+        text = re.sub(r"--fields[= ]|-f ", "-f", text)
+        return sorted(a for a in text.split() if a != "-s") == ["-d=", "-f1"]
+    return False
+
+
+def _names_only_after(stages: list[str], index: int) -> bool:
+    """True when what ``stages[index]`` prints is seen only as names or counts."""
+    for position, stage in enumerate(stages[index:]):
+        if position and _reduces_to_names(stage):
+            return True
+        tokens = _command_tokens(stage) or [""]
+        if _TO_TERMINAL_RE.search(stage) or (
+            tokens[0] == "tee"
+            and {"/dev/stderr", "/dev/tty", "/dev/fd/2"} & set(tokens[1:])
+        ):
+            return False
+    return False
 
 
 def _leading_override(stage: str, pattern: re.Pattern[str]) -> bool:
@@ -1159,12 +1224,16 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
         segment = "|".join(stages)
         if not segment.strip():
             continue
-        if _uses_xtrace(_strip_quoted_data(segment)) and not _leading_override(
-            stages[0], _XTRACE_OVERRIDE_RE
+        if any(
+            _uses_xtrace(_strip_quoted_data(stage))
+            and not _leading_override(stage, _XTRACE_OVERRIDE_RE)
+            for stage in stages
         ):
             return _XTRACE_REASON
-        if _leading_override(stages[0], _READ_OVERRIDE_RE):
-            continue
+        marked_stages = [
+            "true" if _leading_override(stage, _READ_OVERRIDE_RE) else marked
+            for stage, marked in zip(stages, marked_stages)
+        ]
         # Judge what runs besides captures such as X=$(cat .env | tail -1).
         marked = _without_captures("|".join(marked_stages))
         marked_stages = [
@@ -1181,7 +1250,7 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
                 _printed_substitution_values(stage, possible, heredocs=heredocs[i])
                 for possible in possible_cwds
             )
-            and not _names_only_after(stages[i + 1 :])
+            and not _names_only_after(stages, i)
             for i, stage in enumerate(stages)
         ):
             return READ_REASON

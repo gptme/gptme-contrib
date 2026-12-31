@@ -688,3 +688,92 @@ def test_apostrophes_outside_quotes_do_not_hide_later_commands() -> None:
     assert decision("echo a#b; cat .env")
     assert decision('echo "$(true && echo $(cat .env))"')
     assert decision('echo "$(true && echo $(grep -c KEY .env))"') is None
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "command",
+        "builtin",
+        "env",
+        "env -u HOME FOO=1",
+        "exec",
+        "nice -n 5",
+        "nohup",
+        "setsid",
+        "stdbuf -o0",
+        "stdbuf -o 0",
+        "sudo",
+        "sudo -u root",
+        "sudo env FOO=1 nice",
+    ],
+)
+def test_wrappers_do_not_change_what_is_read(wrapper: str) -> None:
+    assert decision(f"{wrapper} cat .env")
+    assert decision(f"{wrapper} cat app.py") is None
+    assert decision(f"{wrapper} grep -c KEY .env") is None
+
+
+def test_wrapper_lookups_and_bare_env() -> None:
+    assert decision("command -v cat .env") is None
+    assert decision("env")
+    assert decision("sudo env")
+    assert decision("env FOO=1")
+
+
+@pytest.mark.parametrize("name", ['.e""nv', '".e"nv', ".e\\nv", "'.env'"])
+def test_quoted_file_names_are_normalized(name: str) -> None:
+    assert decision(f"cat {name}")
+    assert decision(f"grep KEY {name}")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat .env | tee /dev/stderr | wc -l",
+        "cat .env 1>&2 | wc -l",
+        "cat .env >&2 | wc -l",
+        "cat .env > /dev/stderr | wc -l",
+        "cat .env | sed 's/=.*/&/'",
+        "cat .env | sed 's/=.*//;p'",
+        "cat .env | cut -d= -f1 --complement",
+        "cat .env | cut -d= -f1,2",
+        "cat .env | cut -d= -f2",
+        "AGENT_ALLOW_CREDENTIAL_READ=1 true | cat .env",
+        "AGENT_ALLOW_XTRACE=1 true | bash -x run.sh",
+    ],
+)
+def test_pipelines_that_still_print_values(command: str) -> None:
+    assert decision(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat .env | sort | cut -d= -f1",
+        "cat .env | cut -f1 -d=",
+        "cat .env | cut -d '=' -f 1 | sort",
+        "cat .env | cut --delimiter='=' --fields=1",
+        "cat .env 2>/dev/null | wc -l",
+        "cat .env 2>&1 | wc -l",
+        "cat .env | sed 's/=.*//'",
+        "cat .env | sed -E 's/=.*/=<set>/' | sort",
+        "cat .env | tee copy.txt | wc -l",
+        "AGENT_ALLOW_CREDENTIAL_READ=1 cat .env | sort",
+        "sort app.py | AGENT_ALLOW_CREDENTIAL_READ=1 cat .env",
+    ],
+)
+def test_reducing_and_overridden_pipelines_remain_allowed(command: str) -> None:
+    assert decision(command) is None
+
+
+@pytest.mark.parametrize(
+    "options",
+    ["-A3", "-B 1", "-C2", "-2", "--context=2", "--after-context 1", "-z", "-zi"],
+)
+def test_context_around_a_harmless_match_can_print_values(
+    options: str, tree: Path
+) -> None:
+    assert decision(f"grep -r {options} '^# a comment' .", tree)
+    assert decision(f"grep -r {options} 'not in any file' .", tree) is None
+    assert decision("grep -r '^# a comment' .", tree) is None
