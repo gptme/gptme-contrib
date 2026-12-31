@@ -15,6 +15,10 @@ Agent sessions generate trajectory files (.jsonl), session data dirs (tool-resul
 
 ## Defense-in-depth: hardlink backup
 ```bash
+# The destination must exist first: with several sources, cp fails with
+# "cp: target '<dir>': No such file or directory" and copies nothing.
+mkdir -p ~/data/trajectories/claude-code/
+
 # Hardlink trajectory files (zero extra disk while originals exist)
 cp -al ~/.claude/projects/*/*.jsonl ~/data/trajectories/claude-code/
 

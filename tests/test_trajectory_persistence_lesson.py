@@ -8,7 +8,7 @@ metadata that keeps it out of automated archival, and it must not lose the rule.
 import ast
 import importlib.util
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Set
 
 import pytest
 import yaml
@@ -74,6 +74,31 @@ def test_keeps_its_routing_frontmatter() -> None:
     assert meta["description"].startswith("Never delete or disable trajectory files")
 
 
+def _assigned_names(node: ast.AST) -> List[str]:
+    """Names bound by ``x = ...`` or ``x: T = ...``."""
+    if isinstance(node, ast.Assign):
+        return [t.id for t in node.targets if isinstance(t, ast.Name)]
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return [node.target.id]
+    return []
+
+
+def _assignment_value(node: ast.AST) -> ast.expr | None:
+    """Right-hand side of ``x = ...`` or ``x: T = ...``."""
+    if isinstance(node, ast.Assign | ast.AnnAssign):
+        return node.value
+    return None
+
+
+def _string_literals(node: ast.AST) -> Set[str] | None:
+    """String members of a set/list/tuple literal or ``set([...])`` call."""
+    if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "set":
+        node = node.args[0] if node.args else node
+    if isinstance(node, ast.Set | ast.List | ast.Tuple):
+        return {e.value for e in node.elts if isinstance(e, ast.Constant)}
+    return None
+
+
 def test_confound_note_stays_an_allowed_frontmatter_field() -> None:
     """validate.py must keep accepting the field the archival suppressor reads."""
     source = (
@@ -86,20 +111,14 @@ def test_confound_note_stays_an_allowed_frontmatter_field() -> None:
     ).read_text(encoding="utf-8")
     allowed = None
     for node in ast.walk(ast.parse(source)):
-        if not isinstance(node, ast.Assign):
+        if "allowed_fields" not in _assigned_names(node):
             continue
-        if not any(
-            isinstance(target, ast.Name) and target.id == "allowed_fields"
-            for target in node.targets
-        ):
-            continue
-        if isinstance(node.value, ast.Set):
-            allowed = {
-                element.value
-                for element in node.value.elts
-                if isinstance(element, ast.Constant)
-            }
-    assert allowed is not None, "allowed_fields set not found in validate.py"
+        value = _assignment_value(node)
+        assert value is not None
+        allowed = _string_literals(value)
+    assert (
+        allowed is not None
+    ), "allowed_fields not found as a literal string collection in validate.py"
     assert "confound_note" in allowed
 
 
@@ -117,3 +136,22 @@ def test_keeps_its_rule_and_a_live_link(hook: Any) -> None:
     # Headroom, not just fitting alone: the old 8.5 KB text left none, which is
     # why any higher-ranked lesson pushed it out (gptme-contrib#4264).
     assert len(body.encode()) < hook.DEFAULT_EVENT_BYTE_BUDGET - 4000
+
+
+def test_allowed_fields_scan_accepts_annotated_and_set_call_shapes() -> None:
+    """The contract is "validate.py accepts the field", not its AST shape."""
+    for source in (
+        'allowed_fields = {"confound_note"}',
+        'allowed_fields: set[str] = {"confound_note"}',
+        "allowed_fields = set(['confound_note'])",
+        'allowed_fields = {"status", "confound_note"}',
+    ):
+        allowed = None
+        for node in ast.walk(ast.parse(source)):
+            if "allowed_fields" not in _assigned_names(node):
+                continue
+            value = _assignment_value(node)
+            assert value is not None
+            allowed = _string_literals(value)
+        assert allowed is not None, source
+        assert "confound_note" in allowed, source
