@@ -275,97 +275,82 @@ _FILLER_WORDS = frozenset(
 )
 
 
-# "log in" and "log out" share their only identifying word: the particle after it
-# says which of the two is meant.
-_PARTICLES = {"in": "in", "into": "in", "on": "on", "onto": "on"} | {
-    p: p for p in ("out", "off", "up", "down")
-}
-_OPPOSITES = (("in", "out"), ("on", "off"), ("up", "down"))
+# A string request names one element. These two word groups turn a shared label
+# into another action, so they are compared exactly instead of interpreted.
+_DIRECTIONS = frozenset({"out", "off", "up", "down"})
+_NEGATIONS = frozenset(
+    {"not", "no", "nor", "never", "cannot", "without", "except", "avoid", "instead"}
+    # Apostrophes are dropped by _words, so these cover both spellings.
+    | {"dont", "cant", "wont", "isnt", "doesnt", "didnt", "shouldnt", "mustnt"}
+    | {"arent", "wasnt", "werent", "wouldnt", "couldnt", "neednt", "hasnt"}
+    | {"havent", "hadnt"}
+)
 # Words that only say "act on this": "click up" has no verb of its own, "check out" has.
 _POINTING_WORDS = frozenset({"click", "press", "tap", "select", "choose", "hover"})
-_CLAUSE_END = re.compile(r"[.,;:!?\n]|\b(?:but|then)\b", re.IGNORECASE)
-# "not"/"never"/"cannot" plus every -n't contraction (don't, can't, won't,
-# shouldn't, isn't): they all mean the same to the reader.
-_NEGATION = re.compile(r"\b(?:not|never|cannot|dont|\w+n['’]t)\b", re.IGNORECASE)
 
 
 def _words(text: str) -> list[str]:
-    return [t.lower() for t in re.findall(r"\w+", text)]
+    return re.findall(r"\w+", re.sub(r"(?<=\w)['’](?=\w)", "", text.lower()))
 
 
-def _particles_by_word(words: list[str]) -> dict[str, set[str]]:
-    """The particles that directly follow each word: ``{"log": {"in"}}``."""
-    found: dict[str, set[str]] = {}
-    skip = _FILLER_WORDS | _ROLE_WORDS | _PARTICLES.keys()
-    for word, after in zip(words, words[1:]):
-        if after in _PARTICLES and word not in skip:
-            found.setdefault(word, set()).add(_PARTICLES[after])
-    return found
+def _contains(words: list[str], phrase: list[str]) -> bool:
+    n = len(phrase)
+    return n > 0 and any(words[i : i + n] == phrase for i in range(len(words) - n + 1))
 
 
-def _negated_words(text: str) -> set[str]:
-    """What each negation in ``text`` is about, looked for in its own clause.
-
-    These are the identifying words ("do not delete the file"), else the
-    action words that can be labels ("don't press enter"). A negation without
-    either gives "" when the text asks for nothing before it ("do not click the
-    button"), and nothing when it does ("click Save, not the link").
-    """
-    generic = _FILLER_WORDS | _ROLE_WORDS | _POINTING_WORDS
-    found = set()
-    for m in _NEGATION.finditer(text):
-        clause = _words(_CLAUSE_END.split(text[m.end() :], maxsplit=1)[0])
-        labels = [w for w in clause if w not in generic]
-        named = [w for w in labels if w not in _ACTION_WORDS]
-        if labels:
-            found.update(named or labels)
-        elif set(_words(text[: m.start()])) <= _FILLER_WORDS | {"do"}:
-            found.add("")
-    return found
+def _requested_label(words: list[str]) -> list[str]:
+    """``words`` without "please click the" before and "button" after the label."""
+    lead = _POINTING_WORDS | {"please", "on", "the", "a", "an"}
+    start, end = 0, len(words)
+    while start < end and words[start] in lead:
+        start += 1
+    while end > start and words[end - 1] in _ROLE_WORDS:
+        end -= 1
+    return words[start:end]
 
 
 def _means_otherwise(query: str, name: str) -> bool:
-    """True when the shared words of ``query`` and ``name`` mean another action.
+    """True unless ``query`` and ``name`` agree on negation and direction.
 
-    That is "log in" for "Log out", "sign in" for "Sign up", "turn notifications
-    off" for "Turn on notifications", "check out" for "Log out", and "do not
-    delete" for "Delete". A particle that only says where ("sign in on the
-    page") is no contradiction.
+    This does not parse sentences. An exclusion ("Save, not the link"), or an
+    "out", "off", "up" or "down" the name lacks, is refused, never guessed at.
     """
     q_words, n_words = _words(query), _words(name)
-    q_negated, n_negated = _negated_words(query), _negated_words(name)
-    if "" in q_negated - n_negated or any(
-        w in q_words and w in n_words for w in q_negated ^ n_negated
+    label = _requested_label(q_words)
+    # "sign in" for "Sign in or sign up": the label holds the whole request.
+    quoted = _contains(n_words, label)
+
+    if not _NEGATIONS.isdisjoint(q_words + n_words):
+        # A negation is only ever part of a label ("click don't save"), which
+        # may be followed by where it is ("click not now in the header").
+        rest = label[len(n_words) :]
+        placed = (
+            label[: len(n_words)] == n_words
+            and set(rest[:1]) <= _FILLER_WORDS | _ROLE_WORDS
+            and _NEGATIONS.isdisjoint(rest)
+        )
+        return _NEGATIONS.isdisjoint(label) or not (quoted or placed)
+
+    q_directions, n_directions = _DIRECTIONS & set(q_words), _DIRECTIONS & set(n_words)
+    if q_directions != n_directions:
+        return not quoted or (_DIRECTIONS | {"in", "on"}).isdisjoint(label)
+    if (
+        n_directions
+        and not set(q_words) <= _DIRECTIONS | _POINTING_WORDS | _FILLER_WORDS
     ):
-        return True
-    q_by_word, n_by_word = _particles_by_word(q_words), _particles_by_word(n_words)
-    for word in q_by_word.keys() & n_by_word.keys():
-        asked, named = q_by_word[word], n_by_word[word]
-        # Only login verbs use "in" and "on" interchangeably, not "turn in/on".
-        if not asked & named and (
-            (asked | named) - {"in", "on"} or word not in {"log", "sign"}
-        ):
+        # "check out" for "Log out": the same direction of another verb.
+        first = min(i for i, w in enumerate(n_words) if w in _DIRECTIONS)
+        if first and set(n_words[:first]).isdisjoint(q_words):
             return True
-    # Only the particle is shared: then the verbs before it must not differ.
-    if not set(q_words) & set(n_words) - _FILLER_WORDS - _ROLE_WORDS - (
-        _PARTICLES.keys() | _POINTING_WORDS
-    ):
-        for particle in ("out", "off", "up", "down"):
-            q_verbs, n_verbs = (
-                {w for w, after in by_word.items() if particle in after}
-                - _POINTING_WORDS
-                for by_word in (q_by_word, n_by_word)
-            )
-            if q_verbs and n_verbs:
+
+    # "in" and "on" mostly say where, so they only count right after a shared
+    # verb: "turn on" is not "Turn in assignment". For logins they are the same.
+    for verb, after in zip(n_words, n_words[1:]):
+        if after in ("in", "on") and verb not in {"log", "sign"} | _FILLER_WORDS:
+            other = "on" if after == "in" else "in"
+            if _contains(q_words, [verb, other]):
                 return True
-    # Compare action-bound particles, not location prepositions after fillers
-    # or other particles ("turn notifications off on this page").
-    q_all = {p for particles in q_by_word.values() for p in particles}
-    n_all = {p for particles in n_by_word.values() for p in particles}
-    return not q_all & n_all and any(
-        (a in q_all and b in n_all) or (b in q_all and a in n_all)
-        for a, b in _OPPOSITES
-    )
+    return False
 
 
 def _act_target_matches(
@@ -383,27 +368,6 @@ def _act_target_matches(
     and exactly one element has that role. A name that says the opposite of the
     request ("Log out" for "log in") never matches.
     """
-    # A trailing contrast names an excluded label in full: "Save, not Save as
-    # draft" must not negate every occurrence of "Save". Match the affirmative
-    # clause on its own, after refusing that excluded label. A fully named affirmative
-    # label distinguishes "Save as draft, not Save"; otherwise an exclusion also
-    # bars longer labels containing all its words. Leave other
-    # negations (including role-only exclusions) to the conservative check below.
-    contrast = re.split(
-        r"(?:[,;]|\bbut)\s+not\s+", query.rstrip(".!? \t\r\n"), maxsplit=1, flags=re.I
-    )
-    if len(contrast) == 2 and not _CLAUSE_END.search(contrast[1]):
-        generic = _FILLER_WORDS | _ROLE_WORDS | _POINTING_WORDS
-        excluded = [w for w in _words(contrast[1]) if w not in generic]
-        if excluded:
-            name_words = [w for w in _words(element["name"]) if w not in generic]
-            affirmative = [w for w in _words(contrast[0]) if w not in generic]
-            if name_words == excluded or (
-                set(excluded) <= set(name_words)
-                and not set(name_words) <= set(affirmative)
-            ):
-                return False
-            query = contrast[0]
     if _means_otherwise(query, element["name"]):
         return False
     q_tokens = {t.lower() for t in re.findall(r"\w+", query)}
@@ -649,9 +613,15 @@ def browser_act(
             None,
         )
         if named is None:
+            message = f"no elements matched: {action_or_observed!r}"
+            if not _NEGATIONS.isdisjoint(_words(reobserve_query)):
+                message += (
+                    "; exclusions are not supported, name only the element to act"
+                    " on or pass one from browser_observe()"
+                )
             return ActResult(
                 success=False,
-                message=f"no elements matched: {action_or_observed!r}",
+                message=message,
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
         best = _to_observation(action_or_observed, named)

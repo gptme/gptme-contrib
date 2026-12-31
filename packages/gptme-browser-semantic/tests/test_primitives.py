@@ -763,13 +763,14 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         # A shared particle alone does not name the element.
         ('- button "Log out" [ref=e1]\n', "click check out"),
         ('- button "Check out" [ref=e1]\n', "log out"),
+        ('- button "Log out of account" [ref=e1]\n', "check out account"),
         # A negated word is not a request for it.
         ('- button "Delete" [ref=e1]\n', "do not delete"),
         # Every identifying word in a negated clause stays excluded.
         ('- button "File" [ref=e1]\n', "don't delete the file"),
         ('- button "Account" [ref=e1]\n', "do not delete the account"),
         ('- button "Project" [ref=e1]\n', "never delete the project"),
-        # Every -n't contraction carries the same negation.
+        # Contractions, with either apostrophe or none.
         ('- button "File" [ref=e1]\n', "dont delete the file"),
         ('- button "File" [ref=e1]\n', "can't delete the file"),
         ('- button "File" [ref=e1]\n', "won't delete the file"),
@@ -807,6 +808,50 @@ def test_act_string_form_refuses_unnamed_element(
 
 
 @pytest.mark.parametrize(
+    "instruction",
+    [
+        "click Save, not the link",
+        "click Save, not Save as draft",
+        "click Save as draft but not Save",
+        "click Save instead of Save as draft",
+        "don't press enter, click save",
+        "click save, not now",
+        "scroll down and click sign in",
+        "turn notifications off with the toggle on this page",
+        "log out and sign in",
+    ],
+)
+def test_browser_act_refuses_an_exclusion_or_unmatched_direction(
+    monkeypatch: pytest.MonkeyPatch, instruction: str
+) -> None:
+    # The string form names one element; it never works out which of two is meant,
+    # not even when the wanted one is on the page (#4300 review).
+    stub = BrowserStub(
+        [
+            '- link "Save" [ref=e1]\n- button "Save" [ref=e2]\n'
+            '- button "Save as draft" [ref=e3]\n- button "Sign in" [ref=e4]\n'
+            '- button "Turn on notifications" [ref=e5]\n- button "Not now" [ref=e6]\n'
+        ]
+    )
+    _wire_stub(stub, monkeypatch)
+    result = browser_act(instruction, retry_on_stale=False)
+    assert not result.success
+    assert stub.clicks == []
+    assert stub.fills == []
+
+
+def test_browser_act_says_that_an_exclusion_is_not_supported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub = BrowserStub(['- button "Save" [ref=e1]\n'])
+    _wire_stub(stub, monkeypatch)
+    excluded = browser_act("click Save, not the link", retry_on_stale=False)
+    assert "exclusions are not supported" in excluded.message
+    absent = browser_act("click Cancel", retry_on_stale=False)
+    assert "exclusions" not in absent.message
+
+
+@pytest.mark.parametrize(
     ("snapshot", "instruction", "selector"),
     [
         # A role-only request naming the page's only button.
@@ -823,9 +868,8 @@ def test_act_string_form_refuses_unnamed_element(
             "click log in",
             "[ref=e2]",
         ),
-        # A particle that says where, or belongs to another word, is no conflict.
+        # "in" and "on" usually say where.
         ('- button "Sign in" [ref=e1]\n', "sign in on this page", "[ref=e1]"),
-        ('- button "Sign in" [ref=e1]\n', "scroll down and click sign in", "[ref=e1]"),
         ('- button "Log out" [ref=e1]\n', "click log out in the header", "[ref=e1]"),
         ('- button "Log on" [ref=e1]\n', "click log in", "[ref=e1]"),
         ('- button "Log in" [ref=e1]\n', "click log on", "[ref=e1]"),
@@ -834,69 +878,24 @@ def test_act_string_form_refuses_unnamed_element(
         ('- link "Open in new tab" [ref=e1]\n', "click new tab", "[ref=e1]"),
         ('- button "Move up" [ref=e1]\n', "click up", "[ref=e1]"),
         ('- button "Check out" [ref=e1]\n', "check out my cart", "[ref=e1]"),
-        # A negation is matched by the same one, and only bars what it negates.
+        # A negation that is part of the label.
         ('- button "Don\'t save" [ref=e1]\n', "click don't save", "[ref=e1]"),
         ('- button "Not now" [ref=e1]\n', "click not now", "[ref=e1]"),
+        # A negated label may say where it is.
+        ('- button "Not now" [ref=e1]\n', "click not now in the header", "[ref=e1]"),
         (
-            '- button "Cancel" [ref=e1]\n- button "Save" [ref=e2]\n',
-            "click save, not cancel",
-            "[ref=e2]",
+            '- button "Don\'t save" [ref=e1]\n',
+            "press the don’t save button on this page",
+            "[ref=e1]",
         ),
-        # A trailing exclusion names the whole variant, not its shared verb.
+        # The request is one whole part of a longer label.
+        ('- link "Sign in or sign up" [ref=e1]\n', "click sign in", "[ref=e1]"),
+        ('- link "Sign up for free" [ref=e1]\n', "click sign up", "[ref=e1]"),
         (
-            '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
-            "click Save, not Save as draft",
-            "[ref=e2]",
+            '- button "Turn on notifications" [ref=e1]\n',
+            "turn notifications on in the settings",
+            "[ref=e1]",
         ),
-        (
-            '- button "Save" [ref=e1]\n- button "Save as draft" [ref=e2]\n',
-            "click Save as draft, not Save",
-            "[ref=e2]",
-        ),
-        # Descriptors and action verbs do not hide an explicitly named variant.
-        *[
-            (
-                '- button "Save" [ref=e1]\n- button "Save as draft" [ref=e2]\n',
-                instruction,
-                "[ref=e2]",
-            )
-            for instruction in (
-                "hit Save as draft, not Save",
-                "use Save as draft, not Save",
-                "submit Save as draft, not Save",
-                "click the blue Save as draft button, not Save",
-                "click the green Save as draft button, not Save",
-                "hit Save as draft; not Save",
-                "hit Save as draft but not Save",
-                "click Save as draft, not Save.",
-                "click Save as draft; not Save!",
-                "click Save as draft but not Save?",
-            )
-        ],
-        ('- button "Save" [ref=e1]\n', "click Save, not Save as draft", "[ref=e1]"),
-        (
-            '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
-            "click Save, not Save as draft.",
-            "[ref=e2]",
-        ),
-        (
-            '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
-            "click Save; not Save as draft",
-            "[ref=e2]",
-        ),
-        (
-            '- button "Save as draft" [ref=e1]\n- button "Save" [ref=e2]\n',
-            "click Save but not Save as draft",
-            "[ref=e2]",
-        ),
-        (
-            '- button "Sign out" [ref=e1]\n- button "Sign in" [ref=e2]\n',
-            "click Sign in, not Sign out",
-            "[ref=e2]",
-        ),
-        ('- button "Save" [ref=e1]\n', "click Save, not the link", "[ref=e1]"),
-        ('- button "Save" [ref=e1]\n', "click Save, not the other button", "[ref=e1]"),
-        ('- button "Save" [ref=e1]\n', "don't press enter, click save", "[ref=e1]"),
         # The role boost ranks the unrelated button first; act skips to the
         # element the request names.
         (

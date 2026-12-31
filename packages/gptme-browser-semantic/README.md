@@ -99,6 +99,10 @@ state = browser_extract()                       # ExtractResult; .data is the AR
      element's name share an identifying word and one covers the other, or a role-only query with one element of that role).
      It fails rather than act on an unrelated element, or on one that says the
      opposite ("Log out" for "log in", "Delete" for "do not delete").
+     The string form names one element and is not a sentence parser. It refuses
+     exclusions ("click Save, not the link"), and requests whose "out", "off",
+     "up" or "down" is not in the element's name ("scroll down and click sign
+     in"). For those, choose from `browser_observe()` and use form 2.
   2. `browser_act(observed)` — dispatches a previously observed selector.
 
   `method` overrides the inferred action: `click`, `fill`, `select`, `hover`,
