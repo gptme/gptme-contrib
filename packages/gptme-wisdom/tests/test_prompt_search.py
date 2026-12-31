@@ -35,7 +35,11 @@ def db(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
         for i in range(request.param):
             # Everyday words are everywhere; a few chunks mention a stray one.
             stray = "The weather was fine." if i % 40 == 0 else ""
-            idx.add(_doc(f"In this part {i} we show how to write a file. {stray}", f"Part {i}"))
+            idx.add(
+                _doc(
+                    f"In this part {i} we show the reader how to write a file. {stray}", f"Part {i}"
+                )
+            )
     return path
 
 
@@ -55,6 +59,7 @@ def _search(db: Path, prompt: str) -> str:
         "Why does my program deadlock when two threads acquire locks?",
         "Help me fix a deadlock between two threads",
         "explain deadlock",
+        "explain deadlock: myLockMgr, load_cfg, src/vmtool.c",
         "Hi! "
         + "I have been looking at this for hours and hope you can help. " * 40
         + "Two threads deadlock: each wants to acquire a lock the other holds.",

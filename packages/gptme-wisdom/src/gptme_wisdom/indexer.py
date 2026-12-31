@@ -21,6 +21,9 @@ DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "gptme" / "wisdom.db"
 _FTS_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
 
 
+# snake_case, camelCase, file.py, a/path: names from the user's code, which no
+# book can be expected to contain.
+_IDENTIFIER_RE = re.compile(r"[^\W_]_+[^\W_]|[a-z][A-Z]|[^\W_][./:][^\W_]")
 # How much of a prompt's weight a chunk must hold to be about its topic. Set by
 # comparing prompts on and off the topic of the curated books.
 _MIN_PROMPT_SHARE = 0.4
@@ -190,8 +193,15 @@ class BookIndex:
         holds all of them. So any term can match and BM25 ranks the result. To
         keep a stray word in an unrelated prompt from pulling in a passage, a
         chunk must hold a good part of the prompt's weight, where a term weighs
-        more the rarer it is in this index.
+        more the rarer it is in this index. An unknown word ("Lund") counts too,
+        as a sign of another topic. The user's own identifiers do not.
         """
+        identifiers = {
+            t.lower()
+            for word in prompt.split()
+            if _IDENTIFIER_RE.search(word)
+            for t in _query_terms(word)
+        }
         total = self.count()
         weights: dict[str, float] = {}
         chunks_with: dict[str, list[int]] = {}
@@ -202,6 +212,8 @@ class BookIndex:
                     "SELECT rowid FROM books_fts WHERE books_fts MATCH ?", (f'"{term}"',)
                 )
             ]
+            if not chunks and term in identifiers:
+                continue
             weights[term] = (
                 math.log(1 + total / (len(chunks) + 0.5)) if len(chunks) < total / 2 else 0.0
             )
