@@ -454,9 +454,9 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
     to = headers["From"]
     lower_headers = {key.lower(): value for key, value in headers.items()}
     reply_to_header = lower_headers.get("reply-to", "")
-    # The folder decides, not From: a received mail can forge our address, and
-    # must not get to choose who the reply goes to.
-    is_sent = email._find_message_folder(message_id) == "sent"
+    # Not decided by From: a received mail can forge our address, and must not
+    # get to choose who the reply goes to.
+    is_sent = email.is_sent_mail(message_id)
     if is_sent:
         recipients = [lower_headers.get(name, "").strip() for name in ("to", "cc")]
         to = ", ".join(value for value in recipients if value)

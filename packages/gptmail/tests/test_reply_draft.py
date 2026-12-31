@@ -65,6 +65,21 @@ def test_a_follow_up_goes_to_the_people_the_mail_went_to(
     assert "send-audit" not in body
 
 
+def test_a_follow_up_to_an_archived_sent_mail(workspace: Path) -> None:
+    email = AgentEmail(str(workspace))
+    path = workspace / "email" / "sent" / email._format_filename(MESSAGE_ID)
+    path.write_text(
+        f"From: bob@agent.org\nTo: erik@x.com\nMessage-ID: {MESSAGE_ID}\n\nWhich day?\n{AUDIT}"
+    )
+    email._record_local_send(path)
+    email.archive(MESSAGE_ID)
+    result = CliRunner().invoke(gptmail_cli.cli, ["reply", MESSAGE_ID, "Any news?"])
+    assert result.exit_code == 0, result.output
+    to_line, body = _draft(workspace)
+    assert to_line == "To: erik@x.com"
+    assert "send-audit" not in body
+
+
 def test_a_sent_mail_without_a_recipient_is_an_error(workspace: Path) -> None:
     result = _reply(workspace, "sent", "From: bob@agent.org", "To: undisclosed-recipients:;")
     assert result.exit_code == 1
@@ -72,10 +87,12 @@ def test_a_sent_mail_without_a_recipient_is_an_error(workspace: Path) -> None:
     assert not list((workspace / "email" / "drafts").iterdir())
 
 
+@pytest.mark.parametrize("folder", ["inbox", "archive"])
 def test_a_received_mail_that_forges_our_address_does_not_choose_the_recipient(
-    workspace: Path,
+    workspace: Path, folder: str
 ) -> None:
-    result = _reply(workspace, "inbox", "From: bob@agent.org", "To: attacker@evil.example")
+    headers = ["From: bob@agent.org", "To: attacker@evil.example"]
+    result = _reply(workspace, folder, *headers, body="Hi\n" + AUDIT)
     assert result.exit_code == 0, result.output
     assert _draft(workspace)[0] == "To: bob@agent.org"
 
