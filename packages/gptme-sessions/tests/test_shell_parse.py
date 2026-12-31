@@ -244,6 +244,12 @@ class TestHasGitPushCommand:
 
 
 class TestCommandRepoDir:
+    @pytest.fixture(autouse=True, params=[True, False], ids=["tree-sitter", "regex"])
+    def parser(self, request, monkeypatch):
+        if request.param and not shell_parse._TREE_SITTER_AVAILABLE:
+            pytest.skip("tree-sitter-bash not installed")
+        monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", request.param)
+
     """Which directory a commit/push command runs in."""
 
     @pytest.mark.parametrize(
@@ -273,6 +279,13 @@ class TestCommandRepoDir:
             ("git -C $(cat dir) push origin HEAD", "/w", None),
             ("git -c a=b -C $(cat dir) commit -m x", "/w", None),
             ("git -C `cat dir` commit -m x", "/w", None),
+            ("git --git-dir=$(cat dir) commit -m x", "/w", None),
+            ("git --git-dir $(cat dir) push", "/w", None),
+            ("git -c a=$(cat dir) commit -m x", "/w", None),
+            ("timeout 60 git -C $(cat dir) commit -m x", "/w", None),
+            ('git -c "a=$(pwd)" commit -m x', "/w", None),
+            ("git -c 'a=$(pwd)' commit -m x", "/w", "/w"),
+            ('git -C "$(cat dir)" push', "/w", None),
             ("git -C $(cat dir) status", "/w", "/w"),
             ("git -C $(cat dir) commit --dry-run", "/w", "/w"),
         ],
@@ -307,6 +320,9 @@ class TestCommandRepoDir:
             "cd /b\ncat > n <<'EOF'\ncd /a\nEOF\ngit commit -m x",
             # A preview lands nothing, so its directory does not count.
             "git commit --dry-run; cd /b; git commit -m x",
+            # Neither does a question about the git directory, or clearing it.
+            "cd /b && git rev-parse --git-dir >/dev/null && git commit -m x",
+            "unset GIT_DIR GIT_WORK_TREE; cd /b; git commit -m x",
         ],
     )
     def test_repo_dir_is_where_the_commit_runs(self, cmd):
@@ -318,6 +334,9 @@ class TestCommandRepoDir:
             "pushd /b && git commit -m x",
             "cd - && git commit -m x",
             "GIT_DIR=/b/.git git commit -m x",
+            "unset GIT_DIR; GIT_DIR=/b/.git git commit -m x",
+            "unset X\nGIT_DIR=/b/.git git commit -m x",
+            "git --work-tree /b -C /c push",
             "git --git-dir=/b/.git --work-tree=/b commit -m x",
             "env -C /b git commit -m x",
             "bash -c 'cd /b && git commit -m x'",
@@ -340,6 +359,12 @@ class TestCommandRepoDir:
         assert command_repo_dir("cd /b && git commit -m x; cd /c && git commit -m y", "/a") is None
         # Two commits in the same repository resolve to that one directory.
         assert command_repo_dir("cd /b && git commit -m x; git commit -m y", "/a") == "/b"
+
+
+def test_moved_names_still_import_from_shell_parse():
+    assert shell_parse.command_repo_dir is command_repo_dir
+    assert shell_parse.shell_cwd_at is shell_cwd_at
+    assert not hasattr(shell_parse, "no_such_name")
 
 
 class TestShellCwdAt:

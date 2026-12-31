@@ -1832,3 +1832,12 @@ def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
         out.append(c)
         i += 1
     return "".join(out)
+
+
+def __getattr__(name: str) -> Any:
+    """``shell_cwd_at`` and ``command_repo_dir`` moved; kept for old importers."""
+    if name in ("command_repo_dir", "shell_cwd_at"):
+        from . import shell_dirs  # it imports this module
+
+        return getattr(shell_dirs, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
