@@ -171,6 +171,51 @@ def _setup_coordination(
     return agent_id, db_path, str(system_prompt)
 
 
+AGENT_TYPE_INSTRUCTIONS: dict[str, str] = {
+    "general": "",
+    "explore": (
+        "Mode: explore (read-only). Investigate the codebase and gather information "
+        "without modifying files or committing changes. Report your findings clearly."
+    ),
+    "plan": (
+        "Mode: plan (read-only). Analyze the task and produce a concrete implementation "
+        "plan without modifying files or committing changes."
+    ),
+    "execute": (
+        "Mode: execute. Implement the requested changes, verify them with tests, "
+        "and summarize what you changed."
+    ),
+}
+
+
+#: Prompt note for read-only modes that also take part in coordination. Claude's
+#: plan mode makes the agent decline state-changing Bash commands, which would
+#: silently drop it off the coordination bus.
+_COORDINATION_READONLY_NOTE = (
+    "Read-only mode note: the `coordination` CLI is the agent bus, not a file "
+    "edit — it writes only to the coordination database. Running `coordination` "
+    "commands is allowed, including announce, claim, complete, inbox, and status; "
+    "all other work stays read-only."
+)
+
+
+def _claude_permission_args(agent_type: str, coordination: bool = False) -> list[str]:
+    """Return Claude CLI permission flags appropriate for agent_type.
+
+    Read-only modes run under plan mode instead of --dangerously-skip-permissions.
+    With coordination enabled they also need the coordination CLI allowed
+    explicitly: plan mode makes the agent decline write-looking Bash commands,
+    and `coordination announce/claim/complete` are how a spawned agent appears
+    on the bus at all.
+    """
+    if agent_type in ("plan", "explore"):
+        args = ["--permission-mode", "plan"]
+        if coordination:
+            args += ["--allowedTools", "Bash(coordination *)"]
+        return args
+    return ["--dangerously-skip-permissions"]
+
+
 def spawn_agent(
     task_id: str,
     prompt: str,
@@ -190,7 +235,10 @@ def spawn_agent(
     Args:
         task_id: The task ID being worked on
         prompt: The prompt/instructions for the agent
-        agent_type: Type of agent (general, explore, plan, execute)
+        agent_type: Type of agent (general, explore, plan, execute). plan and
+            explore are read-only: every backend except gptme launches the
+            claude CLI, so it enforces plan mode; the gptme backend only gets
+            the instruction in the prompt.
         backend: Which backend to use (gptme or claude)
         background: If True, run in tmux session
         workspace: Working directory for the agent
@@ -211,6 +259,10 @@ def spawn_agent(
     if workspace is None:
         workspace = Path.cwd()
 
+    type_instruction = AGENT_TYPE_INSTRUCTIONS.get(agent_type, "")
+    if type_instruction:
+        prompt = f"{type_instruction}\n\n{prompt}"
+
     # Handle coordination setup
     coord_db_path: str | None = None
     if coordination or coordination_db:
@@ -226,6 +278,10 @@ def spawn_agent(
             "Follow the coordination protocol in your system prompt. "
             f"Start by checking your inbox and status.\n\n{prompt}"
         )
+        if agent_type in ("plan", "explore"):
+            # Plan mode makes the agent decline write-looking Bash commands, so
+            # state it plainly or the coordination protocol dies silently.
+            prompt = f"{_COORDINATION_READONLY_NOTE}\n\n{prompt}"
         logger.info(f"Coordination enabled: agent={agent_id}, db={coord_db_path}")
 
     # Dispatch lineage: read the caller's session ID from the environment so
@@ -278,7 +334,11 @@ def spawn_agent(
                 if system_prompt_file
                 else ""
             )
-            shell_cmd = f'touch {safe_output}; tail -f {safe_output} & TAIL_PID=$!; {timeout_prefix}claude -p {model_arg} {sysprompt_arg} --dangerously-skip-permissions --tools default -- "$(cat {safe_prompt_file})" > {safe_output} 2>&1; echo "EXIT_CODE=$?" >> {safe_output}; kill $TAIL_PID 2>/dev/null'
+            perm_arg = " ".join(
+                shlex.quote(a)
+                for a in _claude_permission_args(agent_type, coordination=bool(coord_db_path))
+            )
+            shell_cmd = f'touch {safe_output}; tail -f {safe_output} & TAIL_PID=$!; {timeout_prefix}claude -p {model_arg} {sysprompt_arg} {perm_arg} --tools default -- "$(cat {safe_prompt_file})" > {safe_output} 2>&1; echo "EXIT_CODE=$?" >> {safe_output}; kill $TAIL_PID 2>/dev/null'
 
         # Build environment exports for critical API keys
         # These may not be inherited by tmux detached sessions
@@ -418,7 +478,7 @@ def spawn_agent(
             cmd.extend(["--append-system-prompt-file", system_prompt_file])
         cmd.extend(
             [
-                "--dangerously-skip-permissions",
+                *_claude_permission_args(agent_type, coordination=bool(coord_db_path)),
                 "--tools",
                 "default",
                 "--",
