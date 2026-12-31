@@ -106,7 +106,7 @@ class LaunchLoad:
 
 def _text(value: object, pattern: re.Pattern[str]) -> str | None | bool:
     """*value* if it is an allowed string, None if absent, False if present but not allowed."""
-    if value is None:
+    if value is None or value == "":  # the wrapper records an explicit empty option as ""
         return None
     if isinstance(value, str) and pattern.match(value):
         return value
@@ -130,9 +130,15 @@ def _event(
 
     Returns ``(kind, host, launch_id, identity, ts, end fields)``, or None.
     """
-    if raw.get("schema_version") != LAUNCH_SCHEMA_VERSION or raw.get("event") not in (
-        "start",
-        "end",
+    version = raw.get("schema_version")
+    if (
+        type(version) is not int
+        or version != LAUNCH_SCHEMA_VERSION
+        or raw.get("event")
+        not in (
+            "start",
+            "end",
+        )
     ):
         return None
     launch_id, host = raw.get("launch_id"), raw.get("host")

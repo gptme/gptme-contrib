@@ -299,6 +299,24 @@ def test_contradicting_rows_are_rejected_not_picked_by_order(home: Path) -> None
     assert _rows("SELECT count(*) FROM launches") == [(0,)]
 
 
+def test_explicit_empty_options_are_unknown_not_invalid(home: Path) -> None:
+    _launch(
+        home, _stub(home / "bin", "claude"), "-p", "x", caller_session_id="", child_session_id=""
+    )
+    start = read_launch_events(home / "launches.jsonl")[0]
+    append_launch_event(
+        home / "launches.jsonl", {**start, "launch_id": "d" * 32, "schema_version": True}
+    )
+    stats = _index(home)
+    assert (stats["launches"], stats["launches_skipped"]) == (1, 1)
+    [row] = _launches(home)
+    assert (row["caller_session_id"], row["child_session_id"], row["state"]) == (
+        None,
+        None,
+        "unresolved",
+    )
+
+
 def test_duplicate_copy_of_a_ledger_changes_nothing(home: Path) -> None:
     claude = _stub(home / "bin", "claude")
     _launch(home, claude, "-p", "x", "--session-id", CHILD)
