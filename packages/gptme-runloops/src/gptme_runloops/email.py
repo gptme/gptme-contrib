@@ -261,10 +261,6 @@ Complete when all emails are addressed.
         # Quick re-check: are the same emails still unreplied?
         try:
             output = self._list_unreplied()
-        except WorkCheckError as e:
-            # Unknown outcome: leave the backoff as it is
-            self.logger.error(f"Post-run email check failed: {e}")
-        else:
             if not output:
                 # All emails resolved — reset backoff
                 self.logger.info("Post-run: all emails resolved, resetting backoff")
@@ -278,6 +274,9 @@ Complete when all emails are addressed.
                     # Different set (some resolved, new ones appeared)
                     self.logger.info("Post-run: email set changed, resetting backoff")
                     self._record_backoff_success()
+        except Exception as e:
+            # The session is over: keep the backoff as it is and still record it
+            self.logger.error(f"Post-run email check failed: {e}")
 
         # Chain to base class to record session and cleanup tmpdir
         super().post_run(result)

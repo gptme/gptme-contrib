@@ -190,3 +190,14 @@ def test_failed_check_after_the_session_keeps_the_backoff(workspace):
 
     assert (code, sessions) == (0, 1)
     assert run._load_backoff_state() == before
+
+
+def test_failed_backoff_write_still_records_the_session(workspace):
+    run = EmailRun(workspace)
+    with (
+        patch.object(run, "_list_unreplied", return_value=""),
+        patch.object(run, "_save_backoff_state", side_effect=OSError("disk full")),
+        patch.object(run, "_record_session") as record,
+    ):
+        run.post_run(ExecutionResult(exit_code=0))
+    record.assert_called_once()
