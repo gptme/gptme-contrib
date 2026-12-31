@@ -316,6 +316,8 @@ def _means_otherwise(query: str, name: str) -> bool:
     "out", "off", "up" or "down" the name lacks, is refused, never guessed at.
     """
     q_words, n_words = _words(query), _words(name)
+    if set(q_words) <= _POINTING_WORDS | _FILLER_WORDS | _ROLE_WORDS:
+        return False  # "click the button" names no action to contradict
     label = _requested_label(q_words)
     # "sign in" for "Sign in or sign up": the label holds the whole request.
     quoted = _contains(n_words, label)
@@ -343,13 +345,18 @@ def _means_otherwise(query: str, name: str) -> bool:
         if first and set(n_words[:first]).isdisjoint(q_words):
             return True
 
-    # "in" and "on" mostly say where, so they only count right after a shared
-    # verb: "turn on" is not "Turn in assignment". For logins they are the same.
+    # "in" and "on" mostly say where, so they only count after a shared verb:
+    # neither "turn on" nor "turn it on" is "Turn in assignment". For logins they
+    # are the same.
+    q_words = [{"into": "in", "onto": "on"}.get(w, w) for w in q_words]
     for verb, after in zip(n_words, n_words[1:]):
-        if after in ("in", "on") and verb not in {"log", "sign"} | _FILLER_WORDS:
-            other = "on" if after == "in" else "in"
-            if _contains(q_words, [verb, other]):
-                return True
+        if after not in ("in", "on") or verb in {"log", "sign"} | _FILLER_WORDS:
+            continue
+        other = "on" if after == "in" else "in"
+        if _contains(q_words, [verb, other]) or (
+            verb in q_words and other in q_words and after not in q_words
+        ):
+            return True
     return False
 
 

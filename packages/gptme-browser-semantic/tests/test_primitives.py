@@ -760,6 +760,9 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Check on" [ref=e1]\n', "check in"),
         ('- button "Put in" [ref=e1]\n', "put on"),
         ('- button "Put on" [ref=e1]\n', "put in"),
+        ('- button "Put on jacket" [ref=e1]\n', "put jacket in the box"),
+        ('- button "Put on jacket" [ref=e1]\n', "put the jacket into the box"),
+        ('- button "Turn in lamp" [ref=e1]\n', "turn on the lamp in this room"),
         # A shared particle alone does not name the element.
         ('- button "Log out" [ref=e1]\n', "click check out"),
         ('- button "Check out" [ref=e1]\n', "log out"),
@@ -860,6 +863,10 @@ def test_browser_act_says_that_an_exclusion_is_not_supported(
             "click the button",
             "[ref=e2]",
         ),
+        # It says nothing about the action, so the button's name can't contradict it.
+        ('- button "Sign up" [ref=e1]\n', "click the button", "[ref=e1]"),
+        ('- button "Sign up" [ref=e1]\n', "click the button on this page", "[ref=e1]"),
+        ('- button "Don\'t save" [ref=e1]\n', "press the button", "[ref=e1]"),
         # The action word is itself the label.
         ('- button "Submit" [ref=e1]\n', "submit", "[ref=e1]"),
         # The requested action is there, next to its opposite (#4300).
