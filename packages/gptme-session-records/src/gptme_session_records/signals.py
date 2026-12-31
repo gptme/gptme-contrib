@@ -29,6 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from gptme_sessions.codex_exec import exec_command_calls
 from gptme_sessions.codex_results import decode_codex_result
 from .codex_prs import CodexPRTracker
 from gptme_sessions.cc_usage import CCUsage, token_counter as _as_int
@@ -2508,13 +2509,9 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                 exec_input = payload.get("input", "") or ""
                 if isinstance(exec_input, str):
                     pr_tracker.exec(call_id, exec_input)
-                    for cmd_match in re.finditer(
-                        r'tools\.exec_command\s*\(\s*[^)]*?(?:"cmd"|\bcmd)\s*:\s*("(?:[^"\\]|\\.)*")',
-                        exec_input,
-                    ):
-                        try:
-                            cmd = json.loads(cmd_match.group(1))
-                        except (json.JSONDecodeError, ValueError):
+                    for call_args in exec_command_calls(exec_input):
+                        cmd = call_args.get("cmd")
+                        if cmd is None:
                             continue
                         if _github_side_write(cmd):
                             gh_interactions += 1

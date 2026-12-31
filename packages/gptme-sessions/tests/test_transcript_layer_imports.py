@@ -34,6 +34,7 @@ TRANSCRIPT_LAYER = {
     "atif",
     "cc_usage",
     "codex_legacy",
+    "codex_exec",
     "codex_results",
     "compressed",
     "cursor",

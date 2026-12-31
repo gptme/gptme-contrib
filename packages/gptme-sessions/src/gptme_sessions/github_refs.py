@@ -9,7 +9,6 @@ number. Refs in user/system turns, tool output, or free-form body/heredoc text
 
 from __future__ import annotations
 
-import json
 import re
 import shlex
 import subprocess
@@ -17,6 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
+from .codex_exec import exec_command_calls
 from .shell_dirs import _subshell_spans, command_repo_dir
 from .shell_parse import (
     _command_substitution_positions,
@@ -1350,25 +1350,15 @@ def extract_refs(
             raw = (msg.tool_input or {}).get("raw", "")
             if not isinstance(raw, str):
                 continue
-            invocations = list(re.finditer(r"tools\.exec_command\s*\(\s*", raw))
-            for i, invocation in enumerate(invocations):
-                end = invocations[i + 1].start() if i + 1 < len(invocations) else len(raw)
-                source = raw[invocation.end() : end]
-                # Match JSON string-valued properties, including JS's unquoted
-                # property names, without treating the JavaScript itself as shell.
-                properties = {}
-                for key in ("cmd", "workdir"):
-                    match = re.search(rf'(?:"{key}"|\b{key})\s*:\s*("(?:[^"\\]|\\.)*")', source)
-                    if match:
-                        try:
-                            properties[key] = json.loads(match.group(1))
-                        except (json.JSONDecodeError, ValueError):
-                            pass
-                if "cmd" in properties:
+            invocations = list(exec_command_calls(raw))
+            for properties in invocations:
+                if (command := properties.get("cmd")) is not None:
+                    # A workdir that can't be read is not the session's directory.
+                    workdir = properties.get("workdir", "")
                     events.extend(
                         _extract_from_shell(
-                            properties["cmd"],
-                            cwd=properties.get("workdir") or msg.cwd or default_cwd,
+                            command,
+                            cwd=None if workdir is None else workdir or msg.cwd or default_cwd,
                             paired_result=paired if len(invocations) == 1 else None,
                             seq=seq,
                             ts=msg.timestamp,
