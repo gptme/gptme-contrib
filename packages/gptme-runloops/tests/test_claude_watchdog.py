@@ -39,6 +39,7 @@ MODULE_PATH = Path(claude_watchdog.__file__)
 # {"on_term_emit": event} emits one line from the SIGTERM handler, then exits,
 # {"grandchild": pidfile} starts a long sleeper in the same process group,
 # {"stubborn_grandchild": pidfile} starts one that ignores SIGTERM,
+# {"orphan_emit": [event, delay]} writes from a descendant after the leader exits,
 # {"bulk": n} prints n 1 KiB lines, {"close_stdout": true} closes stdout,
 # {"exit": code} exits.
 STUBBORN = (
@@ -86,6 +87,22 @@ for step in json.loads(sys.argv[1]):
         for _ in range(step["bulk"]):
             sys.stdout.write("x" * 1023 + "\n")
         sys.stdout.flush()
+    elif "orphan_emit" in step:
+        # An orphan that inherits our stdout writes one event after we are gone,
+        # so it reaches the watchdog only through the post-exit drain.
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, sys, time; time.sleep(float(sys.argv[2])); "
+                    "sys.stdout.write(json.dumps(json.loads(sys.argv[1])) + '\\n'); "
+                    "sys.stdout.flush()"
+                ),
+                json.dumps(step["orphan_emit"][0]),
+                str(step["orphan_emit"][1]),
+            ]
+        )
     elif "close_stdout" in step:
         sys.stdout.close()
         os.close(1)
@@ -827,3 +844,71 @@ def test_cli_signal_stops_session_group(session_script: Path, tmp_path: Path) ->
     assert proc.returncode == 128 + signal.SIGTERM
     assert json.loads(verdict_path.read_text())["outcome"] == "interrupted"
     assert wait_dead(int(pidfile.read_text())), "session survived the watchdog"
+
+
+@pytest.mark.parametrize("is_error", [False, True])
+def test_natural_exit_reports_result_observed_while_draining(
+    session_script: Path, tmp_path: Path, is_error: bool
+) -> None:
+    # The session exits before its last line reaches the loop: an orphan that
+    # inherited stdout writes the result after the parent is gone, so the result
+    # is only observed in the drain. With no trip there is nothing to protect,
+    # and that post-drain state is the session's own last word: the verdict must
+    # report it instead of the state at the moment the loop stopped.
+    plan = [
+        {"emit": init()},
+        {"orphan_emit": [result(is_error=is_error), 0.2]},
+        {"exit": int(is_error)},
+    ]
+    code, verdict, out, _ = run(session_script, tmp_path, plan)
+
+    assert code == int(is_error)
+    assert verdict["outcome"] == ("error" if is_error else "ok")
+    assert verdict["trip"] is None
+    assert verdict["result_seen"] is True
+    assert verdict["result_is_error"] is is_error
+    assert verdict["events"] == 2
+    assert json.loads(out.decode().splitlines()[-1]) == result(is_error=is_error)
+
+
+def test_pending_summary_is_oldest_first_across_kinds() -> None:
+    # The reason names the oldest work first; a newer tool call must not sort
+    # ahead of an older background task.
+    state = StreamState()
+    state.observe(json.dumps(tool_use("toolu_new")), now=5.0)
+    state.observe(
+        json.dumps(
+            {"type": "system", "subtype": "task_started", "task_id": "task_old"}
+        ),
+        now=1.0,
+    )
+    summary = state.pending_summary(now=10.0)
+    assert [item["id"] for item in summary] == ["task_old", "toolu_new"]
+    assert [item["age_seconds"] for item in summary] == [9.0, 5.0]
+
+
+@pytest.mark.parametrize("oldest_kind", ["tool", "task"])
+def test_pending_reason_names_oldest_work_first(
+    session_script: Path, tmp_path: Path, oldest_kind: str
+) -> None:
+    tool = tool_use("tool1")
+    task = {"type": "system", "subtype": "task_started", "task_id": "task1"}
+    oldest, newest = (tool, task) if oldest_kind == "tool" else (task, tool)
+    plan = [
+        {"emit": init()},
+        {"emit": oldest},
+        {"sleep": 0.2},
+        {"emit": newest},
+        {"sleep": 30},
+    ]
+    config = WatchdogConfig(
+        idle_free=0.4, idle_tooled=0.5, grace=0.4, kill_after=0.5, poll=0.05
+    )
+    code, verdict, _, _ = run(session_script, tmp_path, plan, config)
+
+    assert code == EXIT_HANG
+    assert verdict["trip"] == "tool_pending"
+    assert [p["id"] for p in verdict["pending_tools"]] == ["tool1"]
+    assert [p["id"] for p in verdict["pending_tasks"]] == ["task1"]
+    first, second = ("tool1", "task1") if oldest_kind == "tool" else ("task1", "tool1")
+    assert verdict["reason"].index(first) < verdict["reason"].index(second)

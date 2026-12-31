@@ -177,7 +177,9 @@ class StreamState:
         from different namespaces and can collide.
         """
         items = _summarize(self.pending_tools, now) + self.task_summary(now)
-        items.sort(key=lambda item: item["age_seconds"])
+        # _summarize orders oldest first, i.e. by descending age; sorting on the
+        # ascending age would put the newest item first.
+        items.sort(key=lambda item: item["age_seconds"], reverse=True)
         return items
 
     def task_summary(self, now: float) -> list[dict[str, Any]]:
@@ -531,13 +533,15 @@ def run_watchdog(
             except (ValueError, OSError):
                 pass
 
-    # The verdict below is decided from the state at trip time. The drain that
+    # A tripped verdict is decided from the state at trip time. The drain that
     # follows only relays output the session wrote while shutting down, so an
     # event observed there must not rewrite the verdict: an ``assistant`` line
     # would clear ``result_is_error`` and report a post_result trip on an error
-    # result as outcome ok / exit 0.
-    verdict_result_seen = state.result_seen
-    verdict_result_is_error = state.result_is_error
+    # result as outcome ok / exit 0. With no trip the session exited on its own,
+    # and lines still queued when the loop stopped are only observed in the
+    # drain, so there the post-drain state is the session's own last word.
+    trip_result_seen = state.result_seen
+    trip_result_is_error = state.result_is_error
 
     # Relay anything the session wrote before it exited.
     reader_thread.join(timeout=1.0)
@@ -555,6 +559,13 @@ def run_watchdog(
             f"downstream reader stalled; gave up relaying output after {config.grace:g}s",
             err,
         )
+
+    if trip is not None:
+        verdict_result_seen = trip_result_seen
+        verdict_result_is_error = trip_result_is_error
+    else:
+        verdict_result_seen = state.result_seen
+        verdict_result_is_error = state.result_is_error
 
     child_rc = proc.returncode
     if interrupted_by is not None:
