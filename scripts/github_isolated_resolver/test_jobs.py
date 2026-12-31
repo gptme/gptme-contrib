@@ -337,6 +337,19 @@ def test_export_selected_paths(world, tmp_path):
         jobs.export_tree(repo, sha, full, home)
 
 
+def test_export_paths_are_literal(world, tmp_path):
+    repo, home = world["checkout"], world["home"]
+    (repo / "note[1].md").write_text("selected\n", encoding="utf-8")
+    (repo / "note1.md").write_text("outside selection\n", encoding="utf-8")
+    git(repo, "add", "--all", home=home)
+    git(repo, "commit", "-qm", "add literal path and pattern match", home=home)
+    sha = git(repo, "rev-parse", "HEAD", home=home).strip()
+    dest = tmp_path / "export"
+    dest.mkdir()
+    jobs.export_tree(repo, sha, dest, home, paths=["note[1].md"])
+    assert sorted(p.name for p in dest.iterdir()) == ["note[1].md"]
+
+
 @NEEDS_BWRAP
 def test_scoped_generation_preserves_other_published_files(world, upstream, tmp_path):
     repo, home = world["checkout"], world["home"]

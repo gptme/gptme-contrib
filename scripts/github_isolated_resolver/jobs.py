@@ -120,6 +120,7 @@ def export_tree(
                 "--",
                 *(paths or []),
                 GIT_OBJECT_DIRECTORY=str((checkout / objects.rstrip("\n")).resolve()),
+                GIT_LITERAL_PATHSPECS="1",
             )
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tf:
             tf.extractall(dest, filter="data")
@@ -339,7 +340,7 @@ def main(argv: list[str]) -> int:
     g.add_argument(
         "--path",
         action="append",
-        help="export this tracked file or directory; repeat for more paths (default: full tree)",
+        help="export this literal tracked file or directory; repeat for more paths (default: full tree)",
     )
     g.add_argument(
         "--issue-prompt",

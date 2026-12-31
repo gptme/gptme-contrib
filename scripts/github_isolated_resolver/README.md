@@ -54,7 +54,7 @@ preflight refuses to start an agent if the sandbox fails. There is no
 unsandboxed fallback.
 
 A workflow calling `jobs.py generate` directly can select the files or
-directories the agent receives with repeated `--path` arguments, for example
+directories the agent receives with repeated literal `--path` arguments, for example
 `--path README.md --path docs`. Without these arguments it exports the full
 tree. This lets a small task run on a repository whose full tree exceeds the
 sandbox's limits or includes unavailable links outside the selected paths.
