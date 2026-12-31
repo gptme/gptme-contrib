@@ -1,5 +1,6 @@
 """Tests for gptme-retrieval plugin."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 from gptme.message import Message
@@ -387,3 +388,60 @@ def test_plugin_init_returns_toolspec():
         assert plugin.init is not None
         assert plugin.init() is plugin
         mock_register.assert_called_once()
+
+
+def _backend_prints(stdout: str) -> MagicMock:
+    return MagicMock(returncode=0, stdout=stdout, stderr="")
+
+
+def test_qmd_results_keep_their_text_and_file():
+    """The output of a real ``qmd search --json``."""
+    stdout = json.dumps(
+        [
+            {
+                "docid": "#c42e0d",
+                "score": 0.9,
+                "file": "qmd://notes/fruit.md",
+                "title": "Bananas",
+                "snippet": "@@ -2,4 @@ (1 before, 1 after)\n\nThompson sampling",
+            }
+        ]
+    )
+    with patch("subprocess.run", return_value=_backend_prints(stdout)):
+        (result,) = retrieve_context("sampling", backend="qmd")
+    assert result["source"] == "qmd://notes/fruit.md"
+    assert "Thompson sampling" in result["content"]
+    assert result["score"] == 0.9
+
+
+def test_qmd_without_a_match_is_not_a_failure(caplog):
+    """qmd prints a sentence, not JSON; that used to warn on every step."""
+    with patch("subprocess.run", return_value=_backend_prints("No results found.\n")):
+        assert retrieve_context("zebra", backend="qmd") == []
+    assert not caplog.records
+
+
+def test_gptme_rag_results_are_read_from_its_object():
+    """The output of a real ``gptme-rag search --json``."""
+    stdout = json.dumps(
+        {
+            "query": "sampling",
+            "total_results": 2,
+            "results": [
+                {"source": "/n/a.md", "relevance": 0.8, "content": "A", "metadata": {}},
+                {"source": "/n/b.md", "relevance": 0.1, "content": "B", "metadata": {}},
+            ],
+            "context": {"total_tokens": 2, "truncated": False},
+        }
+    )
+    with patch("subprocess.run", return_value=_backend_prints(stdout)):
+        results = retrieve_context("sampling", backend="gptme-rag", threshold=0.3)
+    assert results == [{"source": "/n/a.md", "content": "A", "score": 0.8}]
+
+
+def test_gptme_rag_result_without_a_relevance_is_kept():
+    stdout = json.dumps(
+        {"results": [{"source": "/n/a.md", "relevance": None, "content": "A"}]}
+    )
+    with patch("subprocess.run", return_value=_backend_prints(stdout)):
+        assert len(retrieve_context("sampling", backend="gptme-rag")) == 1

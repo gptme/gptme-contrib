@@ -58,8 +58,6 @@ inject_as = "system"    # "system" (visible, default) or "hidden"
 
 Each backend call times out after 10 seconds (15 for `gptme-rag`); failures are logged and the step continues without retrieved context.
 
-> **Known issue:** current qmd releases emit `file` and `snippet` fields in `--json` output, while the plugin reads `content` and `path`/`source`. With such versions results may be injected with empty content. Check what your qmd version prints before relying on this backend, or use `gptme-rag` or a custom command.
-
 ## Indexing past conversations
 
 gptme stores conversations as `conversation.jsonl` files under its logs directory (by default `~/.local/share/gptme/logs/`). To make them searchable, export the user and assistant messages to text files in a directory and add that directory as a qmd collection (or index it with `gptme-rag`).
