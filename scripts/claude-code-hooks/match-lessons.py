@@ -1935,22 +1935,21 @@ def _context_bytes(matches: list[dict], event_type: str) -> int:
     return len(format_lessons(matches, set(), event_type=event_type).encode("utf-8"))
 
 
-def mark_oversized_lessons(
-    matches: list[dict], event_type: str, event_budget: int
-) -> list[dict]:
-    """Flag lessons and skills whose body can never fit an event, so they render
-    as their pointer: Rule + path, or description + path for a skill.
+def mark_oversized_lessons(matches: list[dict], event_budget: int) -> list[dict]:
+    """Flag lessons and skills whose body can never fit an event.
 
-    Without this they are dropped from every event of every session and nobody
-    sees that they exist. A memory and a lesson without an extractable Rule have
-    no pointer to fall back to and are still dropped.
+    They render as their pointer; without it nobody sees that they exist. A
+    memory and a lesson without an extractable Rule have none and are dropped.
+    The body is measured as a prompt would show it, on tool events too: a skill's
+    pointer there is then final, and the next prompt does not repeat it.
     """
     if not event_budget:
         return matches
+    full = "UserPromptSubmit"
     return [
         {**m, "oversized": True}
-        if _context_bytes([m], event_type) > event_budget
-        and _renders_as_pointer({**m, "oversized": True}, event_type)
+        if _context_bytes([m], full) > event_budget
+        and _renders_as_pointer({**m, "oversized": True}, full)
         else m
         for m in matches
     ]
@@ -1995,7 +1994,7 @@ def reserve_lesson_budget(
     event_budget, session_budget = byte_budgets()
     if not matches or (event_budget == 0 and session_budget == 0):
         return matches, {}
-    matches = mark_oversized_lessons(matches, event_type, event_budget)
+    matches = mark_oversized_lessons(matches, event_budget)
     # Strict I/O: an unreadable or unwritable counter raises, so the caller
     # falls back to untrimmed injection and marks the receipt, instead of
     # trimming against (or failing to record) a wrong session total.

@@ -1,5 +1,7 @@
 """Lessons and skills over the per-event byte budget show as a pointer."""
 
+import json
+
 import pytest
 
 from tests.test_cc_match_lessons import (
@@ -46,6 +48,29 @@ def test_main_oversized_skill_shows_its_description_and_path_once(
     assert "How to do the big thing" in context and "skills/big/SKILL.md" in context
     assert "x" * 200 not in context
     assert _run_prompt(hook, monkeypatch, capsys, "skill", "k0 again") == ""
+
+
+def test_a_prompt_does_not_repeat_the_pointer_of_a_tool_call(
+    hook, tmp_path, monkeypatch, capsys
+):
+    big, small = (
+        _budget_lesson(i, size) | {"path": f"skills/s{i}/SKILL.md"}
+        for i, size in ((0, 9000), (1, 100))
+    )
+    _patch_main_for_budget(hook, tmp_path, monkeypatch, [big, small])
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "tool",
+        "tool_name": "Bash",
+        "tool_input": {"command": "k0"},
+    }
+    monkeypatch.setattr(hook, "_STDIN_CACHE", json.dumps(event))
+    with pytest.raises(SystemExit):
+        hook.main()
+    assert "skills/s0/SKILL.md" in capsys.readouterr().out
+    context = _run_prompt(hook, monkeypatch, capsys, "tool", "k0 k1")
+    assert "skills/s0/SKILL.md" not in context
+    assert "x" * 100 in context  # a skill that fits still shows its body
 
 
 def test_main_oversized_without_a_rule_is_still_dropped(
