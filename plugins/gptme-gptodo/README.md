@@ -16,7 +16,7 @@ tool:
 
 | Function | Runs |
 |----------|------|
-| `delegate(prompt, task_id=None, backend="gptme", agent_type="execute", timeout=600, background=True)` | `gptodo spawn <task_id> --prompt ...` in the background or `gptodo run ...` in the foreground. Without `task_id` it first creates an active task from the prompt. `backend` is `gptme` or `claude`. `agent_type` is `general`, `explore`, `plan` or `execute`. |
+| `delegate(prompt, task_id=None, backend="gptme", agent_type="execute", timeout=600, background=True)` | `gptodo spawn <task_id> --prompt ...` in the background or `gptodo run ...` in the foreground. Without `task_id` it first creates a task from the prompt, in state `waiting` so that `gptodo next` and `gptodo loop` don't offer it to another agent. `backend` is `gptme` or `claude`. `agent_type` is `general`, `explore`, `plan` or `execute`. |
 | `check_agent(session_id)` | `gptodo output <session_id>`: status and output |
 | `list_agents()` | `gptodo sessions --json` |
 | `list_tasks(state="active")` | `gptodo list`, plus `--active-only` when `state="active"`. Any state other than `"all"` lists only the tasks in that state |

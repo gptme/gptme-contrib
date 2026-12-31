@@ -142,9 +142,17 @@ def delegate(
         title = _title_from_prompt(prompt)
         if not title:
             return "Error: the prompt is empty"
-        # Active, not backlog: nobody else should pick it up while the agent works on it.
+        # Waiting, not active: `gptodo next` and `gptodo loop` offer active tasks to others.
         ok, output = _call_gptodo(
-            "add", "--state", "active", "--body-stdin", "--", title, body=prompt
+            "add",
+            "--state",
+            "waiting",
+            "--waiting-for",
+            "the agent it was delegated to",
+            "--body-stdin",
+            "--",
+            title,
+            body=prompt,
         )
         if not ok:
             return output
@@ -306,7 +314,7 @@ add_task(title, description="", priority="medium", task_type="action")
 - Use `agent_type="execute"` for code changes, `"explore"` for research
 - Use `background=True` (default) for parallel work
 - Use `background=False` to wait for the agent, then read its result with `check_agent`
-- `delegate` without `task_id` creates an active task, which stays open until someone closes it
+- `delegate` without `task_id` creates a waiting task, which stays open until someone closes it
 - Check agent status before synthesizing results
 
 **Example workflow:**

@@ -1254,6 +1254,7 @@ def test_sessions_command_notices_that_an_agent_ended(sessions_dir, monkeypatch)
         sessions_dir,
     )
     monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: sessions_dir)
+    monkeypatch.setattr("gptodo.subagent.subprocess.run", lambda *a, **k: MagicMock(returncode=1))
 
     def listed(*args: str) -> list[str]:
         result = CliRunner().invoke(cli, ["sessions", "--json", *args])

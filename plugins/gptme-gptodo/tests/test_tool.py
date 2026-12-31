@@ -76,6 +76,7 @@ def workspace(tmp_path, monkeypatch):
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.delenv("GPTODO_TASKS_PATH", raising=False)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
 
     repo = tmp_path / "repo"
     (repo / "tasks").mkdir(parents=True)
@@ -97,7 +98,12 @@ def test_delegate_without_a_task_creates_one_and_runs_it(workspace):
     task = workspace / "tasks" / "fix-the-login-test.md"
     assert "Created task: fix-the-login-test\n" in output
     assert "--- keep [this] line ---" in task.read_text()
-    assert "state: active" in task.read_text()
+    # Nobody else is offered the task while the agent works on it.
+    ready = subprocess.run(
+        ["gptodo", "ready", "--json"], capture_output=True, text=True
+    )
+    assert ready.returncode == 0, ready.stderr
+    assert "fix-the-login-test" not in ready.stdout
 
     session_id = _session_id(output)
     status = gptodo_tool.check_agent(session_id)
