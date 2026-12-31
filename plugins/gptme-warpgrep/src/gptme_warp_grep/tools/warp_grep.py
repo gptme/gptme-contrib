@@ -426,6 +426,7 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
         if len(run) < 2 or any(tokens[i].quoted for i in run):
             continue
         literals: list[str] = []
+        literal_entries: dict[str, list[int]] = {}
         spec_starts = {spec.tokens[0] for spec in specs}
         for first in run[:-1]:
             if first not in spec_starts:
@@ -438,16 +439,27 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
                 # Preserve actual filename punctuation as well as accepting
                 # punctuation appended by the model after a finish entry.
                 for candidate in (literal, literal.rstrip(".;:)]'\"`")):
-                    if "," in candidate and candidate not in literals:
-                        literals.append(candidate)
+                    if "," in candidate:
+                        if candidate not in literals:
+                            literals.append(candidate)
+                        # Range suffixes can truncate the candidate before
+                        # 'last'. Only the specs whose names are actually in
+                        # this literal are alternatives to it, not the run's
+                        # independent files or earlier range continuations.
+                        end = tokens[first].start + len(candidate)
+                        entries = literal_entries.setdefault(candidate, [])
+                        entries.extend(
+                            i
+                            for i, spec in enumerate(specs)
+                            if tokens[first].start <= tokens[spec.tokens[0]].start < end
+                            and i not in entries
+                        )
         if literals:
             ambiguities.append(
                 {
                     "text": text[tokens[run[0]].start : token.end],
                     "literals": literals,
-                    "entries": [
-                        i for i, spec in enumerate(specs) if spec.tokens[0] in run
-                    ],
+                    "entries": literal_entries,
                 }
             )
     return files, ambiguities
@@ -872,6 +884,8 @@ class LocalProvider:
                     ).resolve()
                     if candidate.is_relative_to(self.repo_root) and candidate.is_file():
                         existing.append(literal)
+                        for entry in ambiguity["entries"][literal]:
+                            skipped.setdefault(entry, number)
                 except (OSError, RuntimeError):
                     # A speculative filename (e.g. a symlink loop) must not
                     # prevent reading the explicitly requested file list.
@@ -884,13 +898,12 @@ class LocalProvider:
                 content=(
                     f"# Ambiguous finish entry: {ambiguity['text']!r} is either a "
                     f"comma-separated file list or the literal file name "
-                    f"{existing[0]!r}; nothing was returned for it. Backtick-quote "
+                    f"{existing[0]!r}; nothing was returned for the ambiguous "
+                    "alternatives. Backtick-quote "
                     f"the file name ({quoted}) to select a literal file, or "
                     "separate the files with spaces to select the list."
                 ),
             )
-            for entry in ambiguity["entries"]:
-                skipped.setdefault(entry, number)
         return skipped, [messages[n] for n in sorted(messages)]
 
     def resolve_finish_files(

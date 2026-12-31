@@ -709,31 +709,70 @@ class TestLocalProvider:
             assert leaked not in files[0].content
 
     @pytest.mark.parametrize(
-        "spec, literal",
+        "spec, literal, independent",
         [
-            ("a,b.py,c.py", "a,b.py"),
-            ("src/a,b.py,c.py:2", "src/a,b.py"),
-            ("x.py,a,b.py,c.py:2", "a,b.py"),
-            ("x.py,src/a,b.py,c.py", "src/a,b.py"),
+            ("a,b.py,c.py", "a,b.py", ["c.py"]),
+            ("src/a,b.py,c.py:2", "src/a,b.py", ["c.py"]),
+            ("x.py,a,b.py,c.py:2", "a,b.py", ["x.py", "c.py"]),
+            ("x.py,src/a,b.py,c.py", "src/a,b.py", ["x.py", "c.py"]),
         ],
     )
     def test_search_finish_detects_literal_before_end_of_comma_run(
-        self, tmp_path, spec, literal
+        self, tmp_path, spec, literal, independent
     ):
         (tmp_path / "src").mkdir()
         (tmp_path / literal).write_text("literal content\n", encoding="utf-8")
         for path in ("a", "src/a", "b.py", "c.py", "x.py"):
-            (tmp_path / path).write_text("list content\n", encoding="utf-8")
+            (tmp_path / path).write_text(
+                "list content\nsecond line\n", encoding="utf-8"
+            )
         with patch(
             "gptme_warp_grep.tools.warp_grep._call_morph_api",
             return_value=f"<tool_call>finish {spec}</tool_call>",
         ):
             files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
-        assert [f.path for f in files] == [literal]
+        assert [f.path for f in files] == [literal, *independent]
+        for file in files[1:]:
+            expected = (
+                "second line"
+                if spec.endswith(f"{file.path}:2")
+                else "list content\nsecond line"
+            )
+            assert file.content.strip() == expected
         assert files[0].content.startswith("# Ambiguous finish entry")
         assert f"`{literal}`" in files[0].content
         assert "list content" not in files[0].content
         assert "literal content" not in files[0].content
+
+    @pytest.mark.parametrize(
+        "spec, literals",
+        [
+            ("x.py:1,src/a,b.py:1-3,c.py", ["src/a,b.py"]),
+            ("x.py:1,src/a,b.py:1,3,c.py", ["src/a,b.py"]),
+            ("x.py:1,src/a,b.py:1, 3,c.py", ["src/a,b.py"]),
+            ("x.py:1,a,b.py,c,d.py,c.py", ["a,b.py", "c,d.py"]),
+            ("x.py:1,a,b.py,c.py,a,b.py", ["a,b.py"]),
+            ("x.py:1,a,b.py,c.py", ["a,b.py", "a,b.py,c.py"]),
+        ],
+    )
+    def test_search_finish_ambiguity_preserves_independent_comma_entries(
+        self, tmp_path, spec, literals
+    ):
+        (tmp_path / "src").mkdir()
+        for path in (*literals, "x.py", "c.py", "src/a", "a", "b.py", "c", "d.py"):
+            (tmp_path / path).write_text(f"{path} one\n{path} two\n", encoding="utf-8")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert files[0].content.startswith("# Ambiguous finish entry")
+        for literal in literals:
+            assert f"`{literal}`" in files[0].content
+        expected = [("x.py", "x.py one")]
+        if "a,b.py,c.py" not in literals:
+            expected.append(("c.py", "c.py one\nc.py two"))
+        assert [(f.path, f.content.strip()) for f in files[1:]] == expected
 
     @pytest.mark.parametrize("suffix", list(".;:)]'\""))
     def test_search_finish_literal_name_preserves_final_punctuation(
