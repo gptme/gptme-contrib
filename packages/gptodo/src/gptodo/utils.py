@@ -2182,6 +2182,17 @@ def _terminal_at_head(path: Path) -> bool:
 SELECTABLE_STATES: tuple[str, ...] = ("backlog", "todo", "active")
 
 
+def is_selectable(task: TaskInfo) -> bool:
+    """Return True when the task's own state lets ``ready``, ``next`` and ``loop`` offer it.
+
+    A waiting task counts once its machine time gate has passed: that is how a
+    recurring task comes back.
+    """
+    return task.state in SELECTABLE_STATES or (
+        task.state == "waiting" and not task_has_waiting_blocker(task)
+    )
+
+
 def is_task_ready(
     task: TaskInfo,
     all_tasks: Dict[str, TaskInfo],
@@ -2191,7 +2202,7 @@ def is_task_ready(
 
     Only looks at blockers, waits and dependencies, not at the task's own state:
     a finished or deferred task can be "ready". Callers that select work must
-    also check ``SELECTABLE_STATES``.
+    also check ``is_selectable``.
 
     A task is ready if:
     - It has no required dependencies, OR
