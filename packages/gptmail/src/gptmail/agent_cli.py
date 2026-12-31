@@ -352,7 +352,7 @@ RECEIVE_ONLY_COMMAND = "gptmail agent receive"
 def _receive_only_deliver(agent: dict[str, str], ssh_opts: list[str], ssh_target: str) -> Deliver:
     """Deliver by piping one message into the peer's receive-only endpoint.
 
-    This is a single ``ssh`` call and needs no remote path, ``mkdir``, ``scp``
+    This is a single ``ssh`` call and needs no remote path, ``mkdir``, ``cat``
     or cleanup command — the shape a forced command with ``restrict`` permits.
     """
 
@@ -467,17 +467,16 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
                 capture_output=True,
                 timeout=10,
             )
-            subprocess.run(
-                [
-                    "scp",
-                    *ssh_opts,
-                    str(local_path),
-                    f"{ssh_target}:{shlex.quote(remote_temp)}",
-                ],
-                check=True,
-                capture_output=True,
-                timeout=15,
-            )
+            # Not scp: since OpenSSH 9 it speaks SFTP, where no remote shell
+            # removes the quotes, and before that an unquoted path is unsafe.
+            with local_path.open("rb") as message:
+                subprocess.run(
+                    ["ssh", *ssh_opts, ssh_target, f"cat > {shlex.quote(remote_temp)}"],
+                    check=True,
+                    stdin=message,
+                    capture_output=True,
+                    timeout=15,
+                )
             subprocess.run(
                 [
                     "ssh",
@@ -2111,7 +2110,7 @@ def _fetch_from_agent(
         "ControlPersist=60",
     ]
     new_files: list[Path] = []
-    any_scp_failure = False
+    any_fetch_failure = False
     for row in rows:
         if not for_this_host(row, self_name):
             continue
@@ -2153,17 +2152,15 @@ def _fetch_from_agent(
             fd, temp_name = tempfile.mkstemp(prefix=".delivery-", dir=dest.parent)
             temp_dest = Path(temp_name)
             os.close(fd)
-            subprocess.run(
-                [
-                    "scp",
-                    *ssh_opts,
-                    f"{ssh_target}:{shlex.quote(remote_path)}",
-                    str(temp_dest),
-                ],
-                check=True,
-                capture_output=True,
-                timeout=15,
-            )
+            # Over ssh rather than scp, for the reason given in _ssh_deliver.
+            with temp_dest.open("wb") as message:
+                subprocess.run(
+                    ["ssh", *ssh_opts, ssh_target, f"cat {shlex.quote(remote_path)}"],
+                    check=True,
+                    stdout=message,
+                    stderr=subprocess.PIPE,
+                    timeout=15,
+                )
             refusal = _pulled_binding_error(temp_dest, peer=agent_name, recipient=self_name)
             if refusal:
                 click.echo(f"Warning: refusing {filename} from {agent_name}: {refusal}", err=True)
@@ -2177,16 +2174,18 @@ def _fetch_from_agent(
                 continue  # A concurrent pull published this message first.
             new_files.append(dest)
         except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            click.echo(f"Warning: failed to fetch {filename} from {agent_name}: {e}", err=True)
-            any_scp_failure = True
+            said = getattr(e, "stderr", None)
+            reason = sanitize_single_line(said.decode("utf-8", "replace")) if said else str(e)
+            click.echo(f"Warning: failed to fetch {filename} from {agent_name}: {reason}", err=True)
+            any_fetch_failure = True
         finally:
             if temp_dest is not None:
                 try:
                     temp_dest.unlink(missing_ok=True)
                 except OSError as e:
                     click.echo(f"Warning: failed to clean up {temp_dest}: {e}", err=True)
-                    any_scp_failure = True
-    return new_files, any_scp_failure, False
+                    any_fetch_failure = True
+    return new_files, any_fetch_failure, False
 
 
 @agent.command()

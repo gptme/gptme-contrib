@@ -519,6 +519,33 @@ def fix_list_spacing(markdown_text: str) -> str:
     return "\n".join(result)
 
 
+_NOTIFICATION_SENDER = re.compile(
+    r"(?:^|[._+-])(?:no-?reply|do-?not-?reply)(?:[._+-][^@]*)?@|^notifications@github\.com$",
+    re.IGNORECASE,
+)
+_NOTIFICATION_SUBJECT = re.compile(
+    r"new login to|security alert|verification code|password reset|account activity"
+    r"|github.*notification|accepted your.*invite|no-?reply|automated.*message",
+    re.IGNORECASE,
+)
+_REPLY_PREFIX = re.compile(r"\s*(?:re|fwd?|aw|wg|sv|vs)\s*:", re.IGNORECASE)
+_NOTIFICATION_BODY = re.compile(
+    r"\bthis is an automat(?:ed|ic) (?:e-?mail|message|notification)\b"
+    r"|\b(?:sent|comes|generated) from an? (?:no-?reply|unmonitored)\b"
+    r"|\bdo not reply to this (?:e-?mail|message)\b"
+    r"|\byour (?:\w+ ){0,3}verification code is\b",
+    re.IGNORECASE,
+)
+# Where a reply starts to quote: Gmail/Apple attribution (which may wrap onto a
+# second line), Outlook's quoted header block, or a forwarded-message rule.
+_QUOTE_START = re.compile(
+    r"^On [^\n]{4,200}(?:\n[^\n]{1,200})?\bwrote:[ \t]*$"
+    r"|^-{2,} ?(?:Original|Forwarded) message ?-{2,}"
+    r"|^\*?From:\*? [^\n]+\n\*?(?:Sent|Date):",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def _part_text(part: EmailMessage) -> str:
     """Text of a MIME part; an unknown or missing charset decodes as UTF-8.
 
@@ -938,7 +965,8 @@ class AgentEmail:
                         continue
 
                     # Skip notification-type emails that don't need replies
-                    if self._is_notification_email(subject, content):
+                    body = content.partition("\n\n")[2]
+                    if self._is_notification_email(subject, body, sender):
                         continue
 
                     # Skip if we already replied to this email
@@ -1104,43 +1132,33 @@ class AgentEmail:
 
         return all(_allowed(address) for address in addresses)
 
-    def _is_notification_email(self, subject: str, content: str) -> bool:
+    def _is_notification_email(self, subject: str, body: str, sender: str = "") -> bool:
         """Check if email is a notification that doesn't need a reply.
 
-        Matches against common notification patterns like security alerts,
-        verification codes, GitHub notifications, etc.
+        A person's mail that is taken for a notification is never answered, and
+        nobody is told, so only what a machine says about itself counts: the
+        sender's address, the subject, or a full phrase in the body. A person may
+        well write about a password reset, or quote a no-reply address.
 
         Args:
             subject: The email subject line.
-            content: The full email content.
+            body: The email text, without its headers.
+            sender: The sender's address.
 
         Returns:
             True if the email matches notification patterns, False otherwise.
         """
-        notification_patterns = [
-            r"new login to",
-            r"security alert",
-            r"verification code",
-            r"password reset",
-            r"account activity",
-            r"github.*notification",
-            r"accepted your.*invite",
-            r"no-?reply",
-            r"automated.*message",
-        ]
-
-        subject_lower = subject.lower()
-        # Strip quoted content (lines starting with >) to avoid false positives
-        # from quoted email footers (e.g. GitHub notification links in replies)
-        original_lines = content.split("\n")
-        unquoted_lines = [line for line in original_lines if not line.lstrip().startswith(">")]
-        content_lower = "\n".join(unquoted_lines).lower()
-
-        for pattern in notification_patterns:
-            if re.search(pattern, subject_lower) or re.search(pattern, content_lower):
-                return True
-
-        return False
+        if _NOTIFICATION_SENDER.search(sender):
+            return True
+        # An answer or a forward is a person's, whatever its subject quotes.
+        if not _REPLY_PREFIX.match(subject) and _NOTIFICATION_SUBJECT.search(subject):
+            return True
+        # Quoted text is somebody else's: lines starting with ">", and everything
+        # below an attribution line or a quoted header block.
+        quote = _QUOTE_START.search(body)
+        own = body[: quote.start()] if quote else body
+        own = "\n".join(line for line in own.split("\n") if not line.lstrip().startswith(">"))
+        return bool(_NOTIFICATION_BODY.search(own))
 
     def process_unreplied_emails(self, callback_func, folders: list[str] | None = None) -> int:
         """Process unreplied emails with locking to prevent duplicates.

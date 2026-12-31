@@ -103,7 +103,7 @@ shows up as a check rather than as a mysteriously blocked send.
 **External tools.** Email delivery shells out to `msmtp`, which needs an account in
 `~/.msmtprc` (see [Credentials](#credentials)). Fetching mail is done by
 `mbsync` (isync), which writes a local Maildir that `gptmail sync-maildir` imports.
-`gptmail agent` needs `git`, `ssh` and `scp`.
+`gptmail agent` needs `git` and `ssh`.
 
 > **Note:** run `gptmail` from inside the agent's git workspace. It finds the
 > workspace with `git rev-parse --show-toplevel`, keeps all mail under it, and loads
@@ -152,7 +152,7 @@ built-in `example.com` placeholder addresses. Everything else is refused.
 
 Each agent workspace gets a `messages/` directory with an `inbox/` and an `outbox/`.
 `send` writes the message to your outbox and copies it into the recipient's remote
-inbox with `scp`.
+inbox over `ssh`.
 
 1. Create a registry in each workspace at `messages/agents.yaml`:
 
@@ -234,7 +234,7 @@ gptmail agent watch --once --pull              # block until a new message arriv
 `uv run gptmail agent pending --for <you> --json` on each remote agent over SSH. Each
 remote workspace therefore needs gptmail available through `uv run`.
 
-**Receive-only recipients.** The default push runs `mkdir`, `scp` and a remote
+**Receive-only recipients.** The default push runs `mkdir`, `cat` and a remote
 cleanup command, so a sender needs an ordinary login — and the recipient cannot pin
 that login to one command. `delivery: receive-only` replaces the whole push with a
 single `ssh` invocation that streams the message into a receiver on stdin:
@@ -444,7 +444,9 @@ the archive) is unreplied when all of these hold:
   auto-replied);
 - the sender matches `EMAIL_ALLOWLIST` and is not the agent itself;
 - it does not look like an automated notification (login alerts, verification codes,
-  no-reply senders, GitHub notifications and similar);
+  no-reply senders, GitHub notifications and similar). The sender, the subject and
+  phrases such as "this is an automated message" count; a person who mentions a
+  password reset or quotes a no-reply address is still listed;
 - it is not already marked replied or no-reply-needed;
 - no message in `sent/` has an `In-Reply-To` pointing at it.
 

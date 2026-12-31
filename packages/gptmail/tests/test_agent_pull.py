@@ -23,6 +23,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
+from gptmail.transport.agent import AgentTransport
 from gptmail import agent_cli
 from gptmail.agent_cli import agent
 
@@ -133,30 +134,13 @@ def pull_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     monkeypatch.setattr(agent_cli, "_remote_pending_rows", _local_remote_pending_rows)
 
-    # Replace the SCP subprocess.run inside _fetch_from_agent with a local copy.
-    # We intercept subprocess.run and, for SCP commands, do a Path.copy instead.
+    # Run the remote ``cat`` of _fetch_from_agent on this machine instead.
     original_run = __import__("subprocess").run
 
     def _stub_run(cmd, **kwargs):
-        if isinstance(cmd, list) and cmd and cmd[0] == "scp":
-            # Find src (contains ':') and dest (last arg)
-            src_arg = next((a for a in cmd[1:] if ":" in a and not a.startswith("-")), None)
-            dest_arg = cmd[-1]
-            if src_arg:
-                # Parse "host:/path/to/file" → local equivalent path. SCP's
-                # remote path is shell-quoted because the real command crosses
-                # a remote shell boundary.
-                _, remote_path = src_arg.split(":", 1)
-                parsed_path = shlex.split(remote_path)
-                src_path = Path(parsed_path[0]) if len(parsed_path) == 1 else Path()
-                if src_path.exists():
-                    shutil.copy2(src_path, dest_arg)
-                    import subprocess
-
-                    return subprocess.CompletedProcess(cmd, 0)
-            import subprocess
-
-            return subprocess.CompletedProcess(cmd, 0)
+        if isinstance(cmd, list) and cmd[0] == "ssh" and cmd[-1].startswith("cat "):
+            # The remote command crosses a shell, so let a shell read it here too.
+            return original_run(["sh", "-c", cmd[-1]], **kwargs)
         return original_run(cmd, **kwargs)
 
     import subprocess
@@ -604,7 +588,7 @@ def test_pull_refuses_unsafe_remote_filename(
 ) -> None:
     """A remote row cannot escape either the source outbox or local inbox."""
     outside = pull_workspace / "escaped.md"
-    scp_calls: list[list[str]] = []
+    fetch_calls: list[list[str]] = []
     monkeypatch.setattr(
         agent_cli,
         "_remote_pending_rows",
@@ -613,7 +597,7 @@ def test_pull_refuses_unsafe_remote_filename(
     monkeypatch.setattr(
         agent_cli.subprocess,
         "run",
-        lambda cmd, **kwargs: scp_calls.append(cmd),
+        lambda cmd, **kwargs: fetch_calls.append(cmd),
     )
 
     result = CliRunner().invoke(agent, ["pull"] + (["--dry-run"] if dry_run else []))
@@ -621,7 +605,7 @@ def test_pull_refuses_unsafe_remote_filename(
     assert result.exit_code == 0, result.output
     assert "refusing unsafe filename" in result.output
     assert not outside.exists()
-    assert scp_calls == []
+    assert fetch_calls == []
 
 
 def test_pull_all_mailboxes_preserves_mailbox_destination(
@@ -682,22 +666,22 @@ def test_pull_all_mailboxes_queries_remote_for_remote_only_mailboxes(
 def test_pull_quotes_remote_workspace_with_spaces(
     pull_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The SCP remote source remains one path when the workspace contains spaces."""
+    """The remote path remains one path when the workspace contains spaces."""
     filename = "message.md"
     workspace = "/Users/John Doe/workspace"
-    scp_calls: list[list[str]] = []
+    fetch_calls: list[list[str]] = []
     monkeypatch.setattr(
         agent_cli,
         "_remote_pending_rows",
         lambda *args, **kwargs: [{"file": filename, "mailbox": "default"}],
     )
 
-    def _record_scp(cmd, **kwargs):
-        scp_calls.append(cmd)
-        Path(cmd[-1]).write_text(_PULLED_MSG.format(body="message"), encoding="utf-8")
+    def _record_fetch(cmd, **kwargs):
+        fetch_calls.append(cmd)
+        kwargs["stdout"].write(_PULLED_MSG.format(body="message").encode())
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(agent_cli.subprocess, "run", _record_scp)
+    monkeypatch.setattr(agent_cli.subprocess, "run", _record_fetch)
 
     new_files, had_failure, was_unreachable = agent_cli._fetch_from_agent(
         "gordon",
@@ -710,16 +694,13 @@ def test_pull_quotes_remote_workspace_with_spaces(
     assert len(new_files) == 1
     assert not had_failure
     assert not was_unreachable
-    assert (
-        scp_calls[0][-2]
-        == f"gordon@example:{shlex.quote(f'{workspace}/messages/outbox/{filename}')}"
-    )
+    assert fetch_calls[0][-1] == f"cat {shlex.quote(f'{workspace}/messages/outbox/{filename}')}"
 
 
-def test_missing_scp_warns_and_preserves_partial_results(
+def test_missing_ssh_warns_and_preserves_partial_results(
     pull_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A missing SCP executable is a per-agent warning rather than a CLI crash."""
+    """A missing ssh executable is a per-agent warning rather than a CLI crash."""
     filename = "message.md"
     monkeypatch.setattr(
         agent_cli,
@@ -729,7 +710,7 @@ def test_missing_scp_warns_and_preserves_partial_results(
     monkeypatch.setattr(
         agent_cli.subprocess,
         "run",
-        lambda cmd, **kwargs: (_ for _ in ()).throw(FileNotFoundError("scp")),
+        lambda cmd, **kwargs: (_ for _ in ()).throw(FileNotFoundError("ssh")),
     )
 
     result = CliRunner().invoke(agent, ["pull"])
@@ -741,7 +722,7 @@ def test_missing_scp_warns_and_preserves_partial_results(
     assert not list(destination.parent.glob(f".{filename}.*"))
 
 
-def test_failed_scp_removes_partial_destination(
+def test_failed_fetch_removes_partial_destination(
     pull_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A failed transfer cannot leave a file that suppresses the next retry."""
@@ -753,11 +734,11 @@ def test_failed_scp_removes_partial_destination(
         lambda *args, **kwargs: [{"file": filename, "mailbox": "default"}],
     )
 
-    def _partial_scp(cmd, **kwargs):
-        Path(cmd[-1]).write_text("partial", encoding="utf-8")
+    def _partial_fetch(cmd, **kwargs):
+        kwargs["stdout"].write(b"partial")
         raise subprocess.CalledProcessError(1, cmd)
 
-    monkeypatch.setattr(agent_cli.subprocess, "run", _partial_scp)
+    monkeypatch.setattr(agent_cli.subprocess, "run", _partial_fetch)
 
     result = CliRunner().invoke(agent, ["pull"])
 
@@ -779,12 +760,12 @@ def test_pull_concurrent_publish_deduplicates_atomically(
         lambda *args, **kwargs: [{"file": filename, "mailbox": "default"}],
     )
 
-    def _concurrent_scp(cmd, **kwargs):
-        Path(cmd[-1]).write_text(_PULLED_MSG.format(body="this pull"), encoding="utf-8")
+    def _concurrent_fetch(cmd, **kwargs):
+        kwargs["stdout"].write(_PULLED_MSG.format(body="this pull").encode())
         destination.write_text("concurrent winner")
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(agent_cli.subprocess, "run", _concurrent_scp)
+    monkeypatch.setattr(agent_cli.subprocess, "run", _concurrent_fetch)
 
     result = CliRunner().invoke(agent, ["pull", "--json"])
 
@@ -932,20 +913,20 @@ def test_pull_json_failed_agents_empty_on_success(pull_workspace: Path) -> None:
     assert payload["failed_agents"] == []
 
 
-def test_pull_json_failed_agents_populated_on_scp_failure(
+def test_pull_json_failed_agents_populated_on_fetch_failure(
     pull_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``pull --json`` lists agents where SCP transfers failed in ``failed_agents``."""
+    """``pull --json`` lists agents where transfers failed in ``failed_agents``."""
     gordon_outbox = pull_workspace / "gordon" / "messages" / "outbox"
     _write_outbox_msg(gordon_outbox, sender="gordon", recipient="erik", subject="Failing transfer")
 
-    # Simulate SCP failing for every file
-    def _failing_scp(cmd, **kwargs):
-        if isinstance(cmd, list) and cmd and cmd[0] == "scp":
+    # Simulate the transfer failing for every file
+    def _failing_fetch(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "ssh":
             raise subprocess.CalledProcessError(1, cmd)
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(agent_cli.subprocess, "run", _failing_scp)
+    monkeypatch.setattr(agent_cli.subprocess, "run", _failing_fetch)
 
     result = CliRunner().invoke(agent, ["pull", "--json"])
     assert result.exit_code == 0, result.output
@@ -959,7 +940,7 @@ def test_pull_json_failed_agents_populated_on_scp_failure(
     assert "gordon" in payload["failed_agents"]
     assert (
         "gordon" in payload["agents_polled"]
-    ), f"SCP-failed agent was reachable and should appear in agents_polled: {payload}"
+    ), f"Agent whose transfer failed was reachable and should appear in agents_polled: {payload}"
     assert payload["new_count"] == 0
 
 
@@ -1287,3 +1268,32 @@ def test_pull_refuses_an_invalid_session_name_from_a_peer(pull_workspace: Path) 
     assert result.exit_code == 0, result.output
     assert "refusing invalid mailbox" in result.output
     assert not list((pull_workspace / "erik" / "messages").rglob("*Traversal*.md"))
+
+
+@pytest.mark.parametrize("subject", ["Möte på fredag", "会議", "it's $(touch pwned) `x`"])
+def test_pull_fetches_any_subject(pull_workspace: Path, subject: str) -> None:
+    """The file name carries the subject, so quoting must survive the transfer."""
+    outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    sent = AgentTransport._make_filename("gordon", subject)
+    (outbox / sent).write_text(_PULLED_MSG.format(body="the text"), encoding="utf-8")
+
+    result = CliRunner().invoke(agent, ["pull"])
+
+    assert "failed to fetch" not in result.output
+    received = pull_workspace / "erik" / "messages" / "inbox" / sent
+    assert "the text" in received.read_text(encoding="utf-8")
+
+
+def test_failed_fetch_says_what_the_other_machine_said(
+    pull_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        agent_cli,
+        "_remote_pending_rows",
+        lambda *args, **kwargs: [{"file": "gone.md", "mailbox": "default"}],
+    )
+
+    result = CliRunner().invoke(agent, ["pull"])
+
+    assert "gone.md" in result.output
+    assert "No such file" in result.output

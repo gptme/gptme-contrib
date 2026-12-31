@@ -74,3 +74,66 @@ def test_noreply_in_quoted_content_ignored(agent: AgentEmail):
     """no-reply pattern in quoted content is ignored."""
     content = "Thanks!\n\n> Sent from no-reply@example.com"
     assert not agent._is_notification_email("Re: Hello", content)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "The password reset page on our site returns a 500. Can you look at it?",
+        "Can you add a verification code step to the login?",
+        "Did the security alert from yesterday turn out to be real?",
+        "Why do we send from a no-reply address?",
+        "Can you take this?\n\nOn Tue, Dec 29, 2026 at 9:14 AM bot <noreply@github.com> wrote:\n\n"
+        "This is an automated message",
+        "Can you take this?\n\nOn Tue, Dec 29, 2026 at 9:14 AM bot\n<noreply@github.com> wrote:\n\n"
+        "This is an automated message",
+        "Can you handle this?\n\n________________\nFrom: Jira <no-reply@atlassian.net>\n"
+        "Sent: Tuesday\nSubject: Task\n\nDo not reply to this email.",
+        "FYI\n\n---------- Forwarded message ---------\nFrom: X <no-reply@x.com>\n\n"
+        "This is an automated message",
+    ],
+)
+def test_person_writing_about_notifications_is_not_one(agent: AgentEmail, body: str):
+    assert not agent._is_notification_email("Question", body, "erik@example.com")
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "no-reply@accounts.google.com",
+        "noreply@github.com",
+        "notifications@github.com",
+        "jira-noreply@example.com",
+        "do-not-reply@example.com",
+        "noreply+abc@example.com",
+    ],
+)
+def test_notification_sender_is_detected(agent: AgentEmail, sender: str):
+    assert agent._is_notification_email("Hello", "Something happened.", sender)
+
+
+@pytest.mark.parametrize("sender", ["erik@noreply-tools.com", "norepley@example.com"])
+def test_similar_sender_is_not_a_notification(agent: AgentEmail, sender: str):
+    assert not agent._is_notification_email("Hello", "Something happened.", sender)
+
+
+def test_verification_code_mail_is_detected(agent: AgentEmail):
+    assert agent._is_notification_email("Hello", "Your Example verification code is 123456.")
+
+
+def test_mail_about_a_password_reset_is_listed_as_unreplied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: AgentEmail
+):
+    """The whole path: headers that mention no-reply do not hide the mail either."""
+    monkeypatch.setenv("EMAIL_ALLOWLIST", "friend@example.org")
+    (tmp_path / "email" / "inbox" / "a.md").write_text(
+        "From: Friend <friend@example.org>\nTo: test@example.com\nSubject: Login\n"
+        "Date: Wed, 30 Dec 2026 10:00:00 +0000\nMessage-ID: <a@example.org>\n"
+        "References: <x@noreply.github.com>\n\nThe password reset page is broken.\n"
+    )
+    assert [mail[0] for mail in agent.get_unreplied_emails()] == ["<a@example.org>"]
+
+
+@pytest.mark.parametrize("subject", ["Re: Password reset page", "Fwd: Security alert"])
+def test_reply_or_forward_about_a_notification_is_a_persons(agent: AgentEmail, subject: str):
+    assert not agent._is_notification_email(subject, "What do you think?", "erik@example.com")

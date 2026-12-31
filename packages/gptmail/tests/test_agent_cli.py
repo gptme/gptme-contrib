@@ -9,6 +9,7 @@ Parity target: ``scripts/agent-msg.py`` (send/broadcast/list/read/reply/pending)
 See task: fold-agent-msg-into-gptmail-single-comms-tool.
 """
 
+import io
 import json
 import os
 import shutil
@@ -2598,8 +2599,10 @@ def test_watch_pull_only_contacts_the_matching_sender(
         return [reply]
 
     def _run(cmd: list[str], **kwargs: object) -> None:
-        if cmd[0] == "scp":
-            Path(cmd[-1]).write_text(f"---\n{yaml.dump(reply)}---\nbody\n", encoding="utf-8")
+        if cmd[0] == "ssh":
+            message = kwargs["stdout"]
+            assert isinstance(message, io.BufferedWriter)
+            message.write(f"---\n{yaml.dump(reply)}---\nbody\n".encode())
         else:
             # Exercise the real pull CLI, including its registry iteration.
             result = CliRunner().invoke(agent, cmd[cmd.index("pull") :])
@@ -2688,15 +2691,14 @@ def test_ssh_push_publishes_only_complete_messages(
     run = agent_cli.subprocess.run
 
     def _run(cmd, **kwargs):
-        if cmd[0] == "ssh":
+        assert cmd[0] == "ssh"
+        if not cmd[-1].startswith("cat "):
             return run(["sh", "-c", cmd[-1]], **kwargs)
-        assert cmd[0] == "scp"
-        remote = cmd[-1].split(":", 1)[1]
-        destination = Path(shlex.split(remote)[0])
+        destination = Path(shlex.split(cmd[-1])[-1])
         destination.write_text(
             "---\nfrom: bob\nto: alice\nin_reply_to: ask.md\n---\n", encoding="utf-8"
         )
-        assert not list(inbox.glob("*.md")), "partial SCP must not be an inbox message"
+        assert not list(inbox.glob("*.md")), "partial transfer must not be an inbox message"
         if failure:
             raise agent_cli.subprocess.CalledProcessError(1, cmd)
         destination.write_text(source.read_text(), encoding="utf-8")
@@ -2737,11 +2739,11 @@ def test_ssh_push_racing_pull_preserves_delivery_and_send_dedup(tmp_path, monkey
     received = []
 
     def _run(cmd, **kwargs):
-        if cmd[0] == "ssh":
+        assert cmd[0] == "ssh"
+        if not cmd[-1].startswith("cat "):
             return run(["sh", "-c", cmd[-1]], **kwargs)
-        assert cmd[0] == "scp"
-        source = Path(cmd[-2])
-        staged = Path(shlex.split(cmd[-1].split(":", 1)[1])[0])
+        source = Path(kwargs["stdin"].name)
+        staged = Path(shlex.split(cmd[-1])[-1])
         shutil.copyfile(source, staged)
         # Periodic pull publishes the complete message before push's ln runs.
         assert AgentTransport.local_deliver(inbox)(source, "bob")
@@ -2781,12 +2783,12 @@ def test_ssh_push_publication_failure_is_not_success(tmp_path, monkeypatch, fail
     run = agent_cli.subprocess.run
 
     def _run(cmd, **kwargs):
-        if cmd[0] == "ssh":
-            if cmd[-1].startswith("python3 ") and failure == "link":
-                raise agent_cli.subprocess.CalledProcessError(1, cmd)
+        assert cmd[0] == "ssh"
+        if cmd[-1].startswith("python3 ") and failure == "link":
+            raise agent_cli.subprocess.CalledProcessError(1, cmd)
+        if not cmd[-1].startswith("cat "):
             return run(["sh", "-c", cmd[-1]], **kwargs)
-        assert cmd[0] == "scp"
-        staged = Path(shlex.split(cmd[-1].split(":", 1)[1])[0])
+        staged = Path(shlex.split(cmd[-1])[-1])
         shutil.copyfile(source, staged)
         if failure == "directory":
             (inbox / source.name).mkdir()
@@ -2851,7 +2853,7 @@ def test_ssh_publication_works_without_gnu_ln(tmp_path, monkeypatch):
     def _run(cmd, **kwargs):
         if cmd[0] == "ssh":
             return run(["sh", "-c", cmd[-1]], **kwargs)
-        staged = Path(shlex.split(cmd[-1].split(":", 1)[1])[0])
+        staged = Path(shlex.split(cmd[-1])[-1])
         shutil.copy2(source, staged)
         return agent_cli.subprocess.CompletedProcess(cmd, 0)
 
