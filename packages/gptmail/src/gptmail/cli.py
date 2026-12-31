@@ -16,6 +16,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timezone
+from email.policy import default as default_policy
 from email.utils import getaddresses, parseaddr
 from pathlib import Path
 
@@ -24,6 +25,7 @@ import importlib.metadata
 import click
 
 from gptmail.communication_utils.state.tracking import MessageState
+from gptmail.dedup import _strip_send_audit
 from gptmail.lib import AgentEmail, MsmtpUnavailableError, ReplyStateError, UnrepliedEmail
 from gptmail.message_ids import bare_message_id
 
@@ -420,6 +422,8 @@ def read(message_id: str, thread: bool = False, thread_only: bool = False) -> No
 def reply(message_id: str, content: str | None = None, from_address: str | None = None) -> None:
     """Reply to message.
 
+    A reply to a mail you sent goes to its To and Cc.
+
     If CONTENT is not provided, opens an editor to compose the reply.
     Use --from to specify a custom sender address.
     """
@@ -448,10 +452,19 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
     # the reply to an arbitrary mailbox: only honour it when every address in
     # it is allowed for outbound send.
     to = headers["From"]
-    reply_to_header = next(
-        (value for key, value in headers.items() if key.lower() == "reply-to"), ""
-    )
-    if reply_to_header.strip():
+    lower_headers = {key.lower(): value for key, value in headers.items()}
+    reply_to_header = lower_headers.get("reply-to", "")
+    # The folder decides, not From: a received mail can forge our address, and
+    # must not get to choose who the reply goes to.
+    is_sent = email._find_message_folder(message_id) == "sent"
+    if is_sent:
+        recipients = [lower_headers.get(name, "").strip() for name in ("to", "cc")]
+        to = ", ".join(value for value in recipients if value)
+        if not any(addr for _, addr in getaddresses([to])):
+            raise click.ClickException(
+                "This is a mail you sent, and it names no recipient. Use 'gptmail compose'."
+            )
+    elif reply_to_header.strip():
         reply_to_addrs = [addr for _, addr in getaddresses([reply_to_header]) if addr]
         if reply_to_addrs and all(email._is_allowlisted_recipient(addr) for addr in reply_to_addrs):
             to = reply_to_header
@@ -503,9 +516,13 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
         elif not line.strip():
             in_body = True
 
-    # Format quoted reply with original message
+    if is_sent:
+        original_body = _strip_send_audit(original_body)
+
+    # Format quoted reply with original message. The stored From can be encoded
+    # ("=?UTF-8?Q?...?="); a decoded line break must not end the line.
     original_date = headers.get("Date", "")
-    original_from = headers.get("From", "")
+    original_from = " ".join(str(default_policy.header_factory("Subject", headers["From"])).split())
 
     # Build the full content with quoted original
     quoted_original = ""
