@@ -935,6 +935,39 @@ def test_pending_reason_names_oldest_work_first(
     assert verdict["reason"].index(first) < verdict["reason"].index(second)
 
 
+@pytest.mark.parametrize("known_tool", [False, True])
+def test_tool_result_after_result_keeps_followup_turn_alive(
+    session_script: Path, tmp_path: Path, known_tool: bool
+) -> None:
+    # Unknown IDs are a no-op for the pending-call table, not proof that the
+    # parent conversation finished. A user/tool_result may still be followed
+    # by a turn after grace; preserving the old deadline would kill that turn
+    # and falsely report successful completion.
+    config = WatchdogConfig(
+        idle_free=2.0, idle_tooled=2.0, grace=0.2, kill_after=0.5, poll=0.01
+    )
+    plan: list[dict[str, Any]] = [{"emit": init()}]
+    if known_tool:
+        plan.append({"emit": tool_use("tool1")})
+    plan += [
+        {"emit": result()},
+        {"sleep": 0.05},
+        {"emit": tool_result("tool1" if known_tool else "inner")},
+        {"sleep": config.grace * 3},
+        {"emit": text("follow-up consumed the tool output")},
+        {"emit": result()},
+        {"exit": 0},
+    ]
+
+    code, verdict, out, _ = run(session_script, tmp_path, plan, config)
+
+    assert code == 0
+    assert verdict["trip"] is None
+    assert verdict["result_seen"] is True
+    assert verdict["pending_tools"] == []
+    assert b"follow-up consumed the tool output" in out
+
+
 @pytest.mark.parametrize("is_error", [False, True])
 def test_sustained_system_backlog_cannot_defer_post_result_trip(
     session_script: Path,

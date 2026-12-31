@@ -13,10 +13,11 @@ Trip conditions (each is checked against the time since the last stdout line):
   tool call is pending. Tool calls are tracked by id: an ``assistant`` event's
   ``tool_use`` block adds its id, a ``user`` event's ``tool_result`` block with
   a known ``tool_use_id`` removes it. Results with unknown ids (for example a
-  subagent's own inner tool calls) are ignored, so they cannot clear the
-  parent's pending call and shrink the allowance. Background tasks are tracked
-  the same way: a ``system`` ``task_started`` event adds its ``task_id`` and a
-  ``task_notification`` for it removes it.
+  subagent's own inner tool calls) cannot remove the parent's pending call and
+  shrink the allowance. They still count as conversation activity: an unknown
+  id alone does not establish that no follow-up turn is owed. Background tasks
+  are tracked the same way: a ``system`` ``task_started`` event adds its
+  ``task_id`` and a ``task_notification`` for it removes it.
 * **post_result**: the ``result`` event was seen, nothing is pending, and the
   process did not exit within ``grace`` seconds. A ``result`` that is not the
   last word in the stream (a background task finishing starts a new turn) does
