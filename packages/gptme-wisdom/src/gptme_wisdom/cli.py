@@ -273,7 +273,8 @@ def search(
         sys.exit(1)
 
     with BookIndex(db_path=db) as idx:
-        results = idx.search(query, source=source, limit=limit)
+        find = idx.search_prompt if prompt_env else idx.search
+        results = find(query, source=source, limit=limit)
 
     if as_json:
         click.echo(json.dumps(results, indent=2))
