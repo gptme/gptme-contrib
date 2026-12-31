@@ -441,36 +441,6 @@ def test_trailing_task_notification_keeps_error_result(
     assert verdict["result_is_error"] is True
 
 
-def test_trailing_system_chatter_cannot_defer_the_trip(
-    session_script: Path, tmp_path: Path
-) -> None:
-    # A hung process that keeps emitting system events (periodic hook output)
-    # must not reset the clock forever once the last background task closed.
-    config = WatchdogConfig(
-        idle_free=2.0, idle_tooled=4.0, grace=0.3, kill_after=0.5, poll=0.05
-    )
-    plan: list[dict[str, Any]] = [
-        {"emit": init()},
-        {"emit": {"type": "system", "subtype": "task_started", "task_id": "b1"}},
-        {"emit": result()},
-        {"sleep": config.grace * 2},
-        {"emit": {"type": "system", "subtype": "task_notification", "task_id": "b1"}},
-    ]
-    for _ in range(8):
-        plan += [
-            {"sleep": 0.1},
-            {"emit": {"type": "system", "subtype": "hook_response", "hook_name": "x"}},
-        ]
-    plan.append({"sleep": 30})
-
-    code, verdict, _, elapsed = run(session_script, tmp_path, plan, config)
-
-    assert code == 0
-    assert verdict["outcome"] == "ok"
-    assert verdict["trip"] == "post_result"
-    assert elapsed < config.idle_free
-
-
 def test_drained_line_does_not_rewrite_post_result_verdict(
     session_script: Path, tmp_path: Path
 ) -> None:
@@ -1097,3 +1067,54 @@ def test_queued_continuation_is_read_before_post_result_trip(
     assert verdict["trip"] is None
     assert verdict["events"] == 6
     assert json.loads(out.decode().splitlines()[-1]) == result()
+
+
+BACKGROUND_TASK_CLOSED_AFTER_RESULT: list[dict[str, Any]] = [
+    {"emit": init()},
+    {"emit": {"type": "system", "subtype": "task_started", "task_id": "b1"}},
+    {"emit": result()},
+    {"emit": {"type": "system", "subtype": "task_notification", "task_id": "b1"}},
+]
+
+
+@pytest.mark.parametrize("followup", ["assistant", "result"])
+def test_followup_turn_may_start_later_than_grace(
+    followup: str, session_script: Path, tmp_path: Path
+) -> None:
+    # The finished task resumes the conversation. Its first event can take longer
+    # than the grace for an exit: it gets the normal allowance for silence.
+    config = WatchdogConfig(
+        idle_free=3.0, idle_tooled=6.0, grace=0.2, kill_after=0.5, poll=0.05
+    )
+    plan = [*BACKGROUND_TASK_CLOSED_AFTER_RESULT, {"sleep": config.grace * 4}]
+    if followup == "assistant":
+        plan += [{"emit": text("the build passed")}, {"sleep": config.grace * 3}]
+    plan += [
+        {"emit": result()},
+        # The new result starts a grace period of its own.
+        {"sleep": config.grace / 4},
+        {"exit": 0},
+    ]
+    code, verdict, _, _ = run(session_script, tmp_path, plan, config)
+
+    assert (code, verdict["outcome"], verdict["trip"]) == (0, "ok", None)
+
+
+def test_missing_followup_turn_is_still_a_finished_session(
+    session_script: Path, tmp_path: Path
+) -> None:
+    config = WatchdogConfig(
+        idle_free=0.8, idle_tooled=6.0, grace=0.2, kill_after=0.5, poll=0.05
+    )
+    plan = [*BACKGROUND_TASK_CLOSED_AFTER_RESULT]
+    # System events don't extend the wait for the follow-up turn.
+    for _ in range(12):
+        plan += [
+            {"sleep": 0.1},
+            {"emit": {"type": "system", "subtype": "hook_response", "hook_name": "x"}},
+        ]
+    plan.append({"sleep": 30})
+    code, verdict, _, elapsed = run(session_script, tmp_path, plan, config)
+
+    assert (code, verdict["outcome"], verdict["trip"]) == (0, "ok", "post_result")
+    assert config.idle_free <= elapsed < 1.9

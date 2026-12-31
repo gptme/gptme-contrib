@@ -19,7 +19,9 @@ Trip conditions (each is checked against the time since the last stdout line):
   are tracked the same way: a ``system`` ``task_started`` event adds its
   ``task_id`` and a ``task_notification`` for it removes it.
 * **post_result**: the ``result`` event was seen, nothing is pending, and the
-  process did not exit within ``grace`` seconds. A ``result`` that is not the
+  process did not exit within ``grace`` seconds. When a background task closes
+  after the result, a follow-up turn is due and has ``idle_free`` seconds to
+  start. A ``result`` that is not the
   last word in the stream (a background task finishing starts a new turn) does
   not arm this deadline; it is armed by a ``result`` event that leaves no
   pending task. Trailing ``system`` events (hook output, task notifications)
@@ -113,6 +115,8 @@ class StreamState:
     events: int = 0
     result_seen: bool = False
     result_is_error: bool = False
+    followup_due: bool = False
+    """A background task closed after the result, which resumes the conversation."""
 
     def observe(self, line: bytes | str, now: float) -> None:
         """Update the state from one stdout line. Non-JSON lines are ignored."""
@@ -129,6 +133,8 @@ class StreamState:
             return
         self.events += 1
         ev_type = ev.get("type")
+        if ev_type in ("assistant", "user", "result"):
+            self.followup_due = False
         if ev_type in ("assistant", "user") and self.result_seen:
             # A result that was not the last word in the stream was followed
             # by a new turn (a background task finished and resumed the
@@ -144,7 +150,8 @@ class StreamState:
             if subtype == "task_started" and isinstance(tid, str) and tid:
                 self.pending_tasks[tid] = now
             elif subtype == "task_notification" and isinstance(tid, str):
-                self.pending_tasks.pop(tid, None)
+                if self.pending_tasks.pop(tid, None) is not None and self.result_seen:
+                    self.followup_due = True
         elif ev_type == "assistant":
             for block in _content_blocks(ev):
                 if block.get("type") == "tool_use":
@@ -442,8 +449,11 @@ def run_watchdog(
                 # pipe open.
                 break
             if eof_at is not None:
-                # After a result the earlier result deadline still applies.
-                since = result_at if result_at is not None else eof_at
+                # After a result the earlier result deadline still applies, unless
+                # that one was waiting for a follow-up turn, which can't come now.
+                since = eof_at
+                if result_at is not None and not state.followup_due:
+                    since = result_at
                 if now - since >= config.grace:
                     trip = "post_result" if result_at is not None else "eof_no_exit"
                     snapshot_pending()
@@ -456,7 +466,11 @@ def run_watchdog(
                     break
                 time.sleep(min(config.poll, 0.1))
                 continue
-            if result_at is not None and now - result_at >= config.grace:
+            # A follow-up turn that is due may think before its first event.
+            grace = config.grace
+            if state.followup_due:
+                grace = max(grace, config.idle_free)
+            if result_at is not None and now - result_at >= grace:
                 # Honor continuations already buffered at expiry, but snapshot
                 # the count once: trailing system chatter must not keep adding
                 # to the backlog and postpone this deadline indefinitely.
@@ -464,7 +478,7 @@ def run_watchdog(
                     result_backlog = lines.qsize()
                 if result_backlog == 0:
                     trip = "post_result"
-                    reason = f"'result' event seen but process still running after {config.grace:g}s"
+                    reason = f"'result' event seen but process still running after {grace:g}s"
                     break
             idle_seconds = now - last_line
             pending = state.has_pending()
@@ -503,7 +517,7 @@ def run_watchdog(
 
             wait = config.poll
             if result_at is not None:
-                wait = min(wait, max(0.0, config.grace - (now - result_at)))
+                wait = min(wait, max(0.0, grace - (now - result_at)))
             else:
                 wait = min(wait, max(0.0, limit - idle_seconds))
             try:
@@ -517,7 +531,11 @@ def run_watchdog(
                 continue
             last_line = time.monotonic()
             writer.put(raw)
+            followup_was_due = state.followup_due
             state.observe(raw, last_line)
+            if followup_was_due and not state.followup_due:
+                result_at = None  # the follow-up came: its result starts anew
+                result_backlog = None
             if state.result_seen and not state.has_pending():
                 # The result is the last word so far and nothing is open: the
                 # session should exit. Arm the deadline once, at the moment the
