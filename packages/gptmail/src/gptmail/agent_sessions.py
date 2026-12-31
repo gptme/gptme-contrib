@@ -383,6 +383,21 @@ def adapters_session_live(harness: str, session_id: str) -> bool:
     return rec.get("status") != "ended" and pid_is_alive(rec.get("pid"))
 
 
+def adapters_session_stopped(harness: str, session_id: str) -> bool:
+    """Prove the old process is dead before handing its mail to a replacement.
+
+    An ended process may still run a final mail hook. Missing or invalid records
+    cannot prove it stopped, so leave their queued mail with the original session.
+    """
+    if not (valid_harness(harness) and valid_session_id(session_id)):
+        return False
+    rec = _read_session_file(adapters_state_root() / "registry" / harness / f"{session_id}.json")
+    if rec is None or rec.get("version") != ADAPTERS_FORMAT_VERSION:
+        return False
+    pid = rec.get("pid")
+    return type(pid) is int and 0 < pid <= MAX_PID and not pid_is_alive(pid)
+
+
 def _adapters_allowed_senders(harness: str, session_id: str) -> set[str] | None:
     """The adapters registry's allowlist: None = unrestricted; unreadable = nobody."""
     path = adapters_state_root() / "registry" / harness / f"{session_id}.json"
@@ -1320,9 +1335,9 @@ def attach_session_commands(
             session that still runs keeps it, so no two sessions act on it.
             """
             for msg_id, (target, event) in list(in_flight.items()):
-                # Ask this first: a session that has stopped takes no more mail, so
-                # what the check below finds still queued was never read.
-                replaced = adapters_target not in (None, target) and not adapters_session_live(
+                # Prove the old process has stopped before checking its final
+                # read. An ended status alone does not exclude a final hook.
+                replaced = adapters_target not in (None, target) and adapters_session_stopped(
                     *target
                 )
                 try:

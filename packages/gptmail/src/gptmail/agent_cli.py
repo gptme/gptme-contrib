@@ -2658,6 +2658,7 @@ def watch(
                 and not meta.get("receipt_for")
                 and (from_agents is None or sender in watch_agents)
                 and _addressed_to(meta, recipient)
+                and (not meta.get("to_host") or for_this_host(meta, recipient))
                 and (
                     _answers_session_send(meta)
                     if is_own_message(meta, recipient)

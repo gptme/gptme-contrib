@@ -8,7 +8,7 @@ from typing import Callable
 
 import click
 
-from gptmail.agent_hosts import is_own_message
+from gptmail.agent_hosts import for_this_host, is_own_message
 from gptmail.transport.agent import meta_of, sanitize_single_line
 
 
@@ -33,7 +33,11 @@ def unread_answers(
         if not meta or meta.get("read") or meta.get("replied") or meta.get("receipt_for"):
             continue
         sender = str(meta.get("from") or "").strip().lower()
-        if not sender or not addressed_to(meta, self_name):
+        if (
+            not sender
+            or not addressed_to(meta, self_name)
+            or (meta.get("to_host") and not for_this_host(meta, self_name))
+        ):
             continue
         # Our own mail is an answer only when another of our sessions was asked.
         asked = session_keys if is_own_message(meta, self_name) else outbox_keys
