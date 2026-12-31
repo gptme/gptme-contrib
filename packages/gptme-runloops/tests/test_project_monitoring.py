@@ -874,7 +874,10 @@ def test_check_pr_updates_new_pr(mock_run, workspace):
     comment_state = '{"updatedAt": "2025-11-25T10:00:00Z", "lastCommentAuthor": ""}'
 
     def side_effect(args, **kwargs):
-        if "updatedAt,comments,headRefOid" in args or "comments,headRefOid" in args:
+        if (
+            "updatedAt,comments,headRefOid,isDraft,baseRefName,labels" in args
+            or "comments,headRefOid" in args
+        ):
             return MagicMock(returncode=0, stdout=comment_state, stderr="")
         return MagicMock(returncode=0, stdout=pr_data, stderr="")
 
@@ -906,7 +909,10 @@ def test_check_pr_updates_no_change(mock_run, workspace):
     comment_state = '{"updatedAt": "2025-11-25T10:00:00Z", "lastCommentAuthor": ""}'
 
     def side_effect(args, **kwargs):
-        if "updatedAt,comments,headRefOid" in args or "comments,headRefOid" in args:
+        if (
+            "updatedAt,comments,headRefOid,isDraft,baseRefName,labels" in args
+            or "comments,headRefOid" in args
+        ):
             return MagicMock(returncode=0, stdout=comment_state, stderr="")
         return MagicMock(returncode=0, stdout=pr_data, stderr="")
 
@@ -946,7 +952,10 @@ def test_check_pr_updates_surfaces_draft(mock_run, workspace):
     comment_state = '{"updatedAt": "2026-05-12T20:17:24Z", "lastCommentAuthor": ""}'
 
     def side_effect(args, **kwargs):
-        if "updatedAt,comments,headRefOid" in args or "comments,headRefOid" in args:
+        if (
+            "updatedAt,comments,headRefOid,isDraft,baseRefName,labels" in args
+            or "comments,headRefOid" in args
+        ):
             return MagicMock(returncode=0, stdout=comment_state, stderr="")
         return MagicMock(returncode=0, stdout=pr_data, stderr="")
 
@@ -1014,7 +1023,10 @@ def test_check_ci_failures(mock_run, workspace):
     comment_state = '{"updatedAt": "2025-11-25T10:00:00Z", "lastCommentAuthor": ""}'
 
     def side_effect(args, **kwargs):
-        if "updatedAt,comments,headRefOid" in args or "comments,headRefOid" in args:
+        if (
+            "updatedAt,comments,headRefOid,isDraft,baseRefName,labels" in args
+            or "comments,headRefOid" in args
+        ):
             return MagicMock(returncode=0, stdout=comment_state, stderr="")
         return MagicMock(returncode=0, stdout=pr_data, stderr="")
 

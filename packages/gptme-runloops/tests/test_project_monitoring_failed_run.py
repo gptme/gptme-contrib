@@ -629,10 +629,55 @@ def test_non_push_update_after_own_push_stays_inbound(workspace, monkeypatch, pr
 
 
 @pytest.mark.skipif(_JQ is None, reason="needs jq")
-def test_legacy_comment_state_without_head_stays_inbound(workspace, monkeypatch, pr_gh):
+@pytest.mark.parametrize(
+    "change",
+    [{"isDraft": False}, {"baseRefName": "v2"}, {"labels": [{"name": "urgent"}]}],
+    ids=["ready", "base", "label"],
+)
+def test_change_beside_own_push_in_one_poll_stays_inbound(
+    workspace, monkeypatch, pr_gh, change
+):
+    """The new head alone doesn't say that the push was the latest update."""
+    before = {"isDraft": True, "baseRefName": "master", "labels": []}
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE, **before)
+    assert len(run.check_pr_updates("o/r")) == 1
+    pr_gh("bot", at=_LATER, pushed=_PUSH, **{**before, **change})
+    assert len(run.check_pr_updates("o/r")) == 1
+    # The change was seen once; a further own push is its own again.
+    pr_gh("bot", at="2026-12-31T11:00:00Z", **{**before, **change})
+    assert run.check_pr_updates("o/r") == []
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+@pytest.mark.parametrize("activity", ["comment", "review", "inline"])
+def test_activity_in_the_second_of_the_commit_stays_inbound(
+    workspace, monkeypatch, pr_gh, activity
+):
+    by_reviewer = {
+        "comment": {
+            "comments": [
+                {"author": {"login": "reviewer"}, "body": "no", "createdAt": _PUSH}
+            ]
+        },
+        "review": {
+            "reviews": [{"author": {"login": "reviewer"}, "submittedAt": _PUSH}]
+        },
+        "inline": {"inline": {"login": "reviewer", "body": "no", "createdAt": _PUSH}},
+    }
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    pr_gh("bot", at=_BASE)
+    assert len(run.check_pr_updates("o/r")) == 1
+    pr_gh("bot", at=_LATER, pushed=_PUSH, **by_reviewer[activity])
+    assert len(run.check_pr_updates("o/r")) == 1
+
+
+@pytest.mark.skipif(_JQ is None, reason="needs jq")
+@pytest.mark.parametrize("fields", ["", " old-head"], ids=["no-head", "no-metadata"])
+def test_legacy_comment_state_stays_inbound(workspace, monkeypatch, pr_gh, fields):
     run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
     state = run.state_dir / "o-r-pr-5-comment.state"
-    state.write_text(f"update {datetime.now().isoformat()} {_BASE}")
+    state.write_text(f"update {datetime.now().isoformat()} {_BASE}{fields}")
     pr_gh("bot", at=_LATER, pushed=_PUSH)
     assert len(run.check_pr_updates("o/r")) == 1
 

@@ -1,5 +1,6 @@
 """Project monitoring run loop implementation."""
 
+import hashlib
 import json
 import re
 import subprocess
@@ -725,20 +726,21 @@ class ProjectMonitoringRun(BaseRunLoop):
                     raise ValueError("activity timestamp has no timezone")
                 return parsed
 
+            # Below, equal seconds count as newer: they don't tell the order.
             # GitTimestamp can retain an offset. Also leave a commit whose
             # client clock is ahead of GitHub's updatedAt as inbound work.
             committed_at = timestamp(pushed_at)
             if committed_at > timestamp(updated_at):
                 return False
-            if last_comment_at and timestamp(last_comment_at) > committed_at:
+            if last_comment_at and timestamp(last_comment_at) >= committed_at:
                 return False
             for review in info.get("reviews") or []:
                 if review.get("login") != self.author and (
-                    not review.get("at") or timestamp(review["at"]) > committed_at
+                    not review.get("at") or timestamp(review["at"]) >= committed_at
                 ):
                     return False
             inline = self._latest_inline_review_comment(repo, pr_number, strict=True)
-            return not (inline and timestamp(inline["createdAt"]) > committed_at)
+            return not (inline and timestamp(inline["createdAt"]) >= committed_at)
         except Exception as e:
             self.logger.warning(f"Error checking who pushed {repo}#{pr_number}: {e}")
             return False
@@ -988,10 +990,11 @@ class ProjectMonitoringRun(BaseRunLoop):
                     "--repo",
                     repo,
                     "--json",
-                    "updatedAt,comments,headRefOid",
+                    "updatedAt,comments,headRefOid,isDraft,baseRefName,labels",
                     "--jq",
                     '{"updatedAt": .updatedAt, '
                     '"headSha": (.headRefOid // ""), '
+                    '"meta": [.isDraft, .baseRefName, ([.labels[]?.name] | sort)], '
                     '"lastComment": '
                     "(.comments | sort_by(.createdAt) | last | "
                     '{login: (.author.login // ""), body: (.body // ""), '
@@ -1048,7 +1051,15 @@ class ProjectMonitoringRun(BaseRunLoop):
                 )
             )
             head_sha = pr_info.get("headSha") or ""
-            state_record = f"{comment_type} {datetime.now().isoformat()} {current_updated} {head_sha}"
+            # Draft state, base and labels: a change of these beside an own push
+            # (both between two polls) is somebody's request, not the push.
+            meta = hashlib.sha256(
+                json.dumps(pr_info.get("meta")).encode("utf-8")
+            ).hexdigest()[:16]
+            state_record = (
+                f"{comment_type} {datetime.now().isoformat()} {current_updated} "
+                f"{head_sha or '-'} {meta}"
+            )
 
             # Exclusive lock serializes concurrent sessions on this PR's state.
             # flock is released automatically when the file handle is closed.
@@ -1067,13 +1078,14 @@ class ProjectMonitoringRun(BaseRunLoop):
                         )
 
                         # A ready/label/body edit at an already seen own head is
-                        # not another push. Legacy records without a head stay
-                        # inbound once, then gain the fourth field on write.
+                        # not another push. Older records without head and
+                        # metadata stay inbound once, then gain both on write.
                         if (
                             own_push_candidate
                             and head_sha
-                            and len(state_data) >= 4
+                            and len(state_data) >= 5
                             and head_sha != state_data[3]
+                            and meta == state_data[4]
                         ):
                             last_activity_by_self = True
 
