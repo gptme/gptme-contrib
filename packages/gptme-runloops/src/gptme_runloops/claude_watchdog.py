@@ -413,6 +413,7 @@ def run_watchdog(
     state = StreamState()
     last_line = time.monotonic()
     result_at: float | None = None
+    result_backlog: int | None = None
     eof_at: float | None = None
     trip: str | None = None
     reason = ""
@@ -454,16 +455,16 @@ def run_watchdog(
                     break
                 time.sleep(min(config.poll, 0.1))
                 continue
-            if (
-                result_at is not None
-                and now - result_at >= config.grace
-                and lines.empty()
-            ):
-                # A buffered continuation may clear the result or open a task;
-                # observe it before declaring that only the process exit hung.
-                trip = "post_result"
-                reason = f"'result' event seen but process still running after {config.grace:g}s"
-                break
+            if result_at is not None and now - result_at >= config.grace:
+                # Honor continuations already buffered at expiry, but snapshot
+                # the count once: trailing system chatter must not keep adding
+                # to the backlog and postpone this deadline indefinitely.
+                if result_backlog is None:
+                    result_backlog = lines.qsize()
+                if result_backlog == 0:
+                    trip = "post_result"
+                    reason = f"'result' event seen but process still running after {config.grace:g}s"
+                    break
             idle_seconds = now - last_line
             pending = state.has_pending()
             limit = config.idle_tooled if pending else config.idle_free
@@ -508,6 +509,8 @@ def run_watchdog(
                 raw = lines.get(timeout=max(wait, 0.01))
             except queue.Empty:
                 continue
+            if result_backlog is not None:
+                result_backlog -= 1
             if raw is None:
                 eof_at = time.monotonic()
                 continue
@@ -524,6 +527,7 @@ def run_watchdog(
                     result_at = last_line
             else:
                 result_at = None
+                result_backlog = None
 
         if trip is not None:
             _log(f"{reason}; terminating session process group", err)

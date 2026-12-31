@@ -682,6 +682,10 @@ class _LateQueue:
         with self._lock:
             return not self._items
 
+    def qsize(self) -> int:
+        with self._lock:
+            return len(self._items)
+
     def get_nowait(self) -> Any:
         with self._lock:
             if not self._items:
@@ -931,6 +935,70 @@ def test_pending_reason_names_oldest_work_first(
     assert verdict["reason"].index(first) < verdict["reason"].index(second)
 
 
+@pytest.mark.parametrize("is_error", [False, True])
+def test_sustained_system_backlog_cannot_defer_post_result_trip(
+    session_script: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    is_error: bool,
+) -> None:
+    # The real child emits hook_response lines faster than supervision consumes
+    # them. At expiry, drain only the backlog already queued, not the new lines
+    # arriving behind it. The producer's end marker must never be reached.
+    config = WatchdogConfig(
+        idle_free=3.0, idle_tooled=3.0, grace=0.1, kill_after=0.5, poll=0.01
+    )
+
+    class BackloggedQueue(queue.Queue):
+        saw_result = False
+        paused = False
+
+        def get(self, block: bool = True, timeout: float | None = None) -> Any:
+            if block and self.saw_result:
+                if not self.paused:
+                    self.paused = True
+                    time.sleep(config.grace * 2)
+                    raise queue.Empty
+                time.sleep(0.03)
+            raw = super().get(block=block, timeout=timeout)
+            if raw is not None and json.loads(raw).get("type") == "result":
+                self.saw_result = True
+            return raw
+
+    buffered = BackloggedQueue()
+    made: list[Any] = []
+
+    def make_queue() -> Any:
+        q = buffered if not made else queue.Queue()
+        made.append(q)
+        return q
+
+    monkeypatch.setattr(
+        claude_watchdog,
+        "queue",
+        types.SimpleNamespace(Queue=make_queue, Empty=queue.Empty),
+    )
+    hook = {"type": "system", "subtype": "hook_response", "hook_name": "x"}
+    plan: list[dict[str, Any]] = [{"emit": init()}, {"emit": result(is_error)}]
+    for _ in range(200):
+        plan += [{"emit": hook}, {"sleep": 0.01}]
+    plan += [
+        {"emit": {"type": "system", "subtype": "producer finished"}},
+        {"sleep": 30},
+    ]
+
+    code, verdict, out, _ = run(session_script, tmp_path, plan, config)
+
+    assert buffered.paused
+    assert code == int(is_error)
+    assert verdict["trip"] == "post_result"
+    assert verdict["outcome"] == ("error" if is_error else "ok")
+    assert verdict["result_seen"] is True
+    assert verdict["result_is_error"] is is_error
+    assert verdict["child_returncode"] == -signal.SIGTERM
+    assert b"producer finished" not in out
+
+
 @pytest.mark.parametrize("continuation_kind", ["assistant", "task"])
 def test_queued_continuation_is_read_before_post_result_trip(
     session_script: Path,
@@ -982,6 +1050,7 @@ def test_queued_continuation_is_read_before_post_result_trip(
         {"emit": init()},
         {"emit": result()},
         {"sleep": 0.05},
+        {"emit": {"type": "system", "subtype": "hook_response", "hook_name": "x"}},
         {"emit": continuation},
         {"sleep": 0.8},
         {"emit": {"type": "system", "subtype": "task_notification", "task_id": "bg1"}},
@@ -993,5 +1062,5 @@ def test_queued_continuation_is_read_before_post_result_trip(
     assert buffered.paused
     assert code == 0
     assert verdict["trip"] is None
-    assert verdict["events"] == 5
+    assert verdict["events"] == 6
     assert json.loads(out.decode().splitlines()[-1]) == result()
