@@ -808,3 +808,64 @@ def test_own_push_with_unreadable_retry_state_is_still_discovered(
     assert not found[0].own_push
     assert len(run._unfinished.begin(found)) == 1
     assert path.read_bytes() == before
+
+
+@_needs_jq
+@pytest.mark.parametrize(
+    "act",
+    [
+        lambda pr: pr.push("human"),
+        lambda pr: pr.comment("reviewer"),
+        lambda pr: pr.review("reviewer"),
+        lambda pr: pr.inline_comment("reviewer"),
+        lambda pr: pr.comment("bot", '<!-- bob-ai-review {"sha": "x"} -->'),
+        lambda pr: pr.inline_comment("bot", "<!-- bob-ai-review-finding -->"),
+    ],
+    ids=["push", "comment", "review", "inline", "ai-review", "ai-finding"],
+)
+def test_activity_during_discovery_starts_a_fresh_try(
+    workspace, monkeypatch, pr, tries, clock, act
+):
+    """Feedback after the list read but before begin() is not the session's output."""
+    for _ in range(2):
+        tries()
+        pr.push("bot")
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+
+    def discover():
+        found = run.check_pr_updates("o/r")
+        act(pr)  # GitHub changes while discovery continues through other repos.
+        clock[0] += 60
+        return found
+
+    monkeypatch.setattr(run, "discover_work", discover)
+    assert run.has_work()
+    pr.push("bot")  # The third attempt fails after pushing its own commit.
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+@pytest.mark.parametrize("own_push", [False, True])
+def test_own_push_is_not_persisted(workspace, monkeypatch, pr, own_push):
+    """The discovery hint must not add a key the previous WorkItem rejects."""
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    found = run.check_pr_updates("o/r")
+    found[0].own_push = own_push
+    session = run._unfinished.begin(found)
+    stored = json.loads(run._unfinished.path.read_text())
+    item = next(iter(stored.values()))["item"]
+    assert set(item) == {
+        "repo",
+        "item_type",
+        "number",
+        "title",
+        "url",
+        "details",
+        "_generation",
+    }
+    # Restart using the real reader: the hint is transient, the retry is not.
+    restarted = UnfinishedWork(run._unfinished.path)
+    pending = restarted.begin([])
+    assert len(pending) == 1
+    assert not pending[0].own_push
+    assert pending[0]._generation == session[0]._generation

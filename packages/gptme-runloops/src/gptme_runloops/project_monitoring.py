@@ -456,7 +456,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                                 url=pr["url"],
                                 details=f"PR #{pr_number} updated: {updated_at}\n  - **Branch**: `{branch_name}` (push to this branch!){draft_note}",
                                 own_push=self._only_own_push_since_last_try(
-                                    repo, pr_number
+                                    repo, pr_number, last_check
                                 ),
                             )
                         )
@@ -730,7 +730,9 @@ class ProjectMonitoringRun(BaseRunLoop):
                 return False
         return True
 
-    def _only_own_push_since_last_try(self, repo: str, pr_number: int) -> bool:
+    def _only_own_push_since_last_try(
+        self, repo: str, pr_number: int, last_seen: str | None
+    ) -> bool:
         """Did the PR's failed last try push, and nobody else do anything since?
 
         Such an update must not start the item's retry count again. False if
@@ -739,13 +741,20 @@ class ProjectMonitoringRun(BaseRunLoop):
         the item keeps its count then, and the next try sees them.
         """
         began = self._unfinished.last_try("pr_update", repo, pr_number)
-        if began is None:
+        if began is None or not last_seen:
             return False
-        since = datetime.fromtimestamp(int(began), timezone.utc)
+        attempted = datetime.fromtimestamp(int(began), timezone.utc)
+        # Discovery saves updatedAt before begin() runs. Include activity after
+        # that observation as well as activity in the attempt's boundary second.
+        try:
+            observed = datetime.fromisoformat(last_seen.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        since = min(attempted, observed)
         pr = f"repos/{repo}/pulls/{pr_number}"
 
         def lines(*args: str) -> list[dict]:
-            """gh's output, one object per line, without what is older than the try."""
+            """gh's output, including activity since the previous observation."""
             result = subprocess.run(
                 ["gh", *args], capture_output=True, text=True, timeout=30, check=True
             )
@@ -753,7 +762,9 @@ class ProjectMonitoringRun(BaseRunLoop):
             return [
                 row
                 for row in rows
-                if datetime.fromisoformat(row["at"].replace("Z", "+00:00")) >= since
+                if (at := datetime.fromisoformat(row["at"].replace("Z", "+00:00")))
+                >= attempted
+                or at > observed
             ]
 
         try:
@@ -764,7 +775,10 @@ class ProjectMonitoringRun(BaseRunLoop):
                 "--jq",
                 ".[] | {by: [.author.login, .committer.login], at: .commit.committer.date}",
             )
-            if not commits or any(c["by"] != [self.author] * 2 for c in commits):
+            if not any(
+                datetime.fromisoformat(c["at"].replace("Z", "+00:00")) >= attempted
+                for c in commits
+            ) or any(c["by"] != [self.author] * 2 for c in commits):
                 return False
             said = lines(
                 "pr",

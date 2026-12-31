@@ -238,4 +238,7 @@ class UnfinishedWork:
     def _save(self, entries: dict[str, _Entry]) -> None:
         if entries or self.path.exists():
             data = {key: asdict(entry) for key, entry in entries.items()}
+            for value in data.values():
+                # A discovery hint, not retry state. Keep older readers compatible.
+                value["item"].pop("own_push", None)
             atomic_write_text(self.path, json.dumps(data, indent=1))
