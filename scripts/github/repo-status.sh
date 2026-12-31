@@ -448,32 +448,29 @@ check_repo() {
 
 # The user's recently pushed source repos, as [{nameWithOwner, pushedAt}].
 _personal_repos() {
-    local user="$1" repos auth_user endpoint filter
+    local user="$1" repos auth_user
     if repos=$(gh repo list "$user" --no-archived --source --json nameWithOwner,pushedAt --limit 10); then
         printf '%s' "$repos"
         return
     fi
     auth_user=$(gh api user -q .login 2>/dev/null || true)
-    if [ -z "$auth_user" ] || [ "${auth_user,,}" = "${user,,}" ]; then
-        endpoint='user/repos?affiliation=owner&sort=pushed&per_page=100'
+    if [ -n "$auth_user" ] && [ "${auth_user,,}" = "${user,,}" ]; then
+        repos=$(gh api 'user/repos?affiliation=owner&sort=pushed&per_page=100') || return
     else
-        endpoint="users/${user}/repos?type=owner&sort=pushed&per_page=100"
+        # Keep accessible private repos even for another target or an unknown
+        # identity. Paginate so unrelated collaborations cannot crowd them out.
+        repos=$(gh api --paginate 'user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100' \
+            | jq -s 'add') || return
+        # The authenticated listing need not contain all of the target's public
+        # repos. Merge those in, then deduplicate and filter by target ownership.
+        repos=$(gh api "users/${user}/repos?type=owner&sort=pushed&per_page=100" \
+            | jq --argjson accessible "$repos" '$accessible + .') || return
     fi
-    # shellcheck disable=SC2016 # $user is a jq variable, not a shell expansion.
-    filter='[.[]
+    jq --arg user "$user" '[.[]
         | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
         | select((.archived or .fork) | not)
-        | {nameWithOwner: .full_name, pushedAt: .pushed_at}]'
-    repos=$(gh api "$endpoint" | jq --arg user "$user" "$filter") || return
-    # A failed identity lookup does not mean the target is another user. Try
-    # authenticated owned repos first so private repos remain visible; only
-    # fall back to the public target endpoint if none belong to the target.
-    if [ -z "$auth_user" ] && [ "$(jq 'length' <<< "$repos")" -eq 0 ]; then
-        gh api "users/${user}/repos?type=owner&sort=pushed&per_page=100" \
-            | jq --arg user "$user" "$filter"
-    else
-        printf '%s' "$repos"
-    fi
+        | {nameWithOwner: .full_name, pushedAt: .pushed_at}]
+        | unique_by(.nameWithOwner)' <<< "$repos"
 }
 
 echo "=== Repository CI Status ==="

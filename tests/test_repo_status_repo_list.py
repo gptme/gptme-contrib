@@ -36,6 +36,11 @@ case "$*" in
         echo "${AUTH_USER:-bob}" ;;
     *orgs/gptme/repos*) jq -r "$filter" "$FIXTURES/org.json" ;;
     *"user/repos?affiliation=owner&"*) jq -r "$filter" "$FIXTURES/user.json" ;;
+    "api --paginate user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100")
+        jq -r "$filter" "$FIXTURES/user.json"
+        if [ -f "$FIXTURES/next_page.json" ]; then
+            cat "$FIXTURES/next_page.json"
+        fi ;;
     *users/*/repos*) jq -r "$filter" "$FIXTURES/other_user.json" ;;
     *) echo master ;;
 esac
@@ -111,6 +116,17 @@ def test_rest_fallback_queries_target_user_endpoint_when_gh_user_differs(
     (tmp_path / "org.json").write_text(json.dumps(ORG))
     (tmp_path / "user.json").write_text(json.dumps(USER))
     (tmp_path / "other_user.json").write_text(json.dumps([_repo("alice/own-repo")]))
+    # Private collaborator repos can be beyond the first authenticated page.
+    # Include a duplicate public repo to verify the two sources are deduplicated.
+    (tmp_path / "next_page.json").write_text(
+        json.dumps(
+            [
+                _repo("alice/private-shared", private=True),
+                _repo("alice/own-repo"),
+                _repo("someone/unrelated"),
+            ]
+        )
+    )
     result = subprocess.run(
         ["bash", str(SCRIPT)],
         capture_output=True,
@@ -129,4 +145,5 @@ def test_rest_fallback_queries_target_user_endpoint_when_gh_user_differs(
     )
     assert result.returncode == 0, result.stderr
     checked = {line.split()[1].rstrip(":") for line in result.stdout.splitlines()[2:]}
-    assert checked == {"gptme/gptme", "alice/own-repo"}
+    assert checked == {"gptme/gptme", "alice/own-repo", "alice/private-shared"}
+    assert result.stdout.count("alice/own-repo:") == 1
