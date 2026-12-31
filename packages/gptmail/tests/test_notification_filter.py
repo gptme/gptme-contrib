@@ -162,6 +162,8 @@ def test_reply_or_forward_about_a_notification_is_a_persons(agent: AgentEmail, s
         "New login to the VPN is ready",
         "Has Bob accepted your invite yet?",
         "Automatic email backups failed",
+        "Password reset 失败",
+        "Security alert: ändrad?",
     ],
 )
 def test_subject_about_automated_mail_is_a_persons(agent: AgentEmail, subject: str):
