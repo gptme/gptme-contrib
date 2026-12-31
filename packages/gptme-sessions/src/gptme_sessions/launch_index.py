@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 LAUNCH_REASON = "launch"  # ``sessions.parent_reason`` of a session whose parent is a launch caller
 
 LAUNCHES_SCHEMA = """
-CREATE TABLE launches (
+CREATE TABLE IF NOT EXISTS launches (
     host TEXT NOT NULL,
     launch_id TEXT NOT NULL,
     caller_harness TEXT,
@@ -51,7 +51,7 @@ CREATE TABLE launches (
     child_key INTEGER,
     PRIMARY KEY (host, launch_id)
 ) WITHOUT ROWID;
-CREATE INDEX launches_by_child ON launches(child_key);
+CREATE INDEX IF NOT EXISTS launches_by_child ON launches(child_key);
 """
 _STATEMENTS = tuple(part.strip() for part in LAUNCHES_SCHEMA.split(";\n") if part.strip())
 
@@ -225,9 +225,8 @@ def load_launches(ledgers: Iterable[Path]) -> LaunchLoad:
 
 def ensure_table(conn: sqlite3.Connection) -> None:
     """Create ``launches`` where an older index lacks it. Caller commits."""
-    if not has_table(conn):
-        for statement in _STATEMENTS:  # no executescript: it would end the caller's transaction
-            conn.execute(statement)
+    for statement in _STATEMENTS:  # no executescript: it would end the caller's transaction
+        conn.execute(statement)
 
 
 def has_table(conn: sqlite3.Connection) -> bool:
