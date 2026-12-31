@@ -26,7 +26,10 @@ _TEMPLATE_TEXT = re.compile(r"(?:[^`\\$]|\\.|\$(?!\{))*", re.DOTALL)
 _COMMENT = re.compile(r"//[^\n]*|/\*.*?(?:\*/|\Z)", re.DOTALL)
 _REGEX = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/")
 # A slash after one of these starts a regular expression; elsewhere it divides.
-_BEFORE_REGEX = re.compile(r"(?:\A|[(,=:\[!&|?{};+\-*%<>~^]|\b(?:return|typeof|case|in|of))\Z")
+# So does one after ``i++`` or ``i--``.
+_BEFORE_REGEX = re.compile(
+    r"(?:\A|[(,=:\[!&|?{};+\-*%<>~^]|\b(?:return|typeof|case|in|of))(?<!\+\+)(?<!--)\Z"
+)
 _BRACKET = re.compile(r"[{}()\[\],]")
 _KEY = re.compile(r"""(["']?)([A-Za-z_$][\w$]*)\1\s*:\s*""")
 _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')

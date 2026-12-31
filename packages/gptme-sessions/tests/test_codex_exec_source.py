@@ -28,6 +28,8 @@ RUN = {
     "after-comment-apostrophe": f"// don't stop here\nawait {CALL};",
     "after-regex-with-quote": f"""const s = x.replace(/["'`]/g, ""); await {CALL};""",
     "after-division": f"const half = n / 2; const s = 'a/b'; await {CALL};",
+    "after-increment-division": f"const k = i++ / 2; await {CALL};",
+    "after-decrement-division": f"const k = i-- / 2; await {CALL};",
     "after-string-division": f"const n = 'x' / 2; await {CALL}; const m = 1 / 2;",
     "in-template-expression": f"text(`got ${{(await {CALL}).output}} {{}} done`);",
     "after-template-with-braces": f"text(`${{ {{a: `}}`}}.a }} it's`); await {CALL};",
