@@ -214,8 +214,10 @@ default, and log to `state/coordination/worktree-guard.jsonl`; set
 claim. No hook scripts are shipped — call these from your own git hooks.
 
 A claim is made under `AGENT_ID` if it is set. Otherwise the guard builds
-`<agent>-autonomous-<harness>-<session id>`, where `<agent>` is `AGENT_NAME`, then
-`[agent].name` in the workspace's `gptme.toml` (Python 3.11+), then `agent`.
+`<agent>-autonomous-<harness>-<session id>`, where `<agent>` is `[agent].name` in
+the workspace's `gptme.toml` (Python 3.11+), then `AGENT_NAME`, then `agent`. The
+workspace is the one in `AGENT_WORKSPACE` or `BOB_WORKSPACE` if either is set, so a
+process that inherits these from another agent still claims under that agent's name.
 
 Fork aliases use the `upstream` remote, or `origin` when pushing to the configured
 `fork` remote. Both require the destination and base to have the same repository
