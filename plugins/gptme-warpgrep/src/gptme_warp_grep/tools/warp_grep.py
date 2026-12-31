@@ -419,6 +419,7 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
     # Runs of unquoted tokens joined by a bare comma (no space) are the ones
     # whose unsplit text could be a single filename containing commas.
     ambiguities: list[dict] = []
+    spec_starts = {spec.tokens[0]: i for i, spec in enumerate(specs)}
     run_start = 0
     for index, token in enumerate(tokens):
         if (
@@ -432,9 +433,22 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
         run_start = index + 1
         if len(run) < 2 or any(tokens[i].quoted for i in run):
             continue
-        literals: list[str] = []
-        literal_entries: dict[str, list[int]] = {}
-        spec_starts = {spec.tokens[0] for spec in specs}
+        starts = [i for i in run if i in spec_starts]
+        if len(starts) < 2:
+            continue  # only a numeric range list, not alternative filenames
+        if len(starts) > 32:
+            # Never silently choose the list when checking every literal would
+            # require unbounded span enumeration and filesystem probes.
+            ambiguities.append(
+                {
+                    "text": text[tokens[run[0]].start : token.end],
+                    "literals": [],
+                    "entries": {},
+                    "overflow_entries": [spec_starts[i] for i in starts],
+                }
+            )
+            continue
+        literal_entries: dict[str, set[int]] = {}
         for first in run[:-1]:
             if first not in spec_starts:
                 continue  # inside a range list: "3,b.py" was never a name
@@ -449,26 +463,25 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
                 # punctuation appended by the model after a finish entry.
                 for candidate in (literal, literal.rstrip(".;:)]'\"`")):
                     if "," in candidate:
-                        if candidate not in literals:
-                            literals.append(candidate)
                         # Range suffixes can truncate the candidate before
                         # 'last'. Only the specs whose names are actually in
                         # this literal are alternatives to it, not the run's
                         # independent files or earlier range continuations.
                         end = tokens[first].start + len(candidate)
-                        entries = literal_entries.setdefault(candidate, [])
-                        entries.extend(
-                            i
-                            for i, spec in enumerate(specs)
-                            if tokens[first].start <= tokens[spec.tokens[0]].start < end
-                            and i not in entries
+                        entries = literal_entries.setdefault(candidate, set())
+                        entries.update(
+                            spec_starts[i]
+                            for i in starts
+                            if tokens[first].start <= tokens[i].start < end
                         )
-        if literals:
+                if range_end is not None:
+                    break  # later tokens produce exactly the same literal
+        if literal_entries:
             ambiguities.append(
                 {
                     "text": text[tokens[run[0]].start : token.end],
-                    "literals": literals,
-                    "entries": literal_entries,
+                    "literals": list(literal_entries),
+                    "entries": {k: sorted(v) for k, v in literal_entries.items()},
                 }
             )
     return files, ambiguities
@@ -885,6 +898,18 @@ class LocalProvider:
         skipped: dict[int, int] = {}
         messages: dict[int, ResolvedFile] = {}
         for number, ambiguity in enumerate(ambiguities):
+            if "overflow_entries" in ambiguity:
+                for entry in ambiguity["overflow_entries"]:
+                    skipped.setdefault(entry, number)
+                messages[number] = ResolvedFile(
+                    path=ambiguity["text"],
+                    content=(
+                        "# Ambiguous finish entry: too many unquoted comma-separated "
+                        "files (limit 32 per run); nothing was returned for this run. "
+                        "Separate the files with spaces or backtick-quote literal names."
+                    ),
+                )
+                continue
             existing = []
             for literal in ambiguity["literals"]:
                 try:

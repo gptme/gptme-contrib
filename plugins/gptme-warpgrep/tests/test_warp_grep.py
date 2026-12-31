@@ -898,6 +898,56 @@ class TestLocalProvider:
             files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
         assert [(f.path, f.content.strip()) for f in files] == expected
 
+    @pytest.mark.parametrize("count", [33, 40])
+    def test_search_finish_bounds_unquoted_comma_ambiguity(self, tmp_path, count):
+        names = [f"f{i:02}" for i in range(count)]
+        run = ",".join(names)
+        (tmp_path / "prior.py").write_text("one\ntwo\nthree\n")
+        (tmp_path / "after.py").write_text("after\n")
+        for name in (*names, run):
+            (tmp_path / name).write_text("withheld\n")
+        response = f"<tool_call>finish prior.py:1, 3,{run} after.py</tool_call>"
+        call = parse_tool_calls(response)[0]
+        # Reject the oversized run before enumerating or probing its candidates.
+        assert call.arguments["ambiguities"][0]["literals"] == []
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api", return_value=response
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert len(files) == 3
+        assert files[0].content.startswith("# Ambiguous finish entry")
+        assert "too many" in files[0].content
+        assert "spaces" in files[0].content
+        assert [(f.path, f.content.strip()) for f in files[1:]] == [
+            ("prior.py", "one\n\nthree"),
+            ("after.py", "after"),
+        ]
+
+    @pytest.mark.parametrize("style", ["boundary", "spaces", "quoted", "ranges"])
+    def test_search_finish_large_explicit_selections(self, tmp_path, style):
+        count = 32 if style == "boundary" else 40
+        names = [f"f{i:02}" for i in range(count)]
+        for name in names:
+            (tmp_path / name).write_text(f"{name} content\n")
+        if style == "quoted":
+            literal = ",".join(names)
+            (tmp_path / literal).write_text("literal content\n")
+            spec = f"`{literal}`"
+            expected = [(literal, "literal content")]
+        elif style == "ranges":
+            (tmp_path / "lines.py").write_text("line\n" * count)
+            spec = "lines.py:" + ",".join(str(i) for i in range(1, count + 1))
+            expected = [("lines.py", "\n\n".join(["line"] * count))]
+        else:
+            spec = ("," if style == "boundary" else ", ").join(names)
+            expected = [(name, f"{name} content") for name in names]
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [(f.path, f.content.strip()) for f in files] == expected
+
     @pytest.mark.parametrize(
         "spec, literals",
         [
