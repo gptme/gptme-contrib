@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import tempfile
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -9,7 +14,7 @@ import pytest
 from click.testing import CliRunner, Result
 
 from gptodo.cli import cli
-from gptodo.subagent import AgentSession, check_session, load_session, save_session
+from gptodo.subagent import AgentSession, check_session, load_session, save_session, spawn_agent
 
 
 @pytest.fixture
@@ -120,3 +125,37 @@ def test_kill_that_fails_exits_1_and_keeps_the_session_running(
     assert _run("kill", "agent_1").exit_code == 1
     session = load_session("agent_1", repo)
     assert session is not None and session.status == "running"
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
+def test_an_ended_agent_is_not_running_when_tmux_keeps_dead_panes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Own tmux server and home, with a backend that ends at once
+    home = repo / "home"
+    (home / "bin").mkdir(parents=True)
+    (home / ".tmux.conf").write_text("set-option -g remain-on-exit on\n")
+    (home / ".profile").write_text(f"export PATH={home}/bin:$PATH\n")
+    agent = home / "bin/gptme"
+    agent.write_text("#!/bin/sh\necho hello\n")
+    agent.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{home}/bin:{os.environ['PATH']}")
+    monkeypatch.delenv("TMUX", raising=False)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as sockets:  # a socket path must be short
+        monkeypatch.setenv("TMUX_TMPDIR", sockets)
+        # Another session keeps the server up, so has-session answers for the agent alone
+        subprocess.run(["tmux", "new-session", "-d", "-s", "other", "sleep 60"], check=True)
+        started = spawn_agent("t1", "go", backend="gptme", background=True, workspace=repo)
+        try:
+            assert started.status == "running", started.error
+            deadline = time.monotonic() + 15
+            while (now := check_session(started.session_id, repo)) and now.status == "running":
+                assert time.monotonic() < deadline, "still running"
+                time.sleep(0.1)
+            assert now is not None and (now.status, now.error) == ("completed", None)
+        finally:
+            # The agent's session too: if this test fails it is still there
+            for name in ("other", started.tmux_session or "other"):
+                subprocess.run(["tmux", "kill-session", "-t", name], check=False)

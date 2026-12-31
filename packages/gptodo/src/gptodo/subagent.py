@@ -355,10 +355,12 @@ def spawn_agent(
         safe_workspace = shlex.quote(str(workspace))
         full_cmd = f"bash -l -c {shlex.quote(f'cd {safe_workspace} && {env_setup}{shell_cmd}')}"
 
-        # Start tmux session
+        # Start tmux session. With `remain-on-exit on` in the user's tmux.conf an ended
+        # agent would keep its session, and check_session would call it running for ever.
+        # -c records the workspace as the session's path; cleanup_sessions relies on it.
+        start = ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd]
         result = subprocess.run(
-            # -c records the workspace as the session's path; cleanup_sessions relies on it.
-            ["tmux", "new-session", "-d", "-s", tmux_name, "-c", str(workspace), full_cmd],
+            [*start, ";", "set-option", "-t", tmux_name, "remain-on-exit", "off"],
             capture_output=True,
             text=True,
         )
