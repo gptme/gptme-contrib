@@ -109,8 +109,14 @@ def test_pointer_the_remote_already_has(
 
 @pytest.mark.parametrize("existing_branch", [False, True])
 def test_remote_url_change_does_not_hide_unuploaded_pointers(
-    tmp_path: Path, lfs: tuple[dict[str, str], Path], existing_branch: bool
+    tmp_path: Path,
+    lfs: tuple[dict[str, str], Path],
+    existing_branch: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Exercise the actual hook, but not the developer's global guard settings.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     env, log = lfs
     repo, base = _repo(tmp_path, None)
     sha = _commit(repo, "image.png", POINTER)
