@@ -392,15 +392,28 @@ class TestRunLoop:
         self, workspace, fake_cli, monkeypatch, background, backend, marker
     ):
         plan = f"1. Build API\n   {marker} [ ] write handler\n2. Add tests\n"
-        # Follow the requested top-level step instead of ticking a sub-item
-        # merely because it is the first unchecked box in the file.
+        # Follow the prompt's selected source line, not a second plan parser.
+        # The old background prompt instead asks for the first unchecked box,
+        # which is the nested detail on iteration two.
         fake_cli(
             backend,
-            FAKE_CLAUDE.replace(
-                'text = plan.read_text().replace("[ ]", "[x]", 1)',
-                'text = re.sub(r"(?m)^(\\d+\\. )\\[ \\]", r"\\g<1>[x]", '
-                "plan.read_text(), count=1)",
-            ),
+            """
+from pathlib import Path
+import re
+import sys
+prompt = sys.stdin.read() if Path(sys.argv[0]).name == "claude" else sys.argv[-1]
+plan = Path("plan.md")
+text = plan.read_text()
+selected = re.search(r"- ORIGINAL: `([^\\n]+)`", prompt)
+if selected:
+    original = selected.group(1)
+    assert original in text
+    text = text.replace(original, original.replace("[ ]", "[x]", 1), 1)
+else:
+    text = text.replace("[ ]", "[x]", 1)
+plan.write_text(text)
+print("did a step")
+""",
         )
         if background:
             fake_cli(
@@ -794,6 +807,25 @@ class TestGeneratedPlan:
             1,
         )
         assert Path(plan).read_text(encoding="utf-8") == generated.replace("[ ]", "[x]")
+
+    @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
+    @pytest.mark.parametrize("fence", ["```markdown", "~~~md"])
+    def test_unclosed_plan_wrapper_is_rejected(
+        self, workspace, fake_cli, backend, fence
+    ):
+        # A missing closing fence can mean truncated output, not a full plan.
+        output = f"Here is the plan:\n{fence}\n# Implementation Plan\n- [ ] Partial\n"
+        if backend == "claude":
+            fake_cli("claude", f"print({output!r})")
+            _, plan = create_project("Demo", str(workspace), backend="claude")
+            saved = Path(plan).read_text(encoding="utf-8")
+            assert "Partial" not in saved
+            assert len(Plan.from_markdown(saved).steps) == 5
+        else:
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            fake_cli("gptme", f"print({output!r})")
+            assert _generate_plan_gptme("Generate a plan", None, workspace) is None
 
     def test_fenced_example_without_actual_steps_uses_fallback(
         self, workspace, fake_cli

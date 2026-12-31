@@ -547,6 +547,20 @@ print(sum(step.status == "pending" for step in plan.steps))
 ' "$PLAN_FILE" {shlex.quote(str(Path(__file__).resolve().parents[2]))}
 }}
 
+iteration_prompt() {{
+    {shlex.quote(sys.executable)} -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[3])
+from gptme_ralph.tools.ralph_loop import Plan, _build_prompt
+plan = Plan.from_markdown(Path(sys.argv[1]).read_text(encoding="utf-8"))
+step = plan.get_current_step()
+if step is None:
+    sys.exit("No pending step in " + sys.argv[1])
+print(_build_prompt(Path(sys.argv[2]).read_text(encoding="utf-8"), plan, step, sys.argv[1]))
+' "$PLAN_FILE" "$SPEC_FILE" {shlex.quote(str(Path(__file__).resolve().parents[2]))}
+}}
+
 for i in $(seq 1 $MAX_ITER); do
     echo "=== Ralph Loop iteration $i ==="
 
@@ -556,37 +570,14 @@ for i in $(seq 1 $MAX_ITER); do
         break
     fi
 
-    # Run the agent with spec + plan as context
+    # Use the foreground prompt so both modes select the same parsed step.
+    prompt=$(iteration_prompt) || exit 1
     if [ "$BACKEND" = "claude" ]; then
         # Use --dangerously-skip-permissions and --tools default for non-interactive execution
         # Note: claude -p requires input via stdin, not as positional argument
-        cat <<PROMPT_EOF | timeout $TIMEOUT claude -p --dangerously-skip-permissions --tools default
-$(cat "$SPEC_FILE")
-
-Plan file: $PLAN_FILE
-
-$(cat "$PLAN_FILE")
-
-TASK: Complete the next unchecked step ([ ]) in the plan above.
-
-CRITICAL: After completing the step, you MUST update $PLAN_FILE directly:
-- Change the checkbox from [ ] to [x] for the completed step
-- Use patch or save tool on $PLAN_FILE - DO NOT use internal todo tools
-- The loop detects completion by reading checkboxes from the file
-PROMPT_EOF
+        printf '%s\\n' "$prompt" | timeout $TIMEOUT claude -p --dangerously-skip-permissions --tools default
     else
-        timeout $TIMEOUT gptme -n "$(cat "$SPEC_FILE")
-
-Plan file: $PLAN_FILE
-
-$(cat "$PLAN_FILE")
-
-TASK: Complete the next unchecked step ([ ]) in the plan above.
-
-CRITICAL: After completing the step, you MUST update $PLAN_FILE directly:
-- Change the checkbox from [ ] to [x] for the completed step
-- Use patch or save tool on $PLAN_FILE - DO NOT use internal todo tools
-- The loop detects completion by reading checkboxes from the file"
+        timeout $TIMEOUT gptme -n "$prompt"
     fi
 
     # Validate the saved plan even on the final allowed iteration.
