@@ -158,9 +158,15 @@ are. The byte budgets bound the UTF-8 size of the emitted `additionalContext`
 - Lessons are kept whole, first-fit in the hook's priority order. A lesson that
   does not fit is skipped for this event and a later, smaller one may still fit.
   A lesson is never truncated.
-- A single lesson larger than the per-event budget (or the remaining session
-  budget) is dropped. If nothing fits, the event injects nothing and its receipt
-  has `reason: "byte_budget"`.
+- A lesson over the per-event or whole session budget on its own is injected as its
+  `## Rule` plus its path, and such a skill as its description plus its path,
+  once per session, because the body could never be shown. The pointer heading
+  is marked `oversized` so transcript recovery preserves deduplication if the
+  session state file is lost; ordinary tool-time pointers still allow a later
+  prompt to show the full body. A lesson without a `## Rule` section and a memory
+  are dropped.
+- A lesson larger than the remaining session budget is dropped. If nothing fits,
+  the event injects nothing and its receipt has `reason: "byte_budget"`.
 - Skipped lessons are **not** marked injected, so a later event can still inject
   them while session budget remains.
 - The session total is kept in the per-session state file (`budget_bytes`) and
