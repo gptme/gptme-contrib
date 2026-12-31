@@ -1161,7 +1161,8 @@ class AgentEmail:
         quote = _QUOTE_START.search(body)
         own = body[: quote.start()] if quote else body
         own = "\n".join(line for line in own.split("\n") if not line.lstrip().startswith(">"))
-        return bool(_NOTIFICATION_BODY.search(own))
+        # A phrase may wrap onto the next line or hold a no-break space.
+        return bool(_NOTIFICATION_BODY.search(" ".join(own.split())))
 
     def process_unreplied_emails(self, callback_func, folders: list[str] | None = None) -> int:
         """Process unreplied emails with locking to prevent duplicates.

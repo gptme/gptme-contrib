@@ -157,5 +157,13 @@ def test_automated_message_subject_is_detected(agent: AgentEmail):
     assert agent._is_notification_email("[Automated message] Disk full", "See above.")
 
 
-def test_automated_html_mail_is_detected(agent: AgentEmail):
-    assert agent._is_notification_email("Hello", "<p>Do not reply to this email.</p>")
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<p>Do not reply to this email.</p>",
+        "Please do not reply to this\nemail.",
+        "This is an\u00a0automated  message",
+    ],
+)
+def test_phrase_is_found_in_html_and_across_lines(agent: AgentEmail, body: str):
+    assert agent._is_notification_email("Hello", body)
