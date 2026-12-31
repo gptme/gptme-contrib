@@ -5,11 +5,14 @@ warning-only comment** on newly-opened issues covering:
 
 - **Likely duplicates** — scanned against recent open issues
 - **Missing info** — version, OS, repro steps, expected vs actual
-- **Routing suggestion** — a single label hint
+- **Routing suggestion** — a concrete routing problem supported by the issue context
 
 It never closes issues, never edits labels, never edits the issue body. If the
 model finds nothing to say it emits the sentinel `NO_ISSUES` and the
-orchestrator skips commenting.
+orchestrator skips commenting. Missing optional component labels alone are
+not a reason to comment; label names and conventions must not be invented.
+Code and test follow-ups only need reproduction details relevant to their
+specific problem.
 
 Inspired by OpenCode's `duplicate-issues.yml`/`triage.yml` pattern, with the
 aggressive 2-hour auto-close policy deliberately left out. See the Bob research
