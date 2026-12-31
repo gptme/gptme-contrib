@@ -587,7 +587,7 @@ class ProjectMonitoringRun(BaseRunLoop):
         )
 
     def _latest_inline_review_comment(self, repo: str, pr_number: int) -> dict | None:
-        """Fetch the newest inline review comment (pulls/{n}/comments).
+        """Fetch the most recently created or edited inline review comment.
 
         `gh pr view --json comments` returns ISSUE comments only, and the AI
         reviewer's summary issue comment is upserted in place (its createdAt
@@ -603,10 +603,10 @@ class ProjectMonitoringRun(BaseRunLoop):
                     "gh",
                     "api",
                     f"repos/{repo}/pulls/{pr_number}/comments"
-                    "?sort=created&direction=desc&per_page=1",
+                    "?sort=updated&direction=desc&per_page=1",
                     "--jq",
                     '.[0] | {login: (.user.login // ""), '
-                    'body: (.body // ""), createdAt: (.created_at // "")}',
+                    'body: (.body // ""), createdAt: (.updated_at // .created_at // "")}',
                 ],
                 capture_output=True,
                 text=True,
@@ -780,16 +780,26 @@ class ProjectMonitoringRun(BaseRunLoop):
                 for c in commits
             ) or any(c["by"] != [self.author] * 2 for c in commits):
                 return False
+            owner, name = repo.split("/", 1)
             said = lines(
-                "pr",
-                "view",
-                str(pr_number),
-                "--repo",
-                repo,
-                "--json",
-                "reviews",
+                "api",
+                "graphql",
+                "--paginate",
+                "-F",
+                f"owner={owner}",
+                "-F",
+                f"name={name}",
+                "-F",
+                f"number={pr_number}",
+                "-f",
+                "query=query($owner: String!, $name: String!, $number: Int!, "
+                "$endCursor: String) { repository(owner: $owner, name: $name) { "
+                "pullRequest(number: $number) { reviews(first: 100, after: $endCursor) { "
+                "nodes { author { login } body submittedAt lastEditedAt } "
+                "pageInfo { hasNextPage endCursor } } } } }",
                 "--jq",
-                ".reviews[] | {by: .author.login, body, at: .submittedAt}",
+                ".data.repository.pullRequest.reviews.nodes[] | "
+                "{by: .author.login, body, at: (.lastEditedAt // .submittedAt)}",
             )
             # gh pr view omits comment edit times. Review summaries are edited
             # in place, so use REST's updated_at for both kinds of comment.

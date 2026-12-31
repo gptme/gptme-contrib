@@ -670,10 +670,13 @@ if args[:2] == ["pr", "list"]:
     sys.exit()
 if args[:2] == ["pr", "view"]:
     raw = {**pr, "headRefOid": "head"}
+elif args[:2] == ["api", "graphql"]:
+    raw = {"data": {"repository": {"pullRequest": {"reviews": {"nodes": pr["reviews"]}}}}}
 elif "/pulls/5/commits" in " ".join(args):
     raw = pr["commits"]
 elif "/pulls/5/comments" in " ".join(args):
-    raw = pr["inline"][::-1]
+    field = "updated_at" if "sort=updated" in " ".join(args) else "created_at"
+    raw = sorted(pr["inline"], key=lambda r: r.get(field, r["created_at"]), reverse=True)
 elif "/issues/5/comments" in " ".join(args):
     raw = [{"user": r["author"], "body": r["body"],
             "created_at": r["createdAt"],
@@ -775,7 +778,7 @@ def test_a_change_without_a_trace_is_only_delayed(pr, tries, clock):
 @_needs_jq
 @pytest.mark.parametrize(
     "fail",
-    ["/commits", "--json reviews", "/issues/5/comments?", "/pulls/5/comments?"],
+    ["/commits", "api graphql", "/issues/5/comments?", "/pulls/5/comments?"],
 )
 def test_a_failed_lookup_starts_again(pr, tries, fail):
     tries()
@@ -905,4 +908,38 @@ def test_edited_feedback_beside_own_push_starts_again(pr, tries, inline, own_pus
     pr._save(now)
     if own_push_last:
         pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_edited_inline_after_own_response_is_admitted(pr, tries):
+    pr.inline_comment("reviewer")
+    edited = pr.inline[-1]
+    pr.inline_comment("reviewer", "another old finding")
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    pr.comment("bot", "fixed this")
+    assert tries() == ([3], 0)
+    # Another, newer-created inline is older than our response too; ordering
+    # by creation would hide the edit even if its timestamp were read correctly.
+    edited["updated_at"] = pr._now()
+    edited["body"] = "this still fails"
+    pr._save(edited["updated_at"])
+    pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_edited_submitted_review_starts_again(pr, tries):
+    pr.review("reviewer")
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    now = pr._now()
+    pr.reviews[-1].update(body="this still fails", lastEditedAt=now)
+    pr._save(now)
+    pr.push("bot")
     assert tries() == ([1], 1)
