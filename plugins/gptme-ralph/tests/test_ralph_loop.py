@@ -788,7 +788,7 @@ class TestGeneratedPlan:
         )
 
     @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
-    @pytest.mark.parametrize("fence", ["```markdown", "~~~md"])
+    @pytest.mark.parametrize("fence", ["```markdown", "~~~md", "```Markdown", "~~~MD"])
     def test_prefaced_fenced_plan_is_saved_and_executed(
         self, workspace, fake_cli, backend, fence
     ):
@@ -837,7 +837,7 @@ class TestGeneratedPlan:
     @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
     @pytest.mark.parametrize("fence", ["```", "~~~"])
     @pytest.mark.parametrize("trailing_example", [False, True])
-    @pytest.mark.parametrize("wrapper_info", ["markdown", "md", ""])
+    @pytest.mark.parametrize("wrapper_info", ["markdown", "md", "", "Markdown", "MD"])
     def test_nested_wrapper_with_same_length_fences_is_rejected(
         self, workspace, fake_cli, backend, fence, trailing_example, wrapper_info
     ):

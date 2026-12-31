@@ -185,7 +185,8 @@ def _scan_fences(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
         match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
         if match and (match.group(1).startswith("~") or "`" not in line[match.end() :]):
             fence = match.group(1)
-            markdown_fence = line[match.end() :].strip() in ("", "md", "markdown")
+            info = line[match.end() :].strip().lower()
+            markdown_fence = info in ("", "md", "markdown")
             hidden_steps = False
             continue
         result.append((i, line))
@@ -1157,7 +1158,9 @@ def _extract_plan_from_output(output: str) -> str | None:
             last = content_lines[-1]
             for first in content_lines[:-1]:
                 line = lines[first]
-                opening = re.fullmatch(r"\s*(`{3,}|~{3,})(?:markdown|md)?\s*", line)
+                opening = re.fullmatch(
+                    r"\s*(`{3,}|~{3,})(?:markdown|md)?\s*", line, re.IGNORECASE
+                )
                 if opening:
                     fence = opening.group(1)
                     closing_pattern = rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*"
