@@ -39,9 +39,10 @@ logger = logging.getLogger(__name__)
 
 # "- [ ] step", "* [x] step" or "1. [ ] step"
 _CHECKBOX_STEP = re.compile(
-    r"^\s*(?:[-*]|\d+[.)])\s*\[(?P<check>[ xX])\]\s*(?P<desc>.+)$"
+    r"^\s*(?P<marker>[-*]|\d+[.)])\s*\[(?P<check>[ xX])\]\s*(?P<desc>.+)$", re.MULTILINE
 )
-_NUMBERED_STEP = re.compile(r"^(?P<marker>\s*\d+[.)])\s*(?P<desc>.+)$")
+# The space is required, so "3.14 is the ratio" is not a step.
+_NUMBERED_STEP = re.compile(r"^(?P<marker>\s*\d+[.)])\s+(?P<desc>.+)$")
 
 
 @dataclass
@@ -69,6 +70,7 @@ class PlanStep:
     description: str
     status: str = "pending"  # pending, in_progress, completed, failed
     notes: str = ""
+    marker: str = "-"  # as in the file: "-", "*" or "1."
 
 
 @dataclass
@@ -111,6 +113,7 @@ class Plan:
                         number=len(steps) + 1,
                         description=desc,
                         status=status,
+                        marker=match.group("marker").strip(),
                     )
                 )
 
@@ -132,7 +135,7 @@ class Plan:
 
         for step in self.steps:
             check = "x" if step.status == "completed" else " "
-            line = f"- [{check}] {step.description}"
+            line = f"{step.marker} [{check}] {step.description}"
             if step.notes:
                 line += f" ({step.notes})"
             lines.append(line)
@@ -204,8 +207,8 @@ You are working on step {step.number}: {step.description}
 4. **CRITICAL**: When done, update `{plan_file_path}` to mark this step complete.
    Change the checkbox from `[ ]` to `[x]` for step {step.number}.
    Example using patch tool on {plan_file_path}:
-   - ORIGINAL: `- [ ] {step.description}`
-   - UPDATED: `- [x] {step.description}`
+   - ORIGINAL: `{step.marker} [ ] {step.description}`
+   - UPDATED: `{step.marker} [x] {step.description}`
 5. Do NOT work on other steps - stop after completing this one
 
 ## Important
@@ -933,7 +936,7 @@ Use the save tool to write the plan. Do not just output it - save it to the file
         if new_plan is not None and new_plan != old_plan:
             content = new_plan.strip()
             # Validate it looks like a plan (has checkboxes)
-            if "- [ ]" in content or "- [x]" in content:
+            if _CHECKBOX_STEP.search(content):
                 logger.info(f"Plan saved directly to {output_file}")
                 return content
             else:
@@ -1127,7 +1130,7 @@ def _extract_plan_from_output(output: str) -> str | None:
     plan_content = "\n".join(plan_lines).strip()
 
     # Validate it looks like a plan (has checkboxes)
-    if "- [ ]" not in plan_content and "- [x]" not in plan_content:
+    if not _CHECKBOX_STEP.search(plan_content):
         return None
 
     return plan_content

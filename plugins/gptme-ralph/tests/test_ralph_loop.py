@@ -319,6 +319,21 @@ class TestRunLoop:
         assert "All steps completed!" in log
         assert "1. [x] One\n2. [x] Two" in (workspace / "my plan.md").read_text()
 
+    def test_prompt_shows_the_step_as_it_is_in_the_file(self):
+        plan = Plan.from_markdown("1. [x] One\n2. [ ] Two\n")
+        prompt = _build_prompt("spec", plan, plan.steps[1], "plan.md")
+
+        assert "1. [x] One\n2. [ ] Two" in prompt
+        assert "ORIGINAL: `2. [ ] Two`" in prompt
+
+    def test_text_starting_with_a_number_is_left_alone(self, workspace):
+        result = _run(workspace, "1. One\n\n3.14 is the ratio\n")
+
+        assert result.total_steps == 1
+        assert "\n3.14 is the ratio" in (workspace / "plan.md").read_text(
+            encoding="utf-8"
+        )
+
 
 class TestGeneratedPlan:
     """create_project with a stand-in for the model."""
@@ -329,6 +344,12 @@ class TestGeneratedPlan:
         )
 
         assert "- [ ] First" in Path(plan).read_text(encoding="utf-8")
+
+    def test_numbered_checkboxes_are_a_plan(self, workspace, fake_cli):
+        fake_cli("gptme", "open('plan.md', 'w').write('# Plan\\n\\n1. [ ] Mine\\n')")
+        _, plan = create_project("Demo", str(workspace), backend="gptme")
+
+        assert "1. [ ] Mine" in Path(plan).read_text(encoding="utf-8")
 
     def test_plan_of_an_earlier_project_is_not_reused(self, workspace, fake_cli):
         fake_cli("gptme", "raise SystemExit(1)")
