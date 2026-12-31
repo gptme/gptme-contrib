@@ -26,7 +26,8 @@ def only_own_push(
     starts the count again: commit dates cannot prove when it was pushed.
 
     *last_seen* is what check_pr_updates stored when it last read the PR: its
-    updatedAt, its head and when it was read. The last two can be missing.
+    updatedAt, the head last handed out as work and when it was read. The last
+    two can be missing.
     """
     attempted = datetime.fromtimestamp(int(began), timezone.utc)
     # Discovery saves updatedAt before begin() runs. Include activity after
@@ -65,8 +66,8 @@ def only_own_push(
             ".[] | {sha, parents: [.parents[]?.sha], "
             "by: [.author.login, .committer.login], at: .commit.committer.date}",
         )
-        # A commit's date says when it was made, not when it was pushed. What
-        # the head seen last time doesn't contain was pushed later. After a
+        # A commit's date says when it was made, not when it was pushed, so
+        # what counts is whether the head seen last time contains it. After a
         # rebase that head is gone, and only the dates are left.
         parents = {c["sha"]: c["parents"] for c in commits}
         known: set[str] = set()
@@ -76,7 +77,9 @@ def only_own_push(
             if sha in parents and sha not in known:
                 known.add(sha)
                 todo += parents[sha]
-        commits = [c for c in commits if is_new(c) or (known and c["sha"] not in known)]
+        commits = [
+            c for c in commits if (c["sha"] not in known if known else is_new(c))
+        ]
         if not any(
             datetime.fromisoformat(c["at"].replace("Z", "+00:00")) >= attempted
             for c in commits

@@ -424,9 +424,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.state_dir / f"{repo.replace('/', '-')}-pr-{pr_number}.state"
                 )
 
-                # What this read saw. Only the first line decides what is new;
-                # _only_own_push_since_last_try reads the others.
-                seen = f"{updated_at}\n{pr.get('headRefOid', '')}\n{read_at}"
+                head = pr.get("headRefOid", "")
 
                 with locked_state_file(state_file):
                     last_seen = (
@@ -434,18 +432,26 @@ class ProjectMonitoringRun(BaseRunLoop):
                         if state_file.exists()
                         else ""
                     )
-                    if updated_at <= last_seen.split("\n")[0]:
+                    # Only the first line decides what is new; the others are for
+                    # _only_own_push_since_last_try.
+                    last_check, last_head = [*last_seen.split("\n"), ""][:2]
+                    if updated_at <= last_check:
                         continue
 
                     # Check if last comment is just mentioning someone else (e.g., "@greptileai review")
                     if self._is_mention_of_someone_else(repo, pr_number):
-                        atomic_write_text(state_file, seen)
+                        # Nothing is handed out, so commits since last_head stay new.
+                        atomic_write_text(
+                            state_file, f"{updated_at}\n{last_head}\n{read_at}"
+                        )
                         continue
 
                     # Check spam prevention before adding work item. Its own
                     # per-comment lock protects the separate comment state.
                     if self.should_post_comment(repo, pr_number, "update"):
-                        atomic_write_text(state_file, seen)
+                        atomic_write_text(
+                            state_file, f"{updated_at}\n{head}\n{read_at}"
+                        )
 
                         branch_name = pr.get("headRefName", "unknown")
                         draft_note = (

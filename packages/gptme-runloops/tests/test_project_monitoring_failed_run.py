@@ -1089,6 +1089,32 @@ def test_older_commit_pushed_after_the_observation(
 
 
 @_needs_jq
+def test_commit_dated_in_the_future_restarts_only_once(pr, tries, clock):
+    pr.push("human", made="2099-01-01T00:00:00Z")
+    counts = []
+    for _ in range(4):
+        counts.append(tries()[0][0])
+        pr.push("bot")
+    assert counts == [1, 2, 3, 3]
+
+
+@_needs_jq
+def test_push_before_an_ignored_mention_starts_again(pr, tries):
+    """The mention moves the observation on, but nobody has seen the push yet."""
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    pr.push("human")
+    pr.comment("bot", "@greptileai review")
+    assert tries() == ([3], 0)
+    pr.push("bot")
+    pr.comments.pop()  # deleted, so the last comment is the reviewer's again
+    pr.label()
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
 def test_state_from_before_the_head_was_stored(workspace, pr, tries):
     """An observation with only its first line is judged by dates, as before."""
     counts = []
