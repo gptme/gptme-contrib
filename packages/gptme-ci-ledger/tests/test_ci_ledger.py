@@ -1160,25 +1160,30 @@ def test_a_junit_report_may_have_any_xml_name(monkeypatch):
     assert github.run_test_times("o/r", 1, ("junit-*",)) == {"tests.test_a::test_x": 2}
 
 
-@pytest.mark.parametrize("fault", ["not a zip", "cut off", "damaged"])
+@pytest.mark.parametrize(
+    "fault", ["not a zip", "cut off", "damaged", "cut off report", "odd time"]
+)
 def test_a_broken_artifact_is_reported_and_the_other_runs_are_read(
     monkeypatch, capsys, fault
 ):
     import io
     import zipfile
 
-    stream = io.BytesIO()
-    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(
-            "junit.xml",
-            '<testsuite><testcase classname="tests.test_a" name="test_x" time="2"/></testsuite>',
-        )
-    good = stream.getvalue()
+    def zipped(report: str) -> bytes:
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("junit.xml", report)
+        return stream.getvalue()
+
+    report = '<testsuite><testcase classname="tests.test_a" name="test_x" time="2"/></testsuite>'
+    good = zipped(report)
     start = 30 + len("junit.xml")  # the data follows the local header and the name
     broken = {
         "not a zip": b"<html>Bad gateway</html>",
         "cut off": good[: len(good) // 2],
         "damaged": good[:start] + b"\xff" * 8 + good[start + 8 :],
+        "cut off report": zipped(report[:40]),
+        "odd time": zipped(report.replace('"2"', '"1,234.5"')),
     }[fault]
 
     def gh(url, *args):
@@ -1194,7 +1199,7 @@ def test_a_broken_artifact_is_reported_and_the_other_runs_are_read(
         [1, 2], lambda run: github.run_test_times("o/r", run, ("junit-*",))
     )
     assert read == [(2, {"tests.test_a::test_x": 2})]
-    assert "junit-py of run 1 can't be unpacked" in capsys.readouterr().err
+    assert "junit-py of run 1 can't be read" in capsys.readouterr().err
 
 
 # --- distributions, pushes and outcomes ----------------------------------------

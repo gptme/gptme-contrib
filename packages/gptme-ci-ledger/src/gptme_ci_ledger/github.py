@@ -286,9 +286,16 @@ def run_test_times(
             for report in _junit_reports(blob):
                 for test, seconds in junit_times(report).items():
                     times[test] = times.get(test, 0.0) + seconds
-        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
+        except (
+            zipfile.BadZipFile,
+            zlib.error,
+            EOFError,
+            RuntimeError,
+            ET.ParseError,  # a report cut off with its job
+            ValueError,  # a time that is not a number
+        ) as exc:
             raise ApiError(
                 f"{repo}: artifact {artifact['name']} of run {run_id} "
-                f"can't be unpacked: {exc}"
+                f"can't be read: {exc}"
             ) from exc
     return times
