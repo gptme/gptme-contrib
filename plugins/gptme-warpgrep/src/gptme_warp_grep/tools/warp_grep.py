@@ -339,6 +339,12 @@ def _parse_finish_files(text: str) -> list[dict]:
     return _parse_finish(text)[0]
 
 
+# Most literal file names checked per comma run, so that a long run of commas
+# cannot cause unbounded candidate generation and filesystem probes. The limit
+# of 32 files per run produces at most 1,056 candidates without trailing commas.
+_FINISH_LITERAL_LIMIT = 2048
+
+
 @dataclass
 class _FinishToken:
     text: str
@@ -431,40 +437,52 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
             continue
         run = range(run_start, index + 1)
         run_start = index + 1
-        if len(run) < 2 or any(tokens[i].quoted for i in run):
+        if any(tokens[i].quoted for i in run):
             continue
+        # A literal may also end with commas taken from the separator after its
+        # last token: a,b, could be the file "a,b,". One comma must remain to
+        # separate a directly following token; before whitespace or at the end
+        # of the command every comma can be part of the name.
+        trailing = {}
+        for i in run:
+            commas = len(tokens[i].sep) - len(tokens[i].sep.lstrip(","))
+            ends_run = i + 1 == len(tokens) or commas < len(tokens[i].sep)
+            trailing[i] = commas if ends_run else commas - 1
         starts = [i for i in run if i in spec_starts]
-        if len(starts) < 2:
+        if not starts or (len(starts) < 2 and not any(trailing.values())):
             continue  # only a numeric range list, not alternative filenames
+        run_text = text[tokens[run[0]].start : token.end + trailing[index]]
         # A leading ranged file ends before its first comma and cannot be
         # part of a literal span; preserve it even when the remaining run is large.
         ambiguous_starts = starts[1:] if starts[0] in range_ends else starts
+        overflow = None
         if len(ambiguous_starts) > 32:
-            # Never silently choose the list when checking every literal would
-            # require unbounded span enumeration and filesystem probes.
-            ambiguities.append(
-                {
-                    "text": text[tokens[run[0]].start : token.end],
-                    "literals": [],
-                    "entries": {},
-                    "overflow_entries": [spec_starts[i] for i in ambiguous_starts],
-                }
-            )
-            continue
+            overflow = "too many unquoted comma-separated files (limit 32 per run)"
         literal_entries: dict[str, set[int]] = {}
-        for first in run[:-1]:
+        for first in run if overflow is None else ():
             if first not in spec_starts:
                 continue  # inside a range list: "3,b.py" was never a name
             # A literal may end before the run does: a,b.py,c.py could
             # contain a,b.py as well as a,b.py,c.py or b.py,c.py.
             range_end = range_ends.get(first)
-            for last in range(first + 1, index + 1):
+            for last in range(first, index + 1):
                 if range_end is None:
                     range_end = range_ends.get(last)
                 literal = text[tokens[first].start : range_end or tokens[last].end]
                 # Preserve actual filename punctuation as well as accepting
                 # punctuation appended by the model after a finish entry.
-                for candidate in (literal, literal.rstrip(".;:)]'\"`")):
+                candidates = [literal, literal.rstrip(".;:)]'\"`")]
+                if range_end is None:
+                    if len(literal_entries) + trailing[last] > _FINISH_LITERAL_LIMIT:
+                        overflow = (
+                            "too many literal file names to check "
+                            f"(limit {_FINISH_LITERAL_LIMIT} per run)"
+                        )
+                        break
+                    candidates += [
+                        literal + "," * count for count in range(1, trailing[last] + 1)
+                    ]
+                for candidate in candidates:
                     if "," in candidate:
                         # Range suffixes can truncate the candidate before
                         # 'last'. Only the specs whose names are actually in
@@ -479,10 +497,24 @@ def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
                         )
                 if range_end is not None:
                     break  # later tokens produce exactly the same literal
-        if literal_entries:
+            if overflow is not None:
+                break
+        if overflow is not None:
+            # Never silently choose the list when checking every literal would
+            # require unbounded span enumeration and filesystem probes.
             ambiguities.append(
                 {
-                    "text": text[tokens[run[0]].start : token.end],
+                    "text": run_text,
+                    "literals": [],
+                    "entries": {},
+                    "overflow": overflow,
+                    "overflow_entries": [spec_starts[i] for i in ambiguous_starts],
+                }
+            )
+        elif literal_entries:
+            ambiguities.append(
+                {
+                    "text": run_text,
                     "literals": list(literal_entries),
                     "entries": {k: sorted(v) for k, v in literal_entries.items()},
                 }
@@ -907,9 +939,9 @@ class LocalProvider:
                 messages[number] = ResolvedFile(
                     path=ambiguity["text"],
                     content=(
-                        "# Ambiguous finish entry: too many unquoted comma-separated "
-                        "files (limit 32 per run); nothing was returned for this run. "
-                        "Separate the files with spaces or backtick-quote literal names."
+                        f"# Ambiguous finish entry: {ambiguity['overflow']}; nothing "
+                        "was returned for this run. Separate the files with spaces "
+                        "or backtick-quote literal names."
                     ),
                 )
                 continue

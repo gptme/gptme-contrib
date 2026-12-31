@@ -917,6 +917,83 @@ class TestLocalProvider:
         else:
             assert files[0].content.startswith("# Ambiguous finish entry")
 
+    @pytest.mark.parametrize(
+        "spec, literal, independent",
+        [
+            ("a,b,", "a,b,", []),
+            ("a,b,,", "a,b,", []),
+            ("a,b,,", "a,b,,", []),
+            ("a,b,,c", "a,b,", ["c"]),
+            ("a,b, c", "a,b,", ["c"]),
+            ("a,", "a,", []),
+            ("x.py:2, a,b, c", "a,b,", ["x.py", "c"]),
+        ],
+    )
+    def test_search_finish_trailing_comma_literal_is_ambiguous(
+        self, tmp_path, spec, literal, independent
+    ):
+        """A literal ending in commas must not be read as its split-side files."""
+        for name in ("a", "b", "c", "x.py"):
+            (tmp_path / name).write_text(f"{name} one\n{name} two\n")
+        (tmp_path / literal).write_text("literal content\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ) as api:
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        api.assert_called_once()
+        assert files[0].path == literal
+        assert files[0].content.startswith("# Ambiguous finish entry")
+        assert f"`{literal}`" in files[0].content
+        for leaked in ("literal content", "a one", "b one"):
+            assert leaked not in files[0].content
+        expected = [
+            (name, f"{name} two" if name == "x.py" else f"{name} one\n{name} two")
+            for name in independent
+        ]
+        assert [(f.path, f.content.strip()) for f in files[1:]] == expected
+
+    @pytest.mark.parametrize(
+        "spec, expected",
+        [
+            # Quoting selects the literal name ending in commas.
+            ("`a,b,`", [("a,b,", "literal content")]),
+            ("`a,b,`:1", [("a,b,", "literal content")]),
+            # Without a literal file the trailing comma is just a separator.
+            ("a,b", [("a", "a content"), ("b", "b content")]),
+            ("a.py:1, b:1,", [("a.py", "a.py content"), ("b", "b content")]),
+        ],
+    )
+    def test_search_finish_trailing_comma_selections(self, tmp_path, spec, expected):
+        for name in ("a", "b", "a.py"):
+            (tmp_path / name).write_text(f"{name} content\n")
+        if "`" in spec:
+            (tmp_path / "a,b,").write_text("literal content\n")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {spec}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert [(f.path, f.content.strip()) for f in files] == expected
+
+    @pytest.mark.parametrize("trailing", [",", ", "])
+    def test_search_finish_bounds_trailing_comma_candidates(self, tmp_path, trailing):
+        (tmp_path / "a").write_text("withheld\n")
+        (tmp_path / "after.py").write_text("after\n")
+        response = f"<tool_call>finish a{',' * 3000}{trailing}after.py</tool_call>"
+        call = parse_tool_calls(response)[0]
+        # Reject the oversized run before enumerating or probing its candidates.
+        assert call.arguments["ambiguities"][0]["literals"] == []
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api", return_value=response
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert files[0].content.startswith("# Ambiguous finish entry: too many")
+        assert "withheld" not in files[0].content
+        # Only a file after a space is outside the oversized comma run.
+        expected = [("after.py", "after")] if trailing == ", " else []
+        assert [(f.path, f.content.strip()) for f in files[1:]] == expected
+
     @pytest.mark.parametrize("range_separator", [",", ", "])
     @pytest.mark.parametrize("count", [33, 40])
     def test_search_finish_bounds_unquoted_comma_ambiguity(
@@ -979,7 +1056,14 @@ class TestLocalProvider:
             ("x.py:1,src/a,b.py:1-3,c.py", ["src/a,b.py"]),
             ("a,b,c.py", ["a,b", "a,b,c.py", "b,c.py"]),
             ("a.py:1,3,b.py", []),
-            ("a.py, b.py", []),
+            # A name may end with commas taken from the separator after it.
+            ("a.py, b.py", ["a.py,"]),
+            ("a,b,", ["a,b", "a,b,", "b,"]),
+            ("a,b,,c", ["a,b", "a,b,", "a,b,,c", "b,", "b,,c"]),
+            # A range suffix ends the name, and a quoted name is always literal.
+            ("a.py:1,3,", []),
+            ("a.py:1-2, b.py:2,", []),
+            ("`a,b`,", []),
             ("`a,b.py`", []),
         ],
     )
