@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shlex
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -35,25 +36,6 @@ logger = logging.getLogger(__name__)
 #     (see lessons/infrastructure/trajectory-predicate-prompt-text-leak.md).
 #   - Command-gate ship/engage: match the CLI command input, not output text.
 #   - ship takes priority over engage; both take priority over observe.
-
-# Match only a command position: start of a shell segment, optionally following
-# common wrappers (``env X=...`` / assignments). Quoted arguments are masked
-# before matching. This is a heuristic, not a shell parser: separators inside
-# comments and command-looking lines in heredoc bodies can still match.
-_WORKER_CMD_PREFIX = r"(?:^|[;&|]\s*)(?:env\s+)?(?:[A-Za-z_]\w*=\S+\s+)*"
-
-# Ship: create or merge a PR (permanently changes repo state).
-_WORKER_SHIP_CMD_RE = re.compile(
-    _WORKER_CMD_PREFIX + r"gh\s+pr\s+(?:create|merge)\b", re.MULTILINE
-)
-
-# Engage: push code or post a comment/review (mutating but lower-value than ship).
-_WORKER_ENGAGE_CMD_RE = re.compile(
-    _WORKER_CMD_PREFIX + r"(?:git\s+push\b"
-    r"|gh\s+(?:pr|issue)\s+(?:comment|review)\b"
-    r"|gh\s+api\s+repos/[^\s]+/(?:pulls|issues)/\d+/(?:comments|reviews)\b)",
-    re.MULTILINE,
-)
 
 
 def _iter_json_objects(text: str, start: int) -> Iterator[dict[str, Any]]:
@@ -158,16 +140,25 @@ _CODEX_BRACKET_ACCESS_RE = re.compile(r"""(["'`])exec_command\1\s*\]""")
 
 _SHELL_WRAPPERS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
 _SHELL_INLINE_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
-# A direct argv is exec'd without a shell, so these are ordinary data within an
-# element; leaving them would read an argument as a second, unexecuted command.
-_SHELL_SEPARATORS_RE = re.compile(r"[;&|\r\n]+")
+
+
+_JS_ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))", re.DOTALL)
+_JS_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
+
+
+def _js_escape(match: re.Match[str]) -> str:
+    code = match[1] or match[2]
+    if code:
+        return chr(int(code, 16))
+    if match[3] == "\n":  # a line continuation
+        return ""
+    return _JS_ESCAPES.get(match[3], match[3])
 
 
 def _codex_cmd_string(literal: str) -> str:
     """Decode the quoted ``cmd`` value found in code-mode JavaScript."""
     if literal[0] in "'`":
-        body = literal[1:-1].replace("\\'", "'").replace('\\"', '"')
-        return body.replace("\\`", "`")
+        return _JS_ESCAPE_RE.sub(_js_escape, literal[1:-1])
     try:
         return json.loads(literal)
     except json.JSONDecodeError:
@@ -266,40 +257,6 @@ def _js_object_end(source: str, start: int) -> tuple[int, str]:
     return i, "".join(parts)
 
 
-def _without_quoted(text: str) -> str:
-    """Drop quoted spans, which a shell passes to the command as data.
-
-    :data:`_WORKER_CMD_PREFIX` treats every ``;``, ``&`` or ``|`` as a segment
-    boundary, so ``git commit -m "fix; gh pr create"`` matched a ship command
-    inside the quoted message. Quotes are stateful, so this scans rather than
-    splitting. An opening quote leaves a placeholder, not a space, so a quoted
-    assignment value (``TOKEN="x" git push``) is still a non-empty value.
-    """
-    out: list[str] = []
-    quote: str | None = None
-    escaped = False
-    for ch in text:
-        if quote is None:
-            if escaped:
-                # `don\'t` and `a\;b`: the shell reads the character as data.
-                escaped = False
-                out.append(" ")
-            elif ch == "\\":
-                escaped = True
-                out.append(" ")
-            else:
-                out.append("_" if ch in "'\"" else ch)
-                if ch in "'\"":
-                    quote = ch
-        elif escaped:
-            escaped = False
-        elif ch == "\\" and quote == '"':
-            escaped = True
-        elif ch == quote:
-            quote = None
-    return "".join(out)
-
-
 def _command_from_arg(cmd: object) -> str | None:
     """Return the command a tool-call argument describes, or ``None``.
 
@@ -322,11 +279,9 @@ def _command_from_arg(cmd: object) -> str | None:
                 return parts[i + 1] if i + 1 < len(parts) else None
             if not parts[i].startswith("-"):
                 return None
-    # A direct argv has no shell syntax: `;`, `&` and `|` inside an element
-    # (e.g. `-m "fix; gh pr create"`) must not be read as separators that start
-    # a second command. The program is still the first element, so `git push`
-    # and `gh pr create` keep matching at the command position.
-    return _SHELL_SEPARATORS_RE.sub(" ", " ".join(parts))
+    # A direct argv is exec'd without a shell: quote it, so that a `;` or a
+    # newline inside an element stays data when the command is parsed.
+    return shlex.join(parts)
 
 
 def _iter_transcript_commands(messages: Iterable[Any]) -> Iterator[str | None]:
@@ -405,16 +360,16 @@ def detect_worker_outcome_subtype(trajectory: Path | None) -> str:
         return "unknown"
     has_engage = has_unread = False
     try:
+        from gptme_session_records.github_writes import merges_pr, writes_to_github
+        from gptme_sessions.shell_parse import runs_pr_create
+
         for cmd in _worker_commands(trajectory):
             if cmd is None:
                 has_unread = True
                 continue
-            # A separator inside quotes is data, not a new command.
-            scannable = _without_quoted(cmd)
-            if _WORKER_SHIP_CMD_RE.search(scannable):
+            if runs_pr_create(cmd) or merges_pr(cmd):
                 return "ship"
-            if _WORKER_ENGAGE_CMD_RE.search(scannable):
-                has_engage = True
+            has_engage = has_engage or writes_to_github(cmd)
     except Exception:  # noqa: BLE001
         # The label is an extra: neither a missing gptme-sessions nor an odd
         # transcript may stop the caller from writing the session record.

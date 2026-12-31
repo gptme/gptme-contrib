@@ -192,6 +192,24 @@ def test_a_malformed_assistant_entry_is_observe(tmp_path) -> None:
     assert _label(tmp_path, {"type": "assistant", "message": None}) == "observe"
 
 
+@pytest.mark.parametrize(
+    ("cmd", "label"),
+    [
+        # Reading comments is a read; the same endpoint with a body is a reply.
+        ("gh api repos/o/r/pulls/5/comments --jq '.[].body'", "observe"),
+        ("gh api repos/o/r/issues/5/comments --paginate", "observe"),
+        ("gh api repos/o/r/pulls/5/comments -f body=done", "engage"),
+        # Writes made another way than `gh pr comment` or a plain `git push`.
+        ("gh api -X POST repos/o/r/pulls/5/comments/1/replies -f body=x", "engage"),
+        ("timeout 300 git push origin HEAD", "engage"),
+        ("python3 /w/reply-to-thread.py o/r 5 1 done", "engage"),
+        ("/w/safe-pr-create.sh --repo o/r --title x", "ship"),
+    ],
+)
+def test_reads_and_writes_through_other_commands(tmp_path, cmd, label) -> None:
+    assert _label(tmp_path, _claude_code(cmd)) == label
+
+
 def _codex_exec_source(source: str) -> dict:
     """Codex code mode: the raw JavaScript passed to the ``exec`` tool."""
     payload = {
@@ -256,6 +274,9 @@ def test_codex_code_mode_reads_a_quoted_cmd_key(tmp_path, source, label) -> None
         ("await tools.exec_command({cmd: `git push origin ${b}`});", "engage"),
         ("await tools.exec_command({cmd: `cd x\ngh pr create`});", "ship"),
         ("await tools.exec_command({cmd: `gh pr view ${n}`});", "observe"),
+        # JavaScript escapes are decoded, so the second line is a command.
+        (r"await tools.exec_command({cmd: 'cd x\ngh pr create'});", "ship"),
+        (r"await tools.exec_command({cmd: `cd x\ngit push`});", "engage"),
         # Mentions that run nothing.
         ("// tools.exec_command(a)\ntext(1);", "observe"),
         ("text('tools.exec_command(a)');", "observe"),
