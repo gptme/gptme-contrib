@@ -159,7 +159,40 @@ def test_sync_uses_gh_payload_through_fetch_and_cache(
     if raw_state == "unexpected":
         assert result["in_sync"] == 0
         assert result["synced_tasks"][0].get("error")
+    attempts = [
+        ["gh", kind, "view", "3", "--repo", "o/r", "--json", "state,updatedAt"]
+        for kind in ("issue", "pr")
+    ]
+    assert calls == ([] if use_cache else attempts * (1 if raw_state == "unexpected" else 2))
+
+
+@pytest.mark.parametrize("raw_state", ["completed", "canceled", "done", "started", "backlog"])
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_linear_sync_agrees_with_fetch_cache(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, raw_state: str, use_cache: bool
+) -> None:
+    from gptodo import utils
+
+    calls: list[str] = []
+
+    def linear(identifier: str) -> str:
+        calls.append(identifier)
+        assert identifier == "ABC-123"
+        return raw_state
+
+    monkeypatch.setattr("gptodo.cli.fetch_linear_issue_state", linear)
+    monkeypatch.setattr("gptodo.utils.fetch_linear_issue_state", linear)
+    url = "https://linear.app/team/issue/ABC-123"
+    _task(repo, "active", f"tracking: {url}")
+    closed = raw_state in ("completed", "canceled", "done")
     if use_cache:
-        assert calls == []
-    else:
-        assert calls
+        fetched = CliRunner().invoke(cli, ["fetch"])
+        assert fetched.exit_code == 0, fetched.output
+        cache = utils.load_cache(utils.get_cache_path(repo))
+        assert cache[url]["state"] == ("CLOSED" if closed else "OPEN")
+        calls.clear()
+    result = _sync("--update", *(["--use-cache"] if use_cache else []))
+    assert _state(repo) == ("done" if closed else "active")
+    assert result["updated"] == int(closed)
+    assert result["synced_tasks"][0]["issue_state"] == ("CLOSED" if closed else "OPEN")
+    assert calls == ([] if use_cache else ["ABC-123"])

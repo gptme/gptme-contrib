@@ -4943,7 +4943,7 @@ def _tracked_issue_state(
             if cached:
                 # Linear states need normalization to OPEN/CLOSED
                 raw_state = cached.get("state")
-                if raw_state in ("completed", "canceled"):
+                if raw_state in ("CLOSED", "completed", "canceled", "done"):
                     issue_state = "CLOSED"
                 elif raw_state:
                     issue_state = "OPEN"
@@ -4953,7 +4953,7 @@ def _tracked_issue_state(
             raw_state = fetch_linear_issue_state(identifier)
             if raw_state:
                 # Normalize Linear states to OPEN/CLOSED
-                if raw_state in ("completed", "canceled"):
+                if raw_state.lower() in ("completed", "canceled", "done"):
                     issue_state = "CLOSED"
                 else:
                     issue_state = "OPEN"
