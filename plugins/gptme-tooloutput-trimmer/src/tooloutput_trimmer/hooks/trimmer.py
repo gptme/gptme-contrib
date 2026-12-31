@@ -44,7 +44,12 @@ DEFAULT_RECENT_TURNS = 5
 DEFAULT_PREVIEW_CHARS = 500
 DEFAULT_PRESSURE_CHARS = 100_000
 ANTHROPIC_CACHE_TTL_SECS = 5 * 60
-TOOL_OUTPUT_PREFIXES = ("Ran command: `", "Executed code block.")
+TOOL_OUTPUT_PREFIXES = (
+    "Ran command: `",
+    "Ran allowlisted command: `",
+    "Executed code block.",
+    "Executed code block (",  # "(kernel)." and other named runtimes
+)
 TRIMMED_MARKER = "[Tool output trimmed"
 HEADROOM_MARKER = "[Headroom compressed"  # skip messages already losslessly compressed
 SUMMARIZATION_MARKER = (

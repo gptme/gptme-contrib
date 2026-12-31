@@ -51,7 +51,12 @@ ENABLED_ENV_VAR = "GPTME_HEADROOM_ENABLED"
 DEFAULT_MIN_COMPRESS_CHARS = 2000
 
 # Tool output prefixes — same as the trimmer's TOOL_OUTPUT_PREFIXES
-TOOL_OUTPUT_PREFIXES = ("Ran command: `", "Executed code block.")
+TOOL_OUTPUT_PREFIXES = (
+    "Ran command: `",
+    "Ran allowlisted command: `",
+    "Executed code block.",
+    "Executed code block (",  # "(kernel)." and other named runtimes
+)
 
 # Sentinel string prepended to compressed content
 COMPRESSED_MARKER = "[Headroom compressed"

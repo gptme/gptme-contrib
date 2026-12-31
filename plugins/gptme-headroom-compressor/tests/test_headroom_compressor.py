@@ -226,6 +226,17 @@ class TestIsCompressibleMessage:
         msg = _tool_message(_build_json_array(200))
         assert self._check(msg, min_chars=1)
 
+    @pytest.mark.parametrize(
+        "header",
+        ["Ran allowlisted command: `cat a.json`", "Executed code block (kernel)."],
+    )
+    def test_every_header_of_gptme_is_compressible(self, header):
+        msg = _tool_message(f"{header}\n\n" + "x" * 300)
+        assert self._check(msg, min_chars=1)
+        assert self._check(msg, min_chars=1, raw_prefixes=("cat ",)) is (
+            "cat" not in header
+        )
+
     def test_small_message_not_compressible(self):
         msg = _tool_message("Ran command: `ls`\nsmall")
         assert not self._check(msg, min_chars=5000)
