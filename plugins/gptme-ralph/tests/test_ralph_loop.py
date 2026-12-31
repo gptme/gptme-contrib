@@ -836,15 +836,20 @@ class TestGeneratedPlan:
 
     @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
     @pytest.mark.parametrize("fence", ["```", "~~~"])
+    @pytest.mark.parametrize("trailing_example", [False, True])
+    @pytest.mark.parametrize("wrapper_info", ["markdown", "md", ""])
     def test_nested_wrapper_with_same_length_fences_is_rejected(
-        self, workspace, fake_cli, backend, fence
+        self, workspace, fake_cli, backend, fence, trailing_example, wrapper_info
     ):
         # The inner closing fence ends the wrapper under CommonMark, which
-        # would expose step B alone and drop the title and step A.
+        # would expose step B alone and drop the title and step A. A later
+        # code sample can balance all delimiters without repairing that loss.
         output = (
-            f"Here is the plan:\n{fence}markdown\n# Plan\n- [ ] A\n"
-            f"{fence}python\nx=1\n{fence}\n- [ ] B\n{fence}\n"
+            f"{fence}{wrapper_info}\n# Plan\n- [ ] A\n"
+            f"{fence}python\nx\n{fence}\n- [ ] B\n{fence}\n"
         )
+        if trailing_example:
+            output += f"\nTo run:\n{fence}bash\nmake\n{fence}\n"
         code = (
             f"open('plan.md', 'w').write({output!r})"
             if backend == "gptme"

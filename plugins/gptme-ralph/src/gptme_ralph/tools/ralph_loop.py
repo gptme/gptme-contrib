@@ -158,22 +158,29 @@ class Plan:
 
 
 def _scan_fences(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
-    """Split lines into those outside code fences and whether a fence is left open."""
+    """Return unfenced lines and whether fences are unclosed or ambiguously nested."""
     result = []
     fence = ""
+    markdown_fence = False
+    ambiguous = False
     for i, line in enumerate(lines):
         if fence:
-            if re.fullmatch(
-                rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}\s*", line
-            ):
+            delimiter = rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}"
+            if re.fullmatch(rf"{delimiter}\s*", line):
                 fence = ""
+            elif markdown_fence and re.match(delimiter, line):
+                # A same-length (or longer) inner opener cannot nest inside
+                # a Markdown wrapper. Its closer ends the wrapper early, even
+                # if later code samples happen to balance the fence count.
+                ambiguous = True
             continue
         match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
         if match and (match.group(1).startswith("~") or "`" not in line[match.end() :]):
             fence = match.group(1)
+            markdown_fence = line[match.end() :].strip() in ("", "md", "markdown")
             continue
         result.append((i, line))
-    return result, bool(fence)
+    return result, bool(fence) or ambiguous
 
 
 def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
@@ -1009,11 +1016,11 @@ Use the save tool to write the plan. Do not just output it - save it to the file
         )
         if new_plan is not None and (new_plan != old_plan or rewritten):
             content = new_plan.strip("\r\n")
-            # Direct saves must reject the same ambiguous, unclosed fences as
+            # Direct saves must reject the same ambiguous or unclosed fences as
             # stdout plans; otherwise a malformed wrapper can expose only B.
-            _, unclosed = _scan_fences(content.split("\n"))
+            _, unsafe_fences = _scan_fences(content.split("\n"))
             # Accept exactly the step formats that run_loop can execute.
-            if not unclosed and Plan.from_markdown(content).steps:
+            if not unsafe_fences and Plan.from_markdown(content).steps:
                 logger.info(f"Plan saved directly to {output_file}")
                 return content
             else:
@@ -1244,8 +1251,8 @@ def _extract_plan_from_output(output: str) -> str | None:
 
     # Ignore fences in subsequent conversation, but include the prefix before
     # plan_start: an early-closed wrapper can hide the title and first steps.
-    _, unclosed = _scan_fences(lines[:plan_end])
-    if unclosed or not plan_lines:
+    _, unsafe_fences = _scan_fences(lines[:plan_end])
+    if unsafe_fences or not plan_lines:
         return None
 
     plan_content = "\n".join(plan_lines).strip("\r\n")
