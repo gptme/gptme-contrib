@@ -20,7 +20,7 @@ isolated LXC sessions with no email infra (Bob's hard constraint). A guard test
 Wiring:
 
 - Transport file I/O (send/list/read/reply) goes through ``AgentTransport``.
-- SSH/SCP delivery is the injected ``deliver`` hook (sync layer lives here, not
+- SSH delivery is the injected ``deliver`` hook (sync layer lives here, not
   in the transport — Q2 sync-agnostic).
 - Each sent/replied message is also stamped into the shared ``ConversationTracker``
   with ``channel="agent"`` so the unified store can answer cross-channel
@@ -352,7 +352,7 @@ RECEIVE_ONLY_COMMAND = "gptmail agent receive"
 def _receive_only_deliver(agent: dict[str, str], ssh_opts: list[str], ssh_target: str) -> Deliver:
     """Deliver by piping one message into the peer's receive-only endpoint.
 
-    This is a single ``ssh`` call and needs no remote path, ``mkdir``, ``scp``
+    This is a single ``ssh`` call and needs no remote path, ``mkdir``, ``cat``
     or cleanup command — the shape a forced command with ``restrict`` permits.
     """
 
@@ -387,7 +387,7 @@ def _receive_only_deliver(agent: dict[str, str], ssh_opts: list[str], ssh_target
 def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default") -> Deliver:
     """Build a ``deliver`` hook that pushes a message into a recipient's inbox.
 
-    Legacy peers get SCP plus a remote link; ``delivery: receive-only`` peers get
+    Legacy peers get an ssh copy plus a remote link; ``delivery: receive-only`` peers get
     one ``ssh`` invocation of :data:`RECEIVE_ONLY_COMMAND` with the message on
     stdin. Returns False (so the transport stamps ``delivered: false``) on an
     unknown recipient or any SSH failure — the contract agent-msg.py relies on.
@@ -457,27 +457,27 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
         else:
             remote_inbox = f"{remote_root}/mailboxes/{mailbox}/inbox/"
         # Stage under a non-message suffix in the same directory. Readers must
-        # never see parseable frontmatter before SCP has finished the body.
+        # never see parseable frontmatter before the copy has finished the body.
         remote_temp = f"{remote_inbox}.{uuid.uuid4().hex}.part"
         remote_final = f"{remote_inbox}{local_path.name}"
         try:
             subprocess.run(
                 ["ssh", *ssh_opts, ssh_target, f"mkdir -p {shlex.quote(remote_inbox)}"],
+                stdin=subprocess.DEVNULL,
                 check=True,
                 capture_output=True,
                 timeout=10,
             )
-            subprocess.run(
-                [
-                    "scp",
-                    *ssh_opts,
-                    str(local_path),
-                    f"{ssh_target}:{shlex.quote(remote_temp)}",
-                ],
-                check=True,
-                capture_output=True,
-                timeout=15,
-            )
+            # Not scp: since OpenSSH 9 it speaks SFTP, where no remote shell
+            # removes the quotes, and before that an unquoted path is unsafe.
+            with local_path.open("rb") as message:
+                subprocess.run(
+                    ["ssh", *ssh_opts, ssh_target, f"umask 077; cat > {shlex.quote(remote_temp)}"],
+                    check=True,
+                    stdin=message,
+                    capture_output=True,
+                    timeout=15,
+                )
             subprocess.run(
                 [
                     "ssh",
@@ -500,6 +500,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
                     )
                     + f" {shlex.quote(remote_temp)} {shlex.quote(remote_final)}",
                 ],
+                stdin=subprocess.DEVNULL,
                 check=True,
                 capture_output=True,
                 timeout=10,
@@ -516,6 +517,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
                         ssh_target,
                         f"rm -f -- {shlex.quote(remote_temp)}",
                     ],
+                    stdin=subprocess.DEVNULL,
                     check=True,
                     capture_output=True,
                     timeout=10,
@@ -1106,6 +1108,7 @@ def _remote_pending_rows(
                 agent["ssh"],
                 remote_cmd,
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=True,
@@ -2068,19 +2071,19 @@ def _fetch_from_agent(
     all_mailboxes: bool,
     fallback_mailbox: str | None = None,
 ) -> tuple[list[Path], bool, bool]:
-    """SCP outbox messages addressed to ``self_name`` from a remote agent's outbox.
+    """Fetch, over ssh, outbox messages addressed to ``self_name`` from a remote agent's outbox.
 
     Returns ``(new_files, had_failure, was_unreachable)`` where:
     - ``new_files`` is the list of newly-written local inbox paths (skips files
       already present).
-    - ``had_failure`` is True if any error occurred (unreachable or SCP failure).
+    - ``had_failure`` is True if any error occurred (unreachable or a failed fetch).
     - ``was_unreachable`` is True if the SSH/listing step failed (agent never responded).
 
-    Distinguishing ``was_unreachable`` from SCP-only failures lets callers track
+    Distinguishing ``was_unreachable`` from fetch-only failures lets callers track
     which agents were contacted at all (``agents_polled``) vs. which had any error
     (``failed_agents``).
 
-    Logs SSH/SCP errors as warnings so one unreachable agent doesn't abort the
+    Logs SSH errors as warnings so one unreachable agent doesn't abort the
     whole pull — the caller collects partial results and reports the total.
     """
     _rows = _remote_pending_rows(
@@ -2111,7 +2114,7 @@ def _fetch_from_agent(
         "ControlPersist=60",
     ]
     new_files: list[Path] = []
-    any_scp_failure = False
+    any_fetch_failure = False
     for row in rows:
         if not for_this_host(row, self_name):
             continue
@@ -2153,17 +2156,16 @@ def _fetch_from_agent(
             fd, temp_name = tempfile.mkstemp(prefix=".delivery-", dir=dest.parent)
             temp_dest = Path(temp_name)
             os.close(fd)
-            subprocess.run(
-                [
-                    "scp",
-                    *ssh_opts,
-                    f"{ssh_target}:{shlex.quote(remote_path)}",
-                    str(temp_dest),
-                ],
-                check=True,
-                capture_output=True,
-                timeout=15,
-            )
+            # Over ssh rather than scp, for the reason given in _ssh_deliver.
+            with temp_dest.open("wb") as message:
+                subprocess.run(
+                    ["ssh", *ssh_opts, ssh_target, f"cat {shlex.quote(remote_path)}"],
+                    check=True,
+                    stdin=subprocess.DEVNULL,  # else ssh eats the caller's input
+                    stdout=message,
+                    stderr=subprocess.PIPE,
+                    timeout=15,
+                )
             refusal = _pulled_binding_error(temp_dest, peer=agent_name, recipient=self_name)
             if refusal:
                 click.echo(f"Warning: refusing {filename} from {agent_name}: {refusal}", err=True)
@@ -2177,16 +2179,18 @@ def _fetch_from_agent(
                 continue  # A concurrent pull published this message first.
             new_files.append(dest)
         except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            click.echo(f"Warning: failed to fetch {filename} from {agent_name}: {e}", err=True)
-            any_scp_failure = True
+            said = (getattr(e, "stderr", None) or b"").decode("utf-8", "replace").strip()
+            reason = f"{e}: {sanitize_single_line(said)}" if said else str(e)
+            click.echo(f"Warning: failed to fetch {filename} from {agent_name}: {reason}", err=True)
+            any_fetch_failure = True
         finally:
             if temp_dest is not None:
                 try:
                     temp_dest.unlink(missing_ok=True)
                 except OSError as e:
                     click.echo(f"Warning: failed to clean up {temp_dest}: {e}", err=True)
-                    any_scp_failure = True
-    return new_files, any_scp_failure, False
+                    any_fetch_failure = True
+    return new_files, any_fetch_failure, False
 
 
 @agent.command()

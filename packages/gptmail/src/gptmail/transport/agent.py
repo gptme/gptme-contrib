@@ -11,7 +11,7 @@ Two deliberate design choices, both resolved with Bob (see task
 ``fold-agent-msg-into-gptmail-single-comms-tool``):
 
 - **Sync-agnostic (Q2).** The transport only reads and writes local files. Remote
-  delivery (SSH/SCP, git commit+push, shared-repo sync) is injected as a
+  delivery (SSH, git commit+push, shared-repo sync) is injected as a
   ``deliver`` callable, never built in. Tests pass no ``deliver`` and stay both
   network- and git-free; production wires in the SSH delivery currently in
   ``agent-msg.py``. A failed delivery stamps ``delivered: false`` on the outbox
@@ -53,7 +53,7 @@ from gptmail.communication_utils.state.locks import FileLock, LockError
 logger = logging.getLogger(__name__)
 
 # A delivery hook: given the local outbox path and the recipient name, place the
-# message in the recipient's inbox (SSH/SCP, shared repo, …) and return whether
+# message in the recipient's inbox (SSH, shared repo, …) and return whether
 # delivery succeeded. None means local-only (tests, single-host).
 Deliver = Callable[[Path, str], bool]
 
