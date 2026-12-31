@@ -1,8 +1,11 @@
 """What `ProjectMonitoringRun` finds after a failed run, and in long lists."""
 
+import json
+import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -592,3 +595,434 @@ def test_failing_list_keeps_a_retry_when_dedup_hides_it_from_admission(
     third = _monitoring_run(workspace, monkeypatch, executor)
     third.has_work()
     assert "ci_failure" not in {i.item_type for i in third._discovered_work}
+
+
+# --- a failed session's own push --------------------------------------------
+
+_JQ = shutil.which("jq")
+_needs_jq = pytest.mark.skipif(_JQ is None, reason="needs jq")
+
+
+class _Pr:
+    """One open PR as GitHub reports it. The code's own `--jq` runs in real jq."""
+
+    def __init__(self, path, clock):
+        self.path, self.clock = path, clock
+        self.commits, self.comments, self.reviews, self.inline = [], [], [], []
+        self.fail = ""
+        self.comment("reviewer", "please fix")
+
+    def _now(self):
+        self.clock[0] += 60
+        now = datetime.fromtimestamp(self.clock[0], timezone.utc)
+        return f"{now:%Y-%m-%dT%H:%M:%SZ}"
+
+    def _save(self, now):
+        self.path.write_text(json.dumps({**vars(self), "path": "", "updatedAt": now}))
+
+    def push(self, by, committer=None):
+        now = self._now()
+        who = {"login": committer or by}
+        self.commits.append(
+            {
+                "author": {"login": by},
+                "committer": who,
+                "commit": {"committer": {"date": now}},
+            }
+        )
+        self._save(now)
+
+    def comment(self, by, body="no"):
+        now = self._now()
+        self.comments.append({"author": {"login": by}, "body": body, "createdAt": now})
+        self._save(now)
+
+    def review(self, by):
+        now = self._now()
+        self.reviews.append({"author": {"login": by}, "body": "", "submittedAt": now})
+        self._save(now)
+
+    def inline_comment(self, by, body="no"):
+        now = self._now()
+        self.inline.append({"user": {"login": by}, "body": body, "created_at": now})
+        self._save(now)
+
+    def label(self):
+        self._save(self._now())
+
+
+@pytest.fixture
+def pr(tmp_path, monkeypatch, clock):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        f"#!{sys.executable} -I\nJQ = {_JQ!r}\n"
+        + """
+import json, os, subprocess, sys
+args = sys.argv[1:]
+pr = json.load(open(os.environ["FAKE_PR"]))
+if pr["fail"] and pr["fail"] in " ".join(args):
+    sys.exit(1)
+if args[:2] == ["pr", "list"]:
+    print(json.dumps([{"number": 5, "title": "t", "url": "u", "headRefName": "b",
+                       "isDraft": False, "updatedAt": pr["updatedAt"]}]))
+    sys.exit()
+if args[:2] == ["pr", "view"]:
+    raw = {**pr, "headRefOid": "head"}
+elif args[:2] == ["api", "graphql"]:
+    raw = {"data": {"repository": {"pullRequest": {"reviews": {"nodes": pr["reviews"]}}}}}
+elif "/pulls/5/commits" in " ".join(args):
+    raw = pr["commits"]
+elif "/pulls/5/comments" in " ".join(args):
+    field = "updated_at" if "sort=updated" in " ".join(args) else "created_at"
+    raw = sorted(pr["inline"], key=lambda r: r.get(field, r["created_at"]), reverse=True)
+elif "/issues/5/comments" in " ".join(args):
+    raw = [{"user": r["author"], "body": r["body"],
+            "created_at": r["createdAt"],
+            "updated_at": r.get("updatedAt", r["createdAt"])} for r in pr["comments"]]
+else:
+    raw = []
+# REST's since is strict: include only comments updated after the supplied second.
+url = next((arg for arg in args if "&since=" in arg), "")
+if url:
+    since = url.split("&since=", 1)[1]
+    raw = [r for r in raw if (r.get("updated_at") or r["created_at"]) > since]
+print(subprocess.run([JQ, "-c", args[args.index("--jq") + 1]], input=json.dumps(raw),
+                     capture_output=True, text=True, check=True).stdout)
+"""
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("FAKE_PR", str(tmp_path / "pr.json"))
+    return _Pr(tmp_path / "pr.json", clock)
+
+
+@pytest.fixture
+def tries(workspace, monkeypatch, pr, clock):
+    """Start a session that fails; returns the PR's count and whether it was handed out."""
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+
+    def start():
+        clock[0] += 60
+        session = run._unfinished.begin(run.check_pr_updates("o/r"))
+        entries = json.loads(run._unfinished.path.read_text())
+        return [e["tries"] for e in entries.values()], len(session)
+
+    return start
+
+
+@_needs_jq
+@pytest.mark.parametrize(
+    "by, committer, counts",
+    [
+        ("bot", None, [1, 2, 3, 3, 3, 3]),  # its own push: waits after the third try
+        ("human", None, [1, 1, 1, 1, 1, 1]),
+        ("bot", "human", [1, 1, 1, 1, 1, 1]),  # rebased or amended by somebody else
+        ("bot", "web-flow", [1, 1, 1, 1, 1, 1]),
+    ],
+)
+def test_only_the_agents_own_push_keeps_the_count(pr, tries, by, committer, counts):
+    seen = []
+    for _ in counts:
+        seen.append(tries()[0][0])
+        pr.push(by, committer)
+    assert seen == counts
+
+
+@_needs_jq
+def test_own_push_keeps_the_wait_and_the_week(pr, tries, clock):
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    clock[0] += 2 * 3600
+    assert tries() == ([4], 1)
+    clock[0] += 7 * 24 * 3600
+    pr.push("bot")
+    assert tries() == ([], 0)
+
+
+@_needs_jq
+@pytest.mark.parametrize(
+    "act",
+    [
+        lambda pr: pr.push("human"),
+        lambda pr: pr.comment("reviewer"),
+        lambda pr: pr.review("reviewer"),
+        lambda pr: pr.inline_comment("reviewer"),
+        lambda pr: pr.comment("bot", '<!-- bob-ai-review {"sha": "x"} -->'),
+        lambda pr: pr.inline_comment("bot", "<!-- bob-ai-review-finding -->"),
+    ],
+    ids=["push", "comment", "review", "inline", "ai-review", "ai-finding"],
+)
+@pytest.mark.parametrize("own_push_last", [False, True])
+def test_other_activity_beside_an_own_push_starts_again(pr, tries, act, own_push_last):
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    act(pr)
+    if own_push_last:
+        pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_a_change_without_a_trace_is_only_delayed(pr, tries, clock):
+    """A label beside an own push isn't told apart, but the next try gets the PR."""
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    pr.label()
+    assert tries() == ([3], 0)
+    clock[0] += 2 * 3600
+    assert tries() == ([4], 1)
+
+
+@_needs_jq
+@pytest.mark.parametrize(
+    "fail",
+    ["/commits", "api graphql", "/issues/5/comments?", "/pulls/5/comments?"],
+)
+def test_a_failed_lookup_starts_again(pr, tries, fail):
+    tries()
+    pr.push("bot")
+    pr.fail = fail
+    pr.label()
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_own_push_without_a_failed_try_is_found(pr, tries):
+    pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_push_of_a_commit_created_in_an_earlier_try_starts_again(pr, tries):
+    """Documented limit: commit dates cannot identify a later push of old work."""
+    tries()
+    pr.push("bot")
+    old_commit_date = pr.commits[-1]["commit"]["committer"]["date"]
+    tries()
+    # The next attempt pushes an existing commit with its original timestamp.
+    pr.push("bot")
+    pr.commits[-1]["commit"]["committer"]["date"] = old_commit_date
+    pr._save(pr._now())
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_own_push_with_unreadable_retry_state_is_still_discovered(
+    workspace, monkeypatch, pr
+):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    run._unfinished.begin(run.check_pr_updates("o/r"))
+    path = run._unfinished.path
+    before = path.read_bytes()
+    pr.push("bot")
+    read_text = Path.read_text
+
+    def unreadable(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("retry state is unreadable")
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    found = run.check_pr_updates("o/r")
+    assert len(found) == 1
+    assert not found[0].own_push
+    assert len(run._unfinished.begin(found)) == 1
+    assert path.read_bytes() == before
+
+
+@_needs_jq
+@pytest.mark.parametrize(
+    "act",
+    [
+        lambda pr: pr.push("human"),
+        lambda pr: pr.comment("reviewer"),
+        lambda pr: pr.review("reviewer"),
+        lambda pr: pr.inline_comment("reviewer"),
+        lambda pr: pr.comment("bot", '<!-- bob-ai-review {"sha": "x"} -->'),
+        lambda pr: pr.inline_comment("bot", "<!-- bob-ai-review-finding -->"),
+    ],
+    ids=["push", "comment", "review", "inline", "ai-review", "ai-finding"],
+)
+def test_activity_during_discovery_starts_a_fresh_try(
+    workspace, monkeypatch, pr, tries, clock, act
+):
+    """Feedback after the list read but before begin() is not the session's output."""
+    for _ in range(2):
+        tries()
+        pr.push("bot")
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+
+    def discover():
+        found = run.check_pr_updates("o/r")
+        act(pr)  # GitHub changes while discovery continues through other repos.
+        clock[0] += 60
+        return found
+
+    monkeypatch.setattr(run, "discover_work", discover)
+    assert run.has_work()
+    pr.push("bot")  # The third attempt fails after pushing its own commit.
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+@pytest.mark.parametrize("own_push", [False, True])
+def test_own_push_is_not_persisted(workspace, monkeypatch, pr, own_push):
+    """The discovery hint must not add a key the previous WorkItem rejects."""
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    found = run.check_pr_updates("o/r")
+    found[0].own_push = own_push
+    session = run._unfinished.begin(found)
+    stored = json.loads(run._unfinished.path.read_text())
+    item = next(iter(stored.values()))["item"]
+    assert set(item) == {
+        "repo",
+        "item_type",
+        "number",
+        "title",
+        "url",
+        "details",
+        "_generation",
+    }
+    # Restart using the real reader: the hint is transient, the retry is not.
+    restarted = UnfinishedWork(run._unfinished.path)
+    pending = restarted.begin([])
+    assert len(pending) == 1
+    assert not pending[0].own_push
+    assert pending[0]._generation == session[0]._generation
+
+
+@_needs_jq
+@pytest.mark.parametrize("inline", [False, True], ids=["summary", "inline"])
+@pytest.mark.parametrize("own_push_last", [False, True])
+def test_edited_feedback_beside_own_push_starts_again(pr, tries, inline, own_push_last):
+    """The reviewer edits an old summary, rather than creating a new comment."""
+    if inline:
+        pr.inline_comment("bot", "old finding")
+        comment = pr.inline[-1]
+        key = "updated_at"
+    else:
+        pr.comment("bot", "old summary")
+        comment = pr.comments[-1]
+        key = "updatedAt"
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    if not own_push_last:
+        pr.push("bot")
+    now = pr._now()
+    comment[key] = now
+    comment["body"] = (
+        "<!-- bob-ai-review-finding -->"
+        if inline
+        else '<!-- bob-ai-review {"sha": "new"} -->'
+    )
+    pr._save(now)
+    if own_push_last:
+        pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_edited_inline_after_own_response_is_admitted(pr, tries):
+    pr.inline_comment("reviewer")
+    edited = pr.inline[-1]
+    pr.inline_comment("reviewer", "another old finding")
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    pr.comment("bot", "fixed this")
+    assert tries() == ([3], 0)
+    # Another, newer-created inline is older than our response too; ordering
+    # by creation would hide the edit even if its timestamp were read correctly.
+    edited["updated_at"] = pr._now()
+    edited["body"] = "this still fails"
+    pr._save(edited["updated_at"])
+    pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_edited_submitted_review_starts_again(pr, tries):
+    pr.review("reviewer")
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    now = pr._now()
+    pr.reviews[-1].update(body="this still fails", lastEditedAt=now)
+    pr._save(now)
+    pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+@pytest.mark.parametrize("own_push_last", [False, True])
+def test_submitting_an_edited_draft_review_starts_again(pr, tries, own_push_last):
+    """Submission is new feedback even when the draft's edit timestamp is old."""
+    draft = {
+        "author": {"login": "reviewer"},
+        "body": "please fix this too",
+        "submittedAt": None,
+        "lastEditedAt": pr._now(),
+    }
+    pr.reviews.append(draft)
+    pr._save(draft["lastEditedAt"])
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    if not own_push_last:
+        pr.push("bot")
+    draft["submittedAt"] = pr._now()
+    pr._save(draft["submittedAt"])
+    if own_push_last:
+        pr.push("bot")
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+@pytest.mark.parametrize("edited", [False, True])
+def test_pending_review_does_not_restart_the_count(pr, tries, edited):
+    pr.reviews.append(
+        {
+            "author": {"login": "reviewer"},
+            "body": "draft",
+            "submittedAt": None,
+            "lastEditedAt": pr._now() if edited else None,
+        }
+    )
+    pr._save(pr._now())
+    counts = []
+    for _ in range(4):
+        counts.append(tries()[0][0])
+        pr.push("bot")
+    assert counts == [1, 2, 3, 3]
+
+
+@_needs_jq
+@pytest.mark.parametrize("inline", [False, True])
+def test_rest_keeps_feedback_in_the_observation_and_attempt_second(
+    workspace, monkeypatch, pr, tries, clock, inline
+):
+    for _ in range(2):
+        tries()
+        pr.push("bot")
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    # The observation and begin have the same timestamp as the last own push.
+    assert len(run._unfinished.begin(run.check_pr_updates("o/r"))) == 1
+    clock[0] -= 59.5
+    if inline:
+        pr.inline_comment("reviewer")
+    else:
+        pr.comment("reviewer")
+    pr.push("bot")
+    assert tries() == ([1], 1)

@@ -39,6 +39,8 @@ class WorkItem:
     # Receipt for this activity cycle, carried through retries but not compared
     # as part of the user-visible work description. Older state defaults to empty.
     _generation: str = field(default="", compare=False, repr=False)
+    # Found only because of what the last try itself pushed.
+    own_push: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass
@@ -98,9 +100,17 @@ class UnfinishedWork:
         readable = loaded is not None
         entries = loaded if loaded is not None else {}
         # Discovery finds a stored item again only when something new happened to
-        # it, so it counts as new work with all its tries.
+        # it, so it counts as new work with all its tries. The last try's own
+        # push is nothing new: the item is updated, but keeps count and wait.
+        new = []
         for item in found:
-            entries.pop(_key(item), None)
+            entry = entries.get(_key(item))
+            if entry is not None and item.own_push:
+                entry.item = replace(item, _generation=entry.item._generation)
+            else:
+                entries.pop(_key(item), None)
+                new.append(item)
+        found = new
 
         retries = []
         for key, entry in list(entries.items()):
@@ -152,6 +162,14 @@ class UnfinishedWork:
         if readable:
             self._save(entries)
         return session
+
+    def last_try(self, item_type: str, repo: str, number: int) -> float | None:
+        """When the last try of an unfinished item began, None if there is none."""
+        entries = self._load()
+        entry = (
+            entries.get(f"{item_type}:{repo}#{number}") if entries is not None else None
+        )
+        return entry.next_try - _wait(entry.tries) if entry else None
 
     def finish(self, items: list[WorkItem]) -> None:
         """Forget *items*: their session succeeded."""
@@ -220,4 +238,7 @@ class UnfinishedWork:
     def _save(self, entries: dict[str, _Entry]) -> None:
         if entries or self.path.exists():
             data = {key: asdict(entry) for key, entry in entries.items()}
+            for value in data.values():
+                # A discovery hint, not retry state. Keep older readers compatible.
+                value["item"].pop("own_push", None)
             atomic_write_text(self.path, json.dumps(data, indent=1))
