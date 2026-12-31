@@ -1012,3 +1012,103 @@ def test_failed_kill_preserves_running_session_and_unconsumed_keys(tmp_path, mon
     saved = load_session(session.session_id, tmp_path)
     assert saved is not None
     assert saved.status == "running"
+
+
+def test_spawn_agent_type_instructions_differ_between_plan_and_execute(sessions_dir):
+    """plan, explore, and execute each prepend distinct mode instructions."""
+    prompts: dict[str, str] = {}
+
+    for agent_type in ("general", "explore", "plan", "execute"):
+        captured_cmd: list[str] = []
+
+        def _fake_run(cmd, **kwargs):
+            captured_cmd.extend(cmd)
+            return _make_proc(returncode=0, stdout="done")
+
+        with patch("gptodo.subagent.subprocess.run", side_effect=_fake_run):
+            spawn_agent(
+                task_id=f"t-{agent_type}",
+                prompt="base task prompt",
+                agent_type=agent_type,
+                backend="gptme",
+                background=False,
+                workspace=sessions_dir,
+            )
+
+        prompts[agent_type] = captured_cmd[-1]
+
+    assert prompts["plan"] != prompts["execute"]
+    assert prompts["explore"] != prompts["execute"]
+    assert "without modifying files" in prompts["plan"]
+    assert "without modifying files" in prompts["explore"]
+    assert "Mode: execute" in prompts["execute"]
+    assert prompts["general"] == "base task prompt"
+    for p in prompts.values():
+        assert "base task prompt" in p
+
+
+@pytest.mark.parametrize("agent_type", ["plan", "explore"])
+def test_spawn_agent_claude_readonly_types_use_plan_permission_mode(sessions_dir, agent_type):
+    """plan and explore on claude backend use --permission-mode plan, not --dangerously-skip-permissions."""
+    captured_fg: list[str] = []
+    captured_bg: list[str] = []
+
+    def _fake_fg(cmd, **kwargs):
+        captured_fg.extend(cmd)
+        return _make_proc(returncode=0, stdout="done")
+
+    def _fake_bg(cmd, **kwargs):
+        captured_bg.extend(cmd)
+        return _make_proc(returncode=0, stdout="")
+
+    with patch("gptodo.subagent.subprocess.run", side_effect=_fake_fg):
+        spawn_agent(
+            task_id="t-ro-fg",
+            prompt="analyze",
+            agent_type=agent_type,
+            backend="claude",
+            background=False,
+            workspace=sessions_dir,
+        )
+
+    assert "--dangerously-skip-permissions" not in captured_fg
+    assert "--permission-mode" in captured_fg
+    idx = captured_fg.index("--permission-mode")
+    assert captured_fg[idx + 1] == "plan"
+
+    with patch("gptodo.subagent.subprocess.run", side_effect=_fake_bg):
+        spawn_agent(
+            task_id="t-ro-bg",
+            prompt="analyze",
+            agent_type=agent_type,
+            backend="claude",
+            background=True,
+            workspace=sessions_dir,
+        )
+
+    tmux_cmd = captured_bg[-1]
+    assert "--dangerously-skip-permissions" not in tmux_cmd
+    assert "--permission-mode plan" in tmux_cmd
+
+
+@pytest.mark.parametrize("agent_type", ["general", "execute"])
+def test_spawn_agent_claude_write_types_keep_skip_permissions(sessions_dir, agent_type):
+    """general and execute on claude backend keep --dangerously-skip-permissions."""
+    captured_fg: list[str] = []
+
+    def _fake_fg(cmd, **kwargs):
+        captured_fg.extend(cmd)
+        return _make_proc(returncode=0, stdout="done")
+
+    with patch("gptodo.subagent.subprocess.run", side_effect=_fake_fg):
+        spawn_agent(
+            task_id="t-rw-fg",
+            prompt="implement",
+            agent_type=agent_type,
+            backend="claude",
+            background=False,
+            workspace=sessions_dir,
+        )
+
+    assert "--dangerously-skip-permissions" in captured_fg
+    assert "--permission-mode" not in captured_fg

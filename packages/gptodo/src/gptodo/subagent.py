@@ -171,6 +171,30 @@ def _setup_coordination(
     return agent_id, db_path, str(system_prompt)
 
 
+AGENT_TYPE_INSTRUCTIONS: dict[str, str] = {
+    "general": "",
+    "explore": (
+        "Mode: explore (read-only). Investigate the codebase and gather information "
+        "without modifying files or committing changes. Report your findings clearly."
+    ),
+    "plan": (
+        "Mode: plan (read-only). Analyze the task and produce a concrete implementation "
+        "plan without modifying files or committing changes."
+    ),
+    "execute": (
+        "Mode: execute. Implement the requested changes, verify them with tests, "
+        "and summarize what you changed."
+    ),
+}
+
+
+def _claude_permission_args(agent_type: str) -> list[str]:
+    """Return Claude CLI permission flags appropriate for agent_type."""
+    if agent_type in ("plan", "explore"):
+        return ["--permission-mode", "plan"]
+    return ["--dangerously-skip-permissions"]
+
+
 def spawn_agent(
     task_id: str,
     prompt: str,
@@ -210,6 +234,10 @@ def spawn_agent(
     """
     if workspace is None:
         workspace = Path.cwd()
+
+    type_instruction = AGENT_TYPE_INSTRUCTIONS.get(agent_type, "")
+    if type_instruction:
+        prompt = f"{type_instruction}\n\n{prompt}"
 
     # Handle coordination setup
     coord_db_path: str | None = None
@@ -278,7 +306,8 @@ def spawn_agent(
                 if system_prompt_file
                 else ""
             )
-            shell_cmd = f'touch {safe_output}; tail -f {safe_output} & TAIL_PID=$!; {timeout_prefix}claude -p {model_arg} {sysprompt_arg} --dangerously-skip-permissions --tools default -- "$(cat {safe_prompt_file})" > {safe_output} 2>&1; echo "EXIT_CODE=$?" >> {safe_output}; kill $TAIL_PID 2>/dev/null'
+            perm_arg = " ".join(shlex.quote(a) for a in _claude_permission_args(agent_type))
+            shell_cmd = f'touch {safe_output}; tail -f {safe_output} & TAIL_PID=$!; {timeout_prefix}claude -p {model_arg} {sysprompt_arg} {perm_arg} --tools default -- "$(cat {safe_prompt_file})" > {safe_output} 2>&1; echo "EXIT_CODE=$?" >> {safe_output}; kill $TAIL_PID 2>/dev/null'
 
         # Build environment exports for critical API keys
         # These may not be inherited by tmux detached sessions
@@ -418,7 +447,7 @@ def spawn_agent(
             cmd.extend(["--append-system-prompt-file", system_prompt_file])
         cmd.extend(
             [
-                "--dangerously-skip-permissions",
+                *_claude_permission_args(agent_type),
                 "--tools",
                 "default",
                 "--",
