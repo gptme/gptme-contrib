@@ -6813,9 +6813,10 @@ def loop_cmd(
 ):
     """Process ready tasks in a loop.
 
-    Finds the tasks that 'gptodo ready' offers (including recurring tasks that
-    are due) and executes them one by one until max-tasks is reached or no
-    ready tasks remain.
+    Finds the tasks that 'gptodo ready' offers in this repository (including
+    recurring tasks that are due) and executes them one by one until max-tasks
+    is reached or no ready tasks remain. Other stores in GPTODO_TASKS_PATH are
+    not read: the agents work in this repository.
 
     This command is designed to be called by autonomous runs to churn
     through ready work without manual intervention.
