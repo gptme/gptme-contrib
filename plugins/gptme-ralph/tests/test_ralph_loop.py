@@ -866,6 +866,31 @@ class TestGeneratedPlan:
 
             assert _generate_plan_gptme("Generate a plan", None, workspace) is None
 
+    @pytest.mark.parametrize("backend", ["claude", "gptme", "gptme-stdout"])
+    def test_inline_backticks_in_markdown_example_are_preserved(
+        self, workspace, fake_cli, backend
+    ):
+        output = "# Plan\n- [ ] Build\n```markdown\n```plan.md```\n```"
+        code = (
+            f"open('plan.md', 'w').write({output!r})"
+            if backend == "gptme"
+            else f"print({output!r})"
+        )
+        fake_cli(backend.split("-")[0], code)
+        if backend == "gptme-stdout":
+            from gptme_ralph.tools.ralph_loop import _generate_plan_gptme
+
+            plan = _generate_plan_gptme("Generate a plan", None, workspace)
+        else:
+            _, plan_path = create_project("Demo", str(workspace), backend=backend)
+            plan = Path(plan_path).read_text(encoding="utf-8")
+
+        assert plan is not None
+        assert plan.strip() == output
+        assert [step.description for step in Plan.from_markdown(plan).steps] == [
+            "Build"
+        ]
+
     @pytest.mark.parametrize("backend", ["claude", "gptme-stdout"])
     @pytest.mark.parametrize(
         "boundary",

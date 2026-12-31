@@ -168,7 +168,11 @@ def _scan_fences(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
             delimiter = rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}"
             if re.fullmatch(rf"{delimiter}\s*", line):
                 fence = ""
-            elif markdown_fence and re.match(delimiter, line):
+            elif (
+                markdown_fence
+                and (nested := re.match(delimiter, line))
+                and (fence[0] == "~" or "`" not in line[nested.end() :])
+            ):
                 # A same-length (or longer) inner opener cannot nest inside
                 # a Markdown wrapper. Its closer ends the wrapper early, even
                 # if later code samples happen to balance the fence count.
