@@ -57,6 +57,17 @@ def _codex_code_mode(cmd: str) -> dict:
     return {"type": "response_item", "payload": payload}
 
 
+def _codex_shell(command: str | list[str]) -> dict:
+    """Codex's legacy ``shell`` tool, which also accepts a direct argv."""
+    payload = {
+        "type": "function_call",
+        "name": "shell",
+        "arguments": json.dumps({"command": command}),
+        "call_id": "call-1",
+    }
+    return {"type": "response_item", "payload": payload}
+
+
 GROK_FIRST_ROW = {"type": "available_commands", "tools": [], "commands": []}
 HARNESSES = [_claude_code, _grok, _codex, _codex_code_mode]
 
@@ -86,6 +97,22 @@ def _label(tmp_path: Path, *entries: dict) -> str:
 )
 def test_every_harness_gets_the_same_label(tmp_path, entry, cmd, label) -> None:
     assert _label(tmp_path, entry(cmd)) == label
+
+
+@pytest.mark.parametrize(
+    ("command", "label"),
+    [
+        (["bash", "-lc", "cd /repo && gh pr create --fill"], "ship"),
+        (["/bin/sh", "-c", "git push origin HEAD"], "engage"),
+        (["git", "push", "origin", "HEAD"], "engage"),
+        (["gh", "pr", "create", "--fill"], "ship"),
+        (["gh", "pr", "view", "5", "--comments"], "observe"),
+    ],
+)
+def test_codex_command_lists_are_not_reduced_to_the_last_arg(
+    tmp_path, command, label
+) -> None:
+    assert _label(tmp_path, _codex_shell(command)) == label
 
 
 def test_an_unreadable_trajectory_is_observe(tmp_path) -> None:

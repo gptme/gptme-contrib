@@ -218,6 +218,29 @@ def _iter_bash_commands(lines: Iterable[str]) -> Iterator[str]:
 
 _CODEX_CMD_RE = re.compile(r"\bcmd\s*:\s*(\"(?:\\.|[^\"\\])*\")")
 
+_SHELL_WRAPPERS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
+_SHELL_INLINE_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+
+
+def _command_from_arg(cmd: object) -> str | None:
+    """Return the command a tool-call argument describes, or ``None``.
+
+    Codex's legacy ``shell`` tool takes a wrapper (``["bash", "-lc", "<script>"]``)
+    or a direct argv (``["git", "push"]``); only the wrapper's last part is the command.
+    """
+    if isinstance(cmd, str):
+        return cmd or None
+    if not isinstance(cmd, list):
+        return None
+    parts = [part for part in cmd if isinstance(part, str) and part]
+    if not parts:
+        return None
+    if Path(parts[0]).name in _SHELL_WRAPPERS:
+        for index, part in enumerate(parts[1:], start=1):
+            if _SHELL_INLINE_FLAG_RE.match(part):
+                return " ".join(parts[index + 1 :]) or None
+    return " ".join(parts)
+
 
 def _iter_transcript_commands(trajectory: Path) -> Iterator[str]:
     """Yield shell commands from any harness that gptme-sessions can read.
@@ -231,10 +254,8 @@ def _iter_transcript_commands(trajectory: Path) -> Iterator[str]:
         args = message.tool_input
         if message.role != "assistant" or not isinstance(args, dict):
             continue
-        cmd = args.get("command") or args.get("cmd")
-        if isinstance(cmd, list):  # ["bash", "-lc", "..."]
-            cmd = cmd[-1] if cmd else None
-        if isinstance(cmd, str):
+        cmd = _command_from_arg(args.get("command") or args.get("cmd"))
+        if cmd is not None:
             yield cmd
         elif message.tool_name == "exec" and isinstance(args.get("raw"), str):
             # Codex code mode: JavaScript that calls exec_command({cmd: "..."})
