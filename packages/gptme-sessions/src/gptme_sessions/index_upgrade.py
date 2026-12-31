@@ -25,11 +25,40 @@ EVERY_HARNESS = "*"
 # Which harnesses' sessions each index version reads again: ``("copilot",)`` names
 # them, ``("*",)`` is all of them. None is a rebuild, for a version that changes a
 # table, or what is stored for harnesses you cannot name.
-UPGRADES: dict[int, tuple[str, ...] | None] = {19: None, 20: ("*",)}
+UPGRADES: dict[int, tuple[str, ...] | None] = {19: None, 20: ("*",), 21: ()}
 _TARGET = "upgrading_to"  # meta key: sessions due for this version are listed in upgrade_due
 
 
 _DUE_TABLE = "CREATE TABLE IF NOT EXISTS upgrade_due (path TEXT PRIMARY KEY)"
+
+TURN_META_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS turn_meta (
+        id INTEGER PRIMARY KEY,
+        session_key INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS turn_meta_ai AFTER INSERT ON turn_rows BEGIN
+        INSERT INTO turn_meta(id, session_key, seq, role)
+        VALUES (new.id, new.session_key, new.seq, new.role);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS turn_meta_ad AFTER DELETE ON turn_rows BEGIN
+        DELETE FROM turn_meta WHERE id = old.id;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS turn_meta_au
+    AFTER UPDATE OF session_key, seq, role ON turn_rows BEGIN
+        UPDATE turn_meta SET session_key = new.session_key, seq = new.seq, role = new.role
+        WHERE id = new.id;
+    END
+    """,
+)
 
 
 def _target(conn: sqlite3.Connection) -> int | None:
@@ -109,6 +138,28 @@ def due_share(path: Path) -> float | None:
     return again / total if total else 0.0
 
 
+def has_turn_meta(conn: sqlite3.Connection) -> bool:
+    """Whether *conn* has the ``turn_meta`` side table."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_meta'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _ensure_turn_meta(conn: sqlite3.Connection) -> None:
+    """Create and backfill ``turn_meta`` in the caller's open transaction."""
+    if has_turn_meta(conn):
+        return
+    for stmt in TURN_META_STATEMENTS:
+        conn.execute(stmt)
+    conn.execute(
+        "INSERT OR IGNORE INTO turn_meta(id, session_key, seq, role)"
+        " SELECT id, session_key, seq, role FROM turn_rows"
+    )
+
+
 def begin(conn: sqlite3.Connection) -> None:
     """List the sessions that the steps up to the current version ask to read again."""
     current = session_index.INDEX_VERSION
@@ -118,23 +169,29 @@ def begin(conn: sqlite3.Connection) -> None:
         return
     harnesses = _steps(version, target)
     assert harnesses is not None, "the caller checked needs_rebuild()"
-    conn.execute(_DUE_TABLE)
-    where, params = _touched(harnesses)
-    conn.execute(
-        "INSERT OR IGNORE INTO upgrade_due SELECT f.path FROM files f"  # noqa: S608
-        f" LEFT JOIN sessions s ON s.path = f.path WHERE {where}",
-        params,
-    )
-    # Keep work for the named harnesses visible even if a fingerprint was lost.
-    # Unnamed harnesses do not need this parser change. Without the fingerprint
-    # reparse cannot identify a bundle, so touched archived rows remain pending.
-    conn.execute(
-        "INSERT OR IGNORE INTO upgrade_due SELECT s.path FROM sessions s"  # noqa: S608
-        f" LEFT JOIN files f ON f.path = s.path WHERE f.path IS NULL AND {where}",
-        params,
-    )
-    conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (_TARGET, str(current)))
-    conn.commit()
+    # Legacy sqlite3 transaction control does not begin a transaction for DDL.
+    # Commit the schema, backfill and target together, or leave none on failure.
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        if current >= 21:
+            _ensure_turn_meta(conn)
+        conn.execute(_DUE_TABLE)
+        where, params = _touched(harnesses)
+        conn.execute(
+            "INSERT OR IGNORE INTO upgrade_due SELECT f.path FROM files f"  # noqa: S608
+            f" LEFT JOIN sessions s ON s.path = f.path WHERE {where}",
+            params,
+        )
+        # Keep work for the named harnesses visible even if a fingerprint was lost.
+        # Unnamed harnesses do not need this parser change. Without the fingerprint
+        # reparse cannot identify a bundle, so touched archived rows remain pending.
+        conn.execute(
+            "INSERT OR IGNORE INTO upgrade_due SELECT s.path FROM sessions s"  # noqa: S608
+            f" LEFT JOIN files f ON f.path = s.path WHERE f.path IS NULL AND {where}",
+            params,
+        )
+        conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (_TARGET, str(current)))
 
 
 def due(conn: sqlite3.Connection) -> set[str]:

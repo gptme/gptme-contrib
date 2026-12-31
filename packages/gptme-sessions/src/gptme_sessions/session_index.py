@@ -101,7 +101,8 @@ class IndexRecord(Protocol):
 # 18: an image in a Claude Code tool result is named, not stored as base64 (17: #4174).
 # 19: retain the archived prefix when a pruned UUID session continues.
 # 20: refs of commands with a heredoc body, and no shell variable stored as a repo.
-INDEX_VERSION = 20
+# 21: turn_meta side table keeps _ranked_turns off the full-text turn_rows pages.
+INDEX_VERSION = 21
 # Add an entry to index_upgrade.UPGRADES with every bump.
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
@@ -478,7 +479,8 @@ def _connect_writer(
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-65536")
         if fresh:
-            conn.executescript(f"BEGIN;{_SCHEMA}COMMIT;")  # never half a schema on disk
+            full_schema = _SCHEMA + "\n" + ";\n".join(index_upgrade.TURN_META_STATEMENTS) + ";\n"
+            conn.executescript(f"BEGIN;{full_schema}COMMIT;")  # never half a schema on disk
             conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
             conn.commit()
             # Keep the recognition schema in the main file, even if a later
@@ -1255,11 +1257,12 @@ def _ranked_turns(
             " AND f.role NOT IN (SELECT value FROM json_each(?)))"
         )
         params.extend((file_path, json.dumps(exclude_roles)))
+    turn_table = "turn_meta" if index_upgrade.has_turn_meta(conn) else "turn_rows"
     sql = f"""
         WITH m AS MATERIALIZED (
             SELECT s.key AS key, s.path AS path, t.id AS id, t.seq AS seq, t.role AS role,
                    bm25(turns_fts) AS rank
-            FROM turns_fts JOIN turn_rows t ON t.id = turns_fts.rowid
+            FROM turns_fts JOIN {turn_table} t ON t.id = turns_fts.rowid
             JOIN sessions s ON s.key = t.session_key
             WHERE {" AND ".join(where)}
         ), r AS (
