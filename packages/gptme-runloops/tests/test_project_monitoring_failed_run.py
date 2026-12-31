@@ -620,14 +620,17 @@ class _Pr:
     def _save(self, now):
         self.path.write_text(json.dumps({**vars(self), "path": "", "updatedAt": now}))
 
-    def push(self, by, committer=None):
+    def push(self, by, committer=None, made=None):
+        """Push one commit, *made* at an earlier time if given."""
         now = self._now()
         who = {"login": committer or by}
         self.commits.append(
             {
+                "sha": f"c{len(self.commits)}",
+                "parents": [{"sha": c["sha"]} for c in self.commits[-1:]],
                 "author": {"login": by},
                 "committer": who,
-                "commit": {"committer": {"date": now}},
+                "commit": {"committer": {"date": made or now}},
             }
         )
         self._save(now)
@@ -666,11 +669,18 @@ if pr["fail"] and pr["fail"] in " ".join(args):
     sys.exit(1)
 if args[:2] == ["pr", "list"]:
     print(json.dumps([{"number": 5, "title": "t", "url": "u", "headRefName": "b",
+                       "headRefOid": pr["commits"][-1]["sha"] if pr["commits"] else "",
                        "isDraft": False, "updatedAt": pr["updatedAt"]}]))
     sys.exit()
 if args[:2] == ["pr", "view"]:
     raw = {**pr, "headRefOid": "head"}
 elif args[:2] == ["api", "graphql"]:
+    # gh turns the value of -F into a number, boolean or null where it can, and
+    # GitHub then refuses it for a String.
+    typed = [b.split("=", 1) for a, b in zip(args, args[1:]) if a == "-F"]
+    if any(k in ("owner", "name") and (v in ("true", "false", "null") or v.isdigit())
+           for k, v in typed):
+        sys.exit(1)
     raw = {"data": {"repository": {"pullRequest": {"reviews": {"nodes": pr["reviews"]}}}}}
 elif "/pulls/5/commits" in " ".join(args):
     raw = pr["commits"]
@@ -1026,3 +1036,107 @@ def test_rest_keeps_feedback_in_the_observation_and_attempt_second(
         pr.comment("reviewer")
     pr.push("bot")
     assert tries() == ([1], 1)
+
+
+@_needs_jq
+@pytest.mark.parametrize(
+    "act",
+    [
+        lambda pr: pr.comment("reviewer"),
+        lambda pr: pr.inline_comment("reviewer"),
+        lambda pr: pr.review("reviewer"),
+    ],
+    ids=["comment", "inline", "review"],
+)
+def test_feedback_after_observation_in_the_same_second(
+    workspace, monkeypatch, pr, tries, clock, act
+):
+    """The list was read early in a second, and the feedback came later in it."""
+    for _ in range(2):
+        tries()
+        pr.push("bot")
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    found = run.check_pr_updates("o/r")
+    clock[0] -= 59.5
+    act(pr)
+    clock[0] += 20
+    assert len(run._unfinished.begin(found)) == 1
+    pr.push("bot")
+    assert tries() == ([1], 1)
+    # The same feedback doesn't start the count again.
+    pr.push("bot")
+    assert tries() == ([2], 1)
+
+
+@_needs_jq
+@pytest.mark.parametrize("by, count", [("human", 1), ("bot", 3)])
+def test_older_commit_pushed_after_the_observation(
+    workspace, monkeypatch, pr, tries, clock, by, count
+):
+    pr.push("human")
+    made = pr._now()
+    for _ in range(2):
+        tries()
+        pr.push("bot")
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    clock[0] += 60
+    found = run.check_pr_updates("o/r")
+    pr.push(by, made=made)
+    clock[0] += 60
+    assert len(run._unfinished.begin(found)) == 1
+    pr.push("bot")
+    assert tries()[0] == [count]
+
+
+@_needs_jq
+def test_commit_dated_in_the_future_restarts_only_once(pr, tries, clock):
+    pr.push("human", made="2099-01-01T00:00:00Z")
+    counts = []
+    for _ in range(4):
+        counts.append(tries()[0][0])
+        pr.push("bot")
+    assert counts == [1, 2, 3, 3]
+
+
+@_needs_jq
+def test_push_before_an_ignored_mention_starts_again(pr, tries):
+    """The mention moves the observation on, but nobody has seen the push yet."""
+    for _ in range(3):
+        tries()
+        pr.push("bot")
+    assert tries() == ([3], 0)
+    pr.push("human")
+    pr.comment("bot", "@greptileai review")
+    assert tries() == ([3], 0)
+    pr.push("bot")
+    pr.comments.pop()  # deleted, so the last comment is the reviewer's again
+    pr.label()
+    assert tries() == ([1], 1)
+
+
+@_needs_jq
+def test_state_from_before_the_head_was_stored(workspace, pr, tries):
+    """An observation with only its first line is judged by dates, as before."""
+    counts = []
+    for _ in range(4):
+        counts.append(tries()[0][0])
+        (state,) = workspace.rglob("o-r-pr-5.state")
+        state.write_text(state.read_text().split("\n")[0])
+        pr.push("bot")
+    assert counts == [1, 2, 3, 3]
+
+
+@_needs_jq
+@pytest.mark.parametrize("repo", ["o/r", "1/1", "o/true", "o/false", "o/null"])
+def test_own_push_in_a_repository_with_a_name_like_a_value(
+    workspace, monkeypatch, pr, clock, repo
+):
+    run = _monitoring_run(workspace, monkeypatch, _FakeExecutor(ExecutionResult(75)))
+    counts = []
+    for _ in range(4):
+        clock[0] += 60
+        run._unfinished.begin(run.check_pr_updates(repo))
+        (entry,) = json.loads(run._unfinished.path.read_text()).values()
+        counts.append(entry["tries"])
+        pr.push("bot")
+    assert counts == [1, 2, 3, 3]
