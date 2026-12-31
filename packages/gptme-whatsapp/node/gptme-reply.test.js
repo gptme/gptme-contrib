@@ -90,3 +90,33 @@ test('<think> later in the message is ordinary text', () => {
     const text = 'Use the <think> tag to wrap reasoning.';
     assert.equal(extractReply(msg('assistant', text)), text);
 });
+
+// The footer gptme writes before the closing tag of a signed Anthropic block.
+const signed = (thought) => `<think>\n${thought}\n<!-- think-sig: AAAA== -->\n`
+    + '<!-- think-sig: chars=40 crc32=1a2b3c4d -->\n</think>\n\n';
+
+test('reasoning that quotes a think tag is dropped to its real end', () => {
+    for (const thought of ['What does </think> mean?\nLet me see.', 'An example:\n<think>\nhm\n</think>\nOK.']) {
+        assert.equal(extractReply(msg('assistant', `${signed(thought)}The answer.`)), 'The answer.');
+    }
+    // Other providers' reasoning has no signature; its closing tag is on its own line.
+    assert.equal(extractReply(msg('assistant', '<think>\nWhat does </think> mean?\n</think>\n\nThe answer.')),
+        'The answer.');
+    // An inline block ends at its first closing tag, whatever the answer quotes.
+    assert.equal(extractReply(msg('assistant', '<think>hm</think>It ends with\n</think>')),
+        'It ends with\n</think>');
+});
+
+test('redacted thinking is not part of the reply', () => {
+    const redacted = '<think redacted>\n\n</think redacted>\n\n';
+    assert.equal(extractReply(msg('assistant', `${redacted}Hello!`)), 'Hello!');
+    assert.equal(extractReply(msg('assistant', `${redacted}${signed('hm')}Hello!`)), 'Hello!');
+});
+
+test('signed thinking between two texts is dropped and both texts are kept', () => {
+    assert.equal(extractReply(msg('assistant', `${signed('one')}First.${signed('two')}Second.`)),
+        'First.\n\nSecond.');
+    // A literal tag before the block is not its start.
+    assert.equal(extractReply(msg('assistant', `Write:\n<think>\nyour idea\n${signed('two')}Second.`)),
+        'Write:\n<think>\nyour idea\n\n\nSecond.');
+});

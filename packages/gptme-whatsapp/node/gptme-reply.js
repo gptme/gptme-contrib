@@ -31,20 +31,42 @@ function jsonEnd(content, start) {
     return null;
 }
 
+// gptme signs Anthropic thinking with one or two comments just before the closing tag.
+const FOOTER = String.raw`(?:<!-- think-sig: [^>]* -->\n){1,2}`;
+// A signed block anywhere. It cannot span a second opener, so a literal
+// `<think>` line earlier in the text is not taken for its start.
+const SIGNED_BLOCK = new RegExp(
+    String.raw`<(think|thinking)>\n(?:(?!<(?:think|thinking)>\n)[\s\S])*?${FOOTER}</\1>`, 'g');
+
+/** The offset just after the reasoning block that `opener` starts, or -1. */
+function thinkingEnd(text, [opener, tag, newline]) {
+    // Reasoning can quote the closing tag, so try the surest ending first: after
+    // the signature, then on a line of its own, then anywhere.
+    const endings = newline ? [`${FOOTER}</${tag}>`, `\n</${tag}>`, `</${tag}>`] : [`</${tag}>`];
+    for (const ending of endings) {
+        const re = new RegExp(ending, 'g');
+        // Step back over the opener's newline: empty reasoning closes right on it.
+        re.lastIndex = opener.length - newline.length;
+        if (re.exec(text)) return re.lastIndex;
+    }
+    return -1;
+}
+
 /**
- * Drop the model's reasoning. gptme keeps Anthropic thinking in the message
- * content as a leading `<think>…</think>` span, including a `think-sig`
- * signature comment, so it must not reach the contact. A `<think>` later in
- * the text is ordinary prose; an unterminated leading one is cut-off reasoning.
+ * Drop the model's reasoning, which gptme keeps in the message content: a
+ * leading `<think>…</think>` span, signed spans anywhere (a model can think
+ * again between two texts) and empty `<think redacted>` spans. An unsigned
+ * `<think>` later in the text is ordinary prose; an unterminated leading one is
+ * cut-off reasoning.
  */
 function withoutThinking(content) {
-    const leading = /^\s*<(think|thinking)>/;
-    let text = content;
+    const leading = /^\s*<(think|thinking)>(\n?)/;
+    let text = content.replace(/<think redacted>\s*<\/think redacted>/g, '');
     for (let m = leading.exec(text); m; m = leading.exec(text)) {
-        const end = text.indexOf(`</${m[1]}>`, m[0].length);
-        text = end === -1 ? '' : text.slice(end + m[1].length + 3);
+        const end = thinkingEnd(text, m);
+        text = end === -1 ? '' : text.slice(end);
     }
-    return text;
+    return text.replace(SIGNED_BLOCK, '');
 }
 
 /** Strip complete structured calls, not their argument lines or code examples. */
