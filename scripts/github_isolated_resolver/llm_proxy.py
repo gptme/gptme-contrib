@@ -63,12 +63,30 @@ class ProxyPolicy:
     max_tokens: int = 8192
     budget: int = 50
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _outcomes: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _requests_started: int = field(default=0, init=False, repr=False)
+
+    def _record(self, outcome: str) -> None:
+        # Only code-defined categories enter this map, never request/response text.
+        with self._lock:
+            self._outcomes[outcome] = self._outcomes.get(outcome, 0) + 1
+
+    def outcomes(self) -> dict[str, int]:
+        with self._lock:
+            result = dict(self._outcomes)
+            # Only take() starts an upstream attempt. Every post-take terminal
+            # path records upstream_*; pre-take policy/budget refusals do not.
+            completed = sum(n for k, n in result.items() if k.startswith("upstream_"))
+            if unfinished := self._requests_started - completed:
+                result["upstream_unfinished"] = unfinished
+            return result
 
     def take(self) -> bool:
         with self._lock:
             if self.budget <= 0:
                 return False
             self.budget -= 1
+            self._requests_started += 1
             return True
 
 
@@ -167,7 +185,10 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass  # metadata logging belongs to the launcher; never bodies or keys
 
-    def _deny(self, code: int, reason: str) -> None:
+    def _deny(
+        self, code: int, reason: str, outcome: str = "proxy_request_rejected"
+    ) -> None:
+        self.server.policy._record(outcome)
         payload = json.dumps({"error": reason}).encode()
         self.send_response(code)
         self.send_header("content-type", "application/json")
@@ -190,24 +211,45 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as err:
             return self._deny(400, str(err))
         if not policy.take():
-            return self._deny(429, "budget exhausted")
+            return self._deny(429, "budget exhausted", "proxy_budget_exhausted")
         headers = {
             k: v for k, v in self.headers.items() if k.lower() in FORWARD_HEADERS
         }
         headers[policy.auth_header[0]] = policy.auth_header[1]
-        conn = policy.connect()
+        conn = None
         try:
+            conn = policy.connect()
             conn.request(
                 "POST", policy.upstream_prefix + self.path, body=body, headers=headers
             )
             resp = conn.getresponse()
             data = resp.read(policy.max_body + 1)
         except (OSError, http.client.HTTPException):
-            return self._deny(502, "upstream unavailable")
+            return self._deny(502, "upstream unavailable", "upstream_transport_error")
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
         if len(data) > policy.max_body:
-            return self._deny(502, "upstream response too large")
+            return self._deny(
+                502, "upstream response too large", "upstream_response_too_large"
+            )
+        # Do not parse or log provider errors: they can echo credentials or prompts.
+        if 200 <= resp.status < 300:
+            outcome = "upstream_success"
+        elif 300 <= resp.status < 400:
+            outcome = "upstream_redirect"
+        elif 500 <= resp.status < 600:
+            outcome = "upstream_server_error"
+        else:
+            outcome = {
+                400: "upstream_bad_request",
+                401: "upstream_auth_error",
+                402: "upstream_payment_required",
+                403: "upstream_auth_error",
+                404: "upstream_not_found",
+                429: "upstream_rate_limited",
+            }.get(resp.status, "upstream_http_error")
+        policy._record(outcome)
         self.send_response(resp.status)
         self.send_header(
             "content-type", resp.getheader("content-type", "application/json")
