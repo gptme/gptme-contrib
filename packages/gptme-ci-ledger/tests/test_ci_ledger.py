@@ -1629,3 +1629,35 @@ def test_reading_a_run_keeps_how_its_jobs_ended(db, monkeypatch) -> None:
     collect._read_jobs(db, REPO, ago(days=7), 10)
     row = db.execute("SELECT ok, failed, cancelled, skipped FROM job_ends").fetchall()
     assert [tuple(r) for r in row] == [(1, 0, 0, 1)]
+
+
+def test_an_artifact_of_many_large_reports_is_refused(monkeypatch, capsys):
+    """Each report is under the limit; together they would unpack to far more."""
+    import io
+    import zipfile
+
+    monkeypatch.setattr(github, "MAX_JUNIT_BYTES", 1000)
+    report = '<testsuite><testcase classname="tests.test_a" name="x" time="1"/>'
+    report += " " * (600 - len(report)) + "</testsuite>"
+
+    def zipped(count: int) -> bytes:
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+            for i in range(count):
+                archive.writestr(f"junit-{i}.xml", report)
+        return stream.getvalue()
+
+    def gh(url, *args):
+        if "artifacts?per_page=100" in url:
+            run = int(url.split("/runs/")[1].split("/")[0])
+            return json.dumps(
+                [{"id": run, "name": "junit-py", "expired": False}]
+            ).encode()
+        return zipped(2 if url.endswith("/1/zip") else 1)
+
+    monkeypatch.setattr(github, "_gh", gh)
+    read = collect._each(
+        [1, 2], lambda run: github.run_test_times("o/r", run, ("junit-*",))
+    )
+    assert list(read) == [(2, {"tests.test_a::x": 1.0})]
+    assert "junit-py of run 1 can't be read" in capsys.readouterr().err

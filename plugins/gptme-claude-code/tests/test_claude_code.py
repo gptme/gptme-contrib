@@ -194,6 +194,9 @@ def test_background_output_can_be_read_after_the_run_has_ended(fake_claude, tmp_
     assert "in it's a project: What's here\\?" in output
     assert "[finished with exit code 3]" in output
     assert not list((tmp_path / "data").rglob("*.sh"))
+    # The output can quote private code, so other users must not read it.
+    (log,) = (tmp_path / "data").rglob("*.log")
+    assert log.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize(
@@ -206,3 +209,4 @@ def test_prompt_is_not_left_on_disk_when_tmux_fails(tmp_path, monkeypatch, error
 
     assert "Error starting background session" in str(output)
     assert not list((tmp_path / "data").rglob("*.sh"))
+    assert not list((tmp_path / "data").rglob("*.log"))

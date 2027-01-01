@@ -123,6 +123,7 @@ def _run_background(
     # tmux drops a session's output when its command ends, so keep it in a file.
     log = _session_log(session_id)
     log.parent.mkdir(parents=True, exist_ok=True)
+    log.touch(mode=0o600)  # it can quote private code; tee keeps the mode
     script = log.with_suffix(".sh")
     script.touch(mode=0o600)
     script.write_text(
@@ -156,6 +157,7 @@ def _run_background(
         )
     except (subprocess.CalledProcessError, OSError) as e:
         script.unlink(missing_ok=True)  # it deletes itself only when it runs
+        log.unlink(missing_ok=True)
         return f"Error starting background session: {e}"
 
 
