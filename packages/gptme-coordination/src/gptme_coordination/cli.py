@@ -536,7 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # work-list
     p = sub.add_parser("work-list", help="List work items")
-    p.add_argument("--agent", help="Filter by agent ID")
+    p.add_argument("--agent", type=_non_empty, help="Filter by agent ID")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--available", action="store_true")
     g.add_argument("--claimed", action="store_true")
@@ -549,7 +549,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("send", help="Send a message")
     p.add_argument("agent_id", type=_non_empty, help="Sender ID")
     p.add_argument("body")
-    p.add_argument("--to", dest="to", help="Recipient agent ID (omit = broadcast)")
+    p.add_argument(
+        "--to", dest="to", type=_non_empty, help="Recipient agent ID (omit = broadcast)"
+    )
     p.add_argument("--channel", default="general")
 
     # announce
@@ -558,7 +560,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # fact-publish
     p = sub.add_parser("fact-publish", help="Publish a fact to the shared fact bus")
-    p.add_argument("fact_key", help="Fact key (e.g. cascade:supply-verdict:2026-07-25)")
+    p.add_argument(
+        "fact_key",
+        type=_non_empty,
+        help="Fact key (e.g. cascade:supply-verdict:2026-07-25)",
+    )
     p.add_argument("value", help="Fact value (plain text)")
     p.add_argument("--session", help="Publishing session ID (for attribution)")
     p.add_argument(
@@ -570,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # fact-query
     p = sub.add_parser("fact-query", help="Query a fact from the shared fact bus")
-    p.add_argument("fact_key", help="Fact key to look up")
+    p.add_argument("fact_key", type=_non_empty, help="Fact key to look up")
 
     # fact-list
     p = sub.add_parser("fact-list", help="List non-expired facts")
@@ -630,7 +636,9 @@ def build_parser() -> argparse.ArgumentParser:
         "trigger_type", help="Event trigger type (e.g. pr_update, ci_failure_pr)"
     )
     p.add_argument("source", help="Event source (e.g. github, systemd)")
-    p.add_argument("thread_key", help="Dedup key (e.g. gptme/gptme:2949)")
+    p.add_argument(
+        "thread_key", type=_non_empty, help="Dedup key (e.g. gptme/gptme:2949)"
+    )
     p.add_argument("--external-id", help="External ID (e.g. GitHub notification ID)")
     p.add_argument("--repo", help="Repository (owner/repo)")
     p.add_argument("--number", type=int, help="Issue/PR number")

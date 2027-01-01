@@ -12,6 +12,11 @@ from gptme_coordination.cli import main
         ["work-claim", "ann", "  "],
         ["work-submit", ""],
         ["send", "", "hello"],
+        ["send", "ann", "hello", "--to", ""],
+        ["work-list", "--agent", ""],
+        ["fact-publish", "", "value"],
+        ["fact-query", ""],
+        ["queue-ingest", "pr_update", "github", ""],
     ],
 )
 def test_a_blank_id_is_refused(tmp_path, capsys, argv):
