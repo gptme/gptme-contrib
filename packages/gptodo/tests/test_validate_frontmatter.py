@@ -214,6 +214,26 @@ def test_waiting_since_requires_waiting_for(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "state,gate,accepted",
+    [
+        ("waiting", "{kind: pr, ref: 'o/r#1'}", True),
+        ("waiting", "{kind: nonsense}", False),  # says nothing about the wait
+        ("waiting", "{kind: pr}", False),  # names no pull request
+        ("Waiting", "{kind: pr, ref: 'o/r#1'}", False),  # not a state gptodo knows
+        ("todo", "{kind: pr, ref: 'o/r#1'}", False),
+    ],
+)
+def test_a_valid_gate_says_what_the_task_waits_on(tmp_path, state, gate, accepted):
+    p = _write_task(
+        tmp_path,
+        f"---\nstate: {state}\ncreated: 2026-07-01\ngate: {gate}\n"
+        "waiting_since: 2026-07-01\n---\n",
+    )
+    refused = "waiting_since requires waiting_for field to be set" in validate_schema(p)
+    assert refused != accepted
+
+
+@pytest.mark.parametrize(
     "wait",
     ["'2026-07-02'", "2026-07-02", "'2026-07-02T10:00:00+00:00'", "2026-07-02T10:00:00+00:00"],
 )

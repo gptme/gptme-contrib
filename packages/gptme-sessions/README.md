@@ -832,7 +832,7 @@ adapters:
   `config`, `discovery`, `trajectory` (`parse_trajectory`, `detect_format`, and `read_trajectory_tail`
   for the last records of a file), `transcript`
   (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
-  `github_refs`, `shell_parse`, `codex_results`, the per-harness readers
+  `github_refs`, `shell_dirs`, `shell_parse`, `codex_results`, `codex_exec`, the per-harness readers
   `agy`/`agy_transcript`/`pi`/`pi_transcript`, `source_evidence`, and the `atif`/`letta` exporters. It never writes a
   session-record, and it imports nothing from the other side. `session_index` keeps a
   SQLite index of transcripts that `gptme-sessions index` can rebuild from disk, except the

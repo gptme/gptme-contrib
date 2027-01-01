@@ -3433,7 +3433,7 @@ class VoiceServer:
                             ),
                             attempted=fulfill_attempts,
                             cuts=stream.cuts,
-                            is_playing=stream.is_playing,
+                            is_playing=stream.is_delivery_pending,
                         )
                         self._live_calls.open(live_call)
                     body_adapter = self._body_adapter_for_websocket(
@@ -3686,6 +3686,8 @@ class VoiceServer:
                         mulaw_b64 = media.get("payload", "")
                         if mulaw_b64:
                             mulaw_data = base64.b64decode(mulaw_b64)
+                            if playback is not None:
+                                playback.media_received()
                             if g711_passthrough:
                                 # OpenAI session is configured for g711_ulaw —
                                 # forward Twilio's μ-law payload as-is.

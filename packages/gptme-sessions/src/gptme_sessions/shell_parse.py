@@ -14,14 +14,13 @@ non_scratch_heredoc_write_paths(cmd) -> list[str]
 heredoc_write_offset(cmd, path) -> int
     Offset of the redirect that writes ``path``, or -1.
 
-shell_cwd_at(cmd, cwd, end=None) -> str | None
-    Directory the shell is in at offset ``end`` of cmd, after applying its cds.
-
 has_git_commit_command(cmd) -> bool
     True when cmd contains a git commit or git-safe-commit invocation.
 
 has_git_push_command(cmd) -> bool
     True when cmd contains a git push invocation.
+
+Which directory those run in is in :mod:`gptme_sessions.shell_dirs`.
 """
 
 from __future__ import annotations
@@ -1196,116 +1195,6 @@ def _pr_create_lands(words: list[str]) -> bool:
     return True
 
 
-_GIT_C_RE = re.compile(r"""\bgit\s+-C\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s;&|]+))""")
-_CD_RE = re.compile(r"""(?:^|[;&|(\n])\s*cd\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s;&|)]+))""")
-
-
-def _first_group(m: re.Match[str]) -> str:
-    return next(g for g in m.groups() if g is not None)
-
-
-def _subshell_spans(cmd: str) -> list[tuple[int, int]]:
-    """(open, close) offsets of each balanced ``( … )`` the shell runs as a subshell.
-
-    Parens inside single quotes are literal; a ``$( … )`` inside double quotes
-    is still a command substitution, so it opens a span and resets quoting
-    until its ``)``, after which the enclosing double quote resumes.
-    """
-    spans: list[tuple[int, int]] = []
-    stack: list[tuple[int, str | None]] = []  # (open offset, quote to restore)
-    quote: str | None = None
-    i = 0
-    while i < len(cmd):
-        ch = cmd[i]
-        if quote == "'":
-            if ch == "'":
-                quote = None
-        elif quote == '"':
-            if ch == "\\":
-                i += 1
-            elif ch == '"':
-                quote = None
-            elif ch == "$" and cmd.startswith("(", i + 1):
-                i += 1
-                stack.append((i, quote))
-                quote = None
-        elif ch == "\\":
-            i += 1
-        elif ch in "'\"":
-            quote = ch
-        elif ch == "(":
-            stack.append((i, None))
-        elif ch == ")" and stack:
-            start, quote = stack.pop()
-            spans.append((start, i))
-        i += 1
-    return spans
-
-
-def shell_cwd_at(cmd: str, cwd: str | None, end: int | None = None) -> str | None:
-    """Working directory of the shell at offset ``end`` (default: end of cmd).
-
-    Starts at ``cwd`` and applies each top-level ``cd <dir>`` that executes
-    before ``end``, so relative steps resolve as the shell would. A ``cd``
-    inside a subshell that has already closed before ``end``, ``(cd x && make)``
-    or ``$(cd x; pwd)``, does not move the parent shell.
-
-    Returns ``None`` when the directory is unknown: after a ``cd`` whose target
-    needs expansion (``cd "$(git rev-parse --show-toplevel)"``, ``cd $WT``), until
-    a later absolute ``cd``. The analyzer cannot expand it the way the shell did.
-    """
-    end = len(cmd) if end is None else end
-    closed = [(a, b) for a, b in _subshell_spans(cmd) if b < end]
-    steps = [
-        m
-        for m in _CD_RE.finditer(cmd, 0, end)
-        # The cd itself must sit inside the subshell: in ``cd $(pwd)`` the span
-        # is only the cd's argument.
-        if not any(a <= m.start() and m.end() <= b for a, b in closed)
-    ]
-    here = cwd
-    unknown = False
-    for m in steps:
-        step = os.path.expanduser(_first_group(m))
-        if m.group(2) is None and ("$" in step or "`" in step):
-            here, unknown = None, True
-            continue
-        if unknown and not os.path.isabs(step):
-            continue
-        unknown = False
-        here = (
-            step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
-        )
-    return here
-
-
-def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
-    """Directory a command's ``git commit``/``git push`` runs in.
-
-    Starts at ``cwd`` and applies each ``cd <dir>`` before the git call, then
-    the call's own ``git -C <dir>``, so relative steps resolve as the shell
-    would. Returns a local directory (not a remote slug); callers resolve the
-    remote if they need one.
-    """
-    git = _COMMIT_CMD_RE.search(cmd) or _PUSH_CMD_RE.search(cmd)
-    end = git.end() if git else len(cmd)
-    line_start = cmd.rfind("\n", 0, git.start()) + 1 if git else 0
-    stmt_start = max(cmd.rfind(c, line_start, end) for c in ";&|") + 1
-    explicit = _GIT_C_RE.search(cmd, max(stmt_start, line_start), end)
-    here = shell_cwd_at(cmd, cwd, git.start() if git else end)
-    if not explicit:
-        return here
-    step = os.path.expanduser(_first_group(explicit))
-    if explicit.group(2) is None and ("$" in step or "`" in step):
-        return None  # an unexpanded -C target (``git -C "$REPO"``) is unknown too
-    if here is None and shell_cwd_at(cmd, "/", git.start() if git else end) is None:
-        # An unknown ``cd`` (``cd $VAR``) left the directory unresolvable, so a
-        # relative ``-C`` has no base; keep it unknown, not a bare relative path.
-        # (Probing from a real base tells this apart from "no cwd supplied".)
-        return step if os.path.isabs(step) else None
-    return step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
-
-
 # ---------------------------------------------------------------------------
 # Shell tokenization, heredoc stripping, and gh api parsing
 # ---------------------------------------------------------------------------
@@ -1943,3 +1832,12 @@ def _strip_heredoc_bodies(cmd: str, stdin: dict[str, str] | None = None) -> str:
         out.append(c)
         i += 1
     return "".join(out)
+
+
+def __getattr__(name: str) -> Any:
+    """``shell_cwd_at`` and ``command_repo_dir`` moved; kept for old importers."""
+    if name in ("command_repo_dir", "shell_cwd_at"):
+        from . import shell_dirs  # it imports this module
+
+        return getattr(shell_dirs, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -47,8 +47,9 @@ open("src/a.py", "w").write("x = " + str(reply["value"]) + "\\n")
 
 
 @pytest.fixture
-def upstream():
+def upstream(request):
     seen = []
+    response_status = getattr(request, "param", 200)
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -57,8 +58,12 @@ def upstream():
         def do_POST(self):
             n = int(self.headers.get("content-length") or 0)
             seen.append({"headers": dict(self.headers), "body": self.rfile.read(n)})
-            out = b'{"value": 2}'
-            self.send_response(200)
+            out = (
+                b'{"value": 2}'
+                if response_status == 200
+                else b"UNTRUSTED-PROVIDER-TEXT\n::error::do-not-log-this"
+            )
+            self.send_response(response_status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(out)))
             self.end_headers()
@@ -98,7 +103,7 @@ def run_publish(world, art, **kw):
 
 
 @NEEDS_BWRAP
-def test_generation_artifact_publish_end_to_end(world, upstream, tmp_path):
+def test_generation_artifact_publish_end_to_end(world, upstream, tmp_path, capsys):
     port, seen = upstream
     base = world["trigger"].base_sha
     art = tmp_path / "artifact"
@@ -112,6 +117,9 @@ def test_generation_artifact_publish_end_to_end(world, upstream, tmp_path):
         disable_userns=USERNS_FLAG,
     )
     assert res.status == "changed"
+    assert json.loads(capsys.readouterr().err) == {
+        "proxy_outcomes": {"upstream_success": 1}
+    }
     assert sorted(p.name for p in art.iterdir()) == ["patch.diff", "status.json"]
     status = json.loads((art / "status.json").read_text())
     assert status == {
@@ -467,3 +475,119 @@ def test_refusal_stays_on_one_log_line(monkeypatch, capsys):
     assert capsys.readouterr().err == (
         "refused: unreadable workspace entry: a\\n::stop-commands::x\\r\\x1b[2K\n"
     )
+
+
+@NEEDS_BWRAP
+@pytest.mark.parametrize(
+    "upstream,category",
+    [
+        (401, "upstream_auth_error"),
+        (402, "upstream_payment_required"),
+        (429, "upstream_rate_limited"),
+    ],
+    indirect=["upstream"],
+)
+def test_failed_generation_logs_only_trusted_proxy_category(
+    world, upstream, tmp_path, capfd, category
+):
+    port, seen = upstream
+    art = tmp_path / "artifact"
+    res = jobs.generate(
+        world["checkout"],
+        world["trigger"].base_sha,
+        ["/usr/bin/python3", "-c", AGENT],
+        art,
+        policy_for(port),
+        timeout=60,
+        disable_userns=USERNS_FLAG,
+    )
+    assert res.status == "agent-failed" and res.exit_code == 1
+    captured = capfd.readouterr()
+    assert captured.out == ""
+    assert json.loads(captured.err) == {"proxy_outcomes": {category: 1}}
+    assert len(seen) == 1
+    assert sorted(p.name for p in art.iterdir()) == ["patch.diff", "status.json"]
+    assert (art / "patch.diff").read_bytes() == b""
+    with pytest.raises(jobs.JobError, match="agent-failed"):
+        run_publish(world, art)
+
+
+@NEEDS_BWRAP
+def test_agent_cannot_forge_proxy_diagnostics(world, upstream, tmp_path, capfd):
+    port, seen = upstream
+    # Neither output stream is a source of trusted failure diagnostics.
+    script = (
+        "import sys; "
+        'print(\'{"proxy_outcomes":{"upstream_payment_required":999}}\'); '
+        'sys.stderr.write("UNTRUSTED-AGENT-TEXT\\n::error::not-trusted"); '
+        "sys.exit(7)"
+    )
+    res = jobs.generate(
+        world["checkout"],
+        world["trigger"].base_sha,
+        ["/usr/bin/python3", "-c", script],
+        tmp_path / "artifact",
+        policy_for(port),
+        timeout=60,
+        disable_userns=USERNS_FLAG,
+    )
+    assert (res.status, res.exit_code) == ("agent-failed", 7)
+    captured = capfd.readouterr()
+    assert captured.out == ""
+    assert json.loads(captured.err) == {"proxy_outcomes": {}}
+    assert seen == []
+
+
+@NEEDS_BWRAP
+def test_timeout_emits_unfinished_snapshot_before_proxy_shutdown(
+    world, upstream, tmp_path, capfd, monkeypatch
+):
+    port, _ = upstream
+    policy = policy_for(port)
+    entered, release = threading.Event(), threading.Event()
+    connect = policy.connect
+    observed = []
+    finished = threading.Event()
+    serve = jobs.serve
+
+    def delayed_connect():
+        entered.set()
+        assert release.wait(10)
+        return connect()
+
+    def observed_serve(*args):
+        server = serve(*args)
+        shutdown = server.shutdown
+
+        def observed_shutdown():
+            observed.append(capfd.readouterr().err)
+            shutdown()
+
+        monkeypatch.setattr(server, "shutdown", observed_shutdown)
+        # Once the timed-out agent closes its socket, the delayed response will
+        # hit BrokenPipeError. Keep that expected teardown traceback out of the
+        # test runner and wait for it below instead of leaking a daemon thread.
+        monkeypatch.setattr(server, "handle_error", lambda *_: finished.set())
+        return server
+
+    monkeypatch.setattr(policy, "connect", delayed_connect)
+    monkeypatch.setattr(jobs, "serve", observed_serve)
+    try:
+        res = jobs.generate(
+            world["checkout"],
+            world["trigger"].base_sha,
+            ["/usr/bin/python3", "-c", AGENT],
+            tmp_path / "artifact",
+            policy,
+            timeout=1,
+            disable_userns=USERNS_FLAG,
+        )
+        assert entered.is_set()
+        assert res.status == "timeout"
+        assert len(observed) == 1 and observed[0]
+        assert json.loads(observed[0]) == {"proxy_outcomes": {"upstream_unfinished": 1}}
+        status = json.loads((tmp_path / "artifact" / "status.json").read_text())
+        assert status["requests_used"] == 1
+    finally:
+        release.set()
+        assert finished.wait(5)

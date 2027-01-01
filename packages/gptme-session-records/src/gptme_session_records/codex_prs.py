@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 
+from gptme_sessions.codex_exec import mask_js
 from gptme_sessions.codex_results import CodexPart, CodexResult, decode_codex_result
 from gptme_sessions.shell_parse import has_pr_create_command
 
@@ -142,8 +143,12 @@ class CodexPRTracker:
         call_pattern = (
             r"tools\.(exec_command|write_stdin)\s*\(\s*(\{(?:" + _STRING + r"|[^{}\"])*\})"
         )
-        if len(re.findall(r"tools\.\w+\s*\(", source)) == 1:
-            match = re.search(call_pattern, source)
+        # Look for calls in the code only: one inside a string or comment never ran.
+        code = mask_js(source)
+        calls = [m.start() for m in re.finditer(r"\btools\.\w+\s*\(", code)]
+        literal_calls = [m for at in calls if (m := re.compile(call_pattern).match(source, at))]
+        if len(calls) == 1:
+            match = literal_calls[0] if literal_calls else None
             parse = _exec_command_args if match and match[1] == "exec_command" else _literal_args
             if match and (args := parse(match[2])) is not None:
                 self.call(call_id, match[1], args)
@@ -151,8 +156,8 @@ class CodexPRTracker:
         # Ambiguous output ordering prevents credit, but a literal read-only
         # poll does not retire ownership. Invalidate only the shell receiving
         # input; an unknown poll target conservatively invalidates all shells.
-        polls = [m for m in re.finditer(call_pattern, source) if m[1] == "write_stdin"]
-        if len(polls) != source.count("tools.write_stdin"):
+        polls = [m for m in literal_calls if m[1] == "write_stdin"]
+        if len(polls) != code.count("tools.write_stdin"):
             self.sessions.clear()
             return
         for poll in polls:

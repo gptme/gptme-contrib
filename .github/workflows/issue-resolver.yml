@@ -43,6 +43,11 @@ on:
         description: "Model at the key's provider, e.g. claude-sonnet-4-6 or deepseek/deepseek-v4-flash."
         required: false
         type: string
+      export-paths:
+        description: "Optional literal repository paths to export, one per line. Empty exports the full tree."
+        required: false
+        type: string
+        default: ""
       trigger-label:
         description: "Label that activates the resolver when present."
         required: false
@@ -91,7 +96,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
         with:
           repository: gptme/gptme-contrib
-          ref: 7ef286b3da25fa66a0a5cc7cabcc6e790ace2a79
+          ref: d800e1409988091ce2d5c47e42489ff7ce5b1ae8
           path: contrib
           persist-credentials: false
       - name: Install bubblewrap and the agent under /usr (visible read-only in the sandbox)
@@ -122,6 +127,7 @@ jobs:
           MODEL: ${{ inputs.model }}
           REQUESTED_ISSUE: ${{ inputs.issue-number || github.event.issue.number }}
           EVENT_ISSUE: ${{ github.event.issue.number }}
+          EXPORT_PATHS: ${{ inputs.export-paths }}
         run: |
           if [ "$REQUESTED_ISSUE" != "$EVENT_ISSUE" ]; then
             echo "::error::issue-number is not the issue that triggered this run"
@@ -142,9 +148,15 @@ jobs:
               echo "::error::needs an Anthropic (sk-ant-) or OpenRouter (sk-or-) key"
               exit 1 ;;
           esac
+          export_args=()
+          while IFS= read -r path; do
+            if [ -n "$path" ]; then
+              export_args+=("--path=$path")
+            fi
+          done <<< "${EXPORT_PATHS:-}"
           python3 -E -s contrib/scripts/github_isolated_resolver/jobs.py generate \
             --checkout target --base-sha "$GITHUB_SHA" --out artifact \
-            --budget 50 --issue-prompt \
+            --budget 50 --issue-prompt "${export_args[@]}" \
             -- /usr/local/lib/isolated-resolver-agent/bin/gptme --non-interactive --no-stream --model "anthropic/$ISOLATED_RESOLVER_MODELS"
       - name: Upload the artifact (patch and status only)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -177,7 +189,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
         with:
           repository: gptme/gptme-contrib
-          ref: 7ef286b3da25fa66a0a5cc7cabcc6e790ace2a79
+          ref: d800e1409988091ce2d5c47e42489ff7ce5b1ae8
           path: contrib
           persist-credentials: false
       - name: Download the artifact

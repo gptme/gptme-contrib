@@ -19,6 +19,8 @@ from typing import Any
 import yaml  # type: ignore[import-untyped]
 from yaml.constructor import ConstructorError  # type: ignore[import-untyped]
 
+from gptodo.gate import parse_gate
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -302,7 +304,13 @@ def validate_optional_fields(metadata: dict[str, Any], *, type_name: str = "task
         and bool(recur.strip())
         and validate_timestamp(metadata.get("wait")) is None
     )
-    if "waiting_since" in metadata and "waiting_for" not in metadata and not recurrence_gate:
+    # A waiting task with a valid gate: says what it waits on there.
+    gated = metadata.get("state") == "waiting" and parse_gate(metadata) is not None
+    if (
+        "waiting_since" in metadata
+        and "waiting_for" not in metadata
+        and not (recurrence_gate or gated)
+    ):
         errors.append("waiting_since requires waiting_for field to be set")
     return errors
 

@@ -173,6 +173,10 @@ def generate(
                 disable_userns=disable_userns,
             )
         finally:
+            # Snapshot before teardown, including unfinished handler requests.
+            # Trusted metadata only: no agent/provider text, artifact change, or
+            # need to wait for a slow upstream before producing diagnostics.
+            print(json.dumps({"proxy_outcomes": policy.outcomes()}), file=sys.stderr)
             server.shutdown()
             server.server_close()
     out_dir.mkdir(parents=True, exist_ok=True)

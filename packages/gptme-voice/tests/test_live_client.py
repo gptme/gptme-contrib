@@ -348,11 +348,17 @@ def test_a_waiting_message_goes_in_once_the_caller_has_been_answered() -> None:
 def test_a_caller_who_answers_in_the_quiet_tail_heard_the_reply() -> None:
     """The reply is still open then, and its silence may still be queued."""
     import audioop
+    from types import SimpleNamespace
 
+    from gptme_voice.realtime import playback as playback_module
     from gptme_voice.realtime.playback import TwilioPlayback, is_quiet
 
     async def _run(speech_seconds: float) -> int:
         with pytest.MonkeyPatch.context() as mp:
+            clock = SimpleNamespace(now=1000.0)
+            mp.setattr(
+                playback_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
+            )
             client, ws = await _connected(mp)
             playback = TwilioPlayback(None, "MZ-test")
 
@@ -370,7 +376,7 @@ def test_a_caller_who_answers_in_the_quiet_tail_heard_the_reply() -> None:
             ws.push(_audio(speech_seconds, loud=True))
             ws.push(_audio(0.5, loud=False))
             await _settle()
-            await asyncio.sleep(0.15)
+            clock.now += 0.15 + playback_module.PLAYOUT_LAG_SECONDS
             ws.push(_heard("Thanks"))
             await _settle()
             await client.disconnect()

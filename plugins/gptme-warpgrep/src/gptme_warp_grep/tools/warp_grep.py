@@ -280,10 +280,60 @@ def _parse_single_tool_call(text: str) -> ToolCall | None:
     # Parse finish: finish file1:ranges file2:ranges ...
     if re.match(r"finish(\s|$)", text):
         files_text = text[6:].strip()
-        files = _parse_finish_files(files_text)
-        return ToolCall(name="finish", arguments={"files": files})
+        files, ambiguities = _parse_finish(files_text)
+        arguments: dict = {"files": files}
+        if ambiguities:
+            arguments["ambiguities"] = ambiguities
+        return ToolCall(name="finish", arguments=arguments)
 
     return None
+
+
+# Standalone PCRE2 front ends whose compile errors can be told apart from every
+# other failure (missing engine, bad option, unreadable file). Each entry is the
+# command prefix plus a pattern for the error line that only a rejected pattern
+# produces.
+_PCRE_VALIDATORS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
+    (
+        ("rg", "--no-config", "-P", "-e"),
+        re.compile(
+            r"^(?:rg: )?PCRE2: error compiling pattern at offset \d+: .+$", re.M
+        ),
+    ),
+    (
+        ("pcre2grep", "-e"),
+        re.compile(
+            r"^(?:pcre2grep: )?Error in command-line regex at offset \d+: .+$", re.M
+        ),
+    ),
+)
+
+
+def _check_pcre_syntax(pattern: str) -> tuple[str, str]:
+    """Ask a real PCRE2 engine whether ``pattern`` compiles.
+
+    Returns ``("invalid", message)`` when an engine rejected the pattern,
+    ``("valid", "")`` when one accepted it, and ``("unknown", "")`` when none
+    was usable. Git's ERE fallback cannot do this: ``root)|original`` is valid
+    ERE and invalid PCRE. Only a recognised compile error counts as a rejection,
+    so a missing engine or any other failure never invents a verdict.
+    """
+    for command, compile_error in _PCRE_VALIDATORS:
+        try:
+            probe = subprocess.run(
+                [*command, pattern, os.devnull],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        message = compile_error.search(probe.stderr)
+        if probe.returncode == 2 and message:
+            return "invalid", message[0]
+        if probe.returncode in (0, 1) and not probe.stderr.strip():
+            return "valid", ""
+    return "unknown", ""
 
 
 def _to_extended_regex(pattern: str) -> str:
@@ -343,29 +393,78 @@ def _to_extended_regex(pattern: str) -> str:
 
 def _parse_finish_files(text: str) -> list[dict]:
     """Parse finish command file specifications. A file without ranges is whole."""
-    files: list[dict] = []
-    specs: list[str] = []
-    separator = ""
-    # A comma separates files unless it continues an existing numeric range list.
-    for token in re.finditer(r"(`[^`]+`[^,\s]*|[^,\s]+)([,\s]*)", text):
-        spec = token[1].strip("`")
+    return _parse_finish(text)[0]
+
+
+# Most literal file names checked per segment of a comma run (see _parse_finish),
+# so that a long run of commas cannot cause unbounded candidate generation and
+# filesystem probes. The limit of 32 files per segment produces at most 1,056
+# candidates without trailing commas.
+_FINISH_LITERAL_LIMIT = 2048
+
+
+@dataclass
+class _FinishToken:
+    text: str
+    start: int
+    end: int
+    quoted: bool
+    sep: str
+
+
+@dataclass
+class _FinishSpec:
+    """One file entry of a finish command, made of one or more tokens."""
+
+    text: str
+    tokens: list[int]
+
+
+def _parse_finish(text: str) -> tuple[list[dict], list[dict]]:
+    """Parse a finish command into file specifications and comma ambiguities.
+
+    The grammar is purely syntactic: an unquoted comma separates files unless it
+    continues a numeric range list, and a backtick-quoted name is always one
+    literal path. An unquoted run like ``src/a,b.py:1-3`` could also have meant
+    the literal file ``src/a,b.py``, so each such run is reported as an
+    ambiguity with its literal candidates; the resolver refuses to guess when
+    one of them exists (see ``LocalProvider.resolve_finish_files``).
+    """
+    tokens = [
+        _FinishToken(
+            text=m[1].strip("`"),
+            start=m.start(1),
+            end=m.end(1),
+            quoted=m[1].startswith("`"),
+            sep=m[2],
+        )
+        for m in re.finditer(r"(`[^`]+`[^,\s]*|[^,\s]+)([,\s]*)", text)
+    ]
+    # Each spec is one file entry, made of one or more tokens (a range list
+    # continued after a comma is merged into the entry that owns it).
+    specs: list[_FinishSpec] = []
+    for index, token in enumerate(tokens):
+        previous = tokens[index - 1] if index else None
         if (
-            "," in separator
-            and not token[1].startswith("`")
+            previous is not None
+            and "," in previous.sep
+            and not token.quoted
             and specs
-            and re.fullmatch(r".+?:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", specs[-1])
-            and re.fullmatch(r"\d+(?:-\d+)?[.;:)\]'\"`]*", spec)
+            and re.fullmatch(r".+?:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", specs[-1].text)
+            and re.fullmatch(r"\d+(?:-\d+)?[.;:)\]'\"`]*", token.text)
         ):
-            specs[-1] += "," + spec
+            specs[-1].text += "," + token.text
+            specs[-1].tokens.append(index)
         else:
-            specs.append(spec)
-        separator = token[2]
+            specs.append(_FinishSpec(token.text, [index]))
+
+    files: list[dict] = []
     for spec in specs:
         match = re.fullmatch(
-            r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)[.;:)\]'\"`]*", spec
+            r"(.+?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)[.;:)\]'\"`]*", spec.text
         )
         if not match:
-            files.append({"path": spec, "lines": []})
+            files.append({"path": spec.text, "lines": []})
             continue
         ranges = []
         for range_match in re.finditer(r"(\d+)(?:-(\d+))?", match.group(2)):
@@ -373,7 +472,173 @@ def _parse_finish_files(text: str) -> list[dict]:
             end = int(range_match.group(2)) if range_match.group(2) else start
             ranges.append([start, end])
         files.append({"path": match.group(1).strip("`"), "lines": ranges})
-    return files
+
+    # Reuse the parsed range boundaries: a colon-digit inside a filename
+    # (e.g. b:2.py) is not a range suffix and must remain in literal candidates.
+    range_ends = {
+        spec.tokens[0]: tokens[spec.tokens[0]].start + len(file["path"])
+        for spec, file in zip(specs, files)
+        if file["lines"]
+    }
+    # Runs of unquoted tokens joined by a bare comma (no space) are the ones
+    # whose unsplit text could be a single filename containing commas.
+    ambiguities: list[dict] = []
+    spec_starts = {spec.tokens[0]: i for i, spec in enumerate(specs)}
+    run_start = 0
+    for index, token in enumerate(tokens):
+        if (
+            index + 1 < len(tokens)
+            and re.fullmatch(r",+", token.sep)
+            and not token.quoted
+            and not tokens[index + 1].quoted
+        ):
+            continue
+        run = range(run_start, index + 1)
+        run_start = index + 1
+        if any(tokens[i].quoted for i in run):
+            continue
+        # A literal may also end with commas taken from the separator after its
+        # last token: a,b, could be the file "a,b,". One comma must remain to
+        # separate a directly following token; before whitespace or at the end
+        # of the command every comma can be part of the name.
+        trailing = {}
+        for i in run:
+            commas = len(tokens[i].sep) - len(tokens[i].sep.lstrip(","))
+            ends_run = i + 1 == len(tokens) or commas < len(tokens[i].sep)
+            trailing[i] = commas if ends_run else commas - 1
+        starts = [i for i in run if i in spec_starts]
+        if not starts or (len(starts) < 2 and not any(trailing.values())):
+            continue  # only a numeric range list, not alternative filenames
+        # A ranged entry's name ends before its range, so a literal name can
+        # begin only at an unranged entry and ends, at the latest, with the
+        # name of the next ranged entry. Literals therefore never cross a
+        # ranged entry: split the run into segments that each end with one,
+        # and bound each segment instead of the whole run. Range continuations
+        # ("3" in a.py:1,3) follow a ranged entry and belong to no segment.
+        segments: list[list[int]] = [[]]
+        for i in starts:
+            segments[-1].append(i)
+            if i in range_ends:
+                segments.append([])
+        run_literals: dict[str, set[int]] = {}
+        range_owned: dict[int, int] = {}  # range token -> token after its continuations
+        for segment in segments:
+            if not segment or segment[0] in range_ends:
+                continue  # a lone ranged entry: its name holds no unquoted comma
+            overflow = None
+            if len(segment) > 32:
+                overflow = (
+                    "too many unquoted comma-separated files that could form one "
+                    "file name (limit 32 without a range between them)"
+                )
+            literal_entries: dict[str, set[int]] = {}
+            for position, first in enumerate(segment if overflow is None else ()):
+                # A literal may end before the segment does: a,b.py,c.py could
+                # contain a,b.py as well as a,b.py,c.py or b.py,c.py.
+                if first in range_ends:
+                    break  # only the last entry of a segment can have a range
+                for last in segment[position:]:
+                    range_end = range_ends.get(last)
+                    literal = text[tokens[first].start : range_end or tokens[last].end]
+                    # Preserve actual filename punctuation as well as accepting
+                    # punctuation appended by the model after a finish entry.
+                    candidates = [literal, literal.rstrip(".;:)]'\"`")]
+                    if range_end is None:
+                        if (
+                            len(literal_entries) + trailing[last]
+                            > _FINISH_LITERAL_LIMIT
+                        ):
+                            overflow = (
+                                "too many literal file names to check (limit "
+                                f"{_FINISH_LITERAL_LIMIT} without a range between them)"
+                            )
+                            break
+                        candidates += [
+                            literal + "," * count
+                            for count in range(1, trailing[last] + 1)
+                        ]
+                    for candidate in candidates:
+                        if "," in candidate:
+                            # Range suffixes can truncate the candidate before
+                            # 'last'. Only the specs whose names are actually in
+                            # this literal are alternatives to it, not the run's
+                            # independent files or range continuations.
+                            end = tokens[first].start + len(candidate)
+                            entries = literal_entries.setdefault(candidate, set())
+                            entries.update(
+                                spec_starts[i]
+                                for i in segment
+                                if tokens[first].start <= tokens[i].start < end
+                            )
+                # A literal ending in commas can carry its own range: in a,b,:1-2
+                # the token ":1-2" is the range of the file "a,b,", and its numeric
+                # continuations (a,b,:1,3) belong to the same entry.
+                for k in segment if overflow is None else ():
+                    if k <= first:
+                        continue
+                    if any(i in range_ends for i in range(first, k)):
+                        break  # the literal already ended at an earlier range
+                    if not re.fullmatch(r":\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[k].text):
+                        continue
+                    if len(literal_entries) >= _FINISH_LITERAL_LIMIT:
+                        overflow = (
+                            "too many literal file names to check "
+                            f"(limit {_FINISH_LITERAL_LIMIT} without a range between them)"
+                        )
+                        break
+                    if k not in range_owned:
+                        # Continuations follow any comma, as in a.py:1, 3, so they
+                        # may lie past the run; walked once per range token.
+                        owned = k + 1
+                        while (
+                            owned < len(tokens)
+                            and "," in tokens[owned - 1].sep
+                            and not tokens[owned].quoted
+                            and re.fullmatch(
+                                r"\d+(?:-\d+)?[.;:)\]'\"`]*", tokens[owned].text
+                            )
+                        ):
+                            owned += 1
+                        range_owned[k] = owned
+                    literal_entries.setdefault(
+                        text[tokens[first].start : tokens[k].start], set()
+                    ).update(
+                        spec_starts[i]
+                        for i in range(first, range_owned[k])
+                        if i in spec_starts
+                    )
+                if overflow is not None:
+                    break
+            if overflow is not None:
+                # Never silently choose the list when checking every literal
+                # would require unbounded span enumeration and filesystem
+                # probes. Only this segment is withheld; entries outside it
+                # cannot be part of any of its literal names.
+                final = segment[-1]
+                end = tokens[specs[spec_starts[final]].tokens[-1]].end
+                if final not in range_ends:
+                    end += trailing[final]
+                ambiguities.append(
+                    {
+                        "text": text[tokens[segment[0]].start : end],
+                        "literals": [],
+                        "entries": {},
+                        "overflow": overflow,
+                        "overflow_entries": [spec_starts[i] for i in segment],
+                    }
+                )
+                continue
+            for candidate, entries in literal_entries.items():
+                run_literals.setdefault(candidate, set()).update(entries)
+        if run_literals:
+            ambiguities.append(
+                {
+                    "text": text[tokens[run[0]].start : token.end + trailing[index]],
+                    "literals": list(run_literals),
+                    "entries": {k: sorted(v) for k, v in run_literals.items()},
+                }
+            )
+    return files, ambiguities
 
 
 def format_tool_result(name: str, args: dict, output: str) -> str:
@@ -498,18 +763,32 @@ class LocalProvider:
                 ):
                     # Git without Perl regexes, or a file they can't read (older git
                     # stops at invalid UTF-8).
-                    try:
-                        extended_pattern = _to_extended_regex(pattern)
-                    except ValueError as translation_error:
-                        result.stderr += f"\n{translation_error}"
+                    pcre_status, pcre_detail = _check_pcre_syntax(pattern)
+                    extended_pattern: str | None = None
+                    if pcre_status == "invalid":
+                        # ERE may accept this pattern with another meaning, so a
+                        # match would answer a question the model never asked.
+                        result = subprocess.CompletedProcess(
+                            result.args, 128, "", f"invalid PCRE pattern: {pcre_detail}"
+                        )
                     else:
+                        try:
+                            extended_pattern = _to_extended_regex(pattern)
+                        except ValueError as translation_error:
+                            result.stderr += f"\n{translation_error}"
+                    if extended_pattern is not None:
                         retry = git_grep("-E", extended_pattern)
                         # If both fail, "no Perl regexes" says nothing about the pattern.
                         if retry.returncode in (0, 1) or "USE_LIBPCRE" in result.stderr:
                             result = retry
+                            syntax_note = (
+                                "the pattern is valid PCRE"
+                                if pcre_status == "valid"
+                                else "PCRE syntax could not be validated"
+                            )
                             fallback_warning = (
-                                "search may be incomplete: using ERE fallback; PCRE syntax "
-                                "could not be validated and ERE semantics can differ. "
+                                f"search may be incomplete: using ERE fallback; {syntax_note} "
+                                "and ERE semantics can differ. "
                                 "Unicode character classes differ: \\d matches only "
                                 "ASCII digits, and \\w, \\s and [[:class:]] follow the "
                                 "C library's locale rather than Unicode."
@@ -763,21 +1042,88 @@ class LocalProvider:
 
         return entries[:max_results]
 
-    def resolve_finish_files(self, files: list[dict]) -> list[ResolvedFile]:
+    def _normalize_finish_path(self, path: str) -> str:
+        """Strip the repo_root prefix if the model included it.
+
+        e.g., "home/user/project/file.md" -> "file.md"
+        """
+        repo_root_str = str(self.repo_root)
+        if path.startswith(repo_root_str):
+            return path[len(repo_root_str) :].lstrip("/")
+        if path.startswith(repo_root_str.lstrip("/")):
+            # Handle missing leading slash: "home/user/..." -> strip it
+            return path[len(repo_root_str.lstrip("/")) :].lstrip("/")
+        return path
+
+    def _ambiguous_finish_entries(
+        self, ambiguities: list[dict]
+    ) -> tuple[dict[int, int], list[ResolvedFile]]:
+        """Find unquoted comma runs that name a real file when taken literally.
+
+        Returns the entry indexes to skip (mapped to their ambiguity) and one
+        explicit message per ambiguity, so that neither the literal file nor the
+        file list is silently chosen.
+        """
+        skipped: dict[int, int] = {}
+        messages: dict[int, ResolvedFile] = {}
+        for number, ambiguity in enumerate(ambiguities):
+            if "overflow_entries" in ambiguity:
+                for entry in ambiguity["overflow_entries"]:
+                    skipped.setdefault(entry, number)
+                messages[number] = ResolvedFile(
+                    path=ambiguity["text"],
+                    content=(
+                        f"# Ambiguous finish entry: {ambiguity['overflow']}; nothing "
+                        "was returned for these files. Separate the files with "
+                        "spaces or backtick-quote literal names."
+                    ),
+                )
+                continue
+            existing = []
+            for literal in ambiguity["literals"]:
+                try:
+                    candidate = (
+                        self.repo_root / self._normalize_finish_path(literal)
+                    ).resolve()
+                    if candidate.is_relative_to(self.repo_root) and candidate.is_file():
+                        existing.append(literal)
+                        for entry in ambiguity["entries"][literal]:
+                            skipped.setdefault(entry, number)
+                except (OSError, RuntimeError):
+                    # A speculative filename (e.g. a symlink loop) must not
+                    # prevent reading the explicitly requested file list.
+                    continue
+            if not existing:
+                continue
+            quoted = ", ".join(f"`{literal}`" for literal in existing)
+            messages[number] = ResolvedFile(
+                path=existing[0],
+                content=(
+                    f"# Ambiguous finish entry: {ambiguity['text']!r} is either a "
+                    f"comma-separated file list or the literal file name "
+                    f"{existing[0]!r}; nothing was returned for the ambiguous "
+                    "alternatives. Backtick-quote "
+                    f"the file name ({quoted}) to select a literal file, or "
+                    "separate the files with spaces to select the list."
+                ),
+            )
+        return skipped, [messages[n] for n in sorted(messages)]
+
+    def resolve_finish_files(
+        self, files: list[dict], ambiguities: list[dict] | None = None
+    ) -> list[ResolvedFile]:
         """Read file ranges specified in a finish command."""
-        resolved = []
-        for file_spec in files:
+        resolved: list[ResolvedFile] = []
+        skipped: dict[int, int] = {}
+        if ambiguities:
+            skipped, resolved = self._ambiguous_finish_entries(ambiguities)
+        for index, file_spec in enumerate(files):
+            if index in skipped:
+                continue
             path = file_spec["path"]
             ranges = file_spec.get("lines", [])
 
-            # Normalize path: strip repo_root prefix if model included it
-            # e.g., "home/user/project/file.md" -> "file.md"
-            repo_root_str = str(self.repo_root)
-            if path.startswith(repo_root_str):
-                path = path[len(repo_root_str) :].lstrip("/")
-            elif path.startswith(repo_root_str.lstrip("/")):
-                # Handle missing leading slash: "home/user/..." -> strip it
-                path = path[len(repo_root_str.lstrip("/")) :].lstrip("/")
+            path = self._normalize_finish_path(path)
 
             file_path = (self.repo_root / path).resolve()
             # Security: prevent path traversal attacks
@@ -909,7 +1255,10 @@ def warp_grep_search(
         # Check for finish first
         finish_call = next((c for c in tool_calls if c.name == "finish"), None)
         if finish_call:
-            return provider.resolve_finish_files(finish_call.arguments.get("files", []))
+            return provider.resolve_finish_files(
+                finish_call.arguments.get("files", []),
+                finish_call.arguments.get("ambiguities"),
+            )
 
         # Execute all tools
         results = []

@@ -6379,6 +6379,8 @@ def drop_misquoted_findings(
     * No quote at all -> KEPT. Older outputs and the agent engine do not supply
       one, and absence is not evidence of misreading.
     * File not preloaded -> KEPT. We cannot check, so we do not judge.
+    * File cut at the preload limit -> KEPT when the quote is not in the part we
+      have: it can come from the rest, which the model saw in the diff.
     * Quote present and file known -> must match, ignoring leading/trailing
       whitespace on both sides (models re-indent) and ignoring line breaks
       inside the quote (a multi-line quote is compared as a whitespace-collapsed
@@ -6398,7 +6400,9 @@ def drop_misquoted_findings(
             kept.append(f)
             continue
         needle = " ".join(quote.split())
-        if needle and needle in haystack:
+        if (needle and needle in haystack) or file_contents[path].endswith(
+            _PRELOAD_TRUNCATION
+        ):
             kept.append(f)
         else:
             dropped.append(f)
@@ -6413,9 +6417,14 @@ SELF_DISCLAIM_STRONG = (
     r"\bnot a(?:n)? [a-z-]+ (?:bug|defect)\b",
     r"\b(?:this|that|the) finding is (?:not valid|invalid|incorrect|wrong)\b",
     r"\bi(?:'|’)?ll skip this\b",
-    r"\b(?:will not|won'?t|do not|don'?t) report\b",
+    # The reviewer must be the one not reporting: "callers do not report the
+    # failure" and "the CLI is not reporting errors" describe a real defect.
+    r"\b(?:i|we)(?:['’]ll not| will not| won['’]?t| do not| don['’]?t) report\b",
+    r"(?:^|[.;:!?] |\bso )(?:will not|won['’]?t|do not|don['’]?t) report"
+    r"(?: (?:this|it|that)\b| as\b| ?[.!]| ?$)",
     r"\bi could not find (?:a |any )?(?:concrete |real )?(?:bug|defect|issue)\b",
-    r"\bnot reporting\b",
+    r"\b(?:i['’]?m|i am|we are|we['’]re) not reporting\b",
+    r"(?:^|[.;:!?] |\bso )not reporting(?: (?:this|it|that))?(?: as\b| ?[.!]| ?$)",
     r"\bno (?:real |actual )?issue here\b",
     r"\bthere is no (?:bug|defect|issue) here\b",
     # "This is not a finding." — the model's most explicit retraction, and it

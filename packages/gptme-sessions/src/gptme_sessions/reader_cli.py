@@ -31,6 +31,7 @@ from .discovery import (
 from .active_cli import active
 from .archive_cli import prune_command, seal_command
 from .index_cli import chosen_kinds, index_commands, records_missing, run_options
+from .launch_cli import launch_command
 
 HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
 DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
@@ -766,6 +767,7 @@ def search(
 for _command in index_commands:
     cli.add_command(_command)
 cli.add_command(active)
+cli.add_command(launch_command)
 cli.add_command(seal_command)
 cli.add_command(prune_command)
 

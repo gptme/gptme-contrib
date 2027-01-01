@@ -8,7 +8,7 @@ findings, so the only way forward is to address them.
 
 ```bash
 gh pr view 1234 --repo gptme/gptme-contrib --comments
-gh api repos/gptme/gptme-contrib/pulls/1234/comments \
+gh api repos/gptme/gptme-contrib/pulls/1234/comments --paginate \
   --jq '.[] | {id, path, line, body: (.body | split("\n")[0:5] | join(" "))}'
 gh pr checks 1234 --repo gptme/gptme-contrib
 ```

@@ -22,8 +22,8 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from gptme_sessions.codex_results import CodexResult, decode_codex_result
+from gptme_sessions.shell_dirs import command_repo_dir
 from gptme_sessions.shell_parse import (
-    command_repo_dir,
     git_push_destination,
     git_push_refspecs,
     has_pr_create_command,

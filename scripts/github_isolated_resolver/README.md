@@ -27,7 +27,7 @@ issue_comment (/gptme-resolve, OWNER/MEMBER/COLLABORATOR)
 | `patch_gate.py` | Deny-by-default patch parser. It accepts only mode-100644 text modify/add/delete and refuses `.git*`, `.github/`, symlinks, submodules, renames, binary or quoted paths, and lines smuggled past a hunk's count. |
 | `publish.py` | Trusted publisher. Trigger-derived metadata; refuses a dirty or off-base checkout, auth persisted in local config, URL rewrites, and its own code inside the checkout. Hooks are off and auth lives only in the push env. |
 | `jobs.py` | One CLI entry point per job: `generate` (bwrap preflight that refuses without a working sandbox, `git archive` export with the repository's export attributes off) and `publish` (artifact as bounded data, `base_sha` must equal `GITHUB_SHA`). |
-| `agent-requirements.txt` | Hash-locked, wheels-only agent install (`gptme==0.39.0`, 79 pins), compiled from `agent-requirements.in` with `uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_39`. |
+| `agent-requirements.txt` | Hash-locked, wheels-only agent install (`gptme==0.41.2`, 80 pins), compiled from `agent-requirements.in` with `uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_39`. |
 | `resolve-workflow.template.yml` | The two-job workflow. Copy it into the target repository. |
 
 ## Deploying to a repository
@@ -64,8 +64,43 @@ The agent may create files outside the selection at paths absent from the base
 commit, under the normal patch rules. Writing an existing tracked path outside
 the selection produces an add-patch that publication refuses.
 
-The reusable workflow does not yet expose this CLI option; callers need a tools
-pin containing it before adding the flag to their generation step.
+The reusable workflow exposes the same selection as the optional `export-paths`
+string input: one literal repository path per line, with blank lines ignored.
+Omitting it (or passing an empty string) keeps full-tree export. For example,
+a caller that only needs the README and docs can set:
+
+```yaml
+with:
+  export-paths: |
+    README.md
+    docs
+```
+
+This selects the initial workspace, not a patch allowlist; the publication
+rules above still apply. Pin the reusable workflow to a commit containing
+this input before using it.
+
+## Generation diagnostics
+
+After generation, before proxy teardown, the trusted launcher writes one
+`proxy_outcomes` JSON line to stderr (the Actions step log). It contains counts of fixed categories, never
+agent output, provider error bodies, headers, keys, model names or prompts.
+The two-file artifact and the publisher's status validation are unchanged.
+
+Categories distinguish proxy policy rejection and local request-budget exhaustion
+from upstream success, redirects, bad requests (400), authentication/authorization
+errors (401/403), payment required (402), missing endpoint (404), rate limiting
+(429), server errors, other HTTP errors, transport errors, and oversized replies.
+Requests that consumed a budget slot but have no recorded completion at snapshot
+time appear as `upstream_unfinished` (for example a slow request when the agent
+times out). The launcher does not wait indefinitely for handler threads.
+
+These are observations, not a diagnosis of the agent's exit: HTTP 200 does not
+prove that an edit succeeded, and HTTP 402 does not identify which spending limit
+was reached. Empty counts mean no classified proxy outcome was observed; they do
+not establish why the agent failed. Agent stdout/stderr remain discarded. The
+JSON line is a diagnostic record within stderr, not a promise that all stderr is
+JSON; a launcher refusal can also emit its existing `refused:` line.
 
 ## Verification
 

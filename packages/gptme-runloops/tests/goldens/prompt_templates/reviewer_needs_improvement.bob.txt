@@ -3,7 +3,7 @@
 ```bash
 # Read the PR and Greptile review comments
 gh pr view 1234 --repo gptme/gptme-contrib
-gh api repos/gptme/gptme-contrib/pulls/1234/comments \
+gh api repos/gptme/gptme-contrib/pulls/1234/comments --paginate \
   --jq '.[] | select(.user.login | test("greptile"; "i")) | {id, path, line, body: (.body | split("\n")[0:3] | join(" "))}'
 ```
 

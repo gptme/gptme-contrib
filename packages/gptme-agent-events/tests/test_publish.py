@@ -458,3 +458,85 @@ def test_malformed_status_line_is_a_retryable_write_failure(monkeypatch, capsys)
     monkeypatch.setattr("urllib.request.urlopen", garbled)
     assert writer({}) is False
     assert capsys.readouterr().err == "agent-status write failed: BadStatusLine\n"
+
+
+def test_commit_absent_from_named_checkout_is_not_published(tmp_path):
+    """A SHA that is not in the checkout the repo was read from is not forwarded."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.email=bob@superuserlabs.org",
+                "-c",
+                "user.name=Bob",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+                "-C",
+                str(repo),
+                *args,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    git("init", "-q")
+    (repo / "f").write_text("x")
+    git("add", "f")
+    git("commit", "-qm", "x")
+    sha = git("rev-parse", "HEAD").strip()
+
+    pub, rows, _clock, _ = make(public=("example/public-a",))
+    # The SHA exists in the named checkout: published.
+    pub.handle(ev("commit", detail={"repo": "example/public-a", "sha": sha, "dir": str(repo)}))
+    pub.tick()
+    assert rows[-1]["milestone_kind"] == "commit"
+
+    # The SHA is absent from the named checkout: not published, even though the
+    # repository name is a public one (the commit belongs to another checkout).
+    pub2, rows2, _clock2, _ = make(public=("example/public-a",))
+    pub2.handle(
+        ev(
+            "commit",
+            detail={"repo": "example/public-a", "sha": "0" * 40, "dir": str(repo)},
+        )
+    )
+    pub2.tick()
+    assert rows2[-1]["milestone_kind"] is None
+    assert rows2[-1]["private_commits_1h"] == 1  # still counted, like any unattributed commit
+
+
+def test_commit_is_not_published_when_git_does_not_answer(tmp_path, monkeypatch):
+    import subprocess
+
+    def timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, 5)
+
+    monkeypatch.setattr("gptme_agent_events.publish.subprocess.run", timeout)
+    pub, rows, _clock, _ = make(public=("example/public-a",))
+    detail = {"repo": "example/public-a", "sha": "0" * 40, "dir": str(tmp_path)}
+    pub.handle(ev("commit", detail=detail))
+    pub.tick()
+    assert rows[-1]["milestone_kind"] is None
+    assert rows[-1]["private_commits_1h"] == 1
+
+
+def test_commit_is_not_published_when_git_refuses_the_checkout(tmp_path, monkeypatch):
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")  # "dubious ownership"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    pub, rows, _clock, _ = make(public=("example/public-a",))
+    detail = {"repo": "example/public-a", "sha": "0" * 40, "dir": str(tmp_path)}
+    pub.handle(ev("commit", detail=detail))
+    pub.tick()
+    assert rows[-1]["milestone_kind"] is None
