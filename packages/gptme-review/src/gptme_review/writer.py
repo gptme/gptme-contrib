@@ -46,7 +46,7 @@ from urllib.parse import quote
 
 from gptme_agent_utils.shell import gh_json, gh_paginated_list
 
-from gptme_review import lifecycle, marker_store, peer_hooks
+from gptme_review import lifecycle, marker_store, non_coverage, peer_hooks
 from gptme_review import routing as _routing
 from gptme_review.core import (
     CONSENSUS_MIN_AGREEMENT,
@@ -109,7 +109,6 @@ from gptme_review.lockfile_diff import (
     is_lockfile,
 )
 from gptme_review.logins import bare_login, login_matches
-from gptme_review.non_coverage import advice, count_attempt, retry_due
 from gptme_review.policy import carried_non_blocking_findings, non_blocking_finding_fps
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
@@ -583,7 +582,7 @@ def unreviewable_note(reason: str, detail: str, *, retry: bool = False) -> str:
         f"{start}\n"
         f"⚠️ **This PR could not be reviewed automatically** ({reason}).\n\n"
         f"> {detail}\n\n"
-        f"{advice(reason, retry=retry)}\n"
+        f"{non_coverage.advice(reason, retry=retry)}\n"
         f"{end}"
     )
 
@@ -755,11 +754,12 @@ def record_unreviewable(
         "reason": reason,
         "at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
     }
-    record = count_attempt(record, state.get("unreviewable"))
+    record = non_coverage.count_attempt(record, state.get("unreviewable"))
     state_out["unreviewable"] = record
     old_body = (existing or {}).get("body", "")
+    retry = non_coverage.retry_due(record)
     body = (
-        render_unreviewable_body(old_body, reason, detail, retry=retry_due(record))
+        render_unreviewable_body(old_body, reason, detail, retry=retry)
         + f"\n\n{_io.MARKER_PREFIX} {marker_store.state_json(state_out)} -->"
     )
 

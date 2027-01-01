@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+from types import CodeType, FunctionType
+
 import pytest
-from gptme_review import non_coverage
-from gptme_review.sweep import select_candidates
-from test_marker_store import _Fork, _writer
-from test_review_sweep import NOW, FakeHost, _config, _marker_comment, _pr
+
+sys.path.insert(0, str(Path(__file__).parent))
+from gptme_review import non_coverage, review_main, writer  # noqa: E402
+from gptme_review.sweep import select_candidates  # noqa: E402
+from test_marker_store import _Fork, _writer  # noqa: E402
+from test_review_sweep import (  # noqa: E402
+    NOW,
+    FakeHost,
+    _config,
+    _marker_comment,
+    _pr,
+)
 
 
 @pytest.mark.parametrize(
@@ -51,3 +63,23 @@ def test_attempts_are_counted_per_head_and_explained(tmp_path):
     body, entry = record("b" * 12, "diff_too_large")
     assert "split the PR" in body and "attempts" not in entry
     assert not non_coverage.retry_due(entry)
+
+
+def _names(code: CodeType) -> set[str]:
+    nested = [c for c in code.co_consts if isinstance(c, CodeType)]
+    return set(code.co_names).union(*map(_names, nested))
+
+
+def test_every_global_review_main_uses_exists_in_writer():
+    """``bind_io`` runs review_main's functions in writer's globals, so a name
+    imported only in review_main is a NameError in production."""
+    own = vars(review_main)
+    used = {
+        name
+        for fn in own.values()
+        if isinstance(fn, FunctionType) and fn.__module__ == review_main.__name__
+        for name in _names(fn.__code__)
+        if name in own and getattr(own[name], "__module__", "") != fn.__module__
+    }
+    assert "non_coverage" in used
+    assert used - set(vars(writer)) == set()
