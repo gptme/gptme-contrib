@@ -953,10 +953,6 @@ def build_index(
     whose archived prefix stays.
     """
     began = time.monotonic()
-    try:
-        launches = launch_index.prepare(launch_ledgers)
-    except (OSError, ConfigError) as exc:
-        raise SessionIndexError(str(exc)) from exc
     # Use the same target for validation, locking, deletion and creation.
     path = (path or default_index_path()).resolve()
     _check_location(path)
@@ -970,6 +966,11 @@ def build_index(
         try:
             sealed = load_sealed(archives or ())
         except ArchiveError as exc:
+            raise SessionIndexError(str(exc)) from exc
+        # Under the lock too: a copy read before it could undo what another run just stored.
+        try:
+            launches = launch_index.prepare(launch_ledgers)
+        except (OSError, ConfigError) as exc:
             raise SessionIndexError(str(exc)) from exc
         unmounted = empty_dirs(archives or ())
         found = (

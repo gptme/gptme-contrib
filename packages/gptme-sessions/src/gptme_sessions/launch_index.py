@@ -58,7 +58,8 @@ STATES = (
 )
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+# A gptme name has up to 128 characters, and its session id a date before that.
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,138}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HARNESS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _LAUNCH_ID_RE = re.compile(r"^[0-9a-f]{32}$")

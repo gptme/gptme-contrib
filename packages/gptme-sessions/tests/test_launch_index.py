@@ -1155,3 +1155,36 @@ def test_listing_reads_one_snapshot_while_a_build_commits(
         states = [r["state"] for r in _launches(home)]
     assert renamed == [1] and states == ["ambiguous"]
     assert [r["state"] for r in _launches(home)] == ["ambiguous"]
+
+
+def test_ledgers_are_read_under_the_writer_lock(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that got the lock second must not put back the ledger it read before."""
+    claude = _stub(home / "bin", "claude")
+    original = session_index._writer_lock
+
+    def launch_then_lock(path: Path):
+        _launch(home, claude, "-p", "x", "--session-id", CHILD)
+        return original(path)
+
+    monkeypatch.setattr(session_index, "_writer_lock", launch_then_lock)
+    assert _index(home)["launches"] == 1
+
+
+def test_launch_from_a_dated_gptme_name_of_full_length_is_kept(home: Path) -> None:
+    caller = "2026-03-01-" + "a" * 128
+    _launch(
+        home,
+        _stub(home / "bin", "claude"),
+        "-p",
+        "x",
+        "--session-id",
+        CHILD,
+        caller=None,
+        caller_harness="gptme",
+        caller_session_id=caller,
+    )
+    stats = _index(home)
+    assert (stats["launches"], stats["launches_skipped"]) == (1, 0)
+    assert _launches(home)[0]["caller_session_id"] == caller
