@@ -871,23 +871,38 @@ def render_json(result: BlameResult) -> str:
 DEFAULT_RECORDS = Path("state/sessions/session-records.jsonl")
 
 
+def _record_archive(primary: Path) -> Path | None:
+    """``primary`` when its directory holds rotated session records but not the primary."""
+    parent = primary.parent
+    if parent.is_dir() and any(parent.glob("session-records*.jsonl*")):
+        return primary
+    return None
+
+
 def _default_records(*roots: Path | None) -> Path:
     """First session-records file found in ``roots`` or the repos they are submodules of.
 
-    When none of those files exist, still anchor on the first root. Rotated
-    sessions live beside the primary (``session-records-archive-*.jsonl``), and
-    ``load_windows`` only sees them if the path points at that directory. A
-    relative fallback would look under the caller's cwd instead.
+    When no primary exists, anchor on the nearest directory that holds rotated
+    records (``session-records-archive-*.jsonl``). ``load_windows`` only sees
+    those siblings if the path points at their directory. A relative fallback
+    would look under the caller's cwd, and anchoring on a submodule would miss
+    an archive that lives in the repo that contains it.
     """
     first: Path | None = None
+    with_archives: Path | None = None
     for root in roots:
         while root is not None:
             if first is None:
                 first = root
-            if (root / DEFAULT_RECORDS).exists():
-                return root / DEFAULT_RECORDS
+            primary = root / DEFAULT_RECORDS
+            if primary.exists():
+                return primary
+            if with_archives is None and _record_archive(primary) is not None:
+                with_archives = primary
             parent = _run(["git", "rev-parse", "--show-superproject-working-tree"], cwd=root)
             root = Path(parent) if parent else None
+    if with_archives is not None:
+        return with_archives
     if first is not None:
         return first / DEFAULT_RECORDS
     return DEFAULT_RECORDS
@@ -931,8 +946,10 @@ def _commits_for_file(
         try:
             # An untracked symlink exists on disk but not in HEAD. Skip it and
             # try the file it points at; a tracked file still gets git's own
-            # line-count error.
-            if line is not None and abs_path.exists() and _in_head(rel_path, root):
+            # line-count error. exists() follows links, so a dangling tracked
+            # symlink has to be recognized with is_symlink().
+            on_disk = abs_path.exists() or abs_path.is_symlink()
+            if line is not None and on_disk and _in_head(rel_path, root):
                 return abs_path, root, commit_for_line(rel_path, line, cwd=root)
             commits = commits_for_path(rel_path, limit, cwd=root)
         except subprocess.CalledProcessError as exc:

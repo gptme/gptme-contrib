@@ -1178,10 +1178,11 @@ def test_blame_dangling_tracked_symlink(brain: Path, monkeypatch):
         "chore: dangling config link\n\nGit-Session-Id: sess-link",
     )
     monkeypatch.chdir(brain)
-    result = blame("config/missing.conf")
-    assert [a.subject for a in result.attributions] == ["chore: dangling config link"]
-    assert result.attributions[0].session_id == "sess-link"
-    assert result.path == "config/missing.conf"
+    for line in (None, 1):
+        result = blame("config/missing.conf", line=line)
+        assert [a.subject for a in result.attributions] == ["chore: dangling config link"]
+        assert result.attributions[0].session_id == "sess-link"
+        assert result.path == "config/missing.conf"
 
 
 def test_blame_untracked_symlink_follows_an_in_repo_file(brain: Path, monkeypatch):
@@ -1201,17 +1202,34 @@ def test_blame_untracked_symlink_follows_an_in_repo_file(brain: Path, monkeypatc
     assert "sess-run" in cli_result.output
 
 
+def _rotate_records_to_archive(brain: Path) -> None:
+    primary = brain / "state/sessions/session-records.jsonl"
+    archive = primary.with_name("session-records-archive-2026-05.jsonl")
+    archive.write_text(primary.read_text())
+    primary.unlink()
+
+
 def test_blame_reads_archived_records_from_a_subfolder(brain: Path, monkeypatch):
     """Archives next to a missing primary are still found when cwd is a subfolder.
 
     ``gptme-sessions blame run.py`` from ``scripts/``. The primary is gone;
     the only record is ``session-records-archive-2026-05.jsonl`` at the repo root.
     """
-    primary = brain / "state/sessions/session-records.jsonl"
-    archive = primary.with_name("session-records-archive-2026-05.jsonl")
-    archive.write_text(primary.read_text())
-    primary.unlink()
+    _rotate_records_to_archive(brain)
     monkeypatch.chdir(brain / "scripts")
     result = blame("run.py")
     assert [a.session_id for a in result.attributions] == ["sess-run"]
+    assert result.attributions[0].category == "code"
+
+
+def test_blame_reads_superproject_archive_from_a_submodule(brain: Path, monkeypatch):
+    """A submodule with no records of its own still sees the containing repo's archive.
+
+    ``gptme-sessions blame src/lib.py`` from inside ``shared/``. The only record
+    file is the superproject's ``session-records-archive-2026-05.jsonl``.
+    """
+    _rotate_records_to_archive(brain)
+    monkeypatch.chdir(brain / "shared")
+    result = blame("src/lib.py")
+    assert [a.session_id for a in result.attributions] == ["sess-lib"]
     assert result.attributions[0].category == "code"
