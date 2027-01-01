@@ -133,6 +133,28 @@ def test_failed_rollout_is_retried_without_stopping_the_others(server, capsys):
     assert server.calls == [("good", "a"), ("bad", "x")]
 
 
+@pytest.mark.parametrize("content", ["{", "[]", '{"since": 1}'])
+def test_unreadable_scan_record_is_kept_and_named(server, capsys, content):
+    """Taking it for a first scan would forget the rollouts still to be retried."""
+    rollout("one", ["a"])
+    record = tailer._scan_path(tailer.default_sessions_dir(), ".json")
+    record.parent.mkdir(parents=True)
+    record.write_text(content)
+    assert scan("--strict") == 1
+    assert str(record) in capsys.readouterr().err
+    assert record.read_text() == content
+    assert server.calls == []
+
+
+def test_scan_record_that_cannot_be_opened_is_kept(server, capsys):
+    rollout("one", ["a"])
+    record = tailer._scan_path(tailer.default_sessions_dir(), ".json")
+    record.mkdir(parents=True)  # any OSError other than "not found"
+    assert scan("--strict") == 1
+    assert record.is_dir()
+    assert server.calls == []
+
+
 def test_held_call_is_posted_without_another_write(server):
     """A call without output is held for ORPHAN_GRACE, and its file may never change again."""
     started = datetime.now(timezone.utc) - timedelta(minutes=9)

@@ -115,12 +115,17 @@ def begin_scan(sessions_dir: Path) -> list[Path]:
     server is repeated in full. Cursors keep posted calls from being sent again.
     """
     started = time.time()
+    record = _scan_path(sessions_dir, ".json")
+    since: float | None = None
+    unfinished: set[str] = set()
     try:
-        state = json.loads(_scan_path(sessions_dir, ".json").read_text(encoding="utf-8"))
-        since = float(state["since"])
-        unfinished = {str(p) for p in state["unfinished"]}
-    except (OSError, ValueError, KeyError, TypeError):
-        since, unfinished = None, set()
+        state = json.loads(record.read_text(encoding="utf-8"))
+        since, unfinished = float(state["since"]), {str(p) for p in state["unfinished"]}
+    except FileNotFoundError:
+        pass
+    except (ValueError, KeyError, TypeError) as exc:
+        # Starting over would drop the rollouts it still has to retry without a word.
+        raise ValueError(f"cannot read {record} ({exc!r}); delete it to start over") from exc
 
     written: list[tuple[float, Path]] = []
     for path in sessions_dir.rglob("rollout-*.jsonl"):
