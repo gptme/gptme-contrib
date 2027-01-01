@@ -205,8 +205,14 @@ def test_fork_without_its_parent_is_posted_as_it_is(server):
     assert server.calls == [("fork", "a"), ("fork", "own")]
 
 
-def test_sub_agent_says_itself_where_its_work_starts(server):
-    rollout("fork", ["a", "own"], parent="gone", own_from=3)
+@pytest.mark.parametrize("numbered", [True, False])
+def test_sub_agent_says_itself_where_its_work_starts(server, numbered):
+    path = rollout("fork", ["a", "own"], parent="gone", own_from=3)
+    if not numbered:
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            del row["ordinal"]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     scan()
     assert server.calls == [("fork", "own")]
 

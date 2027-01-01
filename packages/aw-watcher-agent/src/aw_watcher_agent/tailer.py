@@ -365,12 +365,12 @@ def _copied_call_ids(path: Path, lines: Iterable[str]) -> set[str]:
         return set()
     boundary = payload.get("subagent_history_start_ordinal")
     if isinstance(boundary, int) and boundary > 0:
+        # Rows carry their number; without one, their position is the same thing.
         return {
             str(r["payload"].get("call_id"))
-            for r in records
+            for index, r in enumerate(records)
             if isinstance(r.get("payload"), dict)
-            and isinstance(r.get("ordinal"), int)
-            and r["ordinal"] < boundary
+            and (r["ordinal"] if isinstance(r.get("ordinal"), int) else index) < boundary
         }
     parent_id = payload.get("forked_from_id")
     if not isinstance(parent_id, str) or not re.fullmatch(r"[\w-]+", parent_id):

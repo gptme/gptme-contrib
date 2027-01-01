@@ -191,8 +191,8 @@ picked up. A transcript that fails is reported and tried again on the next run, 
 name it with `--file`.
 
 A forked session, or a sub-agent given its parent's context, starts with copies of the
-parent's calls. They are left out. For a session you forked yourself that needs the parent's
-rollout, so its copies are posted if that was deleted.
+parent's calls. They are left out. If you forked the session yourself, they are recognized by comparing
+with the parent's rollout. Once that is deleted, the copies are posted too.
 
 If the server connection fails, the command stops with the same actionable
 message as `tail-claude-code`. Start ActivityWatch (or correct `--server`) and
