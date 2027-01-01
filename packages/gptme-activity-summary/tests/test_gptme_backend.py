@@ -18,6 +18,7 @@ Covers:
 
 import json
 
+
 from gptme_activity_summary.cc_backend import extract_json_from_response
 from gptme_activity_summary.gptme_backend import (
     _DEFAULT_MODEL,
@@ -468,13 +469,12 @@ def test_is_enabled_off_by_default(monkeypatch):
 def test_default_model_is_deepseek_flash():
     """The default fallback model is the cheap privacy-gated deepseek opt-in.
 
-    Official @deepseek for 0731 404s since 2026-09-10; the live pin is the
-    no-train allowlist from the 09-09 subprovider probe.
+    The hosts are pinned because journal content is sent to them: an unpinned
+    model could be routed to a host that trains on it.
     """
     assert _DEFAULT_MODEL == (
-        "openrouter/deepseek/deepseek-v4-flash-0731@together,fireworks,inceptron"
+        "openrouter/deepseek/deepseek-v4.1-flash-1017@inference-net,deepinfra,parasail"
     )
-    assert "@together,fireworks,inceptron" in _DEFAULT_MODEL
 
 
 def test_call_gptme_returns_empty_when_disabled(monkeypatch):
