@@ -109,6 +109,7 @@ def test_subscription_backed_cost_is_labeled_subscription_equivalent(
         ("codex", "gpt-6.2-sol"),
         ("gptme", "gpt-6.1-sol"),
         ("grok-build", "grok-4.6"),
+        ("grok-build", "grok-4.7"),
     ],
 )
 def test_current_subscription_models_with_reported_cost_are_not_cash(
