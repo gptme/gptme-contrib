@@ -850,11 +850,19 @@ def test_sound_without_words_does_not_mute_the_reply() -> None:
         await call.run(0.4, caller=3000)
         await call.run(0.5, caller=3000, bob=True)
         assert call.played == pytest.approx(3.5)
-        # Words mean that the caller talks after all.
-        await call.run(0.9, caller=3000)
-        call.ws.push(_heard("Wait"))
-        await call.run(1.0, caller=3000, bob=True)
-        assert call.played == pytest.approx(3.5)
+
+    _call_test(_script)
+
+
+def test_a_short_answer_is_played_in_a_noisy_room() -> None:
+    async def _script(call: _Call) -> None:
+        call.ws.push(_heard("What is the capital of France"))
+        await call.run(1.0, caller=3000)  # a television, all the time
+        call.ws.push(_said("Paris."))
+        await call.run(0.5, caller=3000, bob=True)
+        await call.run(2.5, caller=3000)
+        assert call.said == ["Paris."]
+        assert call.played == pytest.approx(0.5)
 
     _call_test(_script)
 
@@ -864,19 +872,6 @@ def test_steady_line_noise_does_not_hold_a_reply() -> None:
         await call.run(15.0, caller=500)
         call.ws.push(_said("Hello."))
         await call.run(0.6, caller=500, bob=True)
-        assert call.played == pytest.approx(0.6)
-
-    _call_test(_script)
-
-
-def test_speech_resumed_after_a_pause_in_a_reply_waits_for_the_caller() -> None:
-    async def _script(call: _Call) -> None:
-        call.ws.push(_said("Oh."))
-        await call.run(0.6, bob=True)
-        await call.run(0.4, caller=3000)
-        call.ws.push(_said(" For a motorcycle"))
-        await call.run(1.0, caller=3000, bob=True)
-        assert call.said == ["Oh."]
         assert call.played == pytest.approx(0.6)
 
     _call_test(_script)

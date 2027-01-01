@@ -82,8 +82,6 @@ _CALLER_TURN_SECONDS = 0.7
 # long: more than the 1.3 s after which the model answers afresh, and long enough
 # for his words to arrive and open their turn before the reply is played.
 _CALLER_PAUSE_SECONDS = 1.6
-# A reply that pauses this long is held again if the caller is talking.
-_REPLY_PAUSE_SECONDS = 0.3
 # Sound without words (a TV, a street) holds a reply no longer than this. Words
 # arrive up to 2 s late.
 _HOLD_WITHOUT_WORDS_SECONDS = 2.5
@@ -259,7 +257,6 @@ class GPTLiveClient(OpenAIRealtimeClient):
         # in bursts, which would look like silence.
         self._caller_quiet = float("inf")
         self._words_quiet = float("inf")  # output audio since the caller's last words
-        self._only_noise = False  # a hold ran out without words: ignore the sound
         self._delegate_idle = asyncio.Event()
         self._delegate_idle.set()
         self._run = 0
@@ -440,7 +437,7 @@ class GPTLiveClient(OpenAIRealtimeClient):
             return self._on_output_audio(event.get("delta", ""))
         if kind == "session.output_transcript.delta":
             delta = event.get("delta", "")
-            if self._must_hold():
+            if not self._speaking:
                 self._held.append((delta, ""))
                 self._held_quiet_seconds = 0.0
                 return []
@@ -556,7 +553,7 @@ class GPTLiveClient(OpenAIRealtimeClient):
         rms, seconds = self._measure(delta, cfg.output_format, cfg.output_sample_rate)
         quiet = rms < _QUIET_RMS
         self._words_quiet += seconds
-        if self._held or (not quiet and self._must_hold()):
+        if not self._speaking and (self._held or not quiet):
             return self._hold_speech(delta, seconds, quiet)
         if not self._reply_active:
             return []
@@ -567,14 +564,9 @@ class GPTLiveClient(OpenAIRealtimeClient):
         return [{"type": "response.output_audio.delta", "delta": delta}]
 
     def _caller_talking(self) -> bool:
-        return not self._only_noise and self._caller_quiet < (
+        return self._caller_quiet < (
             _CALLER_PAUSE_SECONDS if self._held_voice_seconds else _CALLER_QUIET_SECONDS
         )
-
-    def _must_hold(self) -> bool:
-        if self._held or not self._speaking:
-            return True
-        return self._quiet_seconds >= _REPLY_PAUSE_SECONDS and self._caller_talking()
 
     def _hold_speech(self, delta: str, seconds: float, quiet: bool) -> list[dict]:
         """Hold a reply's opening until the caller has stopped talking.
@@ -591,15 +583,17 @@ class GPTLiveClient(OpenAIRealtimeClient):
         if (
             self._held_quiet_seconds >= _REPLY_QUIET_SECONDS
             and self._held_voice_seconds >= _CALLER_TURN_SECONDS
+            and self._words_quiet < self._held_seconds  # words, not a television
         ):
             text = "".join(text for text, _ in self._held).strip()
             self._clear_held()
             logger.info("GPT-Live reply not played, the caller was talking: %s", text)
             return [{"type": _REPLY_UNHEARD, "text": text}] if text else []
-        if self._caller_talking():
-            if min(self._held_seconds, self._words_quiet) < _HOLD_WITHOUT_WORDS_SECONDS:
-                return []
-            self._only_noise = True
+        if (
+            self._caller_talking()
+            and min(self._held_seconds, self._words_quiet) < _HOLD_WITHOUT_WORDS_SECONDS
+        ):
+            return []
         held = self._held
         # After a wait the last words of the caller's turn can still be on their way.
         elapsed = 0.0 if self._held_voice_seconds else self._held_seconds
@@ -623,7 +617,6 @@ class GPTLiveClient(OpenAIRealtimeClient):
             self._event_notice.set()  # keep the teardown drain open
         if delta.strip():
             self._words_quiet = 0.0
-            self._only_noise = False
         if self._user_open or not delta.strip():
             self._user_text.append(delta)
             return []
