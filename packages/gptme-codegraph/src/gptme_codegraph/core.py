@@ -3708,7 +3708,9 @@ def build_cross_file_call_graph(
         if own and _detect_language(Path(file_path)) in _IMPLICIT_THIS_LANGS:
             return own[0].qualified_id()
         for module in modules:
-            imported = imported_definitions.find(name, module, Path(file_path))
+            imported = imported_definitions.find(
+                name, module, Path(file_path), candidates
+            )
             if imported:
                 return imported[0].qualified_id()
         if same_file:

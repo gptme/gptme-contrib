@@ -38,11 +38,14 @@ def own_method_call(call: str, sym: Symbol) -> str | None:
 
 
 def iter_python_imports(node):
-    """Yield every import statement below ``node``, at any depth."""
+    """Yield the import statements in a function body, in any block.
+
+    An import in a nested function or class binds only there, so it is left out.
+    """
     for child in node.named_children:
         if child.type in ("import_statement", "import_from_statement"):
             yield child
-        else:
+        elif child.type not in ("function_definition", "class_definition"):
             yield from iter_python_imports(child)
 
 
@@ -87,14 +90,20 @@ class ImportedDefinitions:
         name: str,
         module: str,
         importer: Path,
+        candidates: list[Symbol] | None = None,
         seen: frozenset[tuple[str, str]] = frozenset(),
     ) -> list[Symbol]:
         """Return the definitions ``from module import name`` can mean.
 
+        ``candidates`` are the definitions to choose from when the caller has
+        narrowed them already; the default is every definition of ``name``.
+
         A Python module that only imports ``name`` itself (``__init__.py``)
         passes it on, so the search continues with that import.
         """
-        found = self._matches(self._defs_by_name.get(name, []), module, importer)
+        if candidates is None:
+            candidates = self._defs_by_name.get(name, [])
+        found = self._matches(candidates, module, importer)
         # An import names a top-level symbol; a method is the last resort.
         top_level = [c for c in found if c.parent_class is None]
         if top_level or not _is_python(importer):
@@ -105,7 +114,10 @@ class ImportedDefinitions:
             for imp in self._imports_of(hub.file):
                 if imp.is_from and imp.module and (imp.alias or imp.name) == name:
                     passed_on = self.find(
-                        imp.name, imp.module, Path(hub.file), seen | {(hub.file, name)}
+                        imp.name,
+                        imp.module,
+                        Path(hub.file),
+                        seen=seen | {(hub.file, name)},
                     )
                     if passed_on:
                         return passed_on

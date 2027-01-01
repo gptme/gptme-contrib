@@ -396,3 +396,39 @@ def test_local_module_named_like_the_standard_library(tmp_path: Path):
     )
     _, callers = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
     assert callers["token::loads"] == {"use::go"}
+
+
+def test_import_in_a_nested_function_does_not_hide_the_module_import(tmp_path: Path):
+    _write(
+        tmp_path,
+        TWO_LOADS
+        | {
+            "pkg/__init__.py": "",
+            "use.py": (
+                "from pkg.core import load\n"
+                "def outer():\n"
+                "    def inner():\n"
+                "        from aaa import load\n"
+                "        return load()\n"
+                "    return load()\n"
+            ),
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["use::outer"] == {"pkg.core::load"}
+
+
+def test_rust_associated_function_stays_with_its_type(tmp_path: Path):
+    pytest.importorskip("tree_sitter_rust")
+    foo = "pub struct Foo;\nimpl Foo { pub fn new() -> i32 { 1 } }\n"
+    bar = "pub struct Bar;\nimpl Bar { pub fn new() -> i32 { 2 } }\n"
+    _write(
+        tmp_path,
+        {
+            "src/alpha.rs": foo,
+            "src/beta.rs": bar + foo + "pub fn new() -> i32 { 3 }\n",
+            "src/main.rs": "use crate::beta::Foo;\nfn go() -> i32 { Foo::new() }\n",
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["src.main::go"] == {"src.beta::Foo.new"}
