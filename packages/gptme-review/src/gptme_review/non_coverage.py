@@ -15,16 +15,22 @@ NON_COVERAGE_REASON = "summary_non_coverage"
 MAX_ATTEMPTS = 2
 
 
+def _attempts(record: Mapping[str, object]) -> int:
+    """Attempts in *record*: 1 if it has no count, spent if it is unreadable."""
+    attempts = record.get("attempts", 1)
+    return attempts if isinstance(attempts, int) else MAX_ATTEMPTS
+
+
 def retry_due(unreviewable: Mapping[str, object]) -> bool:
     """Whether the head recorded in *unreviewable* still gets another review.
 
     A diff that is too large stays too large, so only ``summary_non_coverage``
-    qualifies. A record without a count is a first attempt.
+    qualifies.
     """
-    if unreviewable.get("reason") != NON_COVERAGE_REASON:
-        return False
-    attempts = unreviewable.get("attempts", 1)
-    return isinstance(attempts, int) and attempts < MAX_ATTEMPTS
+    return (
+        unreviewable.get("reason") == NON_COVERAGE_REASON
+        and _attempts(unreviewable) < MAX_ATTEMPTS
+    )
 
 
 def count_attempt(record: dict[str, object], previous: object) -> dict[str, object]:
@@ -35,7 +41,7 @@ def count_attempt(record: dict[str, object], previous: object) -> dict[str, obje
     if isinstance(previous, Mapping) and all(
         previous.get(key) == record[key] for key in ("reason", "sha")
     ):
-        attempts += int(previous.get("attempts") or 1)
+        attempts += _attempts(previous)
     return {**record, "attempts": attempts}
 
 

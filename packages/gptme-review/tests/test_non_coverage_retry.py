@@ -27,6 +27,7 @@ from test_review_sweep import (  # noqa: E402
         ({"reason": "summary_non_coverage"}, False),  # written before the count
         ({"reason": "summary_non_coverage", "attempts": 1}, False),
         ({"reason": "summary_non_coverage", "attempts": 2}, True),
+        ({"reason": "summary_non_coverage", "attempts": "?"}, True),
         ({"reason": "diff_too_large", "attempts": 1}, True),
     ],
 )

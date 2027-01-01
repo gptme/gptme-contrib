@@ -200,11 +200,11 @@ iterations, and unreviewable metadata carries only from the reviewed marker SHA.
 Subscription deferrals, history budgets, and execution-time head checks remain
 SHA-bound. Callback errors propagate rather than accepting unproven evidence;
 hosts can catch probe failures and return false to fall back to fresh review.
+Hosts without the method, including `GhCliHost`, retain exact-head behavior.
 
 A head recorded as `unreviewable` is skipped until someone pushes. The exception
 is `summary_non_coverage` (the review's own summary said it could not read the
 diff): the sweep reviews that head once more, then skips it too.
-Hosts without the method, including `GhCliHost`, retain exact-head behavior.
 
 ### Bounded dispatch
 
