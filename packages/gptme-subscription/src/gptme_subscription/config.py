@@ -15,6 +15,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from gptme_subscription.state import check_slot_name
+
 
 def _xdg_state_home() -> Path:
     """Return the XDG state directory (default ``~/.local/state``)."""
@@ -151,6 +153,8 @@ class Config:
     def __post_init__(self) -> None:
         if not self.subscriptions:
             raise ValueError("Config.subscriptions must be non-empty")
+        for sub in self.subscriptions:
+            check_slot_name(sub)
         if not self.primary:
             self.primary = self.subscriptions[0]
         if not self.fallback_order:
@@ -184,4 +188,6 @@ class Config:
         return self.state_dir / "subscription-reset-times.json"
 
     def slot_path(self, sub: str) -> Path:
+        """Path of a slot's credential file; ``ValueError`` if ``sub`` is not a plain name."""
+        check_slot_name(sub)
         return self.creds_dir / self.slot_template.format(sub=sub)

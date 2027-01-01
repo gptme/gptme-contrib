@@ -11,12 +11,41 @@ def is_attached(part: Message) -> bool:
     return disposition.lower() == "attachment" or part.get_filename() is not None
 
 
+def carries_more_than_text(msg: Message) -> bool:
+    """Whether a message holds anything besides plain/HTML renderings of its text.
+
+    True for attachments, inline images, embedded messages and other non-text
+    leaves. The ``multipart/alternative`` copy of a Markdown send (plain plus
+    HTML) is not one.
+    """
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        if ctype.startswith("message/") or is_attached(part):
+            return True
+        if part.is_multipart():
+            continue
+        if ctype not in ("text/plain", "text/html"):
+            return True
+    return False
+
+
+def _has_text(part: Message) -> bool:
+    payload = part.get_payload(decode=True)
+    if not isinstance(payload, bytes):
+        return False
+    try:
+        text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+    except LookupError:  # a charset Python doesn't know
+        text = payload.decode("utf-8", "replace")
+    return bool(text.strip())
+
+
 def body_parts(msg: Message) -> list[Message]:
     """The message's own body leaves, in MIME order.
 
     Inline text parts are all kept (Apple Mail splits a body around an inline
     image), ``multipart/alternative`` contributes one rendering (plain
-    preferred), and attachments and embedded ``message/rfc822`` messages are
+    preferred, unless it is blank), and attachments and embedded ``message/rfc822`` messages are
     never body: a forwarded message or a ``.txt`` log is not what the sender
     wrote (gptme/gptme-contrib#3090).
     """
@@ -42,7 +71,13 @@ def body_parts(msg: Message) -> list[Message]:
         children = [body_parts(child) for child in messages]
         if ctype == "multipart/alternative":
             for parts in children:
-                if any(part.get_content_type() == "text/plain" for part in parts):
+                if any(
+                    part.get_content_type() == "text/plain" and _has_text(part) for part in parts
+                ):
+                    return parts
+            # Some senders leave the plain rendering blank and write only HTML.
+            for parts in children:
+                if any(_has_text(part) for part in parts):
                     return parts
             return next((parts for parts in children if parts), [])
         return [part for parts in children for part in parts]
@@ -52,7 +87,7 @@ def body_parts(msg: Message) -> list[Message]:
 
 
 def mime_digest(msg: Message) -> str:
-    """Fingerprint multipart content independently of transport Message-ID.
+    """Fingerprint MIME content independently of transport Message-ID.
 
     Storage contains only the selected body, so preserve a local digest of all
     MIME content to distinguish deliveries with different attachments. Boundary
@@ -74,12 +109,21 @@ def mime_digest(msg: Message) -> str:
         if isinstance(payload, list):
             if part.get_content_type() in ("message/rfc822", "message/global"):
                 return metadata, [
-                    child.as_string() for child in payload if isinstance(child, Message)
+                    embedded(child) for child in payload if isinstance(child, Message)
                 ]
             return metadata, [content(child) for child in payload if isinstance(child, Message)]
         decoded = part.get_payload(decode=True)
         return metadata, decoded.hex() if isinstance(decoded, bytes) else str(payload or "")
 
-    if not msg.is_multipart():
+    def embedded(message: Message) -> object:
+        try:
+            return message.as_string()
+        except (LookupError, UnicodeError):  # a charset Python doesn't know
+            return [[k, str(v)] for k, v in message.raw_items()], content(message)
+
+    # Plain/HTML text can be compared on its stored body. A single-part file
+    # cannot: storage keeps only a note, not the payload (even equal-size files
+    # can differ). Give it the same content-based protection as multipart mail.
+    if not msg.is_multipart() and not carries_more_than_text(msg):
         return ""
     return hashlib.sha256(json.dumps(content(msg), ensure_ascii=True).encode()).hexdigest()

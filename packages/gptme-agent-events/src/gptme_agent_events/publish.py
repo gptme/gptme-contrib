@@ -39,6 +39,32 @@ from .event import AgentEvent
 LANDINGS = ("commit", "push", "pr_open")
 
 
+def _commit_in_checkout(directory: object, sha: object) -> bool:
+    """False when ``directory`` exists here but git does not confirm it has ``sha``.
+
+    A commit is only forwarded under the repository its own checkout names, so
+    a SHA that is not in that checkout is not published. Without a SHA or a
+    directory on this host there is nothing to compare, so the answer is True.
+    Otherwise only a clear yes counts: a timeout, an ambiguous SHA or a checkout
+    git refuses to open (another owner) is False, because a missing milestone is
+    better than one filed under the wrong repository.
+    """
+    if not isinstance(directory, str) or not isinstance(sha, str):
+        return True
+    if not os.path.isdir(directory):
+        return True
+    try:
+        result = subprocess.run(
+            ["git", "-C", directory, "cat-file", "-e", f"{sha}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
 
@@ -141,6 +167,10 @@ class Publisher:
 
     def _landing(self, st: AgentState, ev: AgentEvent, now: float) -> None:
         repo = ev.detail.get("repo")
+        if ev.kind == "commit" and not _commit_in_checkout(
+            ev.detail.get("dir"), ev.detail.get("sha")
+        ):
+            repo = None  # it landed somewhere else: count it, name no repository
         if not self.visibility.is_public(repo if isinstance(repo, str) else None, recheck=True):
             if st.milestone and st.milestone["repo"] == repo:
                 st.milestone = None

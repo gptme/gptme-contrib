@@ -11,13 +11,27 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
-from .collect import COSTS, KIND, UNKNOWN_MINUTES, module_of
+from .collect import (
+    COSTS,
+    GIVE_UP,
+    KIND,
+    OUTCOMES,
+    UNKNOWN_MINUTES,
+    ended,
+    module_of,
+)
 from .config import GUARDS, Config, Repo
 from .github import iso, parse_time
 
 STAGES = ("draft", "pr", "queue", "master", "nightly", "deploy", "other")
 WEEK = timedelta(days=7)
 FORTNIGHT = timedelta(days=14)
+#: Read runs on each side in time that an unread run is estimated from.
+NEAREST = 5
+#: Stages of the work on one pull request, up to its merge.
+PR_STAGES = ("draft", "pr", "queue")
+#: Workflows listed by name in a report; the rest are summed up as "(other)".
+TOP_WORKFLOWS = 10
 #: Full runs needed before a test has a usual time.
 MIN_HISTORY = 5
 
@@ -27,7 +41,9 @@ def run_minutes(
 ) -> list[dict[str, Any]]:
     """Every run that can have cost something, with its minutes read or estimated.
 
-    An unread run gets the mean of the read runs of its kind.
+    An unread run gets the mean of up to NEAREST reads of its kind on each side in time.
+    The mean of the whole period would carry a saving back into the weeks before it.
+    Reads from before ``start`` count too, so a run costs the same in every period.
     """
     rows = [
         dict(row)
@@ -37,16 +53,45 @@ def run_minutes(
             (repo, start, end),
         )
     ]
-    read: dict[tuple, list[float]] = defaultdict(list)
-    for row in rows:
-        if row["minutes"] is not None:
-            read[row["workflow"], row["stage"], row["outcome"]].append(row["minutes"])
+    read: dict[tuple, tuple[list[str], list[float]]] = defaultdict(lambda: ([], []))
+    for row in db.execute(
+        f"SELECT created, minutes, {KIND} AS outcome FROM runs "
+        f"WHERE repo = ? AND created < ? AND minutes IS NOT NULL AND {COSTS} "
+        "ORDER BY created",
+        (repo, end),
+    ):
+        times, minutes = read[row["workflow"], row["stage"], row["outcome"]]
+        times.append(row["created"])
+        minutes.append(row["minutes"])
     for row in rows:
         row["estimated"] = row["minutes"] is None
         if row["estimated"]:
-            same = read.get((row["workflow"], row["stage"], row["outcome"]))
-            row["minutes"] = statistics.fmean(same) if same else UNKNOWN_MINUTES
+            times, minutes = read[row["workflow"], row["stage"], row["outcome"]]
+            place = bisect_left(times, row["created"])
+            near = minutes[max(0, place - NEAREST) : place + NEAREST]
+            row["minutes"] = statistics.fmean(near) if near else UNKNOWN_MINUTES
     return rows
+
+
+def all_finished(
+    db: sqlite3.Connection, repo: str, start: str, end: str, runs: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The runs of ``run_minutes`` and the skipped ones, which cost nothing.
+
+    A run that waits for a maintainer's approval has not ended, so it is left out.
+    """
+    skipped = [
+        {**dict(row), "minutes": 0.0, "ended": "skipped"}
+        for row in db.execute(
+            "SELECT * FROM runs WHERE repo = ? AND created >= ? AND created < ? "
+            "AND status = 'completed' AND conclusion = 'skipped'",
+            (repo, start, end),
+        )
+    ]
+    return sorted(
+        [{**run, "ended": ended(run["conclusion"])} for run in runs] + skipped,
+        key=lambda run: run["created"],
+    )
 
 
 def _merged(db: sqlite3.Connection, repo: str, start: str, end: str) -> list[str]:
@@ -92,12 +137,243 @@ def cost(
     }
 
 
+def _distribution(values: list[float]) -> dict[str, float | None]:
+    """Count, mean and percentiles. No values give None, never a zero."""
+    if not values:
+        return {k: None for k in ("mean", "p25", "p50", "p90", "p99")} | {"count": 0}
+    ordered = sorted(values)
+
+    def percentile(q: float) -> float:
+        place = (len(ordered) - 1) * q
+        low = int(place)
+        high = min(low + 1, len(ordered) - 1)
+        return ordered[low] + (ordered[high] - ordered[low]) * (place - low)
+
+    return {
+        "count": len(ordered),
+        "mean": statistics.fmean(ordered),
+        "p25": percentile(0.25),
+        "p50": percentile(0.5),
+        "p90": percentile(0.9),
+        "p99": percentile(0.99),
+    }
+
+
+def per_pr(
+    db: sqlite3.Connection, repo: Repo, now: datetime
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Runner minutes of each pull request merged in the last seven days.
+
+    A pull request's cost is every draft, pull request and merge queue run it ever
+    had, not only those of the week. Runs on the default branch, at night and for
+    deployments belong to no pull request, so the mean is lower than ``cost``.
+    Also returned: the same per workflow, over the pull requests that ran it.
+    """
+    end = iso(now)
+    prs = {
+        row["number"]: row["created"]
+        for row in db.execute(
+            "SELECT number, created FROM prs "
+            "WHERE repo = ? AND merged >= ? AND merged < ?",
+            (repo.name, iso(now - WEEK), end),
+        )
+    }
+    oldest = db.execute(
+        "SELECT MIN(created) FROM runs WHERE repo = ?", (repo.name,)
+    ).fetchone()[0]
+    total: dict[int, float] = defaultdict(float)
+    by_workflow: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    start = max(min(prs.values(), default=end), oldest or end)
+    runs = run_minutes(db, repo.name, start, end)
+    for run in all_finished(db, repo.name, start, end, runs):
+        if run["pr"] in prs and run["stage"] in PR_STAGES:
+            total[run["pr"]] += run["minutes"]
+            by_workflow[run["workflow"]][run["pr"]] += run["minutes"]
+    return {
+        **_distribution(list(total.values())),
+        # Merged, but no finished run is known: not a zero.
+        "without_runs": len(prs.keys() - total.keys()),
+        # Older than the ledger, so an early part of the cost may be missing.
+        "older_than_ledger": sum(prs[pr] < (oldest or end) for pr in total),
+    }, {name: _distribution(list(prs.values())) for name, prs in by_workflow.items()}
+
+
+def _is_push(run: dict[str, Any]) -> str | None:
+    """Whether a run was for a commit pushed to a pull request or the default branch."""
+    if run["stage"] == "master":
+        return "master"
+    return "pr" if run["stage"] in ("draft", "pr") else None
+
+
+def _still_running(
+    db: sqlite3.Connection, repo: str, now: datetime
+) -> set[tuple[str | None, Any, str]]:
+    """Pushes (kind, pull request, commit) with a run that has not ended or waits for approval.
+
+    Only the push of that run is held back: the same commit on another pull request,
+    or on the default branch, is a separate push. After two days such a run is taken
+    for lost, and its push counts without it.
+    """
+    return {
+        (kind, row["pr"], row["head_sha"])
+        for row in db.execute(
+            "SELECT DISTINCT stage, pr, head_sha FROM runs "
+            "WHERE repo = ? AND created >= ? "
+            "AND (status != 'completed' OR conclusion = 'action_required')",
+            (repo, iso(now - GIVE_UP)),
+        )
+        if (kind := _is_push(dict(row)))
+    }
+
+
+def per_push(
+    db: sqlite3.Connection,
+    repo: str,
+    all_runs: list[dict[str, Any]],
+    now: datetime,
+    running: set[tuple[str | None, Any, str]],
+) -> dict[str, Any]:
+    """Runner minutes per commit pushed to a pull request and to the default branch.
+
+    A push counts on the day of its first run. One whose workflows were all skipped
+    counts too, with zero minutes: skipping is how a push gets cheap. Several commits
+    pushed at once are one push, because GitHub tests only the last. Merge queue and
+    deployment runs are in neither. A push that is still ``running`` waits for the next
+    report: with a part of its minutes it would look cheap.
+    """
+    # A push counts on the day of its first run in the ledger, even one that never
+    # finished. A later workflow on the same commit is not a new push just because
+    # that run has fallen outside the report window. Queue runs aren't pushes.
+    first: dict[tuple[str | None, Any, str], str] = {}
+    for row in db.execute(
+        "SELECT stage, pr, head_sha, MIN(created) AS first FROM runs "
+        "WHERE repo = ? GROUP BY stage, pr, head_sha",
+        (repo,),
+    ):
+        if kind := _is_push(dict(row)):
+            key = (kind, row["pr"], row["head_sha"])
+            first[key] = min(first.get(key, row["first"]), row["first"])
+    fortnight = iso(now - FORTNIGHT)
+    pushes: dict[str, dict[Any, dict[str, Any]]] = {"pr": {}, "master": {}}
+    for run in all_runs:  # oldest first
+        kind = _is_push(run)
+        identity = (kind, run["pr"], run["head_sha"])
+        # A run whose pull request was found between the two reads has no first yet.
+        began = first.get(identity, run["created"])
+        if kind and identity not in running and began >= fortnight:
+            push = pushes[kind].setdefault(
+                (run["pr"], run["head_sha"]), {"at": began, "minutes": 0.0}
+            )
+            push["minutes"] += run["minutes"]
+    week = iso(now - WEEK)
+    result = {}
+    for kind, found in pushes.items():
+        days: dict[str, list[float]] = defaultdict(list)
+        for push in found.values():
+            days[push["at"][:10]].append(push["minutes"])
+        result[kind] = {
+            **_distribution([p["minutes"] for p in found.values() if p["at"] >= week]),
+            "previous_week": _distribution(
+                [p["minutes"] for p in found.values() if p["at"] < week]
+            ),
+            "days": {
+                day: {"count": len(minutes), "mean": statistics.fmean(minutes)}
+                for day, minutes in days.items()
+            },
+        }
+    return result
+
+
+def outcomes(all_runs: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
+    """Workflow runs by how they ended, and what the cancelled ones had used.
+
+    These are runs; ``jobs`` has the jobs inside them.
+    """
+    week = iso(now - WEEK)
+    days: dict[str, dict[str, int]] = {}
+    total = dict.fromkeys(OUTCOMES, 0)
+    cancelled = 0.0
+    for run in all_runs:
+        day = days.setdefault(run["created"][:10], dict.fromkeys(OUTCOMES, 0))
+        day[run["ended"]] += 1
+        if run["created"] >= week:
+            total[run["ended"]] += 1
+            if run["ended"] == "cancelled":
+                cancelled += run["minutes"]
+    return {"runs": total, "days": days, "cancelled_minutes": cancelled}
+
+
+def jobs(
+    db: sqlite3.Connection, repo: str, week: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The jobs inside the week's runs by how they ended, estimated from the read runs.
+
+    Each kind of run counts with its own mean, because the sample reads the expensive
+    kinds more often. Kinds with no read run are left out, and ``covered`` says how
+    much of the runs the estimate stands for. A run that was skipped whole started no
+    job; ``outcomes`` has those.
+    """
+    read = {
+        row["run"]: row
+        for row in db.execute("SELECT * FROM job_ends WHERE repo = ?", (repo,))
+    }
+    kinds: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+    for run in week:
+        kinds[run["workflow"], run["stage"], run["outcome"]].append(run)
+    total = dict.fromkeys(OUTCOMES, 0.0)
+    read_runs = covered = 0
+    for runs in kinds.values():
+        # Minutes are unread again after a new attempt, and so are the jobs.
+        known = [
+            read[run["id"]]
+            for run in runs
+            if run["id"] in read and not run["estimated"]
+        ]
+        if not known:
+            continue
+        read_runs += len(known)
+        covered += len(runs)
+        for end in OUTCOMES:
+            total[end] += statistics.fmean(row[end] for row in known) * len(runs)
+    return {
+        "ended": total if read_runs else dict.fromkeys(OUTCOMES),
+        "read_runs": read_runs,
+        "covered": covered / len(week) if week else None,
+    }
+
+
+def workflows(
+    week: list[dict[str, Any]], prs: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """The week by workflow file, the most expensive first."""
+    found: dict[str, dict[str, Any]] = {}
+    for run in week:
+        row = found.setdefault(
+            run["workflow"], {"minutes": 0.0, "runs": dict.fromkeys(OUTCOMES, 0)}
+        )
+        row["minutes"] += run["minutes"]
+        row["runs"][run["ended"]] += 1
+    order = sorted(found, key=lambda name: (-found[name]["minutes"], name))
+    top = {
+        name: {**found[name], "per_pr": prs.get(name, _distribution([]))}
+        for name in order[:TOP_WORKFLOWS]
+    }
+    if rest := [found[name] for name in order[TOP_WORKFLOWS:]]:
+        top["(other)"] = {
+            "minutes": sum(row["minutes"] for row in rest),
+            "runs": {end: sum(row["runs"][end] for row in rest) for end in OUTCOMES},
+            "per_pr": _distribution([]),
+        }
+    return top
+
+
 def repeats(repo: Repo, week: list[dict[str, Any]]) -> dict[str, Any]:
     """Runs of a workflow on a tree it had already passed.
 
     A pull request's run tests the merge with its base, which GitHub does not name.
     So two runs on one pull request count when the branch's own tree is the same.
     A green draft proves nothing later: many workflows skip their long jobs there.
+    A workflow that publishes something has to run on master, whatever passed before.
     """
     order = {"draft": 0, "pr": 1, "queue": 2, "master": 2}
     green: dict[tuple[str, str], list[tuple[int, str, int]]] = defaultdict(list)
@@ -109,6 +385,8 @@ def repeats(repo: Repo, week: list[dict[str, Any]]) -> dict[str, Any]:
     repeated: dict[str, float] = defaultdict(float)
     for run in week:
         if not run["tree"] or run["stage"] not in order:
+            continue
+        if run["stage"] == "master" and run["workflow"] in repo.publish_on_master:
             continue
         partial = run["workflow"] in repo.partial_on_pr
         for other, completed, stage in green[run["workflow"], run["tree"]]:
@@ -394,16 +672,32 @@ def _breaches(repo: Repo, numbers: dict[str, Any], limits: dict[str, float]) -> 
 
 def report(db: sqlite3.Connection, config: Config, now: datetime) -> dict[str, Any]:
     repos = {}
+    missing = []
+    collected = dict(db.execute("SELECT repo, at FROM collected").fetchall())
+    fortnight = iso(now - FORTNIGHT)
     for repo in config.repos:
-        fortnight = iso(now - FORTNIGHT)
         runs = run_minutes(db, repo.name, fortnight, iso(now))
-        if not runs:
+        finished = all_finished(db, repo.name, fortnight, iso(now), runs)
+        if not finished:
+            missing.append(repo.name)
             continue
         week = [run for run in runs if run["created"] >= iso(now - WEEK)]
         alarms = false_alarms(db, repo, runs)
         merged = len(_merged(db, repo.name, fortnight, iso(now)))
+        prs, prs_by_workflow = per_pr(db, repo, now)
         numbers: dict[str, Any] = {
+            "collected_at": collected.get(repo.name),
             "cost": cost(db, repo, runs, now),
+            "per_pr": prs,
+            "per_push": per_push(
+                db, repo.name, finished, now, _still_running(db, repo.name, now)
+            ),
+            "outcomes": outcomes(finished, now),
+            "jobs": jobs(db, repo.name, week),
+            "workflows": workflows(
+                [run for run in finished if run["created"] >= iso(now - WEEK)],
+                prs_by_workflow,
+            ),
             "repeats": repeats(repo, week),
             "false_alarms": alarms,
             "missed_faults": missed_faults(
@@ -413,7 +707,12 @@ def report(db: sqlite3.Connection, config: Config, now: datetime) -> dict[str, A
         }
         numbers["guards"] = _breaches(repo, numbers, config.limits)
         repos[repo.name] = numbers
-    return {"generated_at": now.isoformat(), "repos": repos}
+    return {
+        "generated_at": now.isoformat(),
+        "repos": repos,
+        # Configured, but with no finished run in 14 days: not measured is not free.
+        "missing": missing,
+    }
 
 
 def to_json(data: dict[str, Any]) -> str:

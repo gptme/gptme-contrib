@@ -46,6 +46,10 @@ routed the AI-review-below-floor block to a fix session, so there is nothing
 to capture. Its goldens are generated from :func:`render_instruction` itself
 and serve only as drift locks, not as parity proofs.
 
+The ``gh api .../comments`` and ``.../reviews`` commands carry ``--paginate`` in
+these goldens and in ``goldens/run_item/prompts.json``, ahead of the bash builders
+(gptme-contrib#4311).
+
 Newline conventions locked in here (see the module docstring):
 
 - fix-instruction kinds render the heredoc's stdout **with** its trailing
@@ -56,9 +60,11 @@ Newline conventions locked in here (see the module docstring):
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
+from gptme_runloops import prompt_templates
 from gptme_runloops.merge_lifecycle import InstructionKind
 from gptme_runloops.prompt_templates import PromptContext, render_instruction
 
@@ -302,3 +308,14 @@ def test_closeout_requires_actual_fix_evidence_not_review_omission(kind, ctx_nam
     assert "Never resolve a human's review thread" in rendered
     assert "Re-running the review verifies" not in rendered
     assert "{dispose_script}" not in rendered
+
+
+def test_comment_and_review_reads_get_every_page() -> None:
+    """Without --paginate gh returns the 30 oldest and hides the newest findings."""
+    source = Path(prompt_templates.__file__).read_text(encoding="utf-8")
+    reads = re.findall(
+        r"gh api repos/\{repo\}/(?:pulls|issues)/\{number\}/(?:comments|reviews) [^\n]*",
+        source,
+    )
+    assert reads
+    assert [r for r in reads if "--paginate" not in r and "-f " not in r] == []

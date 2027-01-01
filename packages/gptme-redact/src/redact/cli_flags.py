@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 # A backslash before a line break continues the command on the next line
 # (gptme/gptme-contrib#3708). The shell deletes the pair and joins both sides,
@@ -178,6 +179,7 @@ _CURL = r"(?<![\w-])curl(?![\w-])"
 _NEXT = r"(?<![\w-])--next(?![\w-])"
 _LOGIN = rf"(?<![\w-])(?:docker|podman|nerdctl){_SEP}login(?![\w-])"
 _REDIS_CLI = r"(?<![\w-])redis-cli(?![\w-])"
+_SSHPASS = r"(?<![\w-])sshpass"
 _MYSQL = r"(?<![\w-])(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
 # Long flags whose name ends in a secret word: ``--password``, ``--token``,
 # ``--db-password``, ``--api-key``, ``--client-secret``. ``(?![\w-])`` keeps
@@ -223,20 +225,27 @@ _OPTION_VALUE = (
 )
 
 
-def _short_flag(*, escapes: bool = False) -> str:
-    return (
-        rf"(?:{_LOGIN}{_same_command(_LOGIN, escapes=escapes)}-p{_SEP}"
-        rf"|(?<![\w-])sshpass(?:{_SEP}-(?:[fdP](?:{_BLANK}*+{_OPTION_VALUE})?|[evh])){{0,4}}"
-        rf"{_SEP}-p{_BLANK}*+"
-        rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI, escapes=escapes)}-a{_SEP}"
+def _short_flags(*, escapes: bool = False) -> list[tuple[str, str]]:
+    """``(command name, the rest up to the password)`` for each short flag."""
+    return [
+        (_LOGIN, rf"{_same_command(_LOGIN, escapes=escapes)}-p{_SEP}"),
+        (
+            _SSHPASS,
+            rf"(?:{_SEP}-(?:[fdP](?:{_BLANK}*+{_OPTION_VALUE})?|[evh])){{0,4}}"
+            rf"{_SEP}-p{_BLANK}*+",
+        ),
+        (_REDIS_CLI, rf"{_same_command(_REDIS_CLI, escapes=escapes)}-a{_SEP}"),
         # A JSON tab after a continuation means the value is on the next line
         # (``mysql -p`` prompts). The tab is only rejected after a continuation,
         # so a plain attached password that starts with ``\t`` is still a value
         # (gptme/gptme-contrib#3711).
-        rf"|{_MYSQL}{_same_command(_MYSQL, escapes=escapes)}-p(?:"
-        rf"(?:(?:{_CONT_PLAIN}|{_CONT_JSON})(?:{_CONT_PLAIN}|{_CONT_JSON})*+(?!\\t)"
-        rf"|(?!(?:{_CONT_PLAIN}|{_CONT_JSON}))(?=\S))))"
-    )
+        (
+            _MYSQL,
+            rf"{_same_command(_MYSQL, escapes=escapes)}-p(?:"
+            rf"(?:(?:{_CONT_PLAIN}|{_CONT_JSON})(?:{_CONT_PLAIN}|{_CONT_JSON})*+(?!\\t)"
+            rf"|(?!(?:{_CONT_PLAIN}|{_CONT_JSON}))(?=\S)))",
+        ),
+    ]
 
 
 _CURL_USER_FLAG = (
@@ -298,6 +307,25 @@ _LITERAL_IN_SUBST_RE = re.compile(
 _CLI_PROSE_VALUE_RE = re.compile(r"[A-Z][A-Z_]{0,19}|[a-z]{1,12}[.,;:!?)]*")
 
 
+# For each command pattern: ``(name, the same command continued)`` pairs. A
+# command may repeat its flag (``-u a:x -u b:y``) and uses the last one, but only
+# the first has the command name in front of it.
+_CONTINUED: dict[re.Pattern[str], list[tuple[re.Pattern[str], re.Pattern[str]]]] = {}
+
+
+def _command_flag(
+    flags: list[tuple[str, str]], value: str, options: int = 0
+) -> re.Pattern[str]:
+    regex = re.compile(
+        "(?:" + "|".join(name + rest for name, rest in flags) + ")" + value, options
+    )
+    _CONTINUED[regex] = [
+        (re.compile(name, options), re.compile(rest + value, options))
+        for name, rest in flags
+    ]
+    return regex
+
+
 CLI_FLAG_REGEXES = [
     re.compile(_LONG_FLAG + _CLI_WORD, re.IGNORECASE),
     re.compile(_LONG_FLAG + _CLI_WORD_JQ, re.IGNORECASE),
@@ -307,14 +335,43 @@ CLI_FLAG_REGEXES = [
     # password may carry quoted fragments (``pa"ss"``). ``(?!//)`` keeps the
     # scheme colon out: ``curl -u https://example.com`` is a URL argument, not
     # a credential, and masking ``//example.com`` failed closed on public URLs.
-    # ``--next`` starts another transfer on the same curl line, so a second
-    # ``-u`` after it has no command name left for finditer; match it too.
-    re.compile(_CURL + _same_command(_CURL) + _CURL_USER_FLAG, re.IGNORECASE),
-    re.compile(_NEXT + _same_command(_NEXT) + _CURL_USER_FLAG, re.IGNORECASE),
-    re.compile(_short_flag(escapes=True) + _CLI_WORD),
-    re.compile(_short_flag(escapes=True) + _CLI_WORD_JQ),
-    re.compile(_short_flag() + _CLI_VALUE),
+    # ``--next`` starts another transfer on the same curl line.
+    _command_flag([(_CURL, _same_command(_CURL))], _CURL_USER_FLAG, re.IGNORECASE),
+    _command_flag([(_NEXT, _same_command(_NEXT))], _CURL_USER_FLAG, re.IGNORECASE),
+    _command_flag(_short_flags(escapes=True), _CLI_WORD),
+    _command_flag(_short_flags(escapes=True), _CLI_WORD_JQ),
+    _command_flag(_short_flags(), _CLI_VALUE),
 ]
+
+
+def find_cli_flags(regex: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """``regex.finditer(text)``, plus repeats of the flag in the same command.
+
+    A repeat may stand behind another command (``-p a -u "$(mysql -pb)" -p c``),
+    so the search goes on after the first match, not after the last repeat.
+    """
+    seen: set[int] = set()
+    for match in regex.finditer(text):
+        if match.start("value") in seen:
+            continue
+        yield match
+        for name, continued in _CONTINUED.get(regex, ()):
+            if not name.match(text, match.start()):
+                continue
+            while True:
+                pos = match.end()
+                # curl's pattern stops before the closing quote, which must not
+                # be read as the start of the next quoted word.
+                quote = match.groupdict().get("quote")
+                if quote and pos == match.end("value") and text.startswith(quote, pos):
+                    pos += len(quote)
+                repeat = continued.match(text, pos)
+                if repeat is None or repeat.start("value") in seen:
+                    break
+                match = repeat
+                seen.add(match.start("value"))
+                yield match
+            break
 
 
 def caps_at_high(match: re.Match[str]) -> bool:

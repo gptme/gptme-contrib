@@ -68,6 +68,10 @@ class _StaleToolOutput(RuntimeError):
 
 # response.create metadata key that identifies a typed message's own reply.
 _TYPED_RESPONSE_KEY = "typed_message"
+# Noise the provider took for speech may get no reply. A message waiting for the
+# caller to finish goes ahead after this long.
+_CALLER_TURN_TIMEOUT_SECONDS = 60.0
+
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
 # OpenAI's model catalog currently markets `gpt-realtime-2`, while the
 # Realtime API reference may still enumerate the older generic alias instead.
@@ -513,6 +517,9 @@ class OpenAIRealtimeClient:
         self.on_user_transcript = on_user_transcript
         self.on_function_call = on_function_call
         self.on_speech_started = on_speech_started
+        # Unlike a response-scoped interruption flag, this never resets when
+        # the next response starts while a tool is awaiting a late transcript.
+        self.caller_speech_generation = 0
         self._turn_starts: dict[tuple[str, str | None], str] = {}
         self.latency_trace = latency_trace
         # Invoked once (with a short reason) when the provider rejects the
@@ -537,6 +544,9 @@ class OpenAIRealtimeClient:
         # Set between response.done and the next response.created.
         self._response_idle = asyncio.Event()
         self._response_idle.set()
+        # Clear from the caller's speech until a reply to it starts.
+        self._turn_settled = asyncio.Event()
+        self._turn_settled.set()
         self._response_requested = False
         # Set on response.created; lets a typed message wait for its own reply
         # to be acknowledged before the next one is allowed through.
@@ -573,6 +583,9 @@ class OpenAIRealtimeClient:
         # Set this on pre-warmed sessions; call activate_session() once the
         # call-side WebSocket is ready to receive audio.
         self._hold_initial_response = hold_initial_response
+        # Awaited before a tool call is handled, while a session prepared ahead
+        # of its call has no tool handler yet.
+        self.before_function_call: Callable[[], Awaitable[None]] | None = None
 
     def _get_ws_url(self) -> str:
         """WebSocket URL for this provider (override in subclasses)."""
@@ -875,6 +888,9 @@ class OpenAIRealtimeClient:
         self._tool_response_lock = asyncio.Lock()
         self._response_idle = asyncio.Event()
         self._response_idle.set()
+        # Clear from the caller's speech until a reply to it starts.
+        self._turn_settled = asyncio.Event()
+        self._turn_settled.set()
         self._response_started = asyncio.Event()
         self._typed_response_tag = None
         self.session_error = None
@@ -939,6 +955,8 @@ class OpenAIRealtimeClient:
                 }
             },
         )
+        # Caller words, like speech: they end any waiting hangup check.
+        self.caller_speech_generation += 1
         await self._send_event("response.create", {})
 
     @property
@@ -977,6 +995,9 @@ class OpenAIRealtimeClient:
         # The provider has the message now: record it before anything that
         # waits (cancels, the reply acknowledgement), so it can't be ordered
         # after its own answer or lost to a teardown cancel.
+        # Typed words are caller words: they end any waiting hangup check the
+        # same way speech does.
+        self.caller_speech_generation += 1
         if on_delivered is not None:
             on_delivered()
         # A reply can start while the item is sent (e.g. for an injected
@@ -1046,7 +1067,11 @@ class OpenAIRealtimeClient:
             try:
                 await asyncio.wait_for(self._response_idle.wait(), wait)
             except asyncio.TimeoutError:
-                continue
+                if wait == remaining:
+                    # That was all the time there was. The timer can fire just
+                    # before the deadline (uvloop rounds to milliseconds), and
+                    # going by the clock would then send a burst of cancels.
+                    deadline = loop.time()
         return cancelled
 
     async def wait_until_ready(self, timeout: float | None = None) -> None:
@@ -1069,35 +1094,112 @@ class OpenAIRealtimeClient:
                 f"Realtime session configuration was rejected: {self.session_error}"
             )
 
-    async def inject_message(self, text: str) -> None:
+    async def inject_message(
+        self,
+        text: str,
+        *,
+        label: str = "Subagent result",
+        wait_until_idle: bool = False,
+        on_send: Callable[[], None] | None = None,
+        abandon: Callable[[], bool] | None = None,
+    ) -> bool:
         """Inject a message into the conversation and trigger a response.
 
-        Used to deliver async subagent results back into the voice conversation.
+        Used to deliver async subagent results, and scheduled requests for the
+        caller, into the voice conversation. ``label`` names the source.
+        With ``wait_until_idle`` the session is configured and greeted, a caller
+        who is speaking is answered, and a reply under way is finished first: the
+        provider would reject a second ``response.create`` and leave the message
+        unanswered. ``on_send`` is
+        called when the message is handed to the session. ``abandon`` is asked
+        after each wait: a farewell that ends in a hangup finishes without a
+        follow-up reply, and nothing may be said after it.
+
+        Returns whether a reply was requested. Without one the message may
+        still be in the conversation (``on_send`` was called).
         """
-        logger.info(f"Injecting message: {text[:100]}...")
         # A subagent task spawned from a tool callback inherits that tool's
         # socket binding. Its result is a new user message for the current
         # connection, not output for the old call, so it is not stale.
         token = _TOOL_TASK_SOCKET.set(None)
         try:
-            await self._send_event(
-                "conversation.item.create",
-                {
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": f"[Subagent result]: {text}",
-                            }
-                        ],
-                    }
-                },
-            )
+            if wait_until_idle:
+                return await self._inject_when_idle(text, label, on_send, abandon)
+            await self._send_injected(text, label, on_send)
             await self._send_event("response.create", {})
+            return True
         finally:
             _TOOL_TASK_SOCKET.reset(token)
+
+    async def _inject_when_idle(
+        self,
+        text: str,
+        label: str,
+        on_send: Callable[[], None] | None,
+        abandon: Callable[[], bool] | None,
+    ) -> bool:
+        await self.wait_until_ready()
+        sent = False
+        while True:
+            # Outside the lock: a tool's reply must not wait for the caller.
+            answered = await self._wait_turn_settled()
+            if sent and answered:
+                # The caller spoke once the message was in the conversation, and
+                # the provider replied to that by itself.
+                return True
+            async with self._tool_response_lock:
+                await self._wait_response_idle()
+                # The call ended, or is about to, while this waited its turn.
+                if self._closing or (abandon is not None and abandon()):
+                    return False
+                if not self._turn_settled.is_set():
+                    continue
+                if not sent:
+                    await self._send_injected(text, label, on_send)
+                    sent = True
+                    # A reply, or the caller, can start while the item is sent.
+                    await self._wait_response_idle()
+                    if self._closing or (abandon is not None and abandon()):
+                        return False
+                    if not self._turn_settled.is_set():
+                        continue
+                await self._send_event("response.create", {})
+                return True
+
+    async def _wait_turn_settled(self) -> bool:
+        """Wait until the caller's current turn has a reply.
+
+        False if none came in time: noise can count as speech and get no reply.
+        """
+        try:
+            await asyncio.wait_for(
+                self._turn_settled.wait(), _CALLER_TURN_TIMEOUT_SECONDS
+            )
+        except asyncio.TimeoutError:
+            self._turn_settled.set()
+            return False
+        return True
+
+    async def _wait_response_idle(self) -> None:
+        while not self._response_idle.is_set():
+            await self._response_idle.wait()
+
+    async def _send_injected(
+        self, text: str, label: str, on_send: Callable[[], None] | None
+    ) -> None:
+        logger.info(f"Injecting message: {text[:100]}...")
+        if on_send is not None:
+            on_send()
+        await self._send_event(
+            "conversation.item.create",
+            {
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"[{label}]: {text}"}],
+                }
+            },
+        )
 
     @staticmethod
     def _should_auto_respond_after_function_output(name: str, result: Any) -> bool:
@@ -1355,11 +1457,14 @@ class OpenAIRealtimeClient:
             return
 
         logger.info("%s received — marking session ready", event_type)
-        self._session_ready.set()
-        if self._session_settled is not None:
-            self._session_settled.set()
-        await self._flush_pending_audio()
-        await self._send_initial_response_if_needed()
+        # The greeting goes first: a request waiting for this session (see
+        # inject_message) needs the same lock before it may ask for a reply.
+        async with self._tool_response_lock:
+            self._session_ready.set()
+            if self._session_settled is not None:
+                self._session_settled.set()
+            await self._flush_pending_audio()
+            await self._send_initial_response_if_needed()
 
     async def _send_initial_response_if_needed(self) -> None:
         """Trigger a one-shot startup response once the provider session is ready."""
@@ -1647,6 +1752,8 @@ class OpenAIRealtimeClient:
 
         # VAD events
         elif event_type == "input_audio_buffer.speech_started":
+            self.caller_speech_generation += 1
+            self._turn_settled.clear()
             logger.debug("Speech detected")
             if self.on_speech_started:
                 await self._call_callback(self.on_speech_started)
@@ -1670,6 +1777,7 @@ class OpenAIRealtimeClient:
             self._reply_audio_bytes = 0
             self._reply_budget_cancelled = False
             self._response_requested = False
+            self._turn_settled.set()
             self._response_idle.clear()
             if self._typed_response_tag in (None, _typed_response_tag(event)):
                 self._response_started.set()
@@ -1697,6 +1805,8 @@ class OpenAIRealtimeClient:
             "response.function_call",
             "response.function_call_arguments.done",
         ):
+            if self.before_function_call is not None:
+                await self.before_function_call()
             if self.on_function_call:
                 call_id = event.get("call_id", "")
                 name = event.get("name", "")
@@ -1747,8 +1857,7 @@ class OpenAIRealtimeClient:
                     # originating response.done. Serialize reply requests and
                     # wait for the preceding reply to finish before each send.
                     async with self._tool_response_lock:
-                        while not self._response_idle.is_set():
-                            await self._response_idle.wait()
+                        await self._wait_response_idle()
                         # The call may have ended while this waited its turn.
                         if not self._closing:
                             await self._send_event("response.create", {})

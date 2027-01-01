@@ -113,7 +113,27 @@ def _get_session_pid() -> int:
     return 0
 
 
-def _get_agent_id() -> str:
+def _get_agent_name(workspace: Path) -> str:
+    """Name of the agent this workspace belongs to, as a claim-id prefix.
+
+    ``[agent].name`` in the workspace ``gptme.toml``, then ``AGENT_NAME``, then
+    the neutral ``agent``. The workspace comes first because the variable can be
+    inherited from another agent's process. An inherited ``AGENT_WORKSPACE`` or
+    ``BOB_WORKSPACE`` still decides which workspace is read.
+    """
+    try:
+        import tomllib  # Python 3.11+
+
+        config = tomllib.loads((workspace / "gptme.toml").read_text(encoding="utf-8"))
+        name = str(config["agent"]["name"])
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        name = ""
+    if not name.strip():
+        name = os.environ.get("AGENT_NAME", "")
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "agent"
+
+
+def _get_agent_id(workspace: Path | None = None) -> str:
     """Push-claim identity: explicit agent id, then the launcher's claim owner.
 
     Without the claim owner, a session that claimed its branch under that
@@ -128,7 +148,8 @@ def _get_agent_id() -> str:
             or os.environ.get("BOB_AMBIENT_HARNESS")
             or "agent"
         )
-        return f"bob-autonomous-{harness}-{session_id}"
+        name = _get_agent_name(workspace or _get_brain_root())
+        return f"{name}-autonomous-{harness}-{session_id}"
     return ""
 
 
@@ -552,7 +573,7 @@ def run_push_guard(
     sid = session_id if session_id is not None else _get_session_id()
     if not sid:
         return 0
-    aid = agent_id if agent_id is not None else _get_agent_id()
+    aid = agent_id if agent_id is not None else _get_agent_id(_brain_root)
     if not aid:
         return 0
     # Git supplies the actual push destination as pre-push argv[2]. Falling

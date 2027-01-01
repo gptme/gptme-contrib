@@ -4,6 +4,9 @@ The guard denies a pipeline that can hide a failed verification or work claim
 before a later publication. It uses a fail-closed grammar (benign-producer
 allowlist, word-level publication detection, literal foreground pipefail) and
 refuses relevant input outside it. These tests pin that boundary.
+
+They cover the local checker, which is the fallback when no installed gptme can
+judge the command: test_verify_pipe_guard_shared_engine.py covers the delegation.
 """
 
 from __future__ import annotations
@@ -35,6 +38,10 @@ def _load_guard() -> Any:
 
 
 guard = _load_guard()
+guard._shared_evaluate = lambda command, cwd: (
+    False,
+    None,
+)  # whatever is installed here
 MASKED = guard.MASKED_REASON
 UNSUPPORTED = guard.UNSUPPORTED_REASON
 
@@ -433,6 +440,7 @@ def _run_hook(stdin_text: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         cwd=cwd,
+        env={"PATH": str(cwd)},  # no gptme-util: the fallback decides
         timeout=30,
         check=False,
     )

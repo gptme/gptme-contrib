@@ -47,6 +47,15 @@ def _run_git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedPr
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
 
 
+def _remote_and_ref(base_branch: str, workspace: Path) -> tuple[str, str]:
+    """Split a base like ``origin/release/2.0`` into remote and branch to fetch."""
+    name = base_branch.removeprefix("refs/remotes/")
+    for remote in _run_git(["remote"], cwd=workspace).stdout.splitlines():
+        if name.startswith(f"{remote}/"):
+            return remote, name.removeprefix(f"{remote}/")
+    return "origin", base_branch.removeprefix("refs/heads/")
+
+
 def create_worktree(
     task_id: str,
     branch_name: str | None = None,
@@ -89,12 +98,8 @@ def create_worktree(
             status="active",
         )
 
-    # Fetch latest from origin to ensure base_branch is up to date
-    # Extract the ref to fetch from base_branch (e.g. "origin/master" -> "master")
-    # FIX #1: Use split("/")[-1] to get the last component correctly
-    # Handles "refs/heads/main" -> "main" (was incorrectly producing "heads/main")
-    fetch_ref = base_branch.split("/")[-1] if "/" in base_branch else base_branch
-    result = _run_git(["fetch", "origin", fetch_ref], cwd=workspace)
+    # Fetch so that base_branch is up to date
+    result = _run_git(["fetch", *_remote_and_ref(base_branch, workspace)], cwd=workspace)
     if result.returncode != 0:
         logger.warning(f"Failed to fetch: {result.stderr}")
 
@@ -239,9 +244,8 @@ def create_pr_from_worktree(
         return None
 
     # Create PR using gh CLI
-    cmd = ["gh", "pr", "create", "--title", title]
-    if body:
-        cmd.extend(["--body", body])
+    # Without a terminal, gh refuses to run if --body is missing
+    cmd = ["gh", "pr", "create", "--title", title, "--body", body or ""]
     if draft:
         cmd.append("--draft")
 
@@ -257,6 +261,21 @@ def create_pr_from_worktree(
     return pr_url
 
 
+def _operation_in_progress(workspace: Path) -> str | None:
+    """Name the unfinished git operation in this checkout, if there is one."""
+    for name, operation in (
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+    ):
+        path = _run_git(["rev-parse", "--git-path", name], cwd=workspace).stdout.strip()
+        if path and (workspace / path).exists():
+            return operation
+    return None
+
+
 def merge_worktree(
     worktree_path: Path,
     target_branch: str = "master",
@@ -266,6 +285,7 @@ def merge_worktree(
     """Merge a worktree branch into target branch (for local swarm work).
 
     This is used when work should be merged locally rather than via PR.
+    The checkout ends up on the branch it was on before.
 
     Args:
         worktree_path: Path to the worktree
@@ -274,10 +294,21 @@ def merge_worktree(
         delete_after_merge: If True, remove worktree after merge
 
     Returns:
-        True if successful, False otherwise
+        True if merged, False otherwise.
+
+    Raises:
+        RuntimeError: If cleanup or restoring the original checkout fails.
+            The message states whether the merge itself succeeded.
     """
     if workspace is None:
         workspace = Path.cwd()
+    # "." means the worktree here, but the main checkout to `git worktree remove`
+    worktree_path = worktree_path.resolve()
+    if workspace.resolve() == worktree_path:
+        # Run from inside the worktree: merge in the main checkout, listed first
+        worktrees = list_worktrees(workspace)
+        if worktrees:
+            workspace = Path(worktrees[0]["path"])
 
     # Get the worktree branch name
     result = _run_git(["branch", "--show-current"], cwd=worktree_path)
@@ -293,28 +324,75 @@ def merge_worktree(
         logger.error("Worktree has uncommitted changes. Commit or stash first.")
         return False
 
+    operation = _operation_in_progress(workspace)
+    if operation is not None:
+        logger.error(f"A {operation} is in progress in {workspace}. Finish or abort it first.")
+        return False
+
+    # Where to return to: a branch, or a commit if HEAD is detached
+    original = _run_git(["branch", "--show-current"], cwd=workspace).stdout.strip()
+    if not original:
+        original = _run_git(["rev-parse", "HEAD"], cwd=workspace).stdout.strip()
+
     # Switch to main workspace and merge
     result = _run_git(["checkout", target_branch], cwd=workspace)
     if result.returncode != 0:
         logger.error(f"Failed to checkout {target_branch}: {result.stderr}")
         return False
 
-    result = _run_git(["merge", branch, "--no-ff", "-m", f"Merge branch '{branch}'"], cwd=workspace)
-    if result.returncode != 0:
-        logger.error(f"Merge failed (conflict?): {result.stderr}")
-        # Abort the merge
-        _run_git(["merge", "--abort"], cwd=workspace)
-        return False
+    merged = False
+    restore_checkout = True
+    failure = None
+    try:
+        result = _run_git(
+            ["merge", branch, "--no-ff", "-m", f"Merge branch '{branch}'"], cwd=workspace
+        )
+        if result.returncode != 0:
+            logger.error(f"Merge failed (conflict?): {result.stderr}{result.stdout}")
+            # Refusals before a merge starts have nothing to abort.
+            if _operation_in_progress(workspace) != "merge":
+                return False
+            # If abort fails, leave the checkout untouched for manual recovery.
+            result = _run_git(["merge", "--abort"], cwd=workspace)
+            if result.returncode != 0:
+                restore_checkout = False
+                raise RuntimeError(
+                    f"Not merged: could not abort the merge: {result.stderr}. "
+                    f"Checkout left on {target_branch} for recovery."
+                )
+            return False
 
-    logger.info(f"Merged {branch} into {target_branch}")
+        merged = True
+        logger.info(f"Merged {branch} into {target_branch}")
 
-    # Optionally remove the worktree
-    if delete_after_merge:
-        remove_worktree(worktree_path, workspace=workspace)
-        # Also delete the branch
-        _run_git(["branch", "-d", branch], cwd=workspace)
+        # Optionally remove the worktree, and then its branch. While the target is
+        # checked out: `branch -d` refuses a branch that HEAD does not contain.
+        if delete_after_merge:
+            if not remove_worktree(worktree_path, workspace=workspace):
+                raise RuntimeError(
+                    f"Merged worktree into {target_branch}, but the worktree "
+                    "could not be removed (reason above). The branch was kept."
+                )
+            result = _run_git(["branch", "-d", branch], cwd=workspace)
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"Merged worktree into {target_branch}, but the branch {branch} "
+                    f"could not be deleted: {result.stderr}"
+                )
 
-    return True
+        return True
+    except RuntimeError as error:
+        failure = str(error)
+        raise
+    finally:
+        if restore_checkout and original != target_branch:
+            result = _run_git(["checkout", original], cwd=workspace)
+            if result.returncode != 0:
+                outcome = f"Merged worktree into {target_branch}" if merged else "Not merged"
+                detail = f"could not return to {original}: {result.stderr}"
+                raise RuntimeError(
+                    f"{failure}\nAdditionally, {detail}" if failure else f"{outcome}, but {detail}"
+                )
 
 
 # FIX #3 & #4: Add base_branch parameter to get_worktree_status()
@@ -345,7 +423,7 @@ def get_worktree_status(worktree_path: Path, base_branch: str = "origin/master")
     result = _run_git(["status", "--porcelain"], cwd=worktree_path)
     if result.returncode == 0 and result.stdout.strip():
         status["uncommitted_changes"] = True
-        status["files_changed"] = [line[3:] for line in result.stdout.strip().split("\n") if line]
+        status["files_changed"] = [line[3:] for line in result.stdout.splitlines()]
 
     # Count commits ahead of base_branch (FIX: use base_branch parameter instead of hard-coded origin/master)
     result = _run_git(["rev-list", "--count", f"{base_branch}..HEAD"], cwd=worktree_path)

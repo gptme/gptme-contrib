@@ -1,9 +1,36 @@
 """Token storage utilities for managing authentication tokens in .env files."""
 
+import logging
+import re
 import shutil
 import tempfile
 from pathlib import Path
 from typing import List
+
+logger = logging.getLogger(__name__)
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Characters tokens are made of. The .env file is also read by shells with
+# ``source``, so quotes, ``$``, backticks, ``; & | < >``, spaces and line breaks
+# stay out: they would start a command, a new assignment or an expansion. A shell
+# also turns ``~`` into a home directory at the start of a value and after ``:``.
+_ENV_VALUE = re.compile(r"(?!~)(?:(?!:~)[A-Za-z0-9._~+/=:,@%-])*")
+
+
+def _env_assignment(token_name: str, token_value: str) -> str | None:
+    """Return the .env line for a token, or None if it is not one plain assignment.
+
+    Token values come from a server response, so they must not be able to change
+    other variables or expand them (``${NAME}``) when the file is read back.
+    """
+    if not _ENV_NAME.fullmatch(token_name):
+        logger.warning("Not saving to .env: invalid variable name %r", token_name)
+        return None
+    value = str(token_value)
+    if not _ENV_VALUE.fullmatch(value):
+        logger.warning("Not saving to .env: %s has characters no token uses", token_name)
+        return None
+    return f"{token_name}={value}\n"
 
 
 def _read_env_lines(env_path: Path) -> List[str]:
@@ -67,41 +94,7 @@ def save_token_to_env(
         >>> save_token_to_env("TWITTER_TOKEN", "abc123")
         True
     """
-    # Find .env file if not provided
-    if env_path is None:
-        try:
-            from dotenv import find_dotenv
-        except ImportError:
-            raise ImportError(
-                "python-dotenv is required when env_path is not provided. "
-                "Install it with: pip install gptmail[oauth]"
-            ) from None
-        env_path_str = find_dotenv()
-        if not env_path_str:
-            return False
-        env_path = Path(env_path_str)
-
-    # Read existing content
-    env_lines = _read_env_lines(env_path)
-
-    # Find existing token line
-    token_line_idx = _find_token_line_index(env_lines, token_name)
-
-    # Prepare new token line
-    new_token_line = f"{token_name}={token_value}\n"
-
-    # Update or append
-    if token_line_idx is not None:
-        env_lines[token_line_idx] = new_token_line
-    else:
-        # Append new token with optional comment
-        if comment:
-            env_lines.extend(["\n", f"# {comment}\n", new_token_line])
-        else:
-            env_lines.append(new_token_line)
-
-    # Write atomically
-    return _write_env_atomically(env_path, env_lines)
+    return save_tokens_to_env({token_name: token_value}, env_path=env_path, comment=comment)
 
 
 def save_tokens_to_env(
@@ -120,8 +113,19 @@ def save_tokens_to_env(
         comment: Optional comment for newly appended tokens
 
     Returns:
-        True if successful, False otherwise
+        True if successful, False otherwise. Nothing is written if any name,
+        value or comment could add further lines to the file.
     """
+    new_lines: dict[str, str] = {}
+    for token_name, token_value in tokens.items():
+        line = _env_assignment(token_name, token_value)
+        if line is None:
+            return False
+        new_lines[token_name] = line
+    if comment and not comment.isprintable():
+        logger.warning("Not saving to .env: the comment is not a single line")
+        return False
+
     if env_path is None:
         try:
             from dotenv import find_dotenv
@@ -137,9 +141,8 @@ def save_tokens_to_env(
 
     env_lines = _read_env_lines(env_path)
 
-    for token_name, token_value in tokens.items():
+    for token_name, new_token_line in new_lines.items():
         token_line_idx = _find_token_line_index(env_lines, token_name)
-        new_token_line = f"{token_name}={token_value}\n"
 
         if token_line_idx is not None:
             env_lines[token_line_idx] = new_token_line

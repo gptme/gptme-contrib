@@ -250,11 +250,11 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 | `status [--compact\|--full] [--summary] [--issues] [--json] [--github]` | Overview grouped by state. Tasks default to `--compact` (backlog/todo/active/ready_for_review); `--full` includes all task states. Both retain the five-item backlog preview and any pool filters. Use `list --limit 0` or `status --json` to enumerate every matching task. Other types (`--type` / `--all`, including `tweets` and `email`) default to full output. `--json` always includes every state. |
 | `list [--sort state\|date\|name\|completion] [--active-only] [--context @tag] [--json\|--jsonl]` | Table of tasks. |
 | `ready [--state ...] [--json\|--jsonl] [--skip-claimed] [--use-cache]` | All unblocked tasks. `--state` takes `backlog`, `todo`, `active`, `ready_for_review`, `someday`, `draft`, `both` (the default: backlog+todo+active) or `actionable`. |
-| `next [--limit N] [--order priority\|unblock] [--json]` | The highest-priority ready task, or a simulated sequence of N tasks (see [more pages](#more-pages)). |
+| `next [--limit N] [--order priority\|unblock] [--skip-claimed] [--json]` | The highest-priority ready task, or a simulated sequence of N tasks (see [more pages](#more-pages)). |
 | `show <id> [--render]` | One task's metadata and body. |
 | `browse [--all] [--state S] [--project P] [--no-fzf]` | Interactive browser (fzf, or a pager). |
 | `tags [--state S] [--list] [TAG...]` | Tag counts; `--list` also lists the tasks under each tag. |
-| `stale [--days 30] [--state active\|backlog\|waiting\|all]` | Tasks not modified recently. |
+| `stale [--days 30] [--state active\|...\|open\|all]` | Tasks without a change (git commit, `modified`, or the mtime of a file with uncommitted edits) for that long. `--state open` covers every unfinished state. Only reports. |
 | `effective <id>` / `explain <id>` | Why a task is or isn't ready: its effective state, and each readiness filter in turn. |
 | `plan <id>` | What finishing this task would unblock. |
 
@@ -290,7 +290,7 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 |---------|--------------|
 | `fetch [--all] [URL...]` | Cache issue/PR states in `state/issue-cache.json`. `ready`, `next` and `sync` read the cache with `--use-cache`. |
 | `sync [--update] [--light\|--full] [--changes-only]` | Compare task states with their linked GitHub issues and optionally update the tasks. |
-| `import --source github --repo owner/repo [--label L] [--assignee me]` / `import --source linear --team KEY` | Create placeholder tasks from issues. Issues that already have a task are skipped. |
+| `import --source github --repo owner/repo [--label L] [--assignee me]` / `import --source linear --team KEY` | Create placeholder tasks from issues. Issues that already have a task, live or archived, are skipped. |
 | `check-waiting [--fix]` / `watch [--interval 300] [--once]` | Resolve structured `waiting_for:` conditions, once or as a loop. |
 | `generate-queue [--workspace .] [--github-username U] [--user U]` | Write `state/queue-generated.md`: the 5 top high/urgent tasks plus high/urgent GitHub issues (`priority:high` / `priority:urgent` labels). |
 

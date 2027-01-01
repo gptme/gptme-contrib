@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -616,6 +616,58 @@ def test_claude_usage_reads_cache(tmp_path):
     cache.write_text(json.dumps({"seven_day": {"utilization": 0.4}}))
     r = read_pool_usage("claude-usage", {"usage_cache": str(cache)})
     assert r.used == 0.4 and r.source == "claude-usage:cache" and r.age_s is not None
+
+
+def _iso(seconds_from_now: float) -> str:
+    return datetime.fromtimestamp(
+        time.time() + seconds_from_now, timezone.utc
+    ).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("reset", "from_cache", "from_command"),
+    [
+        # The cache file is 1200 s old. A command need not have written it, so
+        # only ``resets_at`` can date a command's output.
+        ({"resets_in_seconds": 60}, None, 0.99),
+        ({"resets_in_seconds": 1260}, 0.99, 0.99),
+        ({"resets_in_seconds": 100000, "resets_at": _iso(-1140)}, None, None),
+        ({"resets_in_seconds": 60, "resets_at": _iso(3600)}, 0.99, 0.99),
+        ({"resets_in_seconds": 60, "resets_at": "Fri, 9am"}, None, 0.99),
+        ({"resets_in_seconds": None}, 0.99, 0.99),
+    ],
+)
+@pytest.mark.parametrize("via_command", [False, True], ids=["cache", "command"])
+def test_claude_usage_from_before_the_weekly_reset_is_unknown(
+    tmp_path, reset, from_cache, from_command, via_command
+):
+    used = from_command if via_command else from_cache
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"seven_day": {"utilization": 0.99, **reset}}))
+    written = time.time() - 1200
+    os.utime(cache, (written, written))
+    options = {"usage_cache": str(cache)}
+    if via_command:
+        options["usage_command"] = ["cat", str(cache)]
+    r = read_pool_usage("claude-usage", options)
+    assert r.used == used
+    if used is None:
+        assert r.note == "usage is from before the weekly reset"
+        assert (r.pace_gap, r.elapsed) == (None, None)
+
+
+def test_claude_usage_pace_and_elapsed_count_from_now(tmp_path):
+    cache = tmp_path / "cache.json"
+    half = 302400
+    cache.write_text(
+        json.dumps(
+            {"seven_day": {"utilization": 0.4, "resets_in_seconds": half + 1200}}
+        )
+    )
+    written = time.time() - 1200
+    os.utime(cache, (written, written))
+    r = read_pool_usage("claude-usage", {"usage_cache": str(cache)})
+    assert r.elapsed == pytest.approx(0.5, abs=2e-4)
 
 
 def test_claude_usage_stale_cache_is_unknown(tmp_path):

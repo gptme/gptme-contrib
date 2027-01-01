@@ -186,6 +186,8 @@ class GPTLiveClient(OpenAIRealtimeClient):
     WS_URL = "wss://api.openai.com/v1/live/sessions"
     # session.started is translated to session.updated.
     _SESSION_READY_EVENTS = frozenset({"session.updated"})
+    # It produces no output, not even a requested greeting, while no audio comes in.
+    NEEDS_INPUT_TO_SPEAK = True
 
     def __init__(
         self,
@@ -551,6 +553,12 @@ class GPTLiveClient(OpenAIRealtimeClient):
             )
         if started:
             self._response_started.set()  # a typed message waits for its reply
+            # The base class waits for ``_response_idle`` after a reply starts;
+            # that is not kept here. A message handed over during a reply would
+            # be counted as not covered by it, so the turn ends with the reply.
+            self._turn_settled.clear()
+        else:
+            self._turn_settled.set()
         callback = self.on_response_start if started else self.on_response_end
         if callback:
             await self._call_callback(callback)

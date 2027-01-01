@@ -43,6 +43,7 @@ import re
 import subprocess
 import sys
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from email import message_from_bytes
 from email.errors import HeaderParseError
@@ -64,7 +65,7 @@ from typing import Any, Dict, NamedTuple, Tuple
 
 import markdown
 
-from gptmail.body_parts import body_parts, mime_digest
+from gptmail.body_parts import body_parts, carries_more_than_text, is_attached, mime_digest
 from gptmail.communication_utils.outbound_redact import guard_outbound
 from gptmail.communication_utils.private_io import open_private, write_private_text
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
@@ -81,8 +82,17 @@ from gptmail.dedup import (
     _strip_send_audit,
 )
 from gptmail.from_header import single_sender
+from gptmail.mail_text import (
+    add_notes,
+    BODY_TYPE_HEADER,
+    as_mime,
+    not_stored_notes,
+    widen_nested_lists,
+    without_notes,
+)
 from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
 from gptmail.message_ids import bare_message_id, header_message_ids
+from gptmail.recipient_match import recipients_among
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +160,11 @@ _ENVELOPE_RECIPIENT_HEADERS = (
     "X-Envelope-To",
 )
 
+# A message can carry several of these, one per recipient or delivery hop, and
+# every value is a recipient.
+_RECIPIENT_HEADERS = ("To", "Cc", "Bcc", *_ENVELOPE_RECIPIENT_HEADERS)
+_CANONICAL_RECIPIENT_HEADER = {name.lower(): name for name in _RECIPIENT_HEADERS}
+
 # Headers preserved when importing a maildir message into markdown. Recipient
 # provenance must survive sync or get_unreplied_emails cannot see a BCC.
 _SYNC_HEADERS = (
@@ -175,6 +190,7 @@ _SYNC_HEADERS = (
 # written by an older version lacks them, so their absence there is no conflict.
 _LATE_SYNC_HEADERS = (
     "X-Gptmail-Mime-Digest",
+    BODY_TYPE_HEADER,
     "Reply-To",
     "Cc",
     "Bcc",
@@ -183,22 +199,38 @@ _LATE_SYNC_HEADERS = (
 )
 
 
+def _joined_to(email_msg: Message) -> str:
+    """The ``To`` value as ``AgentEmail._parse_headers`` reads it from a stored copy."""
+    return ", ".join(v for v in map(_single_line_header, email_msg.get_all("To", [])) if v)
+
+
 def _same_stored_message(stored: str, incoming: str) -> bool:
     """Whether ``incoming`` is the message already stored as ``stored``.
 
     True when they are equal, or differ only by ``_LATE_SYNC_HEADERS`` that
-    ``stored`` lacks entirely. A late header present in both must match.
+    ``stored`` lacks entirely. A late header present in both must match, except
+    that older versions stored only the first value of a repeated recipient header.
     """
     if stored == incoming:
         return True
     stored_head, stored_sep, stored_body = stored.partition("\n\n")
     head, sep, body = incoming.partition("\n\n")
     # Without a separator the header block cannot be told apart from the body.
-    if not (stored_sep and sep) or body != stored_body:
+    if not (stored_sep and sep):
         return False
-    present = {line.partition(":")[0].lower() for line in stored_head.split("\n")}
-    absent = {name.lower() for name in _LATE_SYNC_HEADERS} - present
-    kept = [line for line in head.split("\n") if line.partition(":")[0].lower() not in absent]
+    if body != stored_body:
+        return False
+    stored_names = Counter(line.partition(":")[0].lower() for line in stored_head.split("\n"))
+    absent = {name.lower() for name in _LATE_SYNC_HEADERS} - stored_names.keys()
+    kept = []
+    seen: set[str] = set()
+    for line in head.split("\n"):
+        name = line.partition(":")[0].lower()
+        first_only = name in _CANONICAL_RECIPIENT_HEADER and stored_names[name] == 1
+        if name in absent or (first_only and name in seen):
+            continue
+        seen.add(name)
+        kept.append(line)
     return "\n".join(kept) == stored_head
 
 
@@ -316,6 +348,19 @@ def _single_line_header(value: object) -> str:
     return _HEADER_LINE_BREAK_RE.sub(" ", str(value)).strip()
 
 
+def _outgoing_header(name: str, value: str) -> str:
+    """Return ``value`` without outer line breaks; refuse one with a break inside.
+
+    A draft is text with one header per line, and the last ``To:`` or ``From:``
+    wins when it is read back for sending. Joining the lines instead would hide
+    a wrong recipient, so the caller gets an error.
+    """
+    value = value.strip("\r\n")
+    if _HEADER_LINE_BREAK_RE.search(value):
+        raise ValueError(f"{name} must not contain a line break")
+    return value
+
+
 def _header_values_ci(headers: dict[str, str], names: tuple[str, ...]) -> list[str]:
     """Return header values matching ``names``, case-insensitively."""
     lookup = {key.lower(): value for key, value in headers.items()}
@@ -379,22 +424,8 @@ def quarantined_recipient_hit(headers: dict[str, str]) -> str | None:
     quarantine = {entry.strip().lower() for entry in raw.split(",") if "@" in entry}
     if not quarantine:
         return None
-    names = ("To", "Cc", "Bcc") + _ENVELOPE_RECIPIENT_HEADERS
-    # Parse one value at a time: strict getaddresses returns [("", "")] for the
-    # whole batch when any value miscounts commas, so a malformed Cc would hide
-    # a quarantined To.
-    for value in _header_values_ci(headers, names):
-        addresses = {addr.strip().lower() for _, addr in getaddresses([value]) if addr}
-        if not addresses:
-            # Unparseable value: match its raw text instead, so quarantine sees
-            # at least what inbound_recipient_role's raw-text fallback sees.
-            # Not a blanket quarantine: "undisclosed-recipients:;" parses the
-            # same way and is ordinary Bcc'd mail.
-            addresses = {entry for entry in quarantine if entry in value.lower()}
-        hits = addresses & quarantine
-        if hits:
-            return min(hits)
-    return None
+    hits = recipients_among(_header_values_ci(headers, _RECIPIENT_HEADERS), quarantine)
+    return min(hits, default=None)
 
 
 def fix_list_spacing(markdown_text: str) -> str:
@@ -499,6 +530,40 @@ def fix_list_spacing(markdown_text: str) -> str:
     return "\n".join(result)
 
 
+_NOTIFICATION_SENDER = re.compile(
+    r"(?:^|[._+-])(?:no[-_]?reply|do[-_]?not[-_]?reply)(?:[._+-][^@]*)?@"
+    r"|@(?:[^@]+\.)?(?:no[-_]?reply|do[-_]?not[-_]?reply)\.|^notifications@github\.com$",
+    re.IGNORECASE,
+)
+_NOTIFICATION_SUBJECT = re.compile(
+    r"^\W*new login to .*(?:\bfrom\b|\baccount\W*$)|\baccepted your .*\binvit(?:e|ation)\W*$"
+    # These only as the whole subject: "Password reset page is broken" is a person's.
+    r"|^\W*(?:your )?(?:\w+ ){0,2}(?:security alert|verification code|password reset|account activity"
+    r"|github notifications?)(?: request(?:s|ed)?| is| for your account)?[\W\d_]*$"
+    r"|^\W*automat(?:ed|ic) (?:e-?mail|message|notification)(?:$|[^\w\s])",
+    re.IGNORECASE,
+)
+_REPLY_PREFIX = re.compile(r"\s*(?:re|fwd?|aw|wg|sv|vs)\s*:", re.IGNORECASE)
+_NOTIFICATION_BODY = re.compile(
+    r"\bthis is an automat(?:ed|ic) (?:e-?mail|message|notification)\b"
+    r"|\b(?:sent|comes|generated) from an? (?:no-?reply|unmonitored)\b"
+    r"|\bdo not reply to this (?:e-?mail|message)\b"
+    r"|\byour (?:\w+ ){0,3}verification code is\b",
+    re.IGNORECASE,
+)
+_HTML_TAG = re.compile(r"</?[a-z][^<>]*>", re.IGNORECASE)
+# Where a reply starts to quote: Gmail/Apple attribution (which may wrap onto a
+# second line), Outlook's quoted header block, or a forwarded-message rule. A mail
+# without a plain part is stored as HTML, where a quote is an element.
+_QUOTE_START = re.compile(
+    r"^On [^\n]{4,200}(?:\n[^\n]{1,200})?\bwrote:[ \t]*$"
+    r"|^-{2,} ?(?:Original|Forwarded) message ?-{2,}"
+    r"|^\*?From:\*? [^\n]+\n\*?(?:Sent|Date):"
+    r"|<blockquote\b|<div\b[^>]*\b(?:gmail_quote|gmail_attr|divRplyFwdMsg)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def _part_text(part: EmailMessage) -> str:
     """Text of a MIME part; an unknown or missing charset decodes as UTF-8.
 
@@ -571,6 +636,67 @@ def _body_text(msg: Message) -> str | None:
     if not parts:
         return None
     return "\n".join(_decoded_text(part) for part in parts)
+
+
+def _body_type(msg: Message) -> str:
+    """Type of the text ``_body_text`` keeps; empty when there is none."""
+    types = {part.get_content_type() for part in body_parts(msg)}
+    return "text/html" if "text/html" in types else "text/plain" if types else ""
+
+
+def _stored_body(email_msg: EmailMessage, *, include_notes: bool = True) -> str:
+    """The text to store for a mail: its body, and a line for each part left out."""
+    if email_msg.is_multipart():
+        body = _body_text(email_msg) or ""
+    elif email_msg.get_content_maintype() == "multipart":
+        # A multipart header without its boundary: the parser leaves the whole
+        # mail as text in the payload. Keep that text, it is the mail itself.
+        return _decoded_text(email_msg)
+    elif email_msg.get_content_maintype() == "text" and not is_attached(email_msg):
+        return _part_text(email_msg)
+    else:
+        # The whole mail is one file, such as a PDF from a scanner or a named log
+        # sent as the mail itself; it is a part left out, never the body.
+        body = ""
+    if not include_notes:
+        return body
+    notes = not_stored_notes(email_msg)
+    if "text/html" in (_body_type(email_msg), email_msg.get_content_type()):
+        notes = [html.escape(note, quote=False) for note in notes]
+    return add_notes(body, notes)
+
+
+def _stored_form(email_msg: EmailMessage, *, include_notes: bool = True) -> str:
+    """A mail from a Maildir as the text file to store: decoded headers and body.
+
+    Keeps envelope/Cc/Bcc so a transport-stripped BCC remains attributable.
+    """
+    headers = []
+    for key in _SYNC_HEADERS:
+        if key not in email_msg:
+            continue
+        if key == "Authentication-Results":
+            values = _receiver_auth_results(
+                [_single_line_header(v) for v in email_msg.get_all(key, [])]
+            )
+        elif key == "From":
+            headers.extend(imported_from_headers(email_msg))
+            continue
+        elif key in _RECIPIENT_HEADERS:
+            values = [_single_line_header(v) for v in email_msg.get_all(key, [])]
+        else:
+            values = [_single_line_header(email_msg[key])]
+        headers.extend(f"{key}: {value}" for value in values)
+    # Locally computed, never copied from an incoming header.
+    if digest := mime_digest(email_msg):
+        headers.append(f"X-Gptmail-Mime-Digest: {digest}")
+        # The Content-Type above is the container's; say what the stored text is.
+        if body_type := _body_type(email_msg):
+            headers.append(f"{BODY_TYPE_HEADER}: {body_type}")
+    body = (
+        _stored_body(email_msg, include_notes=include_notes).replace("\0", "").replace("\r\n", "\n")
+    )
+    return "\n".join(headers) + "\n\n" + body
 
 
 def _bare_address(header: str) -> str:
@@ -918,7 +1044,8 @@ class AgentEmail:
                         continue
 
                     # Skip notification-type emails that don't need replies
-                    if self._is_notification_email(subject, content):
+                    body = content.partition("\n\n")[2]
+                    if self._is_notification_email(subject, body, sender):
                         continue
 
                     # Skip if we already replied to this email
@@ -1084,43 +1211,37 @@ class AgentEmail:
 
         return all(_allowed(address) for address in addresses)
 
-    def _is_notification_email(self, subject: str, content: str) -> bool:
+    def _is_notification_email(self, subject: str, body: str, sender: str = "") -> bool:
         """Check if email is a notification that doesn't need a reply.
 
-        Matches against common notification patterns like security alerts,
-        verification codes, GitHub notifications, etc.
+        A person's mail that is taken for a notification is never answered, and
+        nobody is told, so only what a machine says about itself counts: the
+        sender's address, the subject, or a full phrase in the body. A person may
+        well write about a password reset, or quote a no-reply address.
 
         Args:
             subject: The email subject line.
-            content: The full email content.
+            body: The email text, without its headers.
+            sender: The sender's address.
 
         Returns:
             True if the email matches notification patterns, False otherwise.
         """
-        notification_patterns = [
-            r"new login to",
-            r"security alert",
-            r"verification code",
-            r"password reset",
-            r"account activity",
-            r"github.*notification",
-            r"accepted your.*invite",
-            r"no-?reply",
-            r"automated.*message",
-        ]
-
-        subject_lower = subject.lower()
-        # Strip quoted content (lines starting with >) to avoid false positives
-        # from quoted email footers (e.g. GitHub notification links in replies)
-        original_lines = content.split("\n")
-        unquoted_lines = [line for line in original_lines if not line.lstrip().startswith(">")]
-        content_lower = "\n".join(unquoted_lines).lower()
-
-        for pattern in notification_patterns:
-            if re.search(pattern, subject_lower) or re.search(pattern, content_lower):
-                return True
-
-        return False
+        if _NOTIFICATION_SENDER.search(sender):
+            return True
+        # An answer or a forward is a person's, whatever its subject quotes.
+        if not _REPLY_PREFIX.match(subject) and _NOTIFICATION_SUBJECT.search(subject):
+            return True
+        # Our own lines about parts left out repeat file names and forwarded subjects.
+        body = without_notes(body)
+        # Quoted text is somebody else's: lines starting with ">", and everything
+        # below an attribution line or a quoted header block.
+        quote = _QUOTE_START.search(body)
+        own = body[: quote.start()] if quote else body
+        own = "\n".join(line for line in own.split("\n") if not line.lstrip().startswith(">"))
+        # A phrase may hold markup, wrap onto the next line or hold a no-break space.
+        own = html.unescape(_HTML_TAG.sub(" ", own))
+        return bool(_NOTIFICATION_BODY.search(" ".join(own.split())))
 
     def process_unreplied_emails(self, callback_func, folders: list[str] | None = None) -> int:
         """Process unreplied emails with locking to prevent duplicates.
@@ -1265,6 +1386,43 @@ class AgentEmail:
         """Lock making "is this filename taken?" atomic with writing or moving it."""
         return FileLock(self.locks_dir / "message_store.lock")
 
+    def _exported_original(self, filename: str, content: str) -> str | None:
+        """The stored mail that ``content`` is an export of, read back.
+
+        An export describes the decoded text and not the original's format, so the
+        two differ in their headers.
+        """
+        locally_sent = self._load_local_sends()
+        for folder in self._MESSAGE_FOLDERS:
+            path = self.email_dir / folder / filename
+            if path.is_file():
+                stored = path.read_text(encoding="utf-8")
+                _, body = self._markdown_to_email(stored)
+                markdown_body = folder == "drafts" or self._matches_local_send(
+                    locally_sent.get(filename), body
+                )
+                exported = message_from_bytes(
+                    as_mime(stored, markdown_body=markdown_body).encode(),
+                    policy=IMPORT_POLICY,
+                )
+                if _stored_form(exported) == content:
+                    return stored
+        return None
+
+    def _stored_form_for_filing(self, filename: str, email_msg: EmailMessage) -> str:
+        """Keep a legacy copy's body on overlapping deliveries.
+
+        Derive that body from the original MIME, never by stripping note-looking
+        text. Keeping the same body in every folder also keeps archive() safe.
+        The caller holds the message store lock.
+        """
+        legacy = _stored_form(email_msg, include_notes=False)
+        for folder in self._MESSAGE_FOLDERS:
+            path = self.email_dir / folder / filename
+            if path.is_file() and _same_stored_message(path.read_text(encoding="utf-8"), legacy):
+                return legacy
+        return _stored_form(email_msg)
+
     def _conflicts_with_stored(self, filename: str, content: str) -> bool:
         """Whether storing ``content`` would shadow a different stored message.
 
@@ -1301,7 +1459,8 @@ class AgentEmail:
             Message ID of the created draft
 
         Raises:
-            ValueError: If content is empty or invalid
+            ValueError: If content is empty or invalid, or a header value
+                contains a line break
         """
         if not content or not content.strip():
             raise ValueError("Message content cannot be empty")
@@ -1322,10 +1481,10 @@ class AgentEmail:
         # Build headers
         headers = [
             "MIME-Version: 1.0",
-            f"From: {sender}",
-            f"To: {to}",
+            f"From: {_outgoing_header('From', sender)}",
+            f"To: {_outgoing_header('To', to)}",
             f"Date: {format_datetime(now)}",
-            f"Subject: {subject}",
+            f"Subject: {_outgoing_header('Subject', subject)}",
             f"Message-ID: {message_id}",
             "Content-Type: text/html; charset=utf-8",
         ]
@@ -1334,11 +1493,13 @@ class AgentEmail:
         if reply_to:
             # One ID in one pair of brackets, or the draft would answer every
             # message that the original's sender named in its Message-ID.
-            headers.append(f"In-Reply-To: <{bare_message_id(reply_to)}>")
+            original_id = _outgoing_header("In-Reply-To", bare_message_id(reply_to))
+            headers.append(f"In-Reply-To: <{original_id}>")
         if references:
             # Ensure each reference has angle brackets
             formatted_refs = []
             for ref in references:
+                ref = _outgoing_header("References", ref)
                 ref_formatted = ref if ref.startswith("<") else f"<{ref}>"
                 formatted_refs.append(ref_formatted)
             headers.append(f"References: {' '.join(formatted_refs)}")
@@ -1540,7 +1701,7 @@ class AgentEmail:
 
                 plain_text = body
                 html_body = markdown.markdown(
-                    fix_list_spacing(body),
+                    widen_nested_lists(fix_list_spacing(body)),
                     extensions=["extra", "codehilite", "sane_lists"],
                     # guess_lang triggers pygments' guess_lexer on every
                     # untagged code block, which raises KeyError on a broken
@@ -1885,6 +2046,31 @@ class AgentEmail:
         except FileNotFoundError:
             return {}
 
+    @staticmethod
+    def _matches_local_send(recorded_digest: str | None, body: str) -> bool:
+        """Whether a digest recorded by _record_local_send belongs to this body.
+
+        Old senders recorded before appending the trailer. Accept that exact
+        pre-audit digest too, never a normalized body or prefix. Both formats
+        still bind the filename to the complete message body.
+        """
+        return recorded_digest is not None and recorded_digest in (
+            hashlib.sha256(body.encode("utf-8")).hexdigest(),
+            hashlib.sha256(_strip_send_audit(body).encode("utf-8")).hexdigest(),
+        )
+
+    def is_sent_mail(self, message_id: str) -> bool:
+        """Whether we sent this mail: it is in ``sent``, or was archived after we sent it.
+
+        Never decided by From or the send-audit trailer, which a received mail can forge.
+        """
+        folder = self._find_message_folder(message_id)
+        if folder != "archive":
+            return folder == "sent"
+        filename = self._format_filename(message_id)
+        _, body = self._markdown_to_email(self.read_message(message_id))
+        return self._matches_local_send(self._load_local_sends().get(filename), body)
+
     def list_messages(self, folder: str = "inbox") -> list[tuple[str, str, datetime]]:
         """List messages in specified folder.
 
@@ -2195,10 +2381,16 @@ class AgentEmail:
             headers_text: Raw header text
 
         Returns:
-            Dict of parsed headers
+            Dict of parsed headers. Repeated recipient headers are joined with
+            ", ", and every recipient header gets its canonical spelling.
         """
         headers: dict[str, str] = {}
         for key, value in self._header_fields(headers_text):
+            if recipient_key := _CANONICAL_RECIPIENT_HEADER.get(key.lower()):
+                headers[recipient_key] = ", ".join(
+                    v for v in (headers.get(recipient_key), value) if v
+                )
+                continue
             # The receiving MTA prepends its verdict. A later, sender-added
             # duplicate must not override it.
             if key != "Authentication-Results" or key not in headers:
@@ -2318,13 +2510,8 @@ class AgentEmail:
 
                 # Only bodies recorded as locally sent can carry our send-audit
                 # trailer; folder and From headers do not establish provenance.
-                # Old senders recorded before appending the trailer. Accept that
-                # exact pre-audit digest too, never a normalized body or prefix.
-                # Both formats still bind the filename to the complete message body.
-                recorded_digest = locally_sent.get(existing_file.name)
-                is_recorded_local_send = recorded_digest is not None and recorded_digest in (
-                    hashlib.sha256(existing_body.encode("utf-8")).hexdigest(),
-                    hashlib.sha256(_strip_send_audit(existing_body).encode("utf-8")).hexdigest(),
+                is_recorded_local_send = self._matches_local_send(
+                    locally_sent.get(existing_file.name), existing_body
                 )
                 body_snippet = (
                     _body_dedup_snippet(existing_body, local_sent=is_recorded_local_send)
@@ -2382,7 +2569,7 @@ class AgentEmail:
         """
         in_reply_to = email_msg.get("In-Reply-To", "").strip().strip("<>")
         subject = email_msg.get("Subject", "").strip()
-        to_addr = email_msg.get("To", "").strip()
+        to_addr = _joined_to(email_msg)
         from_addr = email_msg.get("From", "").strip()
 
         primary_key = f"{in_reply_to}|{subject}|{to_addr}"
@@ -2414,7 +2601,7 @@ class AgentEmail:
         in_reply_to = email_msg.get("In-Reply-To", "").strip().strip("<>")
         references = email_msg.get("References", "").strip()
         subject = email_msg.get("Subject", "").strip()
-        to_addr = email_msg.get("To", "").strip()
+        to_addr = _joined_to(email_msg)
         from_addr = email_msg.get("From", "").strip()
         date_str = email_msg.get("Date", "").strip()
 
@@ -2422,20 +2609,15 @@ class AgentEmail:
         msg_date = _dedup_date(date_str)
 
         # Get message body for content comparison
-        if email_msg.is_multipart():
-            # Same extraction as the stored body, so a resynced copy compares equal.
-            body = _body_text(email_msg) or ""
-        else:
-            body = (
-                _part_text(email_msg)
-                if isinstance(email_msg, EmailMessage)
-                else email_msg.get_payload(decode=True)
-            )
-            if isinstance(body, bytes):
-                body = body.decode("utf-8", errors="replace")
+        # Same extraction as the stored body, so a resynced copy compares equal.
+        body = _stored_body(email_msg)
 
         # Fingerprint the whole body for comparison (ignore whitespace differences)
-        body_snippet = _body_dedup_snippet(body) if body else ""
+        body_snippets = {_body_dedup_snippet(body) if body else ""}
+        if email_msg.is_multipart():
+            # Older versions stored the same mail without lines for left-out parts.
+            older = _stored_body(email_msg, include_notes=False)
+            body_snippets.add(_body_dedup_snippet(older) if older else "")
 
         # Check index for potential duplicates using keys
         primary_key, alt_key = self._get_message_key(email_msg, folder)
@@ -2454,7 +2636,17 @@ class AgentEmail:
         # Check each candidate for actual duplicate
         for existing in candidates:
             # Body-only comparison cannot distinguish different attachments.
-            if folder != "sent" or existing.get("mime_digest"):
+            # A sent copy stored without a digest is our own Markdown send; the
+            # Sent copy the server returns is multipart/alternative, so that
+            # echo is compared on its text alone. Anything that carries more
+            # (an attachment) is not that echo: an attachment-only mail must
+            # not be dropped because a plain mail with the same envelope and
+            # an empty body was stored first (gptme/gptme-contrib#4401).
+            if (
+                folder != "sent"
+                or existing.get("mime_digest")
+                or (digest and carries_more_than_text(email_msg))
+            ):
                 if (digest or existing.get("mime_digest")) and digest != existing.get(
                     "mime_digest"
                 ):
@@ -2497,11 +2689,8 @@ class AgentEmail:
                     matches.append("date")
 
             # Body content match (whole body, whitespace-normalized)
-            if (
-                body_snippet
-                and existing["body_snippet"]
-                and body_snippet in (existing["body_snippet"], existing["body_snippet_raw"])
-            ):
+            same_body = body_snippets & {existing["body_snippet"], existing["body_snippet_raw"]}
+            if existing["body_snippet"] and any(same_body):
                 matches.append("body")
 
             # Consider it a duplicate if we have strong matches
@@ -2512,7 +2701,7 @@ class AgentEmail:
                 # a minute later), not a copy (gptme/gptme-contrib#3092). The
                 # Sent copy of a local send still matches: its body is the
                 # stored one, minus the recorded send-audit trailer.
-                if body_snippet not in (existing["body_snippet"], existing["body_snippet_raw"]):
+                if not same_body:
                     continue
                 # Strong match: In-Reply-To + Date + (Subject or Body)
                 if (
@@ -2737,54 +2926,6 @@ class AgentEmail:
                         )
                         continue
 
-                    # Convert to markdown format. Keep envelope/Cc/Bcc so a
-                    # transport-stripped BCC remains attributable after import.
-                    headers = []
-                    for key in _SYNC_HEADERS:
-                        if key not in email_msg:
-                            continue
-                        if key == "Authentication-Results":
-                            values = _receiver_auth_results(
-                                [_single_line_header(v) for v in email_msg.get_all(key, [])]
-                            )
-                        elif key == "From":
-                            headers.extend(imported_from_headers(email_msg))
-                            continue
-                        else:
-                            values = [_single_line_header(email_msg[key])]
-                        headers.extend(f"{key}: {value}" for value in values)
-
-                    # Locally computed, never copied from an incoming header.
-                    if digest := mime_digest(email_msg):
-                        headers.append(f"X-Gptmail-Mime-Digest: {digest}")
-                    # Handle multipart messages
-                    if email_msg.is_multipart():
-                        multipart_body = _body_text(email_msg)
-                        if multipart_body is None:
-                            print(f"Warning: No text content found in {message_id}")
-                            multipart_body = ""
-                        body = multipart_body
-                    else:
-                        # Single part message
-                        if isinstance(email_msg, EmailMessage):
-                            body = _part_text(email_msg)
-                        else:
-                            body = email_msg.get_payload(decode=True)
-                            if isinstance(body, bytes):
-                                body = body.decode("utf-8", errors="replace")
-
-                    # Ensure body is a string
-                    if isinstance(body, bytes):
-                        body = body.decode("utf-8", errors="replace")
-                    elif not isinstance(body, str):
-                        body = str(body)
-
-                    # Remove null bytes and normalize newlines
-                    body = body.replace("\0", "").replace("\r\n", "\n")
-
-                    # Combine into markdown format
-                    content = "\n".join(headers) + "\n\n" + body
-
                     # Ensure the directory exists
                     save_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2796,6 +2937,7 @@ class AgentEmail:
                             skipped += 1
                             processed_files.add(maildir_filename)
                             continue
+                        content = self._stored_form_for_filing(filename, email_msg)
                         if self._conflicts_with_stored(filename, content):
                             skipped += 1
                             processed_files.add(maildir_filename)
@@ -2902,6 +3044,7 @@ class AgentEmail:
 
         hostname = socket.gethostname()
 
+        locally_sent = self._load_local_sends()
         # Export each markdown file to maildir format
         for md_file in source_dir.glob("*.md"):
             try:
@@ -2917,7 +3060,11 @@ class AgentEmail:
 
                 # Write to maildir cur/ directory (for read messages)
                 dest_file = dest_maildir / "cur" / filename
-                write_private_text(dest_file, content)
+                _, body = self._markdown_to_email(content)
+                markdown_body = folder == "drafts" or self._matches_local_send(
+                    locally_sent.get(md_file.name), body
+                )
+                write_private_text(dest_file, as_mime(content, markdown_body=markdown_body))
 
                 success += 1
 
@@ -2978,37 +3125,27 @@ class AgentEmail:
                     continue
 
                 try:
-                    # Read maildir content
-                    content = maildir_file.read_text(encoding="utf-8")
-
-                    # Parse to extract Message-ID
-                    # Split headers and body
-                    if "\n\n" not in content:
-                        print(f"Invalid format (no header/body separator): {maildir_file.name}")
+                    raw = maildir_file.read_bytes()
+                    email_msg = message_from_bytes(raw, policy=IMPORT_POLICY)
+                    if not email_msg.keys():
+                        print(f"Invalid format (no mail headers): {maildir_file.name}")
                         failed += 1
                         continue
-
-                    headers_part, _ = content.split("\n\n", 1)
-
-                    # Extract Message-ID
-                    message_id = None
-                    for line in headers_part.split("\n"):
-                        if line.lower().startswith("message-id:"):
-                            message_id = line.split(":", 1)[1].strip()
-                            # Remove angle brackets if present
-                            message_id = message_id.strip("<>")
-                            break
-
+                    message_id = _single_line_header(email_msg["Message-ID"] or "")
                     if not message_id:
-                        print(f"No Message-ID found: {maildir_file.name}")
-                        failed += 1
-                        continue
+                        message_id = generated_message_id(email_msg, raw)
+                        del email_msg["Message-ID"]
+                        email_msg["Message-ID"] = message_id
+                    content = _stored_form(email_msg)
 
                     # Generate filename from message ID
                     filename = self._format_filename(message_id)
                     dest_file = dest_dir / filename
 
                     with self._message_store_lock():
+                        content = self._exported_original(
+                            filename, content
+                        ) or self._stored_form_for_filing(filename, email_msg)
                         # Skip if already exists, or if it would shadow a
                         # different message held in another folder.
                         if dest_file.exists() or self._conflicts_with_stored(filename, content):

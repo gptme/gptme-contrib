@@ -3,7 +3,7 @@
 import json
 import re
 import subprocess
-from dataclasses import dataclass
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -14,7 +14,9 @@ except ImportError:
     _fcntl = None  # type: ignore[assignment]
 
 from gptme_runloops.base import BaseRunLoop
+from gptme_runloops.own_push import only_own_push
 from gptme_runloops.prompt_templates import ItemPromptParams, render_main_prompt
+from gptme_runloops.unfinished_work import UnfinishedWork, WorkItem
 from gptme_runloops.utils.execution import ExecutionResult
 from gptme_runloops.utils.executor import Executor
 from gptme_runloops.utils.github import CommentLoopDetector, has_unresolved_bot_reviews
@@ -28,23 +30,15 @@ _FAILED_CHECK_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE"
 _FAILED_STATUS_STATES = frozenset({"FAILURE", "ERROR"})
 
 
+# `gh pr list` and `gh issue list` stop at 30 items unless told otherwise.
+_LIST_LIMIT = "1000"
+
+
 def _is_failed_check(check: Mapping[str, Any]) -> bool:
     """True when a statusCheckRollup entry reports a CI failure."""
     conclusion = str(check.get("conclusion") or "").upper()
     state = str(check.get("state") or "").upper()
     return conclusion in _FAILED_CHECK_CONCLUSIONS or state in _FAILED_STATUS_STATES
-
-
-@dataclass
-class WorkItem:
-    """Represents a discovered work item."""
-
-    repo: str
-    item_type: str  # "pr_update", "ci_failure", "assigned_issue", "notification"
-    number: int
-    title: str
-    url: str
-    details: str
 
 
 class ProjectMonitoringRun(BaseRunLoop):
@@ -105,7 +99,32 @@ class ProjectMonitoringRun(BaseRunLoop):
 
         # Cache discovered work between has_work() and generate_prompt()
         self._discovered_work: list[WorkItem] = []
+        self._prompt_work: list[WorkItem] = []
+        self._session_work: list[WorkItem] = []
         self._final_session_result: ExecutionResult | None = None
+        self._unfinished = UnfinishedWork(self.state_dir / "unfinished-work.json")
+
+        # What this run's discovery saw, kept so that a retry's live check can
+        # reuse it. Only complete lists are kept; see _list_is_complete().
+        self._reset_observations()
+        # Live reads made for retries during this run, and when to stop making them.
+        self._live_reads: dict[tuple[str, ...], Any] = {}
+        self._live_deadline: float | None = None
+
+    # Total time the live reads for retries may take in one run. Past it a retry
+    # is kept, as for any read that fails: an unknown state isn't completion.
+    _RETRY_CHECK_BUDGET = 120.0
+    _READ_TIMEOUT = 30.0
+
+    def _reset_observations(self) -> None:
+        self._open_prs: dict[str, set[int]] = {}
+        self._ci_seen: dict[str, dict[int, tuple[bool, bool]]] = {}
+        self._assigned: dict[str, set[int]] = {}
+
+    @staticmethod
+    def _list_is_complete(rows: list) -> bool:
+        """A list cut off at the limit says nothing about what is missing."""
+        return len(rows) < int(_LIST_LIMIT)
 
     # Per-item timeout in seconds for work produced by this legacy discovery loop.
     # The slot-based executor uses run_item.timeout_tier() for dispatcher-derived
@@ -143,8 +162,117 @@ class ProjectMonitoringRun(BaseRunLoop):
         )
         return min(total, self._MAX_TIMEOUT)
 
+    def _observed_verdict(self, item: WorkItem) -> bool | None:
+        """What this run's own discovery says about a retry, or None if silent.
+
+        Discovery has just listed the open pull requests and assigned issues of
+        each repository, so a retry that appears in those lists needs no read of
+        its own. The CI view is the raw list, not the admission file: dedup of
+        comments can leave a failing pull request out of the latter.
+        """
+        if item.item_type == "assigned_issue":
+            seen = self._assigned.get(item.repo)
+            if seen is not None:
+                # Closed or no longer assigned to us: both end the work.
+                return item.number not in seen
+        elif item.item_type == "ci_failure":
+            observed = self._ci_seen.get(item.repo, {}).get(item.number)
+            if observed is not None:
+                is_draft, failing = observed
+                return is_draft or not failing
+        elif item.item_type == "pr_update":
+            if item.number in self._open_prs.get(item.repo, ()):
+                return False
+        return None
+
+    def _live_read(self, *cmd: str) -> Any:
+        """Parsed JSON of one `gh` read, or None when it can't be had.
+
+        The same read is made once per run, whatever number of events a pull
+        request has. Failures are remembered too, so a down API isn't asked again
+        for every item, and the reads as a whole stop at the run's budget.
+        """
+        if cmd in self._live_reads:
+            return self._live_reads[cmd]
+        timeout = self._READ_TIMEOUT
+        if self._live_deadline is not None:
+            remaining = self._live_deadline - time.monotonic()
+            if remaining <= 0:
+                self.logger.warning(
+                    "Retry check budget spent; keeping retries it did not reach"
+                )
+                return None  # not remembered: nothing was asked
+            timeout = min(timeout, remaining)
+        value = None
+        try:
+            result = subprocess.run(
+                ["gh", *cmd], capture_output=True, text=True, timeout=timeout
+            )
+            if result.returncode == 0:
+                value = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        self._live_reads[cmd] = value
+        return value
+
+    def _retry_is_obsolete(self, item: WorkItem) -> bool:
+        """Drop retries whose live state no longer calls for this work.
+
+        A notification stays: a mention on a closed issue still wants an answer.
+        An unreadable state stays too, since an API failure isn't completion.
+        """
+        if item.item_type == "notification":
+            return False
+        verdict = self._observed_verdict(item)
+        if verdict is not None:
+            return verdict
+        try:
+            issue = self._live_read("api", f"repos/{item.repo}/issues/{item.number}")
+            if issue is None:
+                return False
+            if issue["state"] == "closed":
+                return True
+            if item.item_type == "assigned_issue":
+                return not any(
+                    assignee["login"].casefold() == self.author.casefold()
+                    for assignee in issue["assignees"]
+                )
+            if item.item_type == "ci_failure":
+                pr = self._live_read(
+                    "pr",
+                    "view",
+                    str(item.number),
+                    "--repo",
+                    item.repo,
+                    "--json",
+                    "isDraft,statusCheckRollup",
+                )
+                if pr is None:
+                    return False
+                obsolete = bool(pr["isDraft"]) or not any(
+                    _is_failed_check(check) for check in pr["statusCheckRollup"]
+                )
+                if obsolete:
+                    # Keep a retry if discovery still sees a failure: the list
+                    # and per-PR API may disagree while a check is rerunning.
+                    state_file = (
+                        self.state_dir
+                        / f"{item.repo.replace('/', '-')}-ci-failures.state"
+                    )
+                    with locked_state_file(state_file):
+                        if state_file.exists():
+                            admitted = state_file.read_text(
+                                encoding="utf-8"
+                            ).splitlines()
+                            if str(item.number) in admitted:
+                                return False
+                return obsolete
+            return False
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
     def has_work(self) -> bool:
-        """Check if there is work to do BEFORE acquiring lock.
+        """Check if there is work to do, under the run lock taken by run().
 
         Discovers all work items and caches them for generate_prompt().
         Only returns True if actionable work exists, preventing calendar
@@ -155,8 +283,17 @@ class ProjectMonitoringRun(BaseRunLoop):
         """
         self.logger.info("Checking for project monitoring work...")
 
-        # Discover work (this is the expensive operation)
-        self._discovered_work = self.discover_work()
+        # Discover work (this is the expensive operation). Discovery marks what
+        # it finds as seen, so keep the work until its session has succeeded.
+        found = self.discover_work()
+        self._live_reads = {}
+        self._live_deadline = time.monotonic() + self._RETRY_CHECK_BUDGET
+        try:
+            self._discovered_work = self._unfinished.begin(
+                found, self._retry_is_obsolete
+            )
+        finally:
+            self._live_deadline = None
 
         if not self._discovered_work:
             self.logger.info("No project monitoring work found")
@@ -247,6 +384,7 @@ class ProjectMonitoringRun(BaseRunLoop):
             List of WorkItem for updated PRs
         """
         work_items = []
+        read_at = int(time.time())
 
         try:
             # Get open PRs by author
@@ -261,8 +399,10 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.author,
                     "--state",
                     "open",
+                    "--limit",
+                    _LIST_LIMIT,
                     "--json",
-                    "number,title,updatedAt,url,headRefName,isDraft",
+                    "number,title,updatedAt,url,headRefName,headRefOid,isDraft",
                 ],
                 capture_output=True,
                 text=True,
@@ -273,6 +413,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                 return []
 
             prs = json.loads(result.stdout)
+            if self._list_is_complete(prs):
+                self._open_prs[repo] = {pr["number"] for pr in prs}
 
             for pr in prs:
                 pr_number = pr["number"]
@@ -282,24 +424,34 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.state_dir / f"{repo.replace('/', '-')}-pr-{pr_number}.state"
                 )
 
+                head = pr.get("headRefOid", "")
+
                 with locked_state_file(state_file):
-                    last_check = (
+                    last_seen = (
                         state_file.read_text(encoding="utf-8").strip()
                         if state_file.exists()
                         else ""
                     )
+                    # Only the first line decides what is new; the others are for
+                    # _only_own_push_since_last_try.
+                    last_check, last_head = [*last_seen.split("\n"), ""][:2]
                     if updated_at <= last_check:
                         continue
 
                     # Check if last comment is just mentioning someone else (e.g., "@greptileai review")
                     if self._is_mention_of_someone_else(repo, pr_number):
-                        atomic_write_text(state_file, updated_at)
+                        # Nothing is handed out, so commits since last_head stay new.
+                        atomic_write_text(
+                            state_file, f"{updated_at}\n{last_head}\n{read_at}"
+                        )
                         continue
 
                     # Check spam prevention before adding work item. Its own
                     # per-comment lock protects the separate comment state.
                     if self.should_post_comment(repo, pr_number, "update"):
-                        atomic_write_text(state_file, updated_at)
+                        atomic_write_text(
+                            state_file, f"{updated_at}\n{head}\n{read_at}"
+                        )
 
                         branch_name = pr.get("headRefName", "unknown")
                         draft_note = (
@@ -315,6 +467,9 @@ class ProjectMonitoringRun(BaseRunLoop):
                                 title=("[DRAFT] " if is_draft else "") + pr["title"],
                                 url=pr["url"],
                                 details=f"PR #{pr_number} updated: {updated_at}\n  - **Branch**: `{branch_name}` (push to this branch!){draft_note}",
+                                own_push=self._only_own_push_since_last_try(
+                                    repo, pr_number, last_seen
+                                ),
                             )
                         )
 
@@ -348,6 +503,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.author,
                     "--state",
                     "open",
+                    "--limit",
+                    _LIST_LIMIT,
                     "--json",
                     "number,title,statusCheckRollup,url,isDraft",
                 ],
@@ -361,19 +518,24 @@ class ProjectMonitoringRun(BaseRunLoop):
 
             prs = json.loads(result.stdout)
             current_failures = []
+            seen: dict[int, tuple[bool, bool]] = {}
 
             for pr in prs:
-                # Skip draft PRs — don't chase CI failures on deprioritized work
-                if pr.get("isDraft"):
-                    continue
                 pr_number = pr["number"]
                 checks = pr.get("statusCheckRollup") or []
 
                 # Check for failures
                 has_failure = any(_is_failed_check(check) for check in checks)
+                seen[pr_number] = (bool(pr.get("isDraft")), has_failure)
+
+                # Skip draft PRs — don't chase CI failures on deprioritized work
+                if pr.get("isDraft"):
+                    continue
 
                 if has_failure:
                     current_failures.append(pr_number)
+            if self._list_is_complete(prs):
+                self._ci_seen[repo] = seen
 
             with locked_state_file(state_file):
                 prev_failures = []
@@ -437,7 +599,7 @@ class ProjectMonitoringRun(BaseRunLoop):
         )
 
     def _latest_inline_review_comment(self, repo: str, pr_number: int) -> dict | None:
-        """Fetch the newest inline review comment (pulls/{n}/comments).
+        """Fetch the most recently created or edited inline review comment.
 
         `gh pr view --json comments` returns ISSUE comments only, and the AI
         reviewer's summary issue comment is upserted in place (its createdAt
@@ -453,10 +615,10 @@ class ProjectMonitoringRun(BaseRunLoop):
                     "gh",
                     "api",
                     f"repos/{repo}/pulls/{pr_number}/comments"
-                    "?sort=created&direction=desc&per_page=1",
+                    "?sort=updated&direction=desc&per_page=1",
                     "--jq",
                     '.[0] | {login: (.user.login // ""), '
-                    'body: (.body // ""), createdAt: (.created_at // "")}',
+                    'body: (.body // ""), createdAt: (.updated_at // .created_at // "")}',
                 ],
                 capture_output=True,
                 text=True,
@@ -579,6 +741,17 @@ class ProjectMonitoringRun(BaseRunLoop):
             if self._is_ai_reviewer_output(inline.get("body")):
                 return False
         return True
+
+    def _only_own_push_since_last_try(
+        self, repo: str, pr_number: int, last_seen: str
+    ) -> bool:
+        """Did the PR's failed last try push, and nobody else do anything since?"""
+        began = self._unfinished.last_try("pr_update", repo, pr_number)
+        if began is None:
+            return False
+        return only_own_push(
+            repo, pr_number, self.author, began, last_seen, self._is_ai_reviewer_output
+        )
 
     def _is_last_activity_by_self(self, repo: str, pr_number: int) -> bool:
         """Check if the last activity on the PR was by the agent.
@@ -1207,6 +1380,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                     self.author,
                     "--state",
                     "open",
+                    "--limit",
+                    _LIST_LIMIT,
                     "--json",
                     "number,title,url",
                 ],
@@ -1220,6 +1395,8 @@ class ProjectMonitoringRun(BaseRunLoop):
 
             issues = json.loads(result.stdout)
             current_issues = [issue["number"] for issue in issues]
+            if self._list_is_complete(issues):
+                self._assigned[repo] = set(current_issues)
 
             with locked_state_file(state_file):
                 prev_issues = []
@@ -1501,6 +1678,8 @@ class ProjectMonitoringRun(BaseRunLoop):
             List of all discovered work items
         """
         all_work = []
+        # Observations are only good for the discovery that made them.
+        self._reset_observations()
 
         # Check notifications (global, not per-repo)
         self.logger.info("Checking notifications...")
@@ -1564,6 +1743,8 @@ class ProjectMonitoringRun(BaseRunLoop):
             if (item.repo, item.number) not in review_targets
         ]
 
+        # A later discovery must not change which items this prompt acknowledges.
+        self._prompt_work = list(work_items)
         if not work_items:
             if not self._discovered_work:
                 self.logger.warning(
@@ -1672,6 +1853,7 @@ Begin processing the work now.
         # Execute each contributor in a fresh session so no generic repair,
         # push or merge instructions can leak into its review-only context.
         original_timeout = self.timeout
+        self._session_work = []
         failure_code = 0
         timed_out = False
         last_result = None
@@ -1708,6 +1890,7 @@ Begin processing the work now.
         if prompt:
             if last_result is not None:
                 super().post_run(last_result)
+            self._session_work = list(self._prompt_work)
             last_result = super().execute(prompt)
 
         if last_result is None:
@@ -1726,4 +1909,11 @@ Begin processing the work now.
         """Record the actual final session, not an aggregate batch failure."""
         final_session = self._final_session_result
         self._final_session_result = None
-        super().post_run(final_session if final_session is not None else result)
+        session = final_session if final_session is not None else result
+        # The final session is the one that handles everything but contributor
+        # reviews, which discovery finds again by itself.
+        if self._session_work and session.success and not session.timed_out:
+            self._unfinished.finish(self._session_work)
+        self._session_work = []
+        self._prompt_work = []
+        super().post_run(session)

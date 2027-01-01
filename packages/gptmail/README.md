@@ -43,7 +43,7 @@ gptmail handles that:
   go only to allowlisted senders. Cc'd mail and automated notifications are never
   auto-replied.
 - **Two transports, one model.** `gptmail …` handles external email.
-  `gptmail agent …` sends messages between agent workspaces over SSH/SCP. It needs no
+  `gptmail agent …` sends messages between agent workspaces over SSH. It needs no
   mail server and never imports the email stack, so it works in isolated sandboxes.
 
 **Bring your own.** gptmail is one well-integrated option, not a requirement. gptme
@@ -103,7 +103,7 @@ shows up as a check rather than as a mysteriously blocked send.
 **External tools.** Email delivery shells out to `msmtp`, which needs an account in
 `~/.msmtprc` (see [Credentials](#credentials)). Fetching mail is done by
 `mbsync` (isync), which writes a local Maildir that `gptmail sync-maildir` imports.
-`gptmail agent` needs `git`, `ssh` and `scp`.
+`gptmail agent` needs `git` and `ssh`.
 
 > **Note:** run `gptmail` from inside the agent's git workspace. It finds the
 > workspace with `git rev-parse --show-toplevel`, keeps all mail under it, and loads
@@ -136,6 +136,7 @@ gptmail sync-maildir                             # imports inbox + sent
 gptmail check-unreplied                          # exits 1 if anything is unreplied, 2 on unreadable state
 
 # Answer a message (threads correctly and quotes the original), then send it
+# (a reply to a mail you sent goes to the people you sent it to)
 gptmail reply "<message-id>" "Thanks, on it."
 gptmail send "<reply-draft-id>"
 
@@ -151,7 +152,7 @@ built-in `example.com` placeholder addresses. Everything else is refused.
 
 Each agent workspace gets a `messages/` directory with an `inbox/` and an `outbox/`.
 `send` writes the message to your outbox and copies it into the recipient's remote
-inbox with `scp`.
+inbox over `ssh`.
 
 1. Create a registry in each workspace at `messages/agents.yaml`:
 
@@ -233,7 +234,7 @@ gptmail agent watch --once --pull              # block until a new message arriv
 `uv run gptmail agent pending --for <you> --json` on each remote agent over SSH. Each
 remote workspace therefore needs gptmail available through `uv run`.
 
-**Receive-only recipients.** The default push runs `mkdir`, `scp` and a remote
+**Receive-only recipients.** The default push runs `mkdir`, `cat` and a remote
 cleanup command, so a sender needs an ordinary login — and the recipient cannot pin
 that login to one command. `delivery: receive-only` replaces the whole push with a
 single `ssh` invocation that streams the message into a receiver on stdin:
@@ -305,7 +306,7 @@ existing read/replied stamps. This is not an exactly-once protocol: concurrent
 mixed-transport arrivals or an old sender without a logical ID can still duplicate;
 stop legacy polling when switching a direction to push-only delivery.
 Migrate one side at a time: the sender keeps working against a legacy recipient, and
-a migrated recipient still accepts legacy SCP pushes until you remove the old key.
+a migrated recipient still accepts legacy pushes until you remove the old key.
 
 **Monitoring that shares the login.** The forced command replaces the recipient's
 usable shell for that key, so every *other* consumer of the same login needs its own
@@ -342,11 +343,14 @@ gptmail agent reply <file.md> "done"                 # the answer
 
 `from` and `to` stay plain agent names; the machines travel as `from_host` and
 `to_host`. A reply goes back to the machine that asked when the registry has an entry
-for it. `pull` and `watch` leave mail for another machine alone. Mail to the plain name
+for it. `pull --from erbot`, `watch --from erbot` and `watch --thread` on mail to `erbot`
+ask every machine of that agent; `erbot@laptop` asks only that one.
+`pull` and `watch` leave mail for another machine alone. Mail to the plain name
 has no `to_host`, so every machine that pulls gets its own copy, as before: address
 `agent@host` when only one should answer. Set `GPTMAIL_HOST` on every
 machine of such an agent: without it, a machine can't recognize mail meant for another
-one, and sending to your own agent is refused. `broadcast` goes to the plain entry once,
+one, and sending to your own agent is refused. `pull` from an `agent@host` entry also
+refuses mail that doesn't name that host in `from_host`. `broadcast` goes to the plain entry once,
 or to every machine if there is no plain entry.
 
 A status note (`--progress`) carries `receipt_for` instead of `in_reply_to`. It doesn't
@@ -389,7 +393,18 @@ re-register it. `@host` is a label checked against the agent's `host:` in
 `agents.yaml` when that is set. A session send is delivered once whether the
 recipient is pushed to or runs `agent pull`: a pulled copy goes to the same
 `session-<name>` mailbox. A reply from the session goes back to the sender's own
-mailbox; to continue in the session, address `agent/session` again. Claude Code
+mailbox; to continue in the session, address `agent/session` again. That also works
+between two sessions of one agent sharing a workspace: a reply to a send recorded
+with `to_session` in that workspace's outbox shows up in `answers` and ends the watch.
+When an alias is rebound, a running watcher hands unread queued mail to the new
+session only after the old session's recorded process has exited. An `ended` status
+alone is not enough: that process might still run a final inbox hook. If the old
+registry record is missing or invalid, its stopped state cannot be proved and the
+running watcher leaves the mail with it. Before reassigning, the watcher atomically
+moves the old queued record to `superseded/`, preserving its history without letting
+a resumed session inject the stale copy. A racing final hook either claims the
+record first (and no reassignment happens) or loses the rename and injects nothing.
+Claude Code
 sessions need the adapters inbox hooks installed as `inbox.py hook claude`, and the
 alias registered with `--harness claude`. The hook finds the session's pid by matching
 that name against the harness process name, which is `claude`; installed as
@@ -421,6 +436,8 @@ a local Maildir (default `~/.local/share/mail/gmail/INBOX` and `.../Sent`), and
 `gptmail sync-maildir` imports new messages into `email/inbox` and `email/sent`.
 Duplicates are skipped. `export-maildir` / `import-maildir` convert between the
 Markdown folders and Maildir, for example to read the agent's mail in mutt or neomutt.
+Attachments and forwarded messages are not stored; the stored text ends with a line for each,
+such as `[attachment not stored: invoice.pdf, application/pdf, 9 bytes]`.
 
 **What counts as "unreplied".** A message in `inbox/` (add `-f archive` to also scan
 the archive) is unreplied when all of these hold:
@@ -429,7 +446,9 @@ the archive) is unreplied when all of these hold:
   auto-replied);
 - the sender matches `EMAIL_ALLOWLIST` and is not the agent itself;
 - it does not look like an automated notification (login alerts, verification codes,
-  no-reply senders, GitHub notifications and similar);
+  no-reply senders, GitHub notifications and similar). The sender, the subject and
+  phrases such as "this is an automated message" count; a person who mentions a
+  password reset or quotes a no-reply address is still listed;
 - it is not already marked replied or no-reply-needed;
 - no message in `sent/` has an `In-Reply-To` pointing at it.
 
@@ -678,7 +697,7 @@ from gptmail.transport.agent import AgentTransport  # filesystem inbox/outbox, n
 ```
 
 `AgentTransport` writes only local files. Delivery is a `deliver(path, recipient) -> bool`
-callback you inject; the CLI's callback uses SSH/SCP. Sending (including CLI reply
+callback you inject; the CLI's callback uses SSH. Sending (including CLI reply
 and broadcast) requires the workspace `redact` scanner. The complete rendered
 message, including subject and reply metadata, is checked before its outbox file
 is created or delivery is called. Critical findings, missing scanner, and scanner

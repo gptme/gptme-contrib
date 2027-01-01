@@ -122,12 +122,10 @@ def validate_transition(
         return str(new)
     if force or intent == "operator_reopen":
         return str(new)
-    if intent == "sync_reopen" and old == "done" and new == "active":
+    if intent == "sync_reopen" and old == "done" and new == "todo":
         return str(new)
-    # Requeue returns an active task to a queue state: todo, or backlog when the
-    # claim that promoted it is released (receipt-bound restore).
-    if intent == "requeue" and old == "active" and new in ("todo", "backlog"):
-        return str(new)
+    # "requeue" needs no rule here: active -> todo/backlog is on the table. The name
+    # stays accepted for callers that pass it.
     if intent == "alert_refire" and old in ("done", "cancelled") and new in ("todo", "waiting"):
         return str(new)
     if old in ("done", "cancelled"):
@@ -140,6 +138,20 @@ def validate_transition(
             raise TransitionError(message)
         warnings.warn(message, UserWarning, stacklevel=2)
     return str(new)
+
+
+def requeue_blockers(old: str, new: str, meta: dict[str, Any]) -> list[str]:
+    """Blocker fields still set on a task that went from active back to the queue.
+
+    They contradict a queue state: ``waiting_for`` keeps the task out of ``ready``.
+    A leftover ``probe`` is only provenance and is not reported.
+    """
+    from gptodo.gate import parse_gate
+
+    if old != "active" or new not in ("todo", "backlog"):
+        return []
+    found = ["waiting_for"] if str(meta.get("waiting_for") or "").strip() else []
+    return found + (["gate"] if parse_gate(meta) is not None else [])
 
 
 def _list_item_matches(item: Any, value: Any) -> bool:

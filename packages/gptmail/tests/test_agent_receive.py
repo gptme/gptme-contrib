@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptmail import agent_cli
+from gptmail import agent_cli, received_ids
 from gptmail.agent_cli import agent
 from gptmail.transport.agent import AgentTransport
 from gptmail.transport.receive import (
@@ -611,6 +611,51 @@ def test_failed_receive_only_reply_stays_pending(workspace: Path) -> None:
     )
 
 
+def test_pending_reads_the_outbox_only_for_an_ask_that_may_be_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The outbox holds thousands of files, so it is read only when the inbox leaves an ask."""
+    inbox, outbox = tmp_path / "inbox", tmp_path / "outbox"
+    inbox.mkdir()
+    outbox.mkdir()
+    question = "20260101-120000-bob-question.md"
+    (outbox / question).write_text("---\nfrom: bob\nto: alice\n---\n\nWhy?\n")
+    (outbox / "20260102-120000-bob-custom.md").write_text(
+        "---\nfrom: bob\nto: alice\nmessage_id: custom-id\n---\n\nHi\n"
+    )
+
+    def ask(name: str, extra: str = "") -> None:
+        (inbox / name).write_text(f"---\nfrom: alice\nto: bob\n{extra}---\n\nPlease do X\n")
+
+    read: list[str] = []
+    real_meta_of = agent_cli.meta_of
+
+    def spy(path: Path) -> dict | None:
+        if path.parent == outbox:
+            read.append(path.name)
+        return real_meta_of(path)
+
+    monkeypatch.setattr(agent_cli, "meta_of", spy)
+
+    def pending() -> list[str]:
+        read.clear()
+        found = agent_cli._pending_messages(
+            tmp_path, "bob", 0, agents={}, no_reply_subject_patterns=[]
+        )
+        return [m["file"] for m in found]
+
+    ask("20260103-120000-alice-done.md", "replied: true\n")
+    ask("20260103-120001-alice-answer.md", f"in_reply_to: {question}\n")
+    assert pending() == []
+    assert read == []
+
+    # Only the outbox frontmatter can tell that these two are settled or open.
+    ask("20260103-120002-alice-re-custom.md", "in_reply_to: custom-id\n")
+    ask("20260103-120003-alice-open.md")
+    assert pending() == ["20260103-120003-alice-open.md"]
+    assert len(read) == 2
+
+
 def test_receive_selects_workspace_without_git_or_login_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -672,6 +717,73 @@ def test_pull_skips_logical_id_already_received(workspace: Path, monkeypatch) ->
     )
     assert new == [] and not failed and not unreachable
     assert len(list(original.parent.glob("*.md"))) == 1
+
+
+def test_pull_does_not_reread_the_inbox_for_messages_already_here(
+    workspace: Path, monkeypatch
+) -> None:
+    """The peer lists every message it ever sent; the inbox was read once for each."""
+    inbox = workspace / "messages" / "inbox"
+    pulled = [f"pulled-{i}.md" for i in range(20)]
+    for name in pulled:
+        (inbox / name).write_text(_message(), encoding="utf-8")
+    pushed = [f"pushed-{i}.md" for i in range(20)]
+    for name in pushed:
+        publish_message(
+            _message().replace("from: alice", f"message_id: {name}\nfrom: alice"), inbox
+        )
+    rows = [
+        {"file": n, "from": "alice", "to": "bob", "mailbox": "default"} for n in pulled + pushed
+    ]
+    monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **kw: rows)
+    monkeypatch.setattr(agent_cli.subprocess, "run", lambda *a, **kw: pytest.fail("fetched again"))
+    read = []
+    real = received_ids.meta_of
+    monkeypatch.setattr(received_ids, "meta_of", lambda path: read.append(path) or real(path))
+    new, failed, unreachable = agent_cli._fetch_from_agent(
+        "alice",
+        {"ssh": "alice@alice", "workspace": "/srv/alice"},
+        self_name="bob",
+        mailboxes=["default"],
+        all_mailboxes=False,
+    )
+    assert new == [] and not failed and not unreachable
+    assert len(read) == len(rows)  # one pass over the inbox
+
+
+def test_first_pull_reads_each_inbox_file_once_and_sees_a_push_meanwhile(
+    workspace: Path, monkeypatch
+) -> None:
+    inbox = workspace / "messages" / "inbox"
+    for i in range(20):
+        publish_message(_message(subject=f"Older {i}"), inbox)
+    (inbox / "note.md").write_text("no frontmatter\n", encoding="utf-8")
+    names = [f"new-{i}.md" for i in range(10)]
+    rows = [{"file": n, "from": "alice", "to": "bob", "mailbox": "default"} for n in names]
+    monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **kw: rows)
+    fetched = []
+
+    def fetch(cmd, *, stdout, **_kwargs):
+        fetched.append(cmd[-1].rsplit("/", 1)[-1])
+        if len(fetched) == 1:  # the last one is pushed while the first is fetched
+            pushed = _message().replace("from: alice", f"message_id: {names[-1]}\nfrom: alice")
+            publish_message(pushed, inbox)
+        stdout.write(_message().encode())
+
+    monkeypatch.setattr(agent_cli.subprocess, "run", fetch)
+    read = []
+    real = received_ids.meta_of
+    monkeypatch.setattr(received_ids, "meta_of", lambda path: read.append(path.name) or real(path))
+    new, failed, unreachable = agent_cli._fetch_from_agent(
+        "alice",
+        {"ssh": "alice@alice", "workspace": "/srv/alice"},
+        self_name="bob",
+        mailboxes=["default"],
+        all_mailboxes=False,
+    )
+    assert not failed and not unreachable
+    assert fetched == names[:-1] == [path.name for path in new]
+    assert len(read) == len(set(read))
 
 
 def test_watch_local_filename_recognizes_logical_ancestor(workspace: Path, monkeypatch) -> None:

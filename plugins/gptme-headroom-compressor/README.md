@@ -50,7 +50,8 @@ config file; `0` disables).
 ## What gets compressed
 
 A message is considered only if it is an unpinned system message that starts
-like a tool result (`Ran command: \`...\`` or `Executed code block.`), is at
+like a tool result (`Ran command: \`...\``, `Ran allowlisted command: \`...\``
+or `Executed code block`), is at
 least `min_compress_chars` long, hasn't been compressed already, and its
 command doesn't match `raw_tool_prefixes`. The command line is kept, the
 fenced output is passed to `SmartCrusher.crush()`, and if it changed, the

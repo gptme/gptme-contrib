@@ -34,6 +34,7 @@ from .call_record import (
     bounded_json,
     utc_now_iso,
 )
+from .hangup_guard import HANGUP_NOT_REQUESTED, UnrequestedHangupGuard
 from .planned_calls import DeferOnce
 from .receipt_redaction import REDACTED_TOOL_NAMES, archived_result
 from .session_operator import SessionOperator
@@ -383,7 +384,7 @@ class GptmeToolBridge:
         gptme_path: str = "gptme",
         timeout: int = 300,
         workspace: str | None = None,
-        on_result: Callable[[str], Awaitable[None]] | None = None,
+        on_result: Callable[[str], Awaitable[object]] | None = None,
         on_dispatch: Callable[[], Awaitable[None]] | None = None,
         on_timeout: Callable[[], Awaitable[None]] | None = None,
         on_hangup: Callable[[str | None], Awaitable[None]] | None = None,
@@ -401,6 +402,7 @@ class GptmeToolBridge:
         call_group_id: str | None = None,
         on_tool_calls_changed: Callable[[], None] | None = None,
         on_cue: Callable[[str], Awaitable[None]] | None = None,
+        caller_speech_generation: Callable[[], int] | None = None,
     ):
         self.operator: SessionOperator | None = None
         self.on_tool_calls_changed = on_tool_calls_changed
@@ -446,6 +448,9 @@ class GptmeToolBridge:
         self.on_fulfill_planned_call = on_fulfill_planned_call
         self._owed_hangup_question = DeferOnce(pending_hangup_question)
         self.transcript_provider = transcript_provider
+        self._unrequested_hangup = UnrequestedHangupGuard(
+            transcript_provider, self._extract_transcript_turn, caller_speech_generation
+        )
         self.body_adapter = body_adapter
         self.vision_bridge = vision_bridge
         self.rag = rag
@@ -1610,9 +1615,14 @@ class GptmeToolBridge:
                         "the call will end when the caller hangs up."
                     ),
                 }
+            # Before the owed question: a wrong hangup must not lead to it.
+            if await self._unrequested_hangup.should_defer():
+                logger.info("Hangup deferred once: the caller has not ended the call")
+                return dict(HANGUP_NOT_REQUESTED)
             question = self._owed_hangup_question()
             if question:
                 logger.info("Hangup deferred once for an unasked question")
+                self._unrequested_hangup.allow_next()
                 return {
                     "status": "question_pending",
                     "question": question,

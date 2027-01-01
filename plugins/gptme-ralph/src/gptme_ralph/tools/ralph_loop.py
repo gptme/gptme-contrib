@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -35,6 +36,14 @@ else:
         ToolSpec = None
 
 logger = logging.getLogger(__name__)
+
+
+# "- [ ] step", "* [x] step" or "1. [ ] step"
+_CHECKBOX_STEP = re.compile(
+    r"^(?P<marker>[-*]|\d+[.)])\s*\[(?P<check>[ xX])\]\s*(?P<desc>.+)$", re.MULTILINE
+)
+# The space is required, so "3.14 is the ratio" is not a step.
+_NUMBERED_STEP = re.compile(r"^(?P<marker>\s*\d+[.)])\s+(?P<desc>.+)$")
 
 
 @dataclass
@@ -62,6 +71,7 @@ class PlanStep:
     description: str
     status: str = "pending"  # pending, in_progress, completed, failed
     notes: str = ""
+    marker: str = "-"  # as in the file: "-", "*" or "1."
 
 
 @dataclass
@@ -75,7 +85,7 @@ class Plan:
     @classmethod
     def from_markdown(cls, content: str) -> Plan:
         """Parse a plan from markdown format."""
-        lines = content.strip().split("\n")
+        lines = _with_checkboxes(content.split("\n"))
 
         # Extract title (first heading)
         title = "Implementation Plan"
@@ -84,28 +94,19 @@ class Plan:
                 title = line.lstrip("#").strip()
                 break
 
-        # Extract steps - look for numbered items or checkbox items
         steps: list[PlanStep] = []
-        step_pattern = re.compile(
-            r"^(?:\s*)?(?:(?P<num>\d+)[\.\)]\s*|[-*]\s*\[(?P<check>[ xX])\]\s*)(?P<desc>.+)$"
-        )
-
-        for line in lines:
-            match = step_pattern.match(line)
+        for _, line in _unfenced_lines(lines):
+            match = _CHECKBOX_STEP.match(line)
             if match:
                 desc = match.group("desc").strip()
-                check = match.group("check")
-
-                # Determine status from checkbox
-                status = "pending"
-                if check:
-                    status = "completed" if check.lower() == "x" else "pending"
+                status = "completed" if match.group("check") in "xX" else "pending"
 
                 steps.append(
                     PlanStep(
                         number=len(steps) + 1,
                         description=desc,
                         status=status,
+                        marker=match.group("marker").strip(),
                     )
                 )
 
@@ -127,7 +128,7 @@ class Plan:
 
         for step in self.steps:
             check = "x" if step.status == "completed" else " "
-            line = f"- [{check}] {step.description}"
+            line = f"{step.marker} [{check}] {step.description}"
             if step.notes:
                 line += f" ({step.notes})"
             lines.append(line)
@@ -156,6 +157,101 @@ class Plan:
                 self.current_step = len(self.steps) + 1
 
 
+def _scan_fences(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
+    """Return unfenced lines and whether a fence is unclosed."""
+    result = []
+    fence = ""
+    for i, line in enumerate(lines):
+        if fence:
+            delimiter = rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}"
+            if re.fullmatch(rf"{delimiter}\s*", line):
+                fence = ""
+            continue
+        match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if match and (match.group(1).startswith("~") or "`" not in line[match.end() :]):
+            fence = match.group(1)
+            continue
+        result.append((i, line))
+    return result, bool(fence)
+
+
+def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Return source lines outside backtick or tilde code fences."""
+    return _scan_fences(lines)[0]
+
+
+def _unwrap_plan_wrapper(
+    lines: list[str], content_lines: list[int]
+) -> list[str] | None:
+    """Unwrap only a complete Markdown answer, rejecting early-closed wrappers.
+
+    Establish the answer's region before looking for executable steps. Otherwise
+    an inner bare fence can close the wrapper and expose an example as the plan.
+    Fences following a document heading or list belong to examples, not wrappers.
+    """
+    for first in content_lines:
+        line = lines[first]
+        opening = re.fullmatch(
+            r" {0,3}(`{3,}|~{3,})[ \t]*(?:markdown|md)?\s*", line, re.IGNORECASE
+        )
+        if opening:
+            fence = opening.group(1)
+            closing_pattern = rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}\s*"
+            closing = next(
+                (
+                    i
+                    for i in range(first + 1, len(lines))
+                    if re.fullmatch(closing_pattern, lines[i])
+                ),
+                None,
+            )
+            if closing != content_lines[-1]:
+                return None
+            return lines[first + 1 : closing]
+        # Allow a prose introduction, not a document containing a fenced example.
+        if _CHECKBOX_STEP.match(line) or re.match(
+            r"\s*(?:#|[-*+>]\s|\d+[.)]\s|`{3,}|~{3,})", line
+        ):
+            break
+    return lines
+
+
+def _with_checkboxes(lines: list[str]) -> list[str]:
+    """Give plain numbered steps checkboxes without rewriting other sections.
+
+    Bare lists and lists under the title, plan, steps, tasks or phase headings
+    are steps. Other sections and code samples are left alone. Explicit
+    checkboxes take precedence over all numbered lists.
+    """
+    prose = _unfenced_lines(lines)
+    if any(_CHECKBOX_STEP.match(line) for _, line in prose):
+        return lines
+    new = lines.copy()
+    in_steps = True
+    seen_heading = False
+    for i, line in prose:
+        heading = re.match(r"^ {0,3}(#{1,6})\s+(.+)", line)
+        if heading:
+            title = heading.group(2).strip()
+            in_steps = (not seen_heading and len(heading.group(1)) == 1) or re.match(
+                r"(?:implementation\b|plan\b|steps?\b|tasks?\b|phase\b)",
+                title,
+                re.IGNORECASE,
+            ) is not None
+            seen_heading = True
+        if in_steps and not line[:1].isspace():
+            new[i] = _NUMBERED_STEP.sub(r"\g<marker> [ ] \g<desc>", line)
+    return new
+
+
+def _add_checkboxes(plan_path: Path) -> None:
+    """Give a plan that is a plain numbered list checkboxes to tick."""
+    lines = plan_path.read_text(encoding="utf-8").split("\n")
+    new = _with_checkboxes(lines)
+    if new != lines:
+        plan_path.write_text("\n".join(new), encoding="utf-8")
+
+
 def _check_backend_available(backend: str) -> bool:
     """Check if the specified backend is available."""
     if backend == "claude":
@@ -165,7 +261,13 @@ def _check_backend_available(backend: str) -> bool:
     return False
 
 
-def _build_prompt(spec: str, plan: Plan, step: PlanStep, plan_file_path: str) -> str:
+def _build_prompt(
+    spec: str,
+    plan: Plan,
+    step: PlanStep,
+    plan_file_path: str,
+    plan_content: str | None = None,
+) -> str:
     """Build the prompt for a single loop iteration."""
     return f"""# Spec
 
@@ -175,7 +277,7 @@ def _build_prompt(spec: str, plan: Plan, step: PlanStep, plan_file_path: str) ->
 
 File: `{plan_file_path}`
 
-{plan.to_markdown()}
+{plan_content if plan_content is not None else plan.to_markdown()}
 
 # Current Task
 
@@ -189,8 +291,8 @@ You are working on step {step.number}: {step.description}
 4. **CRITICAL**: When done, update `{plan_file_path}` to mark this step complete.
    Change the checkbox from `[ ]` to `[x]` for step {step.number}.
    Example using patch tool on {plan_file_path}:
-   - ORIGINAL: `- [ ] {step.description}`
-   - UPDATED: `- [x] {step.description}`
+   - ORIGINAL: `{step.marker} [ ] {step.description}`
+   - UPDATED: `{step.marker} [x] {step.description}`
 5. Do NOT work on other steps - stop after completing this one
 
 ## Important
@@ -327,6 +429,20 @@ def run_loop(
             error=f"Plan file not found: {plan_path}",
         )
 
+    _add_checkboxes(plan_path)
+    if not Plan.from_markdown(plan_path.read_text(encoding="utf-8")).steps:
+        return LoopResult(
+            spec_file=spec_file,
+            plan_file=plan_file,
+            total_steps=0,
+            completed_steps=0,
+            current_step=0,
+            duration_seconds=0,
+            backend=backend,
+            status="failed",
+            error=f"No steps found in {plan_path}: write them as '- [ ] step'",
+        )
+
     if background:
         return _run_background_loop(
             spec_file=spec_file,
@@ -366,7 +482,6 @@ def _run_sync_loop(
     plan_content = plan_path.read_text(encoding="utf-8")
     plan = Plan.from_markdown(plan_content)
 
-    total_steps = len(plan.steps)
     outputs = []
 
     for iteration in range(max_iterations):
@@ -379,7 +494,9 @@ def _run_sync_loop(
         logger.info(f"Ralph Loop iteration {iteration + 1}: Step {step.number}")
 
         # Build prompt for this iteration
-        prompt = _build_prompt(spec, plan, step, plan_file_path=str(plan_path))
+        prompt = _build_prompt(
+            spec, plan, step, plan_file_path=str(plan_path), plan_content=plan_content
+        )
 
         # Run the iteration
         success, output = _run_iteration(
@@ -397,22 +514,28 @@ def _run_sync_loop(
         plan_content = plan_path.read_text(encoding="utf-8")
         plan = Plan.from_markdown(plan_content)
 
-        if not success:
+        if not success or not plan.steps:
             return LoopResult(
                 spec_file=str(spec_path),
                 plan_file=str(plan_path),
-                total_steps=total_steps,
+                total_steps=len(plan.steps),
                 completed_steps=sum(1 for s in plan.steps if s.status == "completed"),
                 current_step=step.number,
                 duration_seconds=time.time() - start_time,
                 backend=backend,
                 status="failed",
                 output="\n\n".join(outputs),
-                error=f"Step {step.number} failed",
+                error=(
+                    f"No steps found in {plan_path} after step {step.number}"
+                    if not plan.steps
+                    else f"Step {step.number} failed"
+                ),
             )
 
     completed_after = sum(1 for s in plan.steps if s.status == "completed")
 
+    # The agents may have added steps, so count the plan as it is now.
+    total_steps = len(plan.steps)
     status = "completed" if completed_after == total_steps else "paused"
 
     return LoopResult(
@@ -452,55 +575,67 @@ def _run_background_loop(
     # We'll use a simple bash loop that calls the backend repeatedly
     script = f"""#!/bin/bash
 cd {shlex.quote(str(work_dir))}
-SPEC_FILE="{spec_file}"
-PLAN_FILE="{plan_file}"
+SPEC_FILE={shlex.quote(spec_file)}
+PLAN_FILE={shlex.quote(plan_file)}
 BACKEND="{backend}"
 MAX_ITER={max_iterations}
 TIMEOUT={step_timeout}
 
+# Use the same parser as the foreground loop, including fenced examples.
+pending_steps() {{
+    {shlex.quote(sys.executable)} -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+from gptme_ralph.tools.ralph_loop import Plan
+plan = Plan.from_markdown(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not plan.steps:
+    sys.exit("No steps found in " + sys.argv[1])
+print(sum(step.status == "pending" for step in plan.steps))
+' "$PLAN_FILE" {shlex.quote(str(Path(__file__).resolve().parents[2]))}
+}}
+
+iteration_prompt() {{
+    {shlex.quote(sys.executable)} -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[3])
+from gptme_ralph.tools.ralph_loop import Plan, _build_prompt
+content = Path(sys.argv[1]).read_text(encoding="utf-8")
+plan = Plan.from_markdown(content)
+step = plan.get_current_step()
+if step is None:
+    sys.exit("No pending step in " + sys.argv[1])
+print(_build_prompt(Path(sys.argv[2]).read_text(encoding="utf-8"), plan, step, sys.argv[1], content))
+' "$PLAN_FILE" "$SPEC_FILE" {shlex.quote(str(Path(__file__).resolve().parents[2]))}
+}}
+
 for i in $(seq 1 $MAX_ITER); do
     echo "=== Ralph Loop iteration $i ==="
 
-    # Check if all steps are done (no unchecked boxes)
-    if ! grep -q '\\[ \\]' "$PLAN_FILE" 2>/dev/null; then
+    pending=$(pending_steps) || exit 1
+    if [ "$pending" -eq 0 ]; then
         echo "All steps completed!"
         break
     fi
 
-    # Run the agent with spec + plan as context
+    # Use the foreground prompt so both modes select the same parsed step.
+    prompt=$(iteration_prompt) || exit 1
     if [ "$BACKEND" = "claude" ]; then
         # Use --dangerously-skip-permissions and --tools default for non-interactive execution
         # Note: claude -p requires input via stdin, not as positional argument
-        cat <<PROMPT_EOF | timeout $TIMEOUT claude -p --dangerously-skip-permissions --tools default
-$(cat $SPEC_FILE)
-
-Plan file: $PLAN_FILE
-
-$(cat $PLAN_FILE)
-
-TASK: Complete the next unchecked step ([ ]) in the plan above.
-
-CRITICAL: After completing the step, you MUST update $PLAN_FILE directly:
-- Change the checkbox from [ ] to [x] for the completed step
-- Use patch or save tool on $PLAN_FILE - DO NOT use internal todo tools
-- The loop detects completion by reading checkboxes from the file
-PROMPT_EOF
+        printf '%s\\n' "$prompt" | timeout $TIMEOUT claude -p --dangerously-skip-permissions --tools default
     else
-        timeout $TIMEOUT gptme -n "$(cat $SPEC_FILE)
-
-Plan file: $PLAN_FILE
-
-$(cat $PLAN_FILE)
-
-TASK: Complete the next unchecked step ([ ]) in the plan above.
-
-CRITICAL: After completing the step, you MUST update $PLAN_FILE directly:
-- Change the checkbox from [ ] to [x] for the completed step
-- Use patch or save tool on $PLAN_FILE - DO NOT use internal todo tools
-- The loop detects completion by reading checkboxes from the file"
+        timeout $TIMEOUT gptme -n "$prompt"
     fi
 
+    # Validate the saved plan even on the final allowed iteration.
+    pending=$(pending_steps) || exit 1
     echo "=== Iteration $i complete ==="
+    if [ "$pending" -eq 0 ]; then
+        echo "All steps completed!"
+        break
+    fi
     sleep 2
 done
 
@@ -726,6 +861,9 @@ def create_project(
         if not plan_content:
             # Fall back to template if LLM generation fails
             create_plan(task_description, "plan.md", 5, workspace)
+        else:
+            # The claude backend only returns the plan.
+            plan_path.write_text(plan_content + "\n", encoding="utf-8")
     else:
         # Use template-based plan
         create_plan(task_description, "plan.md", 5, workspace)
@@ -868,6 +1006,13 @@ def _generate_plan_gptme_direct_save(
 IMPORTANT: Save your plan directly to the file: {output_file}
 Use the save tool to write the plan. Do not just output it - save it to the file."""
 
+    def read_plan() -> str | None:
+        return output_file.read_text(encoding="utf-8") if output_file.exists() else None
+
+    # A plan of an earlier project may still be there.
+    old_plan = read_plan()
+    old_stat = output_file.stat() if output_file.exists() else None
+
     cmd = ["gptme", "-n", "-y", "--tools", "save"]
 
     if model:
@@ -890,10 +1035,30 @@ Use the save tool to write the plan. Do not just output it - save it to the file
         )
 
         # Check if the file was created
-        if output_file.exists():
-            content = output_file.read_text(encoding="utf-8").strip()
-            # Validate it looks like a plan (has checkboxes)
-            if "- [ ]" in content or "- [x]" in content:
+        new_plan = read_plan()
+        new_stat = output_file.stat() if output_file.exists() else None
+        rewritten = old_stat is None or (
+            new_stat is not None
+            and (new_stat.st_ino, new_stat.st_mtime_ns, new_stat.st_ctime_ns)
+            != (old_stat.st_ino, old_stat.st_mtime_ns, old_stat.st_ctime_ns)
+        )
+        if new_plan is not None and (new_plan != old_plan or rewritten):
+            content = new_plan.strip("\r\n")
+            # Establish the whole wrapper before parsing tasks, just as stdout
+            # extraction does. Never accept steps exposed by an early closer.
+            lines = content.split("\n")
+            unwrapped = _unwrap_plan_wrapper(
+                lines, [i for i, line in enumerate(lines) if line.strip()]
+            )
+            if unwrapped is not None:
+                content = "\n".join(unwrapped)
+            _, unsafe_fences = _scan_fences(content.split("\n"))
+            # Accept exactly the step formats that run_loop can execute.
+            if (
+                unwrapped is not None
+                and not unsafe_fences
+                and Plan.from_markdown(content).steps
+            ):
                 logger.info(f"Plan saved directly to {output_file}")
                 return content
             else:
@@ -933,7 +1098,7 @@ def _generate_plan_claude(
 
     cmd = ["claude", "-p"]
     if model:
-        cmd.extend(["-m", model])
+        cmd.extend(["--model", model])
 
     try:
         result = subprocess.run(
@@ -969,7 +1134,7 @@ def _extract_plan_from_output(output: str) -> str | None:
     Looks for markdown plan format with checkboxes.
     Filters out gptme subprocess noise (token counts, context loading, etc).
     """
-    lines = output.strip().split("\n")
+    lines = output.strip("\r\n").split("\n")
 
     # Filter out gptme-specific noise patterns
     def is_noise_line(line: str) -> bool:
@@ -1008,9 +1173,21 @@ def _extract_plan_from_output(output: str) -> str | None:
 
         return False
 
+    # Validate a whole-answer wrapper before using any visible task to choose
+    # plan_start. A malformed wrapper can expose tasks that are only examples.
+    content_lines = [
+        i for i, line in enumerate(lines) if line.strip() and not is_noise_line(line)
+    ]
+    unwrapped = _unwrap_plan_wrapper(lines, content_lines)
+    if unwrapped is None:
+        return None
+    if unwrapped is not lines:
+        return _extract_plan_from_output("\n".join(unwrapped))
+
+    outside_fences = dict(_unfenced_lines(lines))
     # Find the start of the plan - look for plan-specific heading patterns
     plan_start = None
-    for i, line in enumerate(lines):
+    for i, line in outside_fences.items():
         if is_noise_line(line):
             continue
 
@@ -1032,8 +1209,13 @@ def _extract_plan_from_output(output: str) -> str | None:
             plan_start = i
             break
 
-        # Fallback: first checkbox line (but only if we haven't found heading)
-        if plan_start is None and stripped.startswith("- [ ]"):
+        # Preserve section headings before the first step: dropping "Context"
+        # would turn its numbered prose into bare implementation steps.
+        if plan_start is None and (
+            re.match(r"^#{1,6}\s+", line)
+            or _CHECKBOX_STEP.match(line)
+            or _NUMBERED_STEP.match(line)
+        ):
             plan_start = i
             # Don't break - keep looking for a proper heading
 
@@ -1043,51 +1225,54 @@ def _extract_plan_from_output(output: str) -> str | None:
     # Collect lines until we hit something that's clearly not part of the plan
     plan_lines: list[str] = []
     consecutive_empty = 0
+    plan_end = len(lines)
 
     for idx, line in enumerate(lines[plan_start:], start=plan_start):
-        # Skip noise lines
-        if is_noise_line(line):
+        # Preserve examples verbatim, including noise-like text, blank lines
+        # and conversation markers inside their fences.
+        if idx not in outside_fences:
+            plan_lines.append(line)
+            consecutive_empty = 0
             continue
 
         stripped = line.strip()
 
-        # Stop on conversation markers (gptme output format)
-        if stripped.startswith("Human:") or stripped.startswith("Assistant:"):
-            break
-        if stripped.startswith("User:") or stripped.startswith("System:"):
+        # Stop on conversation markers before filtering noise: System: is
+        # also noise, but its following message must stay outside the plan.
+        if stripped.startswith(("Human:", "Assistant:", "User:", "System:")):
+            plan_end = idx
             break
 
-        # Stop on code blocks that appear after plan content
-        if stripped.startswith("```") and plan_lines:
-            # Check if this is a code block inside the plan (notes section)
-            # or end of plan content
-            remaining = "\n".join(lines[idx:])
-            if "```" in remaining[3:50]:  # Closing fence nearby
-                # Small code block - might be part of notes, skip it
-                continue
-            break
+        # Skip noise lines
+        if is_noise_line(line):
+            continue
 
         # Stop on obvious end markers
         if stripped.startswith("---") and len(stripped) >= 3 and plan_lines:
+            plan_end = idx
             break
 
         # Track empty lines - too many in a row suggests end of plan
         if stripped == "":
             consecutive_empty += 1
             if consecutive_empty > 3:
+                plan_end = idx
                 break
         else:
             consecutive_empty = 0
 
         plan_lines.append(line)
 
-    if not plan_lines:
+    # Ignore fences in subsequent conversation, but include the prefix before
+    # plan_start: an early-closed wrapper can hide the title and first steps.
+    _, unsafe_fences = _scan_fences(lines[:plan_end])
+    if unsafe_fences or not plan_lines:
         return None
 
-    plan_content = "\n".join(plan_lines).strip()
+    plan_content = "\n".join(plan_lines).strip("\r\n")
 
-    # Validate it looks like a plan (has checkboxes)
-    if "- [ ]" not in plan_content and "- [x]" not in plan_content:
+    # Accept exactly the step formats that run_loop can execute.
+    if not Plan.from_markdown(plan_content).steps:
         return None
 
     return plan_content

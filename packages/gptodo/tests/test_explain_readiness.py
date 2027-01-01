@@ -2,9 +2,16 @@
 
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import cli
+from gptodo.utils import (
+    compute_effective_state,
+    get_blocking_reasons,
+    get_canonical_states,
+    load_tasks,
+)
 
 
 def write_task(tasks_dir: Path, name: str, **metadata: object) -> None:
@@ -335,3 +342,46 @@ def test_explain_path_like_md_does_not_match(tmp_path: Path, monkeypatch) -> Non
 
     assert result.exit_code == 1
     assert "not found" in result.output.lower()
+
+
+@pytest.mark.parametrize("state", get_canonical_states())
+def test_explain_knows_every_state(tmp_path: Path, monkeypatch, state: str) -> None:
+    """No valid state may be reported as unrecognised."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    write_task(tasks_dir, "my-task", state=state, created="2026-01-01T00:00:00")
+    monkeypatch.chdir(tmp_path)
+
+    out = run_explain(tmp_path, "my-task")
+
+    assert "unrecognised" not in out
+    ready = state in ("backlog", "todo", "active", "ready_for_review")
+    assert ("VERDICT: READY" in out) == ready
+
+
+@pytest.mark.parametrize("state", ["done", "cancelled", "expired"])
+def test_a_finished_task_is_not_blocked(tmp_path: Path, state: str) -> None:
+    """An open dependency or a leftover waiting_for no longer matters."""
+    write_task(tmp_path, "dep", state="todo", created="2026-01-01T00:00:00")
+    write_task(
+        tmp_path,
+        "over",
+        state=state,
+        created="2026-01-01T00:00:00",
+        depends=["dep"],
+        waiting_for="a reply",
+    )
+    tasks = {task.name: task for task in load_tasks(tmp_path)}
+
+    assert compute_effective_state(tasks["over"], tasks) == state
+    assert get_blocking_reasons(tasks["over"], tasks) == []
+
+
+def test_an_expired_dependency_still_blocks(tmp_path: Path) -> None:
+    """Expired means nobody worked on it, so what needs it is not unblocked."""
+    write_task(tmp_path, "dep", state="expired", created="2026-01-01T00:00:00")
+    write_task(tmp_path, "next", state="todo", created="2026-01-01T00:00:00", depends=["dep"])
+    tasks = {task.name: task for task in load_tasks(tmp_path)}
+
+    assert compute_effective_state(tasks["next"], tasks) == "blocked"
+    assert get_blocking_reasons(tasks["next"], tasks) == ["Blocked by: dep (expired)"]

@@ -111,6 +111,7 @@ from gptme_runloops.pm_dispatch import (
     derive_slot_key,
     is_direct_mention,
     is_erik_agent_message,
+    is_principal_sender,
 )
 from gptme_runloops.prompt_templates import (
     ItemPromptParams,
@@ -343,6 +344,17 @@ class RunItem:
         return "null" if self.number is None else str(self.number)
 
     @property
+    def mail(self) -> tuple[Mapping[str, Any], ...]:
+        """Agent mail about this pull request (``file``, ``sender``, ``subject``...).
+
+        The dispatcher keeps it out of ``detail``, which the slot gates read.
+        """
+        mail = self.raw.get("mail")
+        if not isinstance(mail, list):
+            return ()
+        return tuple(m for m in mail if isinstance(m, Mapping))
+
+    @property
     def notification_states(self) -> tuple[dict[str, str], ...]:
         """Immutable notification watermarks carried by this work item."""
         raw_states = self.raw.get("notification_states")
@@ -560,6 +572,7 @@ class RunItemConfig:
             agent_msg_policy_note=self.agent_msg_policy_note,
             poll_budget_sec=self.poll_budget_sec,
             source=str(item.raw.get("source") or ""),
+            mail=item.mail,
         )
 
 
@@ -1608,7 +1621,9 @@ def plan_item(
         bool(greptile_fix),
         config,
         instruction_kind=instruction_kind,
-        is_mention=is_direct_mention(item.detail) or is_erik_agent_message(item.detail),
+        is_mention=is_direct_mention(item.detail)
+        or is_erik_agent_message(item.detail)
+        or any(is_principal_sender(str(m.get("sender", ""))) for m in item.mail),
     )
 
     mention = ""

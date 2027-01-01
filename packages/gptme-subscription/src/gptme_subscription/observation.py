@@ -11,7 +11,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from gptme_subscription.state import atomic_write_text, locked_state_file
+from gptme_subscription.state import (
+    atomic_write_text,
+    check_slot_name,
+    locked_state_file,
+)
 
 
 @dataclass
@@ -89,7 +93,11 @@ def record_sub_reset_time(
         sub: Subscription name (e.g. ``bob``, ``alice``, ``erik``).
         metric_key: Which metric reset was observed (e.g. ``seven_day``).
         timestamp: ISO-8601 timestamp. Defaults to current UTC time.
+
+    Raises:
+        ValueError: ``sub`` is not a plain file name part.
     """
+    check_slot_name(sub)
     obs_file = obs_dir / f"{sub}.json"
     with locked_state_file(obs_file):
         entry: dict[str, dict[str, str]] = {}

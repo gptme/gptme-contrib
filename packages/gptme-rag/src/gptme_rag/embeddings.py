@@ -60,11 +60,29 @@ def onnx_chunks(chunk_size: int | None, chunk_overlap: int | None) -> tuple[int,
     """Chunk defaults for ONNXMiniLMEmbedding, keeping explicitly given values.
 
     The model drops input after 256 wordpieces. Measured on 250 Markdown files,
-    0.8% of 160-token chunks are longer than that, against 16% at 192.
+    0.8% of 160-token chunks are longer than that, against 16% at 192. On 200 Python
+    files it is 2.3% of the 160-token chunks, and the overlap repeats part of the cut end.
     """
     return (
         160 if chunk_size is None else chunk_size,
         32 if chunk_overlap is None else chunk_overlap,
+    )
+
+
+def sentence_transformer_chunks(
+    embedding_function: object, chunk_size: int | None, chunk_overlap: int | None
+) -> tuple[int, int]:
+    """Chunk defaults that fit what a sentence-transformers model reads, at most 1000/200.
+
+    A model drops input after ``max_seq_length`` word pieces: 256 for MiniLM, 384 for
+    MPNet. Uses the ratio measured in :func:`onnx_chunks` (160 tokens for 256 pieces).
+    Explicitly given values are kept.
+    """
+    limit = getattr(getattr(embedding_function, "model", None), "max_seq_length", None)
+    size = min(1000, limit * 5 // 8) if isinstance(limit, int) and limit >= 8 else 1000
+    return (
+        size if chunk_size is None else chunk_size,
+        size // 5 if chunk_overlap is None else chunk_overlap,
     )
 
 

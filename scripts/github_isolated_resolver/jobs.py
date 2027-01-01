@@ -72,11 +72,20 @@ def bwrap_preflight(disable_userns: bool = True) -> None:
         raise JobError(f"sandbox unavailable: preflight {res.status}")
 
 
-def export_tree(checkout: Path, base_sha: str, dest: Path, home: Path) -> None:
+def export_tree(
+    checkout: Path,
+    base_sha: str,
+    dest: Path,
+    home: Path,
+    *,
+    paths: list[str] | None = None,
+) -> None:
     """Write ``base_sha``'s tree to ``dest`` as plain files, without ``.git``.
 
     Fails closed on links that escape the tree (``filter="data"``): such a repo
     is refused rather than exported with links pointing at the runner.
+    ``paths`` selects files or directories for the agent's input; omitted files
+    are also absent from its baseline, so they do not become patch deletions.
 
     The publisher applies the patch to a plain checkout, so ``export-subst`` and
     ``export-ignore`` must not apply here. Only ``info/attributes`` overrides the
@@ -108,7 +117,10 @@ def export_tree(checkout: Path, base_sha: str, dest: Path, home: Path) -> None:
                 "archive",
                 "--format=tar",
                 base_sha,
+                "--",
+                *(paths or []),
                 GIT_OBJECT_DIRECTORY=str((checkout / objects.rstrip("\n")).resolve()),
+                GIT_LITERAL_PATHSPECS="1",
             )
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tf:
             tf.extractall(dest, filter="data")
@@ -128,6 +140,7 @@ def generate(
     timeout: float = 1800,
     agent_env: dict[str, str] | None = None,
     disable_userns: bool = True,
+    paths: list[str] | None = None,
 ) -> GenerationResult:
     """``agent_env`` adds sandbox variables; it cannot override the proxy route.
 
@@ -142,7 +155,7 @@ def generate(
         home, pristine = tmp / "home", tmp / "pristine"
         home.mkdir()
         pristine.mkdir()
-        export_tree(checkout, base_sha, pristine, home)
+        export_tree(checkout, base_sha, pristine, home, paths=paths)
         sock = str(tmp / "llm.sock")
         server = serve(sock, policy)
         try:
@@ -278,6 +291,7 @@ def _cli_generate(args: argparse.Namespace) -> int:
         Path(args.out),
         policy,
         agent_env={"GPTME_DISABLE_PATH_INCLUDE": "1"},
+        paths=args.path,
     )
     print(json.dumps({"status": res.status, "exit_code": res.exit_code}))
     return 0
@@ -323,6 +337,11 @@ def main(argv: list[str]) -> int:
     g.add_argument("--base-sha", required=True)
     g.add_argument("--out", required=True)
     g.add_argument("--budget", type=int, default=50)
+    g.add_argument(
+        "--path",
+        action="append",
+        help="export this literal tracked file or directory; repeat for more paths (default: full tree)",
+    )
     g.add_argument(
         "--issue-prompt",
         action="store_true",

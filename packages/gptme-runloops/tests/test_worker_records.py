@@ -479,7 +479,7 @@ def test_pr_state_diff_golden(case: dict[str, Any], ws: Path) -> None:
     )
     expected = subst(case["expected_record"], ws)
     if case["name"] == "upgrade_hook_present":
-        expected["outcome_subtype"] = "observe"
+        expected["outcome_subtype"] = "unknown"
     assert json.loads(record_file.read_text(encoding="utf-8")) == expected
 
 
@@ -1013,16 +1013,16 @@ def _gptme_bash_fence(cmd: str) -> str:
 
 
 def test_detect_subtype_no_trajectory() -> None:
-    assert detect_worker_outcome_subtype(None) == "observe"
+    assert detect_worker_outcome_subtype(None) == "unknown"
 
 
 def test_detect_subtype_missing_file(tmp_path: Path) -> None:
-    assert detect_worker_outcome_subtype(tmp_path / "ghost.jsonl") == "observe"
+    assert detect_worker_outcome_subtype(tmp_path / "ghost.jsonl") == "unknown"
 
 
 def test_detect_subtype_empty_trajectory(tmp_path: Path) -> None:
     traj = _traj(tmp_path, "empty.jsonl", [])
-    assert detect_worker_outcome_subtype(traj) == "observe"
+    assert detect_worker_outcome_subtype(traj) == "unknown"
 
 
 def test_detect_subtype_cc_ship_pr_create(tmp_path: Path) -> None:
@@ -1187,10 +1187,10 @@ def test_augment_skips_non_productive(tmp_path: Path) -> None:
         ), f"should not annotate outcome={outcome!r}"
 
 
-def test_augment_observe_when_no_trajectory() -> None:
+def test_augment_unknown_when_no_trajectory() -> None:
     payload: dict[str, Any] = {"outcome": "productive"}
     augment_with_outcome_subtype(payload, None)
-    assert payload["outcome_subtype"] == "observe"
+    assert payload["outcome_subtype"] == "unknown"
 
 
 def test_update_record_pr_state_adds_subtype_after_productive_upgrade(

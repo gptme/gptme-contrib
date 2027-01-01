@@ -25,7 +25,7 @@ It then replaces each eligible message with a short preview:
 <first 500 chars of the original output>
 ```
 
-A message is eligible if it is a non-pinned system message that starts with `Ran command: \`` or `Executed code block.`, is longer than `max_output_chars`, and comes before the last `recent_turns` assistant messages. Output from commands matching `raw_tool_prefixes` is never trimmed.
+A message is eligible if it is a non-pinned system message that starts with `Ran command: \``, `Ran allowlisted command: \`` or `Executed code block`, is longer than `max_output_chars`, and comes before the last `recent_turns` assistant messages. Output from commands matching `raw_tool_prefixes` is never trimmed.
 
 **Summarizer** (priority 202, runs first; off by default). When enabled, it takes the `summarize_window` most recent eligible tool outputs, asks gptme's default summary model for one summary of them, and replaces them with a single `[Summarized previous tool outputs]` message. Results of native tool calls keep a one-line stub, so every call still has its result. Summaries are memoized per content and model, so repeated requests over the same history don't re-bill the summarizer. The summarizer is independent of the trimmer's triggers; if it fails, the outputs are left for the trimmer (when enabled) to handle.
 

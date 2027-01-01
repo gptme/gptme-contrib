@@ -26,6 +26,8 @@ def test_moved_set_matches_the_records_package() -> None:
         "behavior_counters",
         "behavior_history",
         "codex_prs",
+        "ephemeral_launches",
+        "github_writes",
     }
     left_behind = {p.stem for p in Path(gptme_sessions.__file__).parent.glob("*.py")}
     assert not left_behind & _moved.MOVED

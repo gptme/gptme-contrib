@@ -62,13 +62,31 @@ _DEFAULT_IGNORABLE_CHARS = {
     "⁨",  # First strong isolate
     "⁩",  # Pop directional isolate
     "­",  # Soft hyphen (Default_Ignorable, invisible unless at a line break)
+    # The rest of Unicode's Default_Ignorable_Code_Point property.
+    *map(
+        chr,
+        (
+            *(0x115F, 0x1160, 0x3164, 0xFFA0),  # Hangul fillers
+            0x180F,  # Mongolian free variation selector 4
+            0x2065,
+            *range(0x206A, 0x2070),  # Deprecated format characters
+            *range(0xFE00, 0xFE10),  # Variation selectors
+            *range(0xFFF0, 0xFFF9),
+            *range(0x1BCA0, 0x1BCA4),  # Shorthand format controls
+            *range(0x1D173, 0x1D17B),  # Musical format controls
+            *range(0xE0000, 0xE1000),  # Tags and variation selectors supplement
+        ),
+    ),
 }
 
 # Ignorable characters that can stand for a word break. In the separator scan
 # view they become a space; in the deletion view they are dropped like the rest.
 # The hair space is visible whitespace (``str.isspace()`` is true), so deleting
 # it in both views let "Ignore<U+200A>previous<U+200A>instructions" through.
-_SEPARATOR_CHARS = frozenset({"\u200b", "\u200c", "\u200d", "\u2060", "\u200a"})
+# The Hangul fillers render as a blank, so they can stand for one as well.
+_SEPARATOR_CHARS = frozenset(
+    "\u200b\u200c\u200d\u2060\u200a" "\u115f\u1160\u3164\uffa0"
+)
 
 # Conservative mapping of Unicode confusables to ASCII equivalents.
 # Focused on high-severity injection patterns and common Latin/Cyrillic/Greek homoglyphs.

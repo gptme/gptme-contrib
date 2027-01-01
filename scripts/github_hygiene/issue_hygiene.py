@@ -1,25 +1,16 @@
-"""GitHub issue hygiene orchestrator.
+"""GitHub issue hygiene: at most one warning-only comment per issue.
 
-Reads a newly-opened issue, runs `gptme` against a narrow prompt, and posts at
-most one warning-only comment marked with an HTML idempotency marker.
+Three steps, so that the model never runs next to a token that can write:
 
-Warning-only by design: no close policy, no label mutations, no edits.
-See: knowledge/research/2026-04-23-opencode-github-hygiene-agents.md (Bob's repo)
+    prepare   reads the issue and recent titles from GitHub into a JSON file
+    generate  asks the model once, without tools; has no GitHub token
+    post      checks the model's text and posts it; has no model key
 
-Usage (inside a GitHub Action):
+``prepare`` and ``generate`` run in a job that can only read. The one thing that
+reaches ``post`` is a small text file. The repository and issue number come from
+the workflow's trigger, never from that file.
 
-    python -m issue_hygiene \
-        --repo "$GITHUB_REPOSITORY" \
-        --issue "$ISSUE_NUMBER" \
-        --prompt-file prompts/issue-hygiene.md
-
-Environment:
-    GH_TOKEN     — token with `issues: write` scope
-    GPTME_MODEL  — optional model override (defaults to env default)
-
-The script is idempotent: if a comment containing MARKER is already present on
-the issue, it exits 0 without calling gptme or posting anything. This matches
-OpenCode's `duplicate-issues.yml` pattern (HTML marker for replayable runs).
+An issue that already has a comment with MARKER is left alone.
 """
 
 from __future__ import annotations
@@ -27,9 +18,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
+import re
+import signal
+import stat
 import sys
-from dataclasses import dataclass
+import tempfile
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 # Make the sibling `github_actions_common` package importable when the script
@@ -37,7 +31,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from github_actions_common import (  # noqa: E402
-    Issue,
     fetch_issue,
     gh,
     has_marker_comment,
@@ -47,6 +40,27 @@ from github_actions_common import (  # noqa: E402
 MARKER = "<!-- gptme-issue-hygiene: v1 -->"
 SKIP_TOKEN = "NO_ISSUES"
 MAX_RECENT_ISSUES = 15
+MAX_RESULT_BYTES = 4000
+PROMPT_FILE = Path(__file__).parent / "prompts" / "issue-hygiene.md"
+
+# How gptme writes a tool call that the model made: "@save(call_1): {...}".
+TOOL_CALL = re.compile(r"^\s*@[\w.-]+\([^)\n]*\):", re.MULTILINE)
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+# The sections need nothing but "#N". A link or HTML in text that the model wrote
+# after reading a stranger's issue would stand under our bot's name.
+LINK_OR_HTML = re.compile(
+    r"//|\]\(|^\s*\[[^\]\n]+\]:|www\.|<[a-z/]", re.IGNORECASE | re.MULTILINE
+)
+
+# Key prefix -> (gptme provider, its key variable, default model)
+PROVIDERS = {
+    "sk-ant-": ("anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-6"),
+    "sk-or-": ("openrouter", "OPENROUTER_API_KEY", "deepseek/deepseek-v4-flash"),
+}
+
+
+class Refused(Exception):
+    """The model's output is not something to post."""
 
 
 @dataclass
@@ -84,58 +98,77 @@ def fetch_recent_issues(
     return out
 
 
-def already_commented(repo: str, issue_number: int) -> bool:
-    return has_marker_comment(repo, issue_number, MARKER)
-
-
-def render_prompt(
-    template: str,
-    *,
-    repo: str,
-    issue: Issue,
-    recent: list[RecentIssue],
-) -> str:
-    recent_block = "\n".join(f"- #{r.number}: {r.title}" for r in recent) or "(none)"
-    labels_block = ", ".join(issue.labels) or "(none)"
-    body = issue.body or "(empty body)"
-    return template.format(
-        repo=repo,
-        issue_number=issue.number,
-        issue_title=issue.title,
-        issue_author=issue.author,
-        issue_labels=labels_block,
-        issue_body=body,
-        recent_issues=recent_block,
-    )
-
-
-def run_gptme(prompt: str, *, model: str | None = None) -> str:
-    """Invoke `gptme` in non-interactive mode with the rendered prompt.
-
-    We pipe the prompt via stdin and use `--non-interactive` so the action
-    does not block waiting on stdin TTY.
-    """
-    cmd = ["gptme", "--non-interactive", "--tools", "read"]
-    if model:
-        cmd.extend(["--model", model])
-    cmd.append("-")
+def check_result(raw: bytes) -> str:
+    """The model's text, if it is a warning or ``NO_ISSUES`` and nothing else."""
+    if len(raw) > MAX_RESULT_BYTES:
+        raise Refused(f"longer than {MAX_RESULT_BYTES} bytes")
     try:
-        result = subprocess.run(
-            cmd,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=300,
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise Refused("not UTF-8") from None
+    if not text:
+        raise Refused("empty")
+    if CONTROL.search(text):
+        raise Refused("contains control characters")
+    if TOOL_CALL.search(text):
+        raise Refused("contains a tool call")
+    if LINK_OR_HTML.search(text):
+        raise Refused("contains a link or HTML")
+    # The prompt shows the token in backticks, and models copy that.
+    if text.strip("`*. \n") == SKIP_TOKEN:
+        return SKIP_TOKEN
+    if SKIP_TOKEN in text:
+        raise Refused(f"mixes {SKIP_TOKEN} with other text")
+    return text
+
+
+def read_result(path: Path) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused("not a regular file")
+        return check_result(f.read(MAX_RESULT_BYTES + 1))
+
+
+def ask_model(request: str, *, key: str, model: str) -> str:
+    """One request to the model, without tools, hooks, plugins or local config."""
+    for prefix, (provider, variable, default) in PROVIDERS.items():
+        if key.startswith(prefix):
+            break
+    else:
+        raise SystemExit("needs an Anthropic (sk-ant-) or OpenRouter (sk-or-) key")
+    model = f"{provider}/{model.removeprefix(provider + '/') or default}"
+
+    with tempfile.TemporaryDirectory() as home:
+        kept = {
+            name: os.environ[name]
+            for name in ("PATH", "ANTHROPIC_BASE_URL")
+            if name in os.environ
+        }
+        os.environ.clear()
+        os.environ.update(kept, HOME=home, LLM_API_TIMEOUT="120")
+        os.environ[variable] = key
+        os.chdir(home)
+
+        # Imported here: only this step has gptme, and it reads the environment.
+        from gptme.context import strip_reasoning
+        from gptme.llm import _chat_complete, get_provider_from_model, init_llm
+        from gptme.message import Message
+
+        init_llm(get_provider_from_model(model))
+        # Not reply(): that runs hooks. This returns a tool call as text.
+        text, _ = _chat_complete(
+            [
+                Message("system", PROMPT_FILE.read_text(encoding="utf-8")),
+                Message("user", request),
+            ],
+            model,
+            tools=None,
+            max_tokens=4096,
         )
-    except subprocess.TimeoutExpired:
-        sys.stderr.write("gptme timed out after 300s; skipping comment.\n")
-        return ""
-    if result.returncode != 0:
-        # Fail soft: print stderr but return empty to suppress commenting.
-        sys.stderr.write(f"gptme failed (rc={result.returncode}):\n{result.stderr}\n")
-        return ""
-    return result.stdout.strip()
+        os.chdir("/")
+    visible: str = strip_reasoning(text)[0]
+    return visible
 
 
 def build_comment(verdict: str) -> str:
@@ -144,50 +177,81 @@ def build_comment(verdict: str) -> str:
         "[gptme](https://github.com/gptme/gptme). "
         "If anything below is wrong, just reply and a human will sort it out.\n\n"
     )
+    # The verdict is written by a model that read a stranger's text: it must not
+    # notify people or add an HTML comment, such as our own marker.
+    verdict = verdict.replace("<!--", "&lt;!--")
+    verdict = re.sub(r"@(?=\w)", "@\u200b", verdict)
     return f"{MARKER}\n\n{preface}{verdict.strip()}\n"
+
+
+def prepare(repo: str, issue_number: int, out: Path) -> None:
+    if has_marker_comment(repo, issue_number, MARKER):
+        print(f"Already commented on {repo}#{issue_number}; skipping.")
+        return
+    issue = fetch_issue(repo, issue_number)
+    recent = fetch_recent_issues(repo, exclude=issue.number)
+    request = {
+        "repository": repo,
+        "issue": asdict(issue),
+        "recent_open_issues": [asdict(r) for r in recent],
+    }
+    out.write_text(json.dumps(request, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def generate(request: Path, out: Path, *, timeout: int) -> None:
+    # No handler: the process ends, whatever the provider's library is doing.
+    signal.alarm(timeout)
+    out = out.absolute()
+    text = ask_model(
+        request.read_text(encoding="utf-8"),
+        key=os.environ.get("HYGIENE_MODEL_KEY", ""),
+        model=os.environ.get("HYGIENE_MODEL", ""),
+    )
+    out.write_text(check_result(text.encode("utf-8")), encoding="utf-8")
+
+
+def post(repo: str, issue_number: int, result: Path, *, dry_run: bool) -> None:
+    verdict = read_result(result)
+    if verdict == SKIP_TOKEN:
+        print("Nothing to say about this issue.")
+        return
+    body = build_comment(verdict)
+    if dry_run:
+        print(body)
+        return
+    if has_marker_comment(repo, issue_number, MARKER):
+        print(f"Already commented on {repo}#{issue_number}; skipping.")
+        return
+    post_issue_comment(repo, issue_number, body)
+    print(f"Posted hygiene comment on {repo}#{issue_number}.")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, help="owner/repo")
-    parser.add_argument("--issue", type=int, required=True, help="issue number")
-    parser.add_argument(
-        "--prompt-file",
-        type=Path,
-        default=Path(__file__).parent / "prompts" / "issue-hygiene.md",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Render prompt and print gptme output without posting a comment.",
-    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("prepare", "post"):
+        command = commands.add_parser(name)
+        command.add_argument("--repo", required=True, help="owner/repo")
+        command.add_argument("--issue", type=int, required=True)
+    commands.choices["prepare"].add_argument("--out", type=Path, required=True)
+    commands.choices["post"].add_argument("--result", type=Path, required=True)
+    commands.choices["post"].add_argument("--dry-run", action="store_true")
+    command = commands.add_parser("generate")
+    command.add_argument("--request", type=Path, required=True)
+    command.add_argument("--out", type=Path, required=True)
+    command.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args(argv)
 
-    if already_commented(args.repo, args.issue):
-        print(f"Already commented on {args.repo}#{args.issue}; skipping.")
-        return 0
-
-    issue = fetch_issue(args.repo, args.issue)
-    recent = fetch_recent_issues(args.repo, exclude=issue.number)
-    template = args.prompt_file.read_text(encoding="utf-8")
-    prompt = render_prompt(template, repo=args.repo, issue=issue, recent=recent)
-
-    verdict = run_gptme(prompt, model=os.environ.get("GPTME_MODEL"))
-    if not verdict:
-        print("gptme returned empty output; skipping.")
-        return 0
-    if SKIP_TOKEN in verdict:
-        print("gptme reported NO_ISSUES; skipping.")
-        return 0
-
-    body = build_comment(verdict)
-    if args.dry_run:
-        print("--- dry run, would post: ---")
-        print(body)
-        return 0
-
-    post_issue_comment(args.repo, args.issue, body)
-    print(f"Posted hygiene comment on {args.repo}#{args.issue}.")
+    try:
+        if args.command == "prepare":
+            prepare(args.repo, args.issue, args.out)
+        elif args.command == "generate":
+            generate(args.request, args.out, timeout=args.timeout)
+        else:
+            post(args.repo, args.issue, args.result, dry_run=args.dry_run)
+    except Refused as error:
+        print(f"Refused the model's output: {error}", file=sys.stderr)
+        return 1
     return 0
 
 

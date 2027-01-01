@@ -102,7 +102,7 @@ def test_pr_commit_contains_only_the_lesson(repo, create_pr):
 
 def test_failed_run_leaves_lesson_file_in_working_tree(repo, create_pr):
     lesson = repo / "lessons" / "tools" / "git-careful.md"
-    git(repo, "remote", "set-url", "origin", str(repo.parent / "missing.git"))
+    git(repo, "remote", "set-url", "--push", "origin", str(repo.parent / "missing.git"))
     assert create_pr.create_lesson_pr(lesson) is False  # transient push failure
     # The "failed" run committed the lesson on a side branch and checked out
     # master again, which deletes the untracked-on-master file from disk.
@@ -113,10 +113,10 @@ def test_failed_run_leaves_lesson_file_in_working_tree(repo, create_pr):
 
 def test_retry_after_failed_push_succeeds(repo, create_pr):
     lesson = repo / "lessons" / "tools" / "git-careful.md"
-    git(repo, "remote", "set-url", "origin", str(repo.parent / "missing.git"))
+    git(repo, "remote", "set-url", "--push", "origin", str(repo.parent / "missing.git"))
     assert create_pr.create_lesson_pr(lesson) is False  # transient push failure
 
-    git(repo, "remote", "set-url", "origin", str(repo.parent / "remote.git"))
+    git(repo, "remote", "set-url", "--push", "origin", str(repo.parent / "remote.git"))
     lesson.parent.mkdir(parents=True, exist_ok=True)
     lesson.write_text(LESSON)  # restore the file so only the branch state matters
     assert (
@@ -128,7 +128,7 @@ def test_failed_run_restores_branch_index_and_edits(repo, create_pr):
     lesson = repo / "lessons" / "tools" / "git-careful.md"
     (repo / "wip.txt").write_text("staged\n")
     git(repo, "add", "wip.txt")
-    git(repo, "remote", "set-url", "origin", str(repo.parent / "missing.git"))
+    git(repo, "remote", "set-url", "--push", "origin", str(repo.parent / "missing.git"))
 
     assert create_pr.create_lesson_pr(lesson) is False
 
@@ -151,7 +151,7 @@ def test_existing_branch_is_not_deleted(repo, create_pr):
 def test_detached_head_is_restored_after_failure(repo, create_pr):
     git(repo, "checkout", "-q", "--detach")
     head = git(repo, "rev-parse", "HEAD")
-    git(repo, "remote", "set-url", "origin", str(repo.parent / "missing.git"))
+    git(repo, "remote", "set-url", "--push", "origin", str(repo.parent / "missing.git"))
     lesson = repo / "lessons" / "tools" / "git-careful.md"
 
     assert create_pr.create_lesson_pr(lesson) is False
@@ -192,6 +192,7 @@ def test_run_preserves_lesson_contents_and_staging(
     if lesson_state == "partial":
         git(repo, "add", str(lesson))
         git(repo, "commit", "-qm", "existing lesson")
+        git(repo, "push", "-q", "origin", "master")
         lesson.write_text(LESSON + "\nStaged edit\n")
     if lesson_state != "untracked":
         git(repo, "add", str(lesson))
@@ -202,7 +203,14 @@ def test_run_preserves_lesson_contents_and_staging(
     head_before = git(repo, "rev-parse", "HEAD")
     contents_before = lesson.read_bytes()
     if fail_push:
-        git(repo, "remote", "set-url", "origin", str(repo.parent / "missing.git"))
+        git(
+            repo,
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            str(repo.parent / "missing.git"),
+        )
 
     assert create_pr.create_lesson_pr(lesson) is not fail_push
 
@@ -284,7 +292,14 @@ def test_intent_to_add_is_preserved(repo, create_pr, fail_push):
     git(repo, "add", "-N", str(lesson))
     before = git(repo, "diff", "--raw")
     if fail_push:
-        git(repo, "remote", "set-url", "origin", str(repo.parent / "missing.git"))
+        git(
+            repo,
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            str(repo.parent / "missing.git"),
+        )
 
     assert create_pr.create_lesson_pr(lesson) is not fail_push
     assert git(repo, "diff", "--raw") == before
@@ -310,7 +325,14 @@ def test_glob_characters_in_path_are_literal(repo, create_pr, fail_push, intent_
     status = ("status", "--porcelain", "--untracked-files=all")
     before = git(repo, *status)
     if fail_push:
-        git(repo, "remote", "set-url", "origin", str(repo.parent / "missing.git"))
+        git(
+            repo,
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            str(repo.parent / "missing.git"),
+        )
 
     ok = create_pr.create_lesson_pr(tools / "[a]" / "nested.md")
 
@@ -341,3 +363,34 @@ def test_interrupted_push_reports_whether_branch_reached_origin(
     hint = "gh pr create --head lesson/tools-git-careful"
     assert (hint in capsys.readouterr().out) is landed
     assert git(repo, "branch", "--list", "lesson/*") == ""
+
+
+@pytest.mark.parametrize("branch", ["wip", "master"])
+def test_unpushed_commits_are_not_published(repo, create_pr, capsys, branch):
+    if branch != "master":
+        git(repo, "checkout", "-q", "-b", branch)
+    (repo / "private.txt").write_text("draft\n")
+    git(repo, "add", "private.txt")
+    git(repo, "commit", "-q", "-m", "wip: private")
+    head = git(repo, "rev-parse", "HEAD")
+
+    lesson = repo / "lessons" / "tools" / "git-careful.md"
+    assert create_pr.create_lesson_pr(lesson) is False
+
+    assert "wip: private" in capsys.readouterr().out
+    remote = repo.parent / "remote.git"
+    assert git(remote, "branch", "--format=%(refname:short)").split() == ["master"]
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert git(repo, "branch", "--list", "lesson/*") == ""
+    assert lesson.read_text() == LESSON
+
+
+def test_commits_merged_since_the_last_fetch_do_not_block(repo, create_pr):
+    # The remote already has this commit; only the local tracking ref is old.
+    old = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "commit", "-q", "--allow-empty", "-m", "merged")
+    git(repo, "push", "-q", "origin", "master")
+    git(repo, "update-ref", "refs/remotes/origin/master", old)
+
+    lesson = repo / "lessons" / "tools" / "git-careful.md"
+    assert create_pr.create_lesson_pr(lesson) is True

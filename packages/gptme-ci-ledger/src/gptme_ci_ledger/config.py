@@ -22,6 +22,8 @@ class Repo:
     budget: float | None = None
     #: Workflow files whose pull request runs test only a part of the suite.
     partial_on_pr: tuple[str, ...] = ()
+    #: Workflow files that publish something from every master commit, such as an image.
+    publish_on_master: tuple[str, ...] = ()
     #: Artifacts with junit files, as name patterns. Needed for slower_tests and
     #: missed_faults.
     junit_artifacts: tuple[str, ...] = ()
@@ -60,6 +62,7 @@ def load(path: Path) -> Config:
                 name=name,
                 budget=raw.get("budget"),
                 partial_on_pr=tuple(raw.get("partial_on_pr", ())),
+                publish_on_master=tuple(raw.get("publish_on_master", ())),
                 junit_artifacts=tuple(raw.get("junit_artifacts", ())),
                 guards=guards,
             )

@@ -103,7 +103,16 @@ VALID_TRANSITIONS: dict[str, list[str]] = {
         "cancelled",
         "expired",
     ],
-    "active": ["ready_for_review", "waiting", "draft", "someday", "done", "cancelled"],
+    "active": [
+        "ready_for_review",
+        "waiting",
+        "todo",  # Unfinished work goes back to the queue
+        "backlog",
+        "draft",
+        "someday",
+        "done",
+        "cancelled",
+    ],
     "ready_for_review": [
         "active",
         "todo",  # Review sends the work back to the queue
@@ -113,7 +122,7 @@ VALID_TRANSITIONS: dict[str, list[str]] = {
         "cancelled",
     ],  # Review may find an external gate
     "waiting": ["active", "todo", "backlog", "done", "ready_for_review", "someday", "cancelled"],
-    "draft": ["backlog", "todo", "cancelled"],  # Release the plan, or drop it
+    "draft": ["backlog", "todo", "someday", "cancelled"],  # Release, defer or drop the plan
     "someday": [
         "backlog",
         "todo",
@@ -124,7 +133,9 @@ VALID_TRANSITIONS: dict[str, list[str]] = {
     ],  # Can be revived back to actionable lanes
     "done": [],  # Terminal state
     "cancelled": [],  # Terminal state
-    "expired": ["backlog", "todo", "cancelled"],  # Soft-terminal: revive without --force
+    # Soft-terminal: revive without --force, whatever ``expired_from`` says. ``someday``
+    # is here because `expire --state someday` can reap one.
+    "expired": ["backlog", "todo", "someday", "cancelled"],
 }
 
 

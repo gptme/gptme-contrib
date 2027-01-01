@@ -9,6 +9,7 @@ import re
 import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -84,9 +85,17 @@ def default_branch(repo: str) -> str:
     return _gh(f"repos/{repo}", "--jq", ".default_branch").decode().strip()
 
 
-def calls_left() -> int:
-    """REST calls left this hour. Asking is free."""
-    return int(_gh("rate_limit", "--jq", ".resources.core.remaining"))
+def calls_left(repo: str) -> int:
+    """REST calls left this hour for reading runs and jobs.
+
+    GitHub can count one token on two hourly counters, and ``rate_limit`` shows only
+    one of them. Runs and jobs are on the other, the one this request is on too.
+    """
+    answer = _gh(f"repos/{repo}", "-i").decode("utf-8", "replace")
+    found = re.search(r"^x-ratelimit-remaining:\s*(\d+)", answer, re.I | re.M)
+    if found is None:
+        raise ApiError(f"gh api repos/{repo}: no rate limit in the answer")
+    return int(found[1])
 
 
 def runs(repo: str, start: datetime, end: datetime) -> Iterator[dict[str, Any]]:
@@ -120,14 +129,15 @@ def run(repo: str, run_id: int) -> dict[str, Any]:
     return data
 
 
-def jobs(repo: str, run_id: int) -> list[dict[str, Any]]:
-    """The jobs of every attempt of a run."""
+def jobs(repo: str, run_id: int, *, latest: bool = False) -> list[dict[str, Any]]:
+    """Every attempt, or GitHub's latest execution of each distinct job."""
     found: list[dict[str, Any]] = []
+    filter_ = "latest" if latest else "all"
     page = 1
     while True:
         batch = json.loads(
             _gh(
-                f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100&page={page}",
+                f"repos/{repo}/actions/runs/{run_id}/jobs?filter={filter_}&per_page=100&page={page}",
                 "--jq",
                 "[.jobs[] | {id, name, conclusion, started_at, completed_at, "
                 "runner_name, run_attempt}]",
@@ -233,6 +243,20 @@ def junit_times(xml: bytes) -> dict[str, float]:
     return times
 
 
+def _junit_reports(blob: bytes) -> Iterator[bytes]:
+    """The XML files in an artifact. Its name was matched already; any may be a report."""
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        for entry in archive.infolist():
+            if (
+                entry.filename.endswith(".xml")
+                and entry.file_size <= MAX_JUNIT_BYTES
+                # What GitHub's artifacts use, and what read(size) really bounds.
+                and entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            ):
+                with archive.open(entry) as file:
+                    yield file.read(MAX_JUNIT_BYTES)
+
+
 def run_test_times(
     repo: str, run_id: int, patterns: tuple[str, ...]
 ) -> dict[str, float]:
@@ -258,11 +282,20 @@ def run_test_times(
         ):
             continue
         blob = _gh(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip")
-        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
-            for entry in archive.infolist():
-                name = entry.filename
-                # The artifact name was matched already; any report may be inside.
-                if name.endswith(".xml") and entry.file_size <= MAX_JUNIT_BYTES:
-                    for test, seconds in junit_times(archive.read(entry)).items():
-                        times[test] = times.get(test, 0.0) + seconds
+        try:
+            for report in _junit_reports(blob):
+                for test, seconds in junit_times(report).items():
+                    times[test] = times.get(test, 0.0) + seconds
+        except (
+            zipfile.BadZipFile,
+            zlib.error,
+            EOFError,
+            RuntimeError,
+            ET.ParseError,  # a report cut off with its job
+            ValueError,  # a time that is not a number
+        ) as exc:
+            raise ApiError(
+                f"{repo}: artifact {artifact['name']} of run {run_id} "
+                f"can't be read: {exc}"
+            ) from exc
     return times

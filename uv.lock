@@ -1506,7 +1506,7 @@ wheels = [
 
 [[package]]
 name = "gptmail"
-version = "0.4.1"
+version = "0.5.0"
 source = { editable = "packages/gptmail" }
 dependencies = [
     { name = "click" },
@@ -2195,8 +2195,22 @@ dependencies = [
     { name = "gptme" },
 ]
 
+[package.optional-dependencies]
+test = [
+    { name = "pytest" },
+    { name = "python-frontmatter" },
+    { name = "tabulate" },
+]
+
 [package.metadata]
-requires-dist = [{ name = "gptme", git = "https://github.com/gptme/gptme.git?branch=master" }]
+requires-dist = [
+    { name = "gptme", git = "https://github.com/gptme/gptme.git?branch=master" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0.0" },
+    { name = "python-frontmatter", marker = "extra == 'test'", specifier = ">=1.1.0" },
+    { name = "tabulate", marker = "extra == 'test'", specifier = ">=0.9.0" },
+    { name = "tomli", marker = "python_full_version < '3.11' and extra == 'test'", specifier = ">=2.0.1" },
+]
+provides-extras = ["test"]
 
 [[package]]
 name = "gptme-gupp"
@@ -2538,7 +2552,7 @@ source = { editable = "plugins/gptme-ralph" }
 
 [[package]]
 name = "gptme-redact"
-version = "0.1.5"
+version = "0.1.6"
 source = { editable = "packages/gptme-redact" }
 
 [package.optional-dependencies]
@@ -2658,16 +2672,20 @@ dependencies = [
 cost = [
     { name = "gptme-usage" },
 ]
+shell-parse = [
+    { name = "gptme-sessions", extra = ["shell-parse"] },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.0" },
     { name = "gptme-sessions", editable = "packages/gptme-sessions" },
+    { name = "gptme-sessions", extras = ["shell-parse"], marker = "extra == 'shell-parse'", editable = "packages/gptme-sessions" },
     { name = "gptme-usage", marker = "extra == 'cost'", editable = "packages/gptme-usage" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=1.0" },
 ]
-provides-extras = ["cost"]
+provides-extras = ["cost", "shell-parse"]
 
 [[package]]
 name = "gptme-session-router"
@@ -3147,7 +3165,7 @@ provides-extras = ["youtube", "test"]
 
 [[package]]
 name = "gptodo"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "packages/gptodo" }
 dependencies = [
     { name = "click" },

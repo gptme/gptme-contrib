@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 import pytest
@@ -194,11 +193,13 @@ def test_pull_takes_mail_for_this_machine_only(fleet: Fleet) -> None:
     rows = json.loads(fleet.on("bob", "pending", "--for", "erbot", "--json").output)
     assert len(rows) == 3
 
-    def scp(cmd, **_kwargs):
-        shutil.copyfile(cmd[-2].partition(":")[2].strip("'"), cmd[-1])
+    run = agent_cli.subprocess.run
+
+    def fetch(cmd, **kwargs):
+        return run(["sh", "-c", cmd[-1]], **kwargs)
 
     fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: rows)
-    fleet.monkeypatch.setattr(agent_cli.subprocess, "run", scp)
+    fleet.monkeypatch.setattr(agent_cli.subprocess, "run", fetch)
     dry = json.loads(fleet.on("laptop", "pull", "--from", "bob", "--dry-run", "--json").output)
     assert dry["new_count"] == 2
     assert fleet.on("laptop", "pull", "--from", "bob").exit_code == 0
@@ -211,6 +212,18 @@ def test_pull_from_own_other_machine_checks_its_host(fleet: Fleet, tmp_path: Pat
     check = agent_cli._pulled_binding_error
     assert check(message, peer="erbot@desktop", recipient="erbot") is None
     assert "from_host" in str(check(message, peer="erbot@laptop", recipient="erbot"))
+
+
+@pytest.mark.parametrize("line", ["", "from_host:\n", 'from_host: ""\n', 'from_host: " "\n'])
+def test_pull_from_a_per_host_peer_needs_its_host(tmp_path: Path, line: str) -> None:
+    message = tmp_path / "m.md"
+    message.write_text(f"---\nfrom: bob\nto: erbot\n{line}subject: s\n---\n\nb\n")
+    check = agent_cli._pulled_binding_error
+    refusal = str(check(message, peer="bob@server", recipient="erbot"))
+    assert "'from_host' is missing" in refusal
+    assert "GPTMAIL_HOST=server" in refusal
+    # A plain entry names no machine, so there is nothing to bind to.
+    assert check(message, peer="bob", recipient="erbot") is None
 
 
 def test_pulled_file_for_another_machine_is_refused(fleet: Fleet, tmp_path: Path) -> None:
@@ -428,3 +441,139 @@ def test_an_old_name_reaches_an_agent_listed_per_host_only(fleet: Fleet) -> None
     assert result.exit_code == 0, result.output
     (message,) = fleet.files("laptop")
     assert (meta_of(message) or {})["to_host"] == "laptop"
+
+
+@pytest.mark.parametrize("home_entry", [True, False])
+def test_a_plain_name_asks_every_machine_of_the_agent(fleet: Fleet, home_entry: bool) -> None:
+    """gptme-contrib#4346: the reply lay on the laptop and nobody asked there."""
+    fleet.on("bob", "send", "erbot", "Which branch?", "?")
+    (sent,) = fleet.files("bob", "outbox")
+    if not home_entry:
+        fleet.registry.pop("erbot")
+        fleet.write_registry()
+    polled: list[str] = []
+
+    def rows(name: str, *_args, **_kwargs) -> list[dict]:
+        polled.append(name)
+        return []
+
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", rows)
+    machines = {"erbot@laptop", "erbot@workstation"}
+
+    def one_round(_seconds: float) -> None:
+        raise SystemExit(0)  # everybody was asked; no deadline that a slow host can miss
+
+    fleet.monkeypatch.setattr(agent_cli.time, "sleep", one_round)
+    for args, expected in (
+        (("pull", "--dry-run", "--from", "erbot"), machines),
+        (("pull", "--dry-run", "--from", "erbot@laptop"), {"erbot@laptop"}),
+        (("watch", "--from", "erbot"), machines),
+        (("watch", "--from", "erbot@laptop"), {"erbot@laptop"}),
+        (("watch", "--thread", sent.name), machines),
+    ):
+        polled.clear()
+        result = fleet.on("bob", *args)
+        assert set(polled) == expected, (args, result.output)
+        assert "unknown agent" not in result.output
+    # The agent itself asks its other machine, not this one.
+    polled.clear()
+    fleet.on("laptop", "pull", "--dry-run", "--from", "erbot")
+    assert polled == ["erbot@workstation"]
+    if home_entry:  # the plain entry may name either machine, and is not asked as well
+        for machine in ("workstation", "laptop"):
+            fleet.registry["erbot"] = dict(fleet.registry[f"erbot@{machine}"])
+            fleet.write_registry()
+            polled.clear()
+            fleet.on("laptop", "watch", "--from", "erbot")
+            assert polled == ["erbot@workstation"], machine
+
+
+def test_an_unknown_name_is_still_refused(fleet: Fleet) -> None:
+    for name in ("nobody", "erbot@desktop"):
+        assert "unknown agent" in fleet.on("bob", "pull", "--from", name).output
+        watch = ("watch", "--from", name, "--timeout", "0.05s")
+        assert "unknown agent" in fleet.on("bob", *watch).output
+
+
+def test_a_pushed_reply_without_a_machine_counts_for_the_plain_name(fleet: Fleet) -> None:
+    fleet.on("bob", "send", "erbot", "Which branch?", "?")
+    (sent,) = fleet.files("bob", "outbox")
+    fleet.registry.pop("erbot")
+    fleet.write_registry()
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: [])
+    (fleet.root / "bob/messages/inbox/r.md").write_text(
+        f"---\nfrom: erbot\nto: bob\nsubject: 'Re: Q'\nin_reply_to: {sent.name}\n---\n\nmaster\n"
+    )
+    watch = ("watch", "--thread", sent.name, "--once", "--timeout", "0.05s")
+    assert fleet.on("bob", *watch, "--from", "erbot@laptop").exit_code == (
+        agent_cli.WATCH_TIMEOUT_EXIT
+    )
+    result = fleet.on("bob", *watch)
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(
+    ("delivery", "asked", "seen"),
+    [
+        ("receive-only", "erbot", True),
+        ("receive-only", None, True),  # default watch includes every peer
+        ("receive-only", "erbot@laptop", False),
+        (None, "erbot", False),  # its outbox is polled, which reports it once
+        (None, None, False),
+    ],
+)
+def test_watch_reports_a_push_that_names_no_machine(
+    fleet: Fleet, delivery: str | None, asked: str | None, seen: bool
+) -> None:
+    fleet.registry.pop("erbot")
+    if delivery:
+        for host in ("laptop", "workstation"):
+            fleet.registry[f"erbot@{host}"]["delivery"] = delivery
+    else:  # another peer pushes, so the inbox is watched
+        fleet.registry["carol"] = {"delivery": "receive-only"}
+        if asked is not None:
+            asked += ",carol"
+    fleet.write_registry()
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: [])
+    pushed = fleet.root / "bob/messages/inbox/p.md"
+
+    def arrives(_seconds: float) -> None:
+        if pushed.exists():
+            raise SystemExit(3)
+        pushed.write_text("---\nfrom: erbot\nto: bob\nsubject: Done\n---\n\nb\n")
+
+    fleet.monkeypatch.setattr(agent_cli.time, "sleep", arrives)
+    args = ("--from", asked) if asked is not None else ()
+    result = fleet.on("bob", "watch", "--once", *args)
+    assert ("NEW message from erbot: Done" in result.output) is seen, result.output
+    assert result.exit_code == (0 if seen else 3)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("watch", "--from", "erbot"),
+        ("watch", "--from", "erbot", "--thread", "request.md"),
+        ("pull", "--from", "erbot", "--dry-run"),
+    ],
+)
+def test_asking_our_plain_name_does_not_poll_this_machine(
+    fleet: Fleet, command: tuple[str, ...]
+) -> None:
+    # The laptop is listed only by the plain entry, not by erbot@laptop.
+    fleet.registry["erbot"] = fleet.registry.pop("erbot@laptop")
+    fleet.write_registry()
+    polled: list[str] = []
+
+    def rows(name: str, *_args, **_kwargs) -> list[dict]:
+        polled.append(name)
+        return []
+
+    def one_round(_seconds: float) -> None:
+        raise SystemExit(0)
+
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", rows)
+    fleet.monkeypatch.setattr(agent_cli.time, "sleep", one_round)
+    result = fleet.on("laptop", *command)
+    assert result.exit_code == 0, result.output
+    assert polled == ["erbot@workstation"], result.output

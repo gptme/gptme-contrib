@@ -209,6 +209,15 @@ Options: `--from-number`, `--public-base-url`, `--workspace`, `--context-file`,
 
 ### Farewell playback
 
+A `hangup` tool call is held back once per caller turn when neither of the
+caller's last two turns says goodbye or asks to end the call
+(`realtime/hangup_guard.py`). The model is told why. Repeating the tool call with
+no new caller words ends it. New caller turns re-arm the check, including short
+acknowledgments such as "okay"; the model must reconsider those words before
+retrying. Calls with no caller transcript are unaffected. A transcribed voicemail
+greeting is checked like any caller turn, so the first hangup may be held back;
+the receipt tells the model to retry once it has finished leaving its message.
+
 A successful `hangup` tool call and the transcript fallback share the same
 termination path. The server lets the current response finish, then waits for
 Twilio to echo a playback `mark` before completing the call through REST and
@@ -216,7 +225,10 @@ closing the WebSocket. There is no fixed pause after a successful acknowledgemen
 Caller speech cancels a pending farewell hangup before clearing queued audio;
 marks returned by `clear` do not prove playback. Until the provider starts its
 next response, tool and transcript hangup triggers are ignored, because they
-belong to the response the caller spoke over. A Twilio `stop` cancels pending
+belong to the response the caller spoke over. Caller speech during the guard's
+late-transcript wait also holds back that old hangup, even if the next response
+has already started; it does not grant a retry exemption for the new caller turn.
+A Twilio `stop` cancels pending
 teardown, including late provider events during transcript draining. A stream
 that drops without `stop` while a hangup is pending still completes the call
 through REST.
@@ -351,6 +363,24 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 `tts_first_audio_ms` (`response.created` → first audio chunk) and
 `round_trip_ms` (speech stopped → first audio chunk).
 
+### Answering a phone call
+
+An incoming call keeps ringing while the server connects to the provider and
+generates the greeting, and is answered when the greeting is ready to play
+(at most 6 seconds later; after that it is answered anyway, and the greeting
+follows when it is ready).
+
+For a call placed with `create_outbound_call` or `gptme-voice-call`, the greeting
+is prepared while the callee's phone rings. Right after placing the call, the
+client sends the call's signed parameters over https to `/outbound/prepare`; Twilio reports
+the end of the call to `/outbound/status`, which closes the session of a call
+nobody answered (after 75 seconds it is closed in any case). Both routes must be
+reachable at the public base URL. If the preparation fails or is too slow, the
+session is started after pickup.
+
+Each phone call's record has `metadata.answer_to_first_audio_ms`: the time from
+the start of the media stream to the first audio sent to the caller.
+
 ## Configuration reference
 
 | Variable | Default | Purpose |
@@ -415,6 +445,8 @@ a transient drop. Without this protocol, disconnect ends the call.
 | `realtime/missed_call_context.py` | Callback-history notes and callback context loading |
 | `realtime/twilio_integration.py`, `call.py` | Twilio TwiML, signing, outbound calls |
 | `realtime/client.py` | Local mic/speaker test client |
+| `realtime/pickup.py` | Prepares the greeting while a call rings |
+| `realtime/outbound_pickup.py` | Routes that prepare a call we place, and drop it if nobody answers |
 | `realtime/audio.py`, `latency.py` | PCM ↔ μ-law conversion, latency tracing |
 | `rag.py`, `vision.py`, `handoff.py`, `body/` | Workspace search, camera bridge, handoff protocol, body adapters |
 
@@ -455,11 +487,57 @@ the later call is unnecessary. Assent after a greeting, partial coverage or an
 unrelated call leaves the schedule intact. Only IDs offered to this authenticated
 caller are accepted. Successful fulfillment writes an immutable receipt under
 `state/voice-calls/fulfilled/`; repeated processing preserves the first receipt.
+When a yes is followed by other speech, `fulfill_planned_call` rejects the answer and
+the question is owed once more before hangup, unless the caller asked to keep the
+later call. If the agent never calls the tool, the question is not repeated and the
+call stays scheduled.
 The voice agent remains responsible for assessing full-purpose coverage; transcript
 validation is a conservative confirmation gate, not semantic proof of delivery.
 The scheduler must check `is_planned_call_fulfilled(workspace, plan_id)` immediately
 before dialing and suppress only that occurrence. The voice package does not
 change system timers or infer fulfillment from call duration or a hangup.
+
+### Scheduled requests during a live call
+
+Before dialing, a scheduler can call the stdlib-only
+`realtime.live_delivery.deliver_into_live_call(base_url, auth_token, request_id=...,
+caller=..., purpose=..., text=..., notes=...)`. It posts to `/calls/deliver`, signed
+with a key derived from `TWILIO_AUTH_TOKEN`. If that person is on a Twilio call
+registered under that number (see below), the server hands the request to the
+voice agent, which covers it at the next pause. The function blocks until the
+outcome is known:
+
+- `delivered`: spoken on the live call. Do not dial.
+- `no_live_call`: no such call, or it ended before the request was spoken. Dial.
+- `unconfirmed`: still on the call after `wait_seconds`, not seen spoken. Dialing
+  would ring them mid-call; send the text another way.
+
+`request_id` makes retries and concurrent schedulers safe. A delivered request is
+recorded in `state/voice-calls/delivered/<request_id>.json`, and the call record's
+`live_requests` metadata names every request the call received. Delivery is not
+fulfillment: it claims no caller confirmation. Local and browser calls do not
+receive requests, since they carry no authenticated phone identity.
+
+A call registers for delivery only when the media stream was given a verified
+number (`granted_from`) at its start; a call without one is invisible to this
+endpoint and reads as `no_live_call`. A grant comes from one of two sources:
+
+- **Inbound call**: `TWILIO_AUTH_TOKEN` is set, the `/incoming` webhook signature
+  validated, and the caller's number is an exact entry in `TWILIO_CALLER_ALLOWLIST`.
+  Only that match mints the call-scoped body grant, and the media stream must
+  present it bound to the same number and CallSid. A signature-validated inbound
+  call from a number not on the allowlist, or on a server with no allowlist
+  configured, gets no grant and does not register.
+- **Outbound call the server placed**: `TWILIO_AUTH_TOKEN` is set and the stream
+  parameters (direction and dialed party) carry a valid, unexpired signature. The
+  signed dialed number is the grant; the allowlist is not consulted for
+  registration.
+
+The scheduler's `caller` must equal the registered number exactly. If the call is
+not registered, whatever the reason, the outcome is `no_live_call` and the
+scheduler dials as it would with no call in progress. Delivery never widens who
+may hear private scheduled notes: configure the allowlist for people who should
+receive them mid-call, and leave everyone else to the ordinary outbound call.
 
 ### Tool activity sounds
 

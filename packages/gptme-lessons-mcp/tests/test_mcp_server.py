@@ -34,6 +34,7 @@ def _make_mock_lesson(
     lesson.metadata.keywords = keywords or ["test", "example"]
     lesson.metadata.status = "active"
     lesson.metadata.name = None
+    lesson.metadata.description = None
     return lesson
 
 
@@ -320,3 +321,25 @@ def test_list_categories(mock_index):
     assert "patterns" in cats
     assert "workflow" in cats
     assert cats == sorted(cats)
+
+
+def test_list_lessons_uses_the_frontmatter_description(tmp_path, monkeypatch):
+    skill = tmp_path / "billing"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: billing\ndescription: Generate invoices and reconcile payments\n---\n"
+        "# Billing\n\nRun the steps below.\n"
+    )
+    monkeypatch.setattr("gptme_lessons_mcp.mcp_server._extra_lesson_dirs", [tmp_path])
+    # The opening paragraph stays searchable too.
+    for search in ("reconcile payments", "steps below"):
+        found = list_lessons(search=search)
+        assert [r["description"] for r in found] == ["Generate invoices and reconcile payments"]
+
+
+def test_list_lessons_search_survives_a_non_string_description(mock_index):
+    _, lessons = mock_index
+    lessons[0].metadata.description = 2024
+    # Not in the first lesson's title, so its description is read.
+    assert [r["title"] for r in list_lessons(search="exception")] == ["Error Handling"]
+    assert all(isinstance(r["description"], str) for r in list_lessons())

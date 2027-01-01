@@ -32,6 +32,10 @@ issue_comment (/gptme-resolve, OWNER/MEMBER/COLLABORATOR)
 
 ## Deploying to a repository
 
+Two ways: call `.github/workflows/issue-resolver.yml` in this repository as a
+reusable workflow (its header shows how; it takes the `gptme-resolve` label or a
+`/gptme-resolve` comment), or copy the template:
+
 1. Copy `resolve-workflow.template.yml` to `.github/workflows/`. Set
    `PIN-TOOLS-SHA` to a gptme-contrib commit that contains this directory.
 2. Add the `ISOLATED_RESOLVER_SCOPED_INFERENCE_KEY` secret: a dedicated key with
@@ -48,6 +52,33 @@ unprivileged user namespaces work. The workflow relaxes
 `kernel.apparmor_restrict_unprivileged_userns` on the ephemeral VM, and the
 preflight refuses to start an agent if the sandbox fails. There is no
 unsandboxed fallback.
+
+A workflow calling `jobs.py generate` directly can select the files or
+directories the agent receives with repeated literal `--path` arguments, for example
+`--path README.md --path docs`. Without these arguments it exports the full
+tree. This lets a small task run on a repository whose full tree exceeds the
+sandbox's limits or includes unavailable links outside the selected paths.
+The selected files keep the normal extraction checks. Files outside the export
+are also absent from the generation baseline, so publication preserves them.
+The agent may create files outside the selection at paths absent from the base
+commit, under the normal patch rules. Writing an existing tracked path outside
+the selection produces an add-patch that publication refuses.
+
+The reusable workflow exposes the same selection as the optional `export-paths`
+string input: one literal repository path per line, with blank lines ignored.
+Omitting it (or passing an empty string) keeps full-tree export. For example,
+a caller that only needs the README and docs can set:
+
+```yaml
+with:
+  export-paths: |
+    README.md
+    docs
+```
+
+This selects the initial workspace, not a patch allowlist; the publication
+rules above still apply. Pin the reusable workflow to a commit containing
+this input before using it.
 
 ## Verification
 

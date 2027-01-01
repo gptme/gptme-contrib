@@ -407,7 +407,7 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
   never leaves you with a shorter index.
 - **Upgrades in place**: a version that only changes how some harnesses are read says so in
   `index_upgrade.UPGRADES`. Then `index` reads just those sessions again, in the
-  live index, and needs no second file. A run that stops part-way is continued, also when a further
+  live index, and needs no second file. Turns that read the same as before are not written again. A run that stops part-way is continued, also when a further
   version arrives in between. The stored version stays old until the run finishes. A
   transcript that cannot be read keeps its old turns, as in any `index` run. Failed upgrade
   reads, including parser errors, stay due and are retried on later runs even if the file has
@@ -832,7 +832,7 @@ adapters:
   `config`, `discovery`, `trajectory` (`parse_trajectory`, `detect_format`, and `read_trajectory_tail`
   for the last records of a file), `transcript`
   (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
-  `github_refs`, `shell_parse`, `codex_results`, the per-harness readers
+  `github_refs`, `shell_dirs`, `shell_parse`, `codex_results`, `codex_exec`, the per-harness readers
   `agy`/`agy_transcript`/`pi`/`pi_transcript`, `source_evidence`, and the `atif`/`letta` exporters. It never writes a
   session-record, and it imports nothing from the other side. `session_index` keeps a
   SQLite index of transcripts that `gptme-sessions index` can rebuild from disk, except the

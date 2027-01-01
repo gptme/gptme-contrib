@@ -11,7 +11,8 @@ import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Collection, Sequence
+from types import MappingProxyType
+from typing import Callable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,11 @@ def skip_question(plan: dict) -> str:
     return f"Does that cover the {plan['purpose']}, so I can skip the later call?"
 
 
+def reconfirm_question(plan: dict) -> str:
+    """The skip question again, after an answer that could not be accepted."""
+    return f"Just to confirm: does that cover the {plan['purpose']}, so I can skip the later call?"
+
+
 def _turns(transcript: Sequence[object], role: str) -> list[str]:
     return [
         getattr(turn, "text", "") or ""
@@ -224,11 +230,40 @@ def _brief_delivered(
     return bool(prepared) and len(prepared & spoken) / len(prepared) >= share
 
 
+def _keeps_later_call(answer: str) -> bool:
+    """Whether an answer to the skip question asks for the later call anyway.
+
+    A wrong yes ends the questions, so the scheduled call rings: "Yeah, no, that
+    covers it" is assent, and a bare "no", "nope" or "nah" counts only as the way
+    the answer begins. A wrong no asks once more.
+    """
+    answer = answer.lower()
+    # "Don't call me later" and "no need to keep the call" ask for the opposite.
+    answer = re.sub(
+        r"\b(?:don.t|do not|not|never|no need|needn.t|no reason)"
+        r"(?:\s+(?:have|need|want|you|to|ever|even|bother|please))*"
+        r"\s+(?:call me|calling me|keep|still call)\b",
+        "",
+        answer,
+    )
+    answer = re.sub(r"\bno (?:need|problem|worries)\b", "", answer)
+    return bool(
+        re.match(r"\W*(?:no|nope|nah)\b", answer)
+        or re.search(
+            r"\bcall me (?:later|anyway|back|again|instead|then)\b|"
+            r"\bkeep (?:the |that |this |my |your |it )?(?:(?:later|scheduled|planned) )?call\b|"
+            r"\bstill (?:call|want (?:the |that |this |a |you to )?(?:(?:later|scheduled|planned) )?call)\b|"
+            r"(?:don.t|do not|not) (?:skip|cancel)\b",
+            answer,
+        )
+    )
+
+
 def unasked_skip_question(
     workspace: str,
     plans: list[dict],
     transcript: Sequence[object],
-    attempted: Collection[str] = (),
+    attempted: Mapping[str, int] = MappingProxyType({}),
 ) -> str | None:
     """The skip question still owed before hanging up, or None.
 
@@ -236,14 +271,39 @@ def unasked_skip_question(
     prompt guidance alone lost the question (2026-12-03): the brief was
     delivered, nobody asked, and the scheduled call rang anyway.
 
-    ``attempted`` holds plan IDs this call already tried to fulfill. A rejected
+    ``attempted`` maps plan IDs this call already tried to fulfill to the
+    transcript length at the last attempt. A rejected
     attempt shows the agent judged the purpose covered, so a paraphrased brief
     counts as delivered at a lower share: on 2026-12-21 a paraphrased standup
     matched 53% of the prepared words, the confirmation was rejected, nobody
     asked again, and the scheduled call rang 25 minutes after the standup.
     """
-    asked = _turns(transcript, "assistant")
     for plan in plans:
+        # On 2026-12-30 the caller answered "Yeah. But how many ...?". That was
+        # rejected, the question counted as asked, and the scheduled call rang.
+        # Only a question asked since the rejected answer counts, unless that
+        # answer kept the later call: then there is nothing left to ask.
+        attempt = attempted.get(plan["plan_id"], 0)
+        questions = [
+            index
+            for index, turn in enumerate(transcript)
+            if any(
+                _is_combined_question(text, plan["purpose"])
+                for text in _turns([turn], "assistant")
+            )
+        ]
+        # The caller can correct an answer in another turn before the assistant
+        # responds. Honour a request to keep the call in any of those turns, but
+        # stop when the assistant speaks: a "no" to "anything else?" answers that.
+        answers = []
+        for turn in transcript[questions[-1] + 1 :] if questions else ():
+            if getattr(turn, "role", None) == "assistant":
+                break
+            answers.extend(_turns([turn], "user"))
+        asked = bool(questions) and (
+            questions[-1] >= attempt
+            or any(_keeps_later_call(answer) for answer in answers)
+        )
         if (
             _brief_delivered(
                 plan,
@@ -253,14 +313,21 @@ def unasked_skip_question(
                 else _DELIVERED_SHARE,
             )
             and not is_planned_call_fulfilled(workspace, plan["plan_id"])
-            and not any(_is_combined_question(t, plan["purpose"]) for t in asked)
+            and not asked
         ):
-            return skip_question(plan)
+            return (
+                reconfirm_question(plan)
+                if plan["plan_id"] in attempted
+                else skip_question(plan)
+            )
     return None
 
 
 class DeferOnce:
     """Yield an owed question once, so it can delay a hangup but never trap a caller.
+
+    A different question, such as a reconfirmation after a rejected answer, may
+    delay it once more. Two is the limit for a call.
 
     Only a question actually returned spends it, so a goodbye before the brief
     does not use it up. A failing check yields nothing and the hangup proceeds.
@@ -268,17 +335,19 @@ class DeferOnce:
 
     def __init__(self, check: Callable[[], str | None] | None):
         self._check = check
+        self._yielded: set[str] = set()
 
     def __call__(self) -> str | None:
-        if self._check is None:
+        if self._check is None or len(self._yielded) >= 2:
             return None
         try:
             question = self._check()
         except Exception:
             logger.exception("Pre-hangup question check failed")
             return None
-        if question:
-            self._check = None
+        if not question or question in self._yielded:
+            return None
+        self._yielded.add(question)
         return question
 
 
@@ -343,7 +412,8 @@ def planned_call_guidance(
         + " / ".join(f"'{skip_question(plan)}'" for plan in plans)
         + " Ask it when the caller starts wrapping up, BEFORE any farewell and before "
         "calling hangup. This is the one exception to the rule against asking for "
-        "confirmation at goodbye. Ask at most once; if the caller ignores it, says "
+        "confirmation at goodbye. Ask at most once, or once more if "
+        "fulfill_planned_call asks you to; if the caller ignores it, says "
         "no, or repeats goodbye, hang up and leave the call scheduled. "
         "Do not ask it if the brief was not delivered. If the caller "
         "explicitly confirms (for example, 'yes, skip it'), "
@@ -376,6 +446,13 @@ def fulfillment_tool_schema() -> dict:
             "additionalProperties": False,
         },
     }
+
+
+_ASK_AGAIN = (
+    "If they agreed and went on to something else, respond to that first, then ask the "
+    "same question once more before the call ends. If they want to keep the later call, "
+    "leave it and do not ask again."
+)
 
 
 def fulfill_planned_call(
@@ -423,7 +500,9 @@ def fulfill_planned_call(
         or " ".join(getattr(transcript[latest_user], "text", "").lower().split())
         != confirmation
     ):
-        return {"error": "The exact confirmation must be the latest caller turn."}
+        return {
+            "error": f"The exact confirmation must be the latest caller turn. {_ASK_AGAIN}"
+        }
     if not any(
         getattr(turn, "role", None) == "assistant" and getattr(turn, "text", "").strip()
         for turn in transcript[:latest_user]
@@ -473,7 +552,10 @@ def fulfill_planned_call(
     answer = rf"(?:{assent_clause}|{soft_assent}|{skip_clause})"
     clause = rf"(?:{answer}|{coverage_clause}|{cancellation_clause}|{courtesy})"
     if not re.fullmatch(rf"{clause}(?:[.!?, ]+{clause})*[.!, ]*", confirmation):
-        return {"error": "Please reconfirm full coverage and skipping the later call."}
+        return {
+            "error": "Only a plain yes confirms full coverage and skipping the later "
+            f"call. {_ASK_AGAIN}"
+        }
     # Confirmations arrive as ordinary speech, so evaluate sentence by sentence:
     # a caller may split coverage from the skip decision into two sentences
     # ("That covers the standup. No need for the later call.").

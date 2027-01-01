@@ -100,16 +100,29 @@ def clean_env(env: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def _run(
-    cmd: list[str], workspace: Path, timeout: int, env: dict[str, str] | None
+    cmd: list[str],
+    workspace: Path,
+    timeout: int,
+    env: dict[str, str] | None,
+    *,
+    partial_stdout: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run capturing output; ``None`` on timeout.
 
     What the backend wrote before a timeout goes to stderr: it is not a parseable
-    result, and stdout belongs to the ``run`` CLI's JSON.
+    result, and stdout belongs to the ``run`` CLI's JSON. Its stdout is also added
+    to *partial_stdout*, for a backend that prints its session id first.
     """
     try:
         return run_captured(cmd, cwd=workspace, env=clean_env(env), timeout=timeout)
     except subprocess.TimeoutExpired as e:
+        if partial_stdout is not None and e.stdout:
+            # run_captured normally decodes this; also tolerate raw subprocess
+            # timeout output rather than turning bytes into a Python repr.
+            output = e.stdout
+            partial_stdout.append(
+                output.decode(errors="replace") if isinstance(output, bytes) else output
+            )
         for text in (e.stdout, e.stderr):
             if text:
                 print(text, end="", file=sys.stderr)
@@ -122,6 +135,7 @@ def _timeout_result(
     session: str | None,
     resume: str | None,
     timeout: int,
+    agent_output: bool = False,
 ) -> RunOnceResult:
     return RunOnceResult(
         backend=backend,
@@ -131,7 +145,7 @@ def _timeout_result(
         exit_code=124,
         resumed=bool(resume),
         timed_out=True,
-        agent_output=False,
+        agent_output=agent_output,
     )
 
 
@@ -290,11 +304,10 @@ def codex_run_once(
         if model:
             cmd += ["-m", model]
         cmd += [resume, prompt] if resume else [prompt]
-        r = _run(cmd, workspace, timeout, env)
-        if r is None:
-            return _timeout_result("codex", model, resume, resume, timeout)
+        partial: list[str] = []
+        r = _run(cmd, workspace, timeout, env, partial_stdout=partial)
         session, err, ran = resume, None, False
-        for line in r.stdout.splitlines():
+        for line in ("".join(partial) if r is None else r.stdout).splitlines():
             try:
                 ev = json.loads(line)
             except json.JSONDecodeError:
@@ -307,6 +320,8 @@ def codex_run_once(
                 ran = True
             elif ev.get("type") in ("error", "turn.failed"):
                 err = json.dumps(ev.get("error") or ev.get("message") or ev)[:2000]
+        if r is None:
+            return _timeout_result("codex", model, session, resume, timeout, ran)
         text = last.read_text(encoding="utf-8").strip() if last.exists() else ""
     failed = r.returncode != 0 or not text
     return RunOnceResult(

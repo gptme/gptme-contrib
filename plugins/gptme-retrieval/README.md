@@ -10,7 +10,7 @@ The plugin registers a `STEP_PRE` hook. Before every LLM step it:
 
 1. Takes the text of the most recent user message as the query.
 2. Runs the configured search backend ([qmd](https://github.com/tobi/qmd), [gptme-rag](../../packages/gptme-rag/README.md), `grep`, or your own command).
-3. Drops results below the score threshold and deduplicates them per conversation (keyed by source path plus a content hash), so a document is injected at most once per conversation even across many tool-call steps.
+3. Drops results below the score threshold and deduplicates them per conversation (keyed by source path plus a content hash; by path alone for qmd, which returns a different excerpt for each question), so a document is injected at most once per conversation even across many tool-call steps.
 4. Injects any new results as a system message headed `## Retrieved Context`.
 
 The backend is queried on every step, so new documents surface as soon as the topic changes; only injection is deduplicated.
@@ -57,8 +57,6 @@ inject_as = "system"    # "system" (visible, default) or "hidden"
 | custom | `<your command> <query> --mode <mode> -n <max_results>` | Must print a JSON list of objects with `content`, `source` and `score` keys. |
 
 Each backend call times out after 10 seconds (15 for `gptme-rag`); failures are logged and the step continues without retrieved context.
-
-> **Known issue:** current qmd releases emit `file` and `snippet` fields in `--json` output, while the plugin reads `content` and `path`/`source`. With such versions results may be injected with empty content. Check what your qmd version prints before relying on this backend, or use `gptme-rag` or a custom command.
 
 ## Indexing past conversations
 

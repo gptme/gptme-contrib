@@ -420,3 +420,257 @@ def test_transcription_after_next_response_start_keeps_fallback(monkeypatch):
         await playback.hangup_task
 
     asyncio.run(run())
+
+
+def test_caller_speech_cuts_only_a_reply_still_generating_or_playing():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.cancel_hangup()  # Nothing is playing: not a cut.
+        assert playback.cuts == []
+        playback.response_started()
+        playback.cancel_hangup()  # Still generating.
+        assert len(playback.cuts) == 1
+        playback.response_finished()
+        playback.audio_sent(8000 * 60)  # A minute of audio is queued.
+        playback.cancel_hangup()  # Still playing.
+        assert len(playback.cuts) == 2
+        playback.cancel_hangup()  # The clear emptied the buffer.
+        assert len(playback.cuts) == 2
+
+    asyncio.run(run())
+
+
+def test_a_cut_names_when_the_run_of_replies_it_cleared_began():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        created = playback._generated_at  # The player is idle from here.
+        await asyncio.sleep(0.01)
+        playback.response_started()  # A
+        playback.audio_sent(8000 * 60)
+        playback.response_finished()
+        playback.response_started()  # B, while A's audio is still queued.
+        playback.cancel_hangup()
+        # The cut reaches back to when the player went idle, so it covers A as
+        # well as B, and A's start stamp may precede the call to response_started.
+        assert playback.cuts[0].since == created
+        playback.response_finished()
+        await asyncio.sleep(0.01)
+        playback.response_started()  # C, after everything went quiet.
+        playback.cancel_hangup()
+        # C's run began after A and B were done and cleared.
+        assert playback.cuts[1].since >= playback.cuts[0].at
+
+    asyncio.run(run())
+
+
+def test_a_cut_counts_the_replies_of_the_run_that_had_finished_playing(monkeypatch):
+    from gptme_voice.realtime.playback import PLAYOUT_LAG_SECONDS, TwilioPlayback
+
+    clock = _Clock(monkeypatch)
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.response_started()  # A: a short brief.
+        playback.audio_sent(800)  # 0.1 s of audio.
+        playback.response_finished()
+        playback.response_started()  # B, while A is still queued.
+        playback.audio_sent(8000 * 60)  # A minute of audio.
+        # A has played out including Twilio's buffer; B is still generating.
+        clock.now += 0.15 + PLAYOUT_LAG_SECONDS
+        playback.cancel_hangup()
+        assert playback.cuts[0].heard == 1
+        # The caller speaks again before B finishes generating: that is a new
+        # run, so A is not counted as lost with it.
+        playback.cancel_hangup()
+        assert len(playback.cuts) == 2
+        assert playback.cuts[1].since >= playback.cuts[0].at
+        assert playback.cuts[1].heard == 0
+
+    asyncio.run(run())
+
+
+def test_a_tool_sound_cue_is_no_reply_in_the_run():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.response_started()  # A reply that only calls a tool.
+        playback.audio_sent(80, reply=False)  # The action cue: no transcript turn.
+        playback.response_finished()
+        playback.response_started()  # B: the brief.
+        playback.audio_sent(8000 * 60)
+        playback.cancel_hangup()
+        assert playback.cuts[0].heard == 0
+
+    asyncio.run(run())
+
+
+def test_a_tool_sound_cue_delays_the_audio_queued_after_it():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.audio_sent(4000, reply=False)  # A cue of 0.5 s.
+        playback.response_started()
+        playback.audio_sent(80)  # 10 ms of speech, queued behind the cue.
+        playback.response_finished()
+        await asyncio.sleep(0.05)
+        assert playback.is_playing()
+        playback.cancel_hangup()
+        assert playback.cuts[0].heard == 0
+
+    asyncio.run(run())
+
+
+def test_late_audio_of_a_cut_reply_is_no_reply_in_the_next_run():
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    async def run():
+        playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+        playback.response_started()  # A
+        playback.audio_sent(8000 * 60)
+        playback.cancel_hangup()
+        playback.audio_sent(400)  # Under way when A was cut: 50 ms.
+        playback.response_finished()
+        playback.response_started()  # B: the brief.
+        playback.audio_sent(8000 * 60)
+        await asyncio.sleep(0.1)  # A's late chunk has played out, B has not.
+        playback.cancel_hangup()
+        assert playback.cuts[1].heard == 0
+
+    asyncio.run(run())
+
+
+class _Clock:
+    """A fake ``time.monotonic``, to cut a reply at an exact moment of its audio."""
+
+    def __init__(self, monkeypatch):
+        self.now = 1000.0
+        monkeypatch.setattr("time.monotonic", lambda: self.now)
+
+
+def _speak(playback, seconds, *, cue=0.0):
+    """A reply generated at once whose audio then plays for ``seconds``."""
+    if cue:
+        playback.audio_sent(int(8000 * cue), reply=False)
+    playback.response_started()
+    playback.audio_sent(8000 * seconds)
+    playback.response_finished()
+
+
+def test_a_farewell_mark_does_not_confirm_a_later_reply(monkeypatch):
+    from types import SimpleNamespace
+
+    from gptme_voice.realtime import playback as playback_module
+
+    async def run():
+        clock = SimpleNamespace(now=1000.0)
+        monkeypatch.setattr(
+            playback_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
+        )
+        ws = PlaybackSocket()
+        playback = playback_module.TwilioPlayback(ws, "MZ-test")
+        _speak(playback, seconds=3)
+        drain = asyncio.create_task(playback.wait_until_played())
+        mark = await next_mark(ws)
+        clock.now += 3.1
+        playback.acknowledge(mark)
+        await asyncio.wait_for(drain, timeout=1)
+        assert not playback.is_delivery_pending()
+        # The next run is not covered by the accepted farewell mark.
+        _speak(playback, seconds=10)
+        assert playback.is_delivery_pending()
+        clock.now += 2
+        playback.disconnected = True
+        playback.cancel_hangup()
+        assert playback.cuts[-1].heard == 0
+        assert playback.cuts[-1].partial == 0.0
+
+    asyncio.run(run())
+
+
+def test_a_cut_names_how_much_of_the_reply_that_was_playing_was_heard(monkeypatch):
+    from gptme_voice.realtime.playback import PLAYOUT_LAG_SECONDS, TwilioPlayback
+
+    clock = _Clock(monkeypatch)
+    playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+    _speak(playback, 40)  # The brief.
+    clock.now += 38  # The caller says "mm-hmm" at second 38.
+    playback.cancel_hangup()
+    cut = playback.cuts[0]
+    assert cut.heard == 0
+    # The lag is not counted as heard, so the estimate errs towards unheard.
+    assert cut.partial == pytest.approx((38 - PLAYOUT_LAG_SECONDS) / 40)
+
+
+@pytest.mark.parametrize("elapsed", [38, 45])
+def test_a_disconnect_does_not_credit_elapsed_time_before_detection(
+    monkeypatch, elapsed
+):
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    clock = _Clock(monkeypatch)
+    playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+    _speak(playback, 40)
+    # The link died early, but the handler notices only much later, possibly
+    # after even the estimated end of playback. This is the handler's finally.
+    clock.now += elapsed
+    playback.stopped = True
+    playback.disconnected = True
+    playback.cancel_hangup()
+    assert len(playback.cuts) == 1
+    assert playback.cuts[0].heard == 0
+    assert playback.cuts[0].partial == 0.0
+
+
+def test_the_opening_of_a_cut_reply_is_heard_only_after_the_lag(monkeypatch):
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    clock = _Clock(monkeypatch)
+    playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+    _speak(playback, 40)
+    clock.now += 0.5  # Still inside the buffer Twilio plays from.
+    playback.cancel_hangup()
+    assert playback.cuts[0].partial == 0.0
+
+
+def test_the_reply_after_the_ones_that_played_is_the_partial_one(monkeypatch):
+    from gptme_voice.realtime.playback import PLAYOUT_LAG_SECONDS, TwilioPlayback
+
+    clock = _Clock(monkeypatch)
+    playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+    _speak(playback, 10)  # A: 0-10 s.
+    _speak(playback, 20)  # B: queued behind A, 10-30 s.
+    clock.now += 20  # The caller speaks over B halfway.
+    playback.cancel_hangup()
+    cut = playback.cuts[0]
+    assert cut.heard == 1
+    assert cut.partial == pytest.approx((10 - PLAYOUT_LAG_SECONDS) / 20)
+
+
+def test_a_reply_still_generating_is_not_counted_as_partly_heard(monkeypatch):
+    from gptme_voice.realtime.playback import TwilioPlayback
+
+    clock = _Clock(monkeypatch)
+    playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+    playback.response_started()
+    playback.audio_sent(8000 * 10)  # Not finished: its length is not known.
+    clock.now += 5
+    playback.cancel_hangup()
+    assert playback.cuts[0].partial == 0.0
+
+
+def test_the_quiet_before_a_reply_is_not_part_of_what_was_heard(monkeypatch):
+    from gptme_voice.realtime.playback import PLAYOUT_LAG_SECONDS, TwilioPlayback
+
+    clock = _Clock(monkeypatch)
+    playback = TwilioPlayback(PlaybackSocket(), "MZ-test")
+    _speak(playback, 10, cue=5)  # A sound cue first: the speech starts at 5 s.
+    clock.now += 10
+    playback.cancel_hangup()
+    # Five seconds into the speech, not ten.
+    assert playback.cuts[0].partial == pytest.approx((5 - PLAYOUT_LAG_SECONDS) / 10)

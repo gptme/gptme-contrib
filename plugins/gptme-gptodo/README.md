@@ -5,8 +5,7 @@ through [gptodo](../../packages/gptodo/README.md).** It exposes the gptodo CLI a
 Python functions, so the top-level agent can hand out tasks and track them instead of
 editing code itself.
 
-**Status:** experimental. It is a thin wrapper around the `gptodo` CLI, and some wrapped
-calls have drifted from the CLI they call (see [Known issues](#known-issues)). For
+**Status:** experimental. It is a thin wrapper around the `gptodo` CLI. For
 everyday task management, use the `gptodo` CLI directly from the agent's shell. This
 plugin is only needed for coordinator-only setups.
 
@@ -17,15 +16,20 @@ tool:
 
 | Function | Runs |
 |----------|------|
-| `delegate(prompt, task_id=None, backend="gptme", agent_type="execute", timeout=600, background=True)` | `gptodo spawn <task_id> --prompt ...` in the background or `gptodo run ...` in the foreground (broken without `task_id`, see below). `backend` is `gptme` or `claude`. `agent_type` is `general`, `explore`, `plan` or `execute`. |
-| `check_agent(session_id)` | `gptodo status <session_id>` (broken, see below) |
-| `list_agents()` | `gptodo agents --json` |
-| `list_tasks(state="active")` | `gptodo list`, plus `--active-only` when `state="active"` |
+| `delegate(prompt, task_id=None, backend="gptme", agent_type="execute", timeout=600, background=True)` | `gptodo spawn <task_id> --prompt ...` in the background or `gptodo run ...` in the foreground. Without `task_id` it first creates a task from the prompt, in state `waiting` so that `gptodo next` and `gptodo loop` don't offer it to another agent. `backend` is `gptme` or `claude`. `agent_type` is `general`, `explore`, `plan` or `execute`. |
+| `check_agent(session_id)` | `gptodo output <session_id>`: status and output |
+| `list_agents()` | `gptodo sessions --json` |
+| `list_tasks(state="active")` | `gptodo list`, plus `--active-only` when `state="active"`. Other valid states list only tasks in that state; `"all"` lists everything. Unknown states return an error. |
 | `task_status(compact=True)` | `gptodo status --compact`, or `--full` when `compact=False` |
-| `add_task(title, description="", priority="medium", task_type="action")` | `gptodo add <title> --priority ... --type ...` |
+| `add_task(title, description="", priority="medium", task_type="action")` | `gptodo add --priority ... --type ... <title>`, with the description as the task body |
 
 The tool also gives the model instructions for working as a coordinator: break the work
 down, delegate focused sub-tasks, monitor them, then synthesize the results.
+
+With named task stores (`GPTODO_TASKS_PATH`), filtered listings and delegated
+sessions retain `store:task-id` identities. Delegation resolves the task in its
+owning store but runs the agent and keeps its session in the caller's workspace,
+so `list_agents()` and `check_agent()` still find it there.
 
 ## Requirements
 
@@ -63,33 +67,46 @@ this one:
 gptme --tools gptodo,ipython,save "coordinate work on project X"
 ```
 
-Example of what the coordinator runs, with an existing task ID:
+Example of what the coordinator runs:
 
 ```python
 task_status()
 delegate("Fix the failing test in tests/test_auth.py by updating the mock",
-         task_id="fix-auth-test", agent_type="execute")
-list_tasks()
+         agent_type="execute")
+list_agents()
+check_agent("agent_a1b2c3d4")
 ```
 
-Use the `gptodo` CLI to see what spawned sessions are doing: `gptodo sessions`,
-`gptodo output <session_id>` and `gptodo kill <session_id>`.
+From a shell, `gptodo sessions`, `gptodo output <session_id>` and
+`gptodo kill <session_id>` work on the same sessions.
 
-## Known issues
+### After an agent ends
 
-The following wrapped calls no longer match the current `gptodo` CLI, so treat them as
-broken until they are fixed:
+A background spawn only confirms that the agent started. Check `list_agents()` and
+`check_agent(session_id)` for its eventual result. A failed or killed agent can have
+made partial changes; it does **not** automatically requeue its task. The task stays
+`waiting` and is visible in `list_tasks("waiting")`, but not in the default active
+queue. The coordinator must inspect the output and any changes before deciding
+what to do next:
 
-- **`delegate()` without `task_id`** passes `--inline`, which `gptodo spawn` and
-  `gptodo run` do not accept. Create the task first (`add_task(...)` or `gptodo add`) and
-  pass its ID.
-- **`check_agent(session_id)`** calls `gptodo status <session_id>`, but `status` takes no
-  session argument. Use `gptodo output <session_id>` or `gptodo sessions` instead.
-- **`add_task(..., description="...")`** passes `--description`, which `gptodo add` does
-  not accept. Leave `description` empty, or pipe the body into `gptodo add` from a shell.
-- **`list_agents()`** lists agents registered in `state/agents/` (`gptodo agents`), not
-  sessions started with `delegate()`. Those appear in `gptodo sessions`.
-- **`list_tasks(state=...)`** only filters for `"active"`. Any other value lists all tasks.
+- To retry, call `delegate("Retry after inspecting the partial work", task_id="the-task-id")`.
+  Use the `task_id` in `list_agents()`; this reuses the task instead of creating another.
+  For a numeric task name, use the explicit filename (`123.md` or `work:123.md`):
+  a bare number is a CLI row selector, not an unambiguous filename.
+- To return it to the shared queue, run
+  `gptodo edit the-task-id --set state backlog --set waiting_for none`.
+- To finish it, verify the result and close the task through the normal task workflow.
+
+If a background spawn is refused, no agent ran: `delegate` tries to return a task it
+just created to the backlog and reports whether that succeeded. A foreground run
+that fails may have made partial changes, so its task stays waiting like a failed
+background agent. An unknown `backend` or `agent_type` is refused before a task is
+made. A timeout of the enclosing CLI call is an unknown outcome instead:
+its agent may still be running, so the task stays waiting and the coordinator
+must check it before retrying or requeuing. `timeout=0` disables both the agent
+timeout and the enclosing call's deadline. Background failures after a successful
+spawn require the explicit coordinator decision above. Successful agents do not
+automatically close tasks either.
 
 ## See also
 

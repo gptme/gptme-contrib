@@ -734,6 +734,82 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
             '- button "Delete account" [ref=e1]\n- link "Settings" [ref=e2]\n',
             "click cancel account",
         ),
+        # The shared word with another particle is another action (#4300).
+        ('- button "Log out" [ref=e1]\n', "click log in"),
+        ('- button "Log out" [ref=e1]\n', "log into my account"),
+        ('- button "Log in" [ref=e1]\n', "click log out in the header"),
+        ('- button "Sign up" [ref=e1]\n', "sign in"),
+        ('- button "Sign out" [ref=e1]\n', "sign in"),
+        ('- button "Turn on notifications" [ref=e1]\n', "turn notifications off"),
+        *[
+            ('- button "Turn on notifications" [ref=e1]\n', instruction)
+            for instruction in (
+                "turn notifications off on this page",
+                "turn notifications off here on the screen",
+                "turn notifications off now on the form",
+            )
+        ],
+        (
+            '- button "Turn off notifications" [ref=e1]\n',
+            "turn notifications on in this page",
+        ),
+        # Only login verbs treat "in" and "on" as interchangeable.
+        ('- button "Turn in assignment" [ref=e1]\n', "turn on"),
+        ('- button "Turn on" [ref=e1]\n', "turn in assignment"),
+        ('- button "Check in" [ref=e1]\n', "check on"),
+        ('- button "Check on" [ref=e1]\n', "check in"),
+        ('- button "Put in" [ref=e1]\n', "put on"),
+        ('- button "Put on" [ref=e1]\n', "put in"),
+        ('- button "Put on jacket" [ref=e1]\n', "put jacket in the box"),
+        ('- button "Put on jacket" [ref=e1]\n', "put the jacket into the box"),
+        ('- button "Put it on" [ref=e1]\n', "put it in"),
+        ('- button "Check guests in" [ref=e1]\n', "check on guests"),
+        ('- button "Check on guests" [ref=e1]\n', "check the guests in on this page"),
+        (
+            '- button "Put on jacket" [ref=e1]\n',
+            "put the jacket in the box on this page",
+        ),
+        ('- button "Check it on" [ref=e1]\n', "check it in button"),
+        ('- button "Turn in lamp" [ref=e1]\n', "turn on the lamp in this room"),
+        # A shared particle alone does not name the element.
+        ('- button "Log out" [ref=e1]\n', "click check out"),
+        ('- button "Check out" [ref=e1]\n', "log out"),
+        ('- button "Log out of account" [ref=e1]\n', "check out account"),
+        ('- button "Log me out" [ref=e1]\n', "check me out"),
+        # A negated word is not a request for it.
+        ('- button "Delete" [ref=e1]\n', "do not delete"),
+        # Every identifying word in a negated clause stays excluded.
+        ('- button "File" [ref=e1]\n', "don't delete the file"),
+        ('- button "Account" [ref=e1]\n', "do not delete the account"),
+        ('- button "Project" [ref=e1]\n', "never delete the project"),
+        # Contractions, with either apostrophe or none.
+        ('- button "File" [ref=e1]\n', "dont delete the file"),
+        ('- button "File" [ref=e1]\n', "can't delete the file"),
+        ('- button "File" [ref=e1]\n', "won't delete the file"),
+        ('- button "Account" [ref=e1]\n', "shouldn't delete the account"),
+        ('- button "File" [ref=e1]\n', "isn’t it the file to delete"),
+        # A role mentioned only in an exclusion cannot supply a fallback target.
+        ('- link "Home" [ref=e1]\n', "click Save, not the link"),
+        # "Check out" is not the instruction to check a box in a drawer.
+        ('- button "Check out" [ref=e1]\n', "check the box in the drawer"),
+        ('- button "Delete" [ref=e1]\n', "don’t click the delete button"),
+        ('- button "Delete" [ref=e1]\n', "do not click the button"),
+        ('- button "Do not disturb" [ref=e1]\n', "do not click the button"),
+        ('- button "Do not submit" [ref=e1]\n', "click the submit button"),
+        ('- button "Do not archive (yet)" [ref=e1]\n', "archive"),
+        ('- button "(Don\'t archive)" [ref=e1]\n', "archive"),
+        ('- button "Account (sign out)" [ref=e1]\n', "sign in"),
+        ('- link "Don\'t open" [ref=e1]\n', "open the link"),
+        ('- button "Don\'t save" [ref=e1]\n', "click save"),
+        ('- button "Submit" [ref=e1]\n', "please do not submit"),
+        ('- button "Enter" [ref=e1]\n', "press submit, don't press enter"),
+        # If only the excluded variant exists, do not fall back to it.
+        ('- button "Save as draft" [ref=e1]\n', "click Save, not Save as draft"),
+        ('- button "Save" [ref=e1]\n', "click Save as draft, not Save"),
+        ('- button "Save" [ref=e1]\n', "click Save, not Save"),
+        ('- button "Delete" [ref=e1]\n', "do not delete, not Save"),
+        ('- button "Delete account" [ref=e1]\n', "click the button, not Delete"),
+        ('- button "Save and publish" [ref=e1]\n', "click Save, not Save"),
     ],
 )
 def test_act_string_form_refuses_unnamed_element(
@@ -749,6 +825,50 @@ def test_act_string_form_refuses_unnamed_element(
 
 
 @pytest.mark.parametrize(
+    "instruction",
+    [
+        "click Save, not the link",
+        "click Save, not Save as draft",
+        "click Save as draft but not Save",
+        "click Save instead of Save as draft",
+        "don't press enter, click save",
+        "click save, not now",
+        "scroll down and click sign in",
+        "turn notifications off with the toggle on this page",
+        "log out and sign in",
+    ],
+)
+def test_browser_act_refuses_an_exclusion_or_unmatched_direction(
+    monkeypatch: pytest.MonkeyPatch, instruction: str
+) -> None:
+    # The string form names one element; it never works out which of two is meant,
+    # not even when the wanted one is on the page (#4300 review).
+    stub = BrowserStub(
+        [
+            '- link "Save" [ref=e1]\n- button "Save" [ref=e2]\n'
+            '- button "Save as draft" [ref=e3]\n- button "Sign in" [ref=e4]\n'
+            '- button "Turn on notifications" [ref=e5]\n- button "Not now" [ref=e6]\n'
+        ]
+    )
+    _wire_stub(stub, monkeypatch)
+    result = browser_act(instruction, retry_on_stale=False)
+    assert not result.success
+    assert stub.clicks == []
+    assert stub.fills == []
+
+
+def test_browser_act_says_that_an_exclusion_is_not_supported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub = BrowserStub(['- button "Save" [ref=e1]\n'])
+    _wire_stub(stub, monkeypatch)
+    excluded = browser_act("click Save, not the link", retry_on_stale=False)
+    assert "exclusions are not supported" in excluded.message
+    absent = browser_act("click Cancel", retry_on_stale=False)
+    assert "exclusions" not in absent.message
+
+
+@pytest.mark.parametrize(
     ("snapshot", "instruction", "selector"),
     [
         # A role-only request naming the page's only button.
@@ -757,8 +877,63 @@ def test_act_string_form_refuses_unnamed_element(
             "click the button",
             "[ref=e2]",
         ),
+        # It says nothing about the action, so the button's name can't contradict it.
+        ('- button "Sign up" [ref=e1]\n', "click the button", "[ref=e1]"),
+        ('- button "Sign up" [ref=e1]\n', "click the button on this page", "[ref=e1]"),
+        ('- button "Don\'t save" [ref=e1]\n', "press the button", "[ref=e1]"),
+        # A note in brackets does not negate the label.
+        ('- button "Archive (not recommended)" [ref=e1]\n', "archive", "[ref=e1]"),
+        ('- button "Continue (opens pop-up)" [ref=e1]\n', "continue", "[ref=e1]"),
+        ('- link "Sign up" [ref=e1]\n', "open the link", "[ref=e1]"),
+        ('- link "Open pop-up" [ref=e1]\n', "open the link", "[ref=e1]"),
         # The action word is itself the label.
         ('- button "Submit" [ref=e1]\n', "submit", "[ref=e1]"),
+        # The requested action is there, next to its opposite (#4300).
+        (
+            '- button "Log out" [ref=e1]\n- button "Log in" [ref=e2]\n',
+            "click log in",
+            "[ref=e2]",
+        ),
+        # "in" and "on" usually say where.
+        ('- button "Sign in" [ref=e1]\n', "sign in on this page", "[ref=e1]"),
+        ('- button "Log out" [ref=e1]\n', "click log out in the header", "[ref=e1]"),
+        ('- button "Log on" [ref=e1]\n', "click log in", "[ref=e1]"),
+        ('- button "Log in" [ref=e1]\n', "click log on", "[ref=e1]"),
+        ('- button "Sign on" [ref=e1]\n', "click sign in", "[ref=e1]"),
+        ('- button "Sign in" [ref=e1]\n', "click sign on", "[ref=e1]"),
+        ('- link "Open in new tab" [ref=e1]\n', "click new tab", "[ref=e1]"),
+        ('- button "Move up" [ref=e1]\n', "click up", "[ref=e1]"),
+        ('- button "Check out" [ref=e1]\n', "check out my cart", "[ref=e1]"),
+        # A negation that is part of the label.
+        ('- button "Don\'t save" [ref=e1]\n', "click don't save", "[ref=e1]"),
+        ('- button "Not now" [ref=e1]\n', "click not now", "[ref=e1]"),
+        ('- link "No thanks" [ref=e1]\n', "open the No thanks link", "[ref=e1]"),
+        # A negated label may say where it is.
+        ('- button "Not now" [ref=e1]\n', "click not now in the header", "[ref=e1]"),
+        (
+            '- button "Don\'t save" [ref=e1]\n',
+            "press the don’t save button on this page",
+            "[ref=e1]",
+        ),
+        # The request is one whole part of a longer label.
+        ('- link "Sign in or sign up" [ref=e1]\n', "click sign in", "[ref=e1]"),
+        ('- link "Sign up for free" [ref=e1]\n', "click sign up", "[ref=e1]"),
+        ('- link "Sign in to work on it" [ref=e1]\n', "sign in to work", "[ref=e1]"),
+        *[
+            (f'- button "{name}" [ref=e1]\n', instruction, "[ref=e1]")
+            for name in ("Turn on notifications", "Notifications on")
+            for instruction in (
+                "turn notifications on in the settings",
+                "turn on notifications in the settings",
+                "in the settings turn on notifications",
+            )
+        ],
+        ('- button "Log me out" [ref=e1]\n', "log out", "[ref=e1]"),
+        (
+            '- button "Notifications off" [ref=e1]\n',
+            "turn off notifications",
+            "[ref=e1]",
+        ),
         # The role boost ranks the unrelated button first; act skips to the
         # element the request names.
         (

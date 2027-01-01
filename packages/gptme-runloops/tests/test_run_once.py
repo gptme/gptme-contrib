@@ -670,3 +670,44 @@ def test_gptme_error_without_assistant_rows_has_no_agent_output(tmp_path, monkey
     with patch.object(ro, "run_captured", return_value=proc):
         r = GptmeExecutor().run_once("more", WS, 60, resume=SID)
     assert r.is_error and not r.agent_output
+
+
+@pytest.mark.parametrize("resume", [None, SID])
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_codex_timeout_keeps_the_thread_id(resume, as_bytes):
+    """Codex prints the thread id first, so a timed-out run can be resumed."""
+    partial = json.dumps({"type": "thread.started", "thread_id": "THREAD-1"})
+    output = f'{partial}\n{{"type": "it'
+    timeout = subprocess.TimeoutExpired(
+        "codex", 5, output=output.encode() if as_bytes else output
+    )
+    with patch.object(ro, "run_captured", side_effect=timeout):
+        r = ro.codex_run_once("hi", WS, 5, resume=resume)
+    assert (r.session_id, r.exit_code, r.timed_out) == ("THREAD-1", 124, True)
+    assert not r.agent_output
+
+
+def test_codex_timeout_of_a_real_process_keeps_the_thread_id(tmp_path, monkeypatch):
+    codex = tmp_path / "codex"
+    codex.write_text(
+        "#!/bin/sh\n"
+        """echo '{"type":"thread.started","thread_id":"THREAD-1"}'\n"""
+        "exec sleep 20\n"
+    )
+    codex.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert ro.codex_run_once("hi", tmp_path, 1).session_id == "THREAD-1"
+
+
+def test_codex_timeout_after_a_command_counts_as_agent_output():
+    partial = json.dumps({"type": "item.completed", "item": {"type": "command"}})
+    timeout = subprocess.TimeoutExpired("codex", 5, output=partial)
+    with patch.object(ro, "run_captured", side_effect=timeout):
+        assert ro.codex_run_once("hi", WS, 5, resume=SID).agent_output
+
+
+def test_codex_timeout_without_output_keeps_the_resumed_id():
+    with patch.object(
+        ro, "run_captured", side_effect=subprocess.TimeoutExpired("codex", 5)
+    ):
+        assert ro.codex_run_once("hi", WS, 5, resume=SID).session_id == SID

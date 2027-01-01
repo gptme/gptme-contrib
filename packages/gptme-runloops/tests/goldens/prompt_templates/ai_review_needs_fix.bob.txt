@@ -6,7 +6,7 @@ gh pr view 1234 --repo gptme/gptme-contrib
 gh pr view 1234 --repo gptme/gptme-contrib --comments
 
 # Get our AI reviewer's inline findings (marked <!-- bob-ai-review-finding -->)
-gh api repos/gptme/gptme-contrib/pulls/1234/comments \
+gh api repos/gptme/gptme-contrib/pulls/1234/comments --paginate \
   --jq '.[] | select(.body | test("<!-- bob-ai-review-finding -->"; "i")) | {id, path, line, body: (.body | split("\n")[0:5] | join(" "))}'
 ```
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -27,12 +28,17 @@ from typing import Any
 
 from gptme_sessions.transcript import NormalizedMessage, read_transcript
 
+from .ephemeral_launches import ephemeral_launches
+
+logger = logging.getLogger(__name__)
+
 VERSIONS = {
     "slow_searches": "slow-searches-v1",
     "minutes_left": "minutes-left-v1",
     "blocked_waiting": "blocked-waiting-v1",
     "failed_calls": "failed-calls-v1",
     "auto_compaction": "auto-compaction-v1",
+    "ephemeral_launches": "ephemeral-launches-v1",
 }
 
 SLOW_SECONDS = 30
@@ -475,17 +481,32 @@ def auto_compactions(messages: list[NormalizedMessage]) -> dict[str, Any]:
 
 @dataclass
 class BehaviorCounts:
-    """The five counters for one session. Every value names its version."""
+    """The behavior counters for one session. Every value names its version."""
 
     slow_searches: dict[str, Any] | None
     minutes_left: dict[str, Any]
     blocked_waiting: dict[str, Any]
     failed_calls: dict[str, Any]
     auto_compaction: dict[str, Any]
+    ephemeral_launches: dict[str, Any] | None
     versions: dict[str, str] = field(default_factory=lambda: dict(VERSIONS))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _isolated_launches(messages: list[NormalizedMessage], harness: str) -> dict[str, Any] | None:
+    """``ephemeral_launches``, but a parser failure leaves that one counter unknown.
+
+    The shell parser runs on arbitrary tool input (a generated script chaining
+    ~1000 commands overflows its recursion). Letting that escape would make
+    ``count_record`` drop the session's other five counters too.
+    """
+    try:
+        return ephemeral_launches(messages, harness)
+    except Exception:  # noqa: BLE001 - any parser failure must stay local to this counter
+        logger.warning("ephemeral_launches failed; counter left unknown", exc_info=True)
+        return None
 
 
 def count_messages(
@@ -504,6 +525,7 @@ def count_messages(
         blocked_waiting=blocked_waiting(messages),
         failed_calls=failed_calls(messages),
         auto_compaction=auto_compactions(messages),
+        ephemeral_launches=_isolated_launches(messages, harness),
     )
 
 

@@ -1925,12 +1925,29 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
         errors_out: List[Tuple[Path, str]] | None = None,
         *,
         preserve_load_order: bool = False,
+        lazy_live_dir: Optional[Path] = None,
     ) -> None:
         super().__init__(live_tasks)
         self._archive_dir = archive_dir
         self._errors_out = errors_out
         self._preserve_load_order = preserve_load_order
+        self._lazy_live_dir = lazy_live_dir
+        self._live_index = (  # Exact directory stems; task metadata stays lazy.
+            {p.stem: p for p in lazy_live_dir.glob("*.md")} if lazy_live_dir is not None else {}
+        )
         self._archive_index: Optional[Dict[str, List[Path]]] = None
+
+    def _live_path(self, name: str) -> Optional[Path]:
+        if not isinstance(name, str) or name not in self._live_index:
+            return None
+        p = self._live_index[name]
+        try:
+            return p if p.is_file() and not CONFIGS["tasks"].is_special(p) else None
+        except OSError:
+            return None
+
+    def has_live(self, name: str) -> bool:
+        return self._live_path(name) is not None
 
     def _archived_paths(self, name: str) -> List[Path]:
         """Return archived candidates for ``name``, indexing on first use."""
@@ -1962,19 +1979,18 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
         """Whether an archived file exists for ``name``, even if it fails to parse."""
         return bool(self._archived_paths(name))
 
-    def _load_archived(self, name: str) -> Optional[TaskInfo]:
-        for path in self._archived_paths(name):
-            # Only the top-level task is looked up, so skip the body subtask scan.
+    def _load_from_paths(self, name: str, base_dir: Path, paths: List[Path]) -> Optional[TaskInfo]:
+        for path in paths:
             for task in load_tasks(
-                self._archive_dir,
-                single_file=path,
-                errors_out=self._errors_out,
-                include_subtasks=False,
+                base_dir, single_file=path, errors_out=self._errors_out, include_subtasks=False
             ):
                 if task.name == name:
                     self[name] = task
                     return task
         return None
+
+    def _load_archived(self, name: str) -> Optional[TaskInfo]:
+        return self._load_from_paths(name, self._archive_dir, self._archived_paths(name))
 
     def copy(self) -> "_LazyArchiveTasks":
         """Preserve lazy resolution through dict copies.
@@ -1992,21 +2008,30 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
             self._archive_dir,
             self._errors_out,
             preserve_load_order=self._preserve_load_order,
+            lazy_live_dir=self._lazy_live_dir,
         )
         dup._archive_index = self._archive_index
         return dup
+
+    def _load_lazy(self, name: str) -> Optional[TaskInfo]:
+        path = self._live_path(name)
+        if path is not None and self._lazy_live_dir is not None:
+            task = self._load_from_paths(name, self._lazy_live_dir, [path])
+            if task is not None:
+                return task
+        return self._load_archived(name)
 
     def get(self, name: str, default: Any = None) -> Any:
         existing = super().get(name)
         if existing is not None:
             return existing
-        return self._load_archived(name) or default
+        return self._load_lazy(name) or default
 
     def __getitem__(self, name: str) -> TaskInfo:
         try:
             return super().__getitem__(name)
         except KeyError:
-            task = self._load_archived(name)
+            task = self._load_lazy(name)
             if task is None:
                 raise
             return task
@@ -2014,7 +2039,7 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
     def __contains__(self, name: object) -> bool:
         if super().__contains__(name):
             return True
-        return isinstance(name, str) and self._load_archived(name) is not None
+        return isinstance(name, str) and self._load_lazy(name) is not None
 
 
 def build_dependency_universe(
@@ -2023,6 +2048,7 @@ def build_dependency_universe(
     errors_out: List[Tuple[Path, str]] | None = None,
     *,
     preserve_load_order: bool = False,
+    lazy_live_dir: Optional[Path] = None,
 ) -> _LazyArchiveTasks:
     """Build the dependency-lookup dict for a task tree, including archived tasks.
 
@@ -2040,7 +2066,11 @@ def build_dependency_universe(
     ``preserve_load_order`` for its former first-parseable recursive lookup.
     """
     return _LazyArchiveTasks(
-        live_tasks, tasks_dir / "archive", errors_out, preserve_load_order=preserve_load_order
+        live_tasks,
+        tasks_dir / "archive",
+        errors_out,
+        preserve_load_order=preserve_load_order,
+        lazy_live_dir=lazy_live_dir,
     )
 
 
@@ -2177,12 +2207,32 @@ def _terminal_at_head(path: Path) -> bool:
     return state in ("done", "cancelled")
 
 
+# States a task can be picked up from. `ready`, `next` and `loop` share this, so a
+# state that `next` hides is never dispatched by `loop`.
+SELECTABLE_STATES: tuple[str, ...] = ("backlog", "todo", "active")
+
+
+def is_selectable(task: TaskInfo) -> bool:
+    """Return True when the task's own state lets ``ready``, ``next`` and ``loop`` offer it.
+
+    A waiting task counts once its machine time gate has passed: that is how a
+    recurring task comes back.
+    """
+    return task.state in SELECTABLE_STATES or (
+        task.state == "waiting" and not task_has_waiting_blocker(task)
+    )
+
+
 def is_task_ready(
     task: TaskInfo,
     all_tasks: Dict[str, TaskInfo],
     issue_cache: Dict[str, Any] | None = None,
 ) -> bool:
     """Check if a task is ready (unblocked) to work on.
+
+    Only looks at blockers, waits and dependencies, not at the task's own state:
+    a finished or deferred task can be "ready". Callers that select work must
+    also check ``is_selectable``.
 
     A task is ready if:
     - It has no required dependencies, OR
@@ -2257,8 +2307,9 @@ def compute_effective_state(
     """Compute the effective state of a task including virtual 'blocked' state.
 
     Effective state considers both the task's actual state AND its dependencies:
-    - If task state is 'done' or 'cancelled' → returns that state (terminal)
+    - If task state is 'done', 'cancelled' or 'expired' → returns that state (terminal)
     - If ANY required dependency (task or URL) is not resolved → returns 'blocked'
+      (an expired dependency was never finished, so it is not resolved)
     - Otherwise → returns the task's actual state
 
     'blocked' is a virtual state that is never written to frontmatter.
@@ -2273,7 +2324,7 @@ def compute_effective_state(
         Effective state string (including virtual 'blocked' state)
     """
     # Terminal states are always returned as-is
-    if task.state in ("done", "cancelled"):
+    if task.state in ("done", "cancelled", "expired"):
         return task.state or "unknown"
 
     if task_has_waiting_blocker(task):
@@ -2329,7 +2380,7 @@ def get_blocking_reasons(
         List of blocking reason strings
     """
     # Terminal states are never blocked
-    if task.state in ("done", "cancelled"):
+    if task.state in ("done", "cancelled", "expired"):
         return []
 
     if task_has_waiting_blocker(task):
@@ -2715,8 +2766,8 @@ def save_cache(cache_path: Path, cache: Dict[str, Any]) -> None:
 def extract_tracking_urls(task: TaskInfo) -> List[str]:
     """Extract the external URLs a task *owns* through its ``tracking`` field.
 
-    Ownership is what ``status --github`` and ``import`` use to decide whether
-    an issue already has a task. A ``related`` or ``blocks`` URL is only a
+    ``status --github`` and ``import`` decide by ownership whether an issue
+    already has a task (see :func:`tracked_issue_keys`). A ``related`` or ``blocks`` URL is only a
     reference: a task that mentions issue #7 does not track it, so #7 still
     needs its own task.
     """
@@ -2732,9 +2783,41 @@ def extract_tracking_urls(task: TaskInfo) -> List[str]:
     return urls
 
 
+def tracking_key(ref: str) -> str:
+    """One key for every spelling of an issue: URL, ``owner/repo#7``, any case."""
+    info = parse_tracking_ref(ref)
+    if info is None:
+        return ref
+    if info["source"] == "linear":
+        return f"linear:{info['identifier']}".lower()
+    return f"{info['repo']}#{info['number']}".lower()
+
+
+def tracked_issue_keys(tasks_dirs: Iterable[Path]) -> Set[str]:
+    """Keys of all issues that a live or archived task in ``tasks_dirs`` tracks.
+
+    Archived tasks count: an issue can stay open after its task was finished
+    and archived, and it must not come back as new work.
+    """
+    keys: Set[str] = set()
+    for tasks_dir in tasks_dirs:
+        for task in load_tasks(tasks_dir, recursive=True, include_subtasks=False):
+            tracking = task.metadata.get("tracking")
+            refs = tracking if isinstance(tracking, list) else [tracking]
+            keys.update(tracking_key(ref) for ref in refs if isinstance(ref, str))
+    return keys
+
+
 def extract_external_urls(task: TaskInfo) -> List[str]:
-    """Extract external URLs from task's tracking, blocks, and related fields."""
+    """Extract external URLs from task's tracking, requires/depends, blocks and related fields."""
     urls = extract_tracking_urls(task)
+
+    # What the task waits for: ``ready --use-cache`` reads these states
+    urls.extend(
+        req
+        for req in task.requires or []
+        if isinstance(req, str) and req.startswith(("http://", "https://"))
+    )
 
     # Check blocks field
     blocks = task.metadata.get("blocks")

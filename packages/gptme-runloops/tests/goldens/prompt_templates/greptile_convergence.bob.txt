@@ -12,7 +12,7 @@ then post ONE structured merge recommendation.
 ```bash
 python3 /home/bob/bob/scripts/greptile-convergence.py --json gptme/gptme-contrib 1234
 gh pr view 1234 --repo gptme/gptme-contrib --comments
-gh api repos/gptme/gptme-contrib/pulls/1234/comments \
+gh api repos/gptme/gptme-contrib/pulls/1234/comments --paginate \
   --jq '.[] | select(.user.login | test("greptile"; "i")) | {id, path, line, body: (.body | split("\n")[0:5] | join(" "))}'
 gh pr checks 1234 --repo gptme/gptme-contrib
 ```
