@@ -148,11 +148,14 @@ def _retrieve_qmd(
     collections: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Retrieve context using qmd."""
-    cmd = ["qmd", mode, query, "--json", "-n", str(max_results)]
+    cmd = ["qmd", mode, "--json", "-n", str(max_results)]
 
     if collections:
         for collection in collections:
             cmd.extend(["--collection", collection])
+
+    # A message can start with "-", like a Markdown list: "--" keeps it a query
+    cmd.extend(["--", query])
 
     try:
         result = subprocess.run(
@@ -207,7 +210,7 @@ def _retrieve_gptme_rag(query: str, max_results: int) -> list[dict[str, Any]]:
     Uses the gptme-rag CLI tool for retrieval.
     Note: gptme-rag is experimental and may have issues.
     """
-    cmd = ["gptme-rag", "search", query, "-n", str(max_results), "--json"]
+    cmd = ["gptme-rag", "search", "-n", str(max_results), "--json", "--", query]
 
     try:
         result = subprocess.run(
@@ -260,7 +263,7 @@ def _retrieve_gptme_rag(query: str, max_results: int) -> list[dict[str, Any]]:
 def _retrieve_grep(query: str, max_results: int) -> list[dict[str, Any]]:
     """Simple grep-based retrieval."""
     # Basic grep search - useful as fallback
-    cmd = ["grep", "-r", "-l", "-i", query, "."]
+    cmd = ["grep", "-r", "-l", "-i", "--", query, "."]
 
     try:
         result = subprocess.run(
