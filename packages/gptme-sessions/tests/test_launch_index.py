@@ -340,6 +340,35 @@ def test_signed_64_bit_exit_code_is_retained(home: Path, code: int) -> None:
     assert _launches(home)[0]["exit_code"] == code
 
 
+@pytest.mark.parametrize("ts", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"])
+def test_timestamp_outside_utc_range_is_skipped(home: Path, ts: str) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    _write(ledger, start, {**end, "ts": ts})
+    stats = _index(home)
+    assert (stats["launches"], stats["launches_skipped"]) == (1, 1)
+    assert _launches(home)[0]["state"] == "running"
+
+
+def test_persistence_off_does_not_link_an_existing_transcript(home: Path) -> None:
+    _claude(home / "claude" / "projects", CHILD)
+    _launch(
+        home,
+        _stub(home / "bin", "claude"),
+        "-p",
+        "x",
+        "--session-id",
+        CHILD,
+        "--no-session-persistence",
+    )
+    for options in ((), (), ("--rebuild",)):
+        _index(home, *options)
+        launch = _launches(home)[0]
+        assert (launch["state"], launch["transcript_session_id"]) == ("no-transcript", None)
+        assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
+
+
 def test_explicit_empty_options_are_unknown_not_invalid(home: Path) -> None:
     _launch(
         home, _stub(home / "bin", "claude"), "-p", "x", caller_session_id="", child_session_id=""

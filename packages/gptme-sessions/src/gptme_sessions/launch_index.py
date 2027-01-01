@@ -118,9 +118,9 @@ def _moment(value: object) -> datetime | None | bool:
         return False
     try:
         moment = datetime.fromisoformat(value)
-    except ValueError:
+        return moment.astimezone(timezone.utc) if moment.tzinfo else False
+    except (ValueError, OverflowError):
         return False
-    return moment.astimezone(timezone.utc) if moment.tzinfo else False
 
 
 def _event(
@@ -320,7 +320,7 @@ def link(conn: sqlite3.Connection) -> None:
     children: dict[int, set[tuple[str | None, str | None]]] = defaultdict(set)
     for host, lid, c_harness, c_sid, harness, child_sid, persistence_off, ended, status in rows:
         found: set[int] = set()
-        if status != "failed" and harness and child_sid:
+        if status != "failed" and not persistence_off and harness and child_sid:
             found = {
                 key
                 for key, sid, session_host, _ in by_harness.get(harness, ())
