@@ -199,8 +199,8 @@ Behaviour attached to particular fields:
   finish. `weekly`, `monthly` and `yearly` keep to the schedule that `wait:` sets, however
   late you finish: a yearly task with `wait: 2026-12-27`, closed in January, returns on
   2027-12-27. Without a `wait:`, the schedule starts on the day you first finish. For
-  `monthly`, pick a day up to 28: a later one moves to the last day of the first shorter
-  month and stays on that day.
+  `monthly`, pick a day up to 28: each shorter month moves a later one down to its last
+  day, and the day does not move back up.
   Completed checklist items reopen for the next cycle; fenced examples and documented
   skips remain intact. Cycle-specific skip decisions must be revisited manually. Cron
   expressions are accepted but not evaluated, so such a task closes normally.
