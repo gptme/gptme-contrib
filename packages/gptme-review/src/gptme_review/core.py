@@ -6129,19 +6129,18 @@ def _merge_evidence(keep: dict, other: dict) -> None:
     ``verification`` and ``suggestion`` explain the body they were written for,
     and ``_same_defect`` is loose enough to group two different defects. So
     ``keep`` never trades its own text for another finding's, and a blank is
-    filled only from a near-identical claim. Taking the longest text published
-    a check of another function under a P1 (gptme/gptme-contrib#4475).
+    filled only from a near-identical claim. The security flag follows the
+    same rule: a neighbouring defect's classification is not evidence about
+    this one. Taking the longest text published a check of another function
+    under a P1 (gptme/gptme-contrib#4475).
     """
-    if other.get("security"):
+    same_claim = _same_defect(keep, other, min_similarity=MARKER_DEDUP_SIMILARITY)
+    if same_claim and other.get("security"):
         keep["security"] = True
     for attr in ("verification", "suggestion"):
         mine = str(keep.get(attr) or "").strip()
         theirs = str(other.get(attr) or "").strip()
-        if (
-            theirs
-            and not mine
-            and _same_defect(keep, other, min_similarity=MARKER_DEDUP_SIMILARITY)
-        ):
+        if theirs and not mine and same_claim:
             keep[attr] = theirs
     merged = keep.setdefault("merged_aspects", [])
     for name in (keep.get("aspect"), other.get("aspect")):

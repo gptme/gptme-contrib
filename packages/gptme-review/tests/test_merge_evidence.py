@@ -66,6 +66,27 @@ def test_text_of_another_finding_is_not_shown(merge, field, blank):
 
 
 @merges
+@pytest.mark.parametrize("own_security", [False, True])
+def test_security_of_another_finding_is_not_copied(merge, own_security):
+    merged = merge(
+        {**NOISE_FLOOR, "security": own_security},
+        {**DROP_BRANCH, "security": True},
+    )
+    assert merged["body"] == NOISE_FLOOR["body"]
+    assert merged["security"] is own_security
+
+
+@merges
+@pytest.mark.parametrize("own_security", [None, False, True])
+def test_security_is_preserved_for_the_same_claim(merge, own_security):
+    own = dict(NOISE_FLOOR)
+    if own_security is not None:
+        own["security"] = own_security
+    merged = merge(own, {**NOISE_FLOOR, "security": True})
+    assert merged["security"] is True
+
+
+@merges
 def test_blank_is_filled_from_the_same_claim(merge):
     other = {**NOISE_FLOOR, "line": 543, "body": f"{NOISE_FLOOR['body']} Seen live."}
     merged = merge({**NOISE_FLOOR, "verification": ""}, other)
