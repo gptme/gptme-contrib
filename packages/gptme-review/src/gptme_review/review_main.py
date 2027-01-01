@@ -1425,6 +1425,11 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
             for k, v in state.items()
             if k not in ("sha", "score", "submodule_only")
         }
+        # This run answered any review request made before it started. Left
+        # unserved, such a request bypasses the sweep's retry limit every pass.
+        marker_state_without_verdict["served_through"] = started.isoformat().replace(
+            "+00:00", "Z"
+        )
         if args.dry_run:
             print(
                 f"would record {args.repo}#{args.number} as unreviewable at "
