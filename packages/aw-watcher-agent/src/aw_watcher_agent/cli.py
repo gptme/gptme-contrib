@@ -167,7 +167,8 @@ def cmd_tail_codex(args: argparse.Namespace) -> int:
     with tailer.scan_lock(sessions) as acquired:
         if not acquired:
             print("another tail-codex is running, skipping this one", file=sys.stderr)
-            return 0
+            # The running scan does the work of a second scan, but not of a named file.
+            return int(bool(args.file) and args.strict)
         if args.file:
             path = Path(args.file)
             count = tailer.emit_file(client, host, path, pulsetime=args.pulsetime)

@@ -109,7 +109,8 @@ def begin_scan(sessions_dir: Path) -> list[Path]:
     since the previous one: with two sessions at once, or a new one started before the
     timer fired, the newest file alone would leave the end of the other unposted.
     ``ORPHAN_GRACE`` is added because a call held back by the previous scan can come
-    due without another write to its file.
+    due without another write to its file. That never reaches the rollouts the first
+    scan left out, which ``first`` (its time and the one it took) is kept for.
 
     All of them are saved as unfinished first, so a scan that is killed or loses the
     server is repeated in full. Cursors keep posted calls from being sent again.
@@ -118,9 +119,11 @@ def begin_scan(sessions_dir: Path) -> list[Path]:
     record = _scan_path(sessions_dir, ".json")
     since: float | None = None
     unfinished: set[str] = set()
+    first: tuple[float, str] = (started, "")
     try:
         state = json.loads(record.read_text(encoding="utf-8"))
         since, unfinished = float(state["since"]), {str(p) for p in state["unfinished"]}
+        first = (float(state["first"][0]), str(state["first"][1]))
     except FileNotFoundError:
         pass
     except (ValueError, KeyError, TypeError) as exc:
@@ -136,25 +139,34 @@ def begin_scan(sessions_dir: Path) -> list[Path]:
     written.sort()
     if since is None:
         due = [path for _, path in written[-1:]]
+        first = (started, str(due[0]) if due else "")
     else:
         cutoff = since - ORPHAN_GRACE.total_seconds()
-        due = [path for mtime, path in written if mtime >= cutoff or str(path) in unfinished]
-    _write_scan(sessions_dir, started, due)
+        due = [
+            path
+            for mtime, path in written
+            if str(path) in unfinished
+            or (mtime >= cutoff and (mtime >= first[0] or str(path) == first[1]))
+        ]
+    _write_scan(sessions_dir, started, due, first)
     return due
 
 
 def finish_scan(sessions_dir: Path, failed: list[Path]) -> None:
     """Keep only ``failed`` as unfinished; the next scan tries those again."""
     state = json.loads(_scan_path(sessions_dir, ".json").read_text(encoding="utf-8"))
-    _write_scan(sessions_dir, state["since"], failed)
+    _write_scan(sessions_dir, state["since"], failed, state["first"])
 
 
-def _write_scan(sessions_dir: Path, since: float, unfinished: list[Path]) -> None:
+def _write_scan(
+    sessions_dir: Path, since: float, unfinished: list[Path], first: tuple[float, str]
+) -> None:
     path = _scan_path(sessions_dir, ".json")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(
-        json.dumps({"since": since, "unfinished": [str(p) for p in unfinished]}), encoding="utf-8"
+        json.dumps({"since": since, "unfinished": [str(p) for p in unfinished], "first": first}),
+        encoding="utf-8",
     )
     os.replace(tmp, path)
 

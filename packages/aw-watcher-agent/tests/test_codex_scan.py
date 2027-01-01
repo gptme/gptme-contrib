@@ -79,11 +79,31 @@ def scan(*flags: str) -> int:
     return cli.main([*flags, "tail-codex", "--hostname", "h"])
 
 
+def first_scan_long_ago() -> None:
+    """Run the first scan, and date it before any file a test writes."""
+    scan()
+    record = tailer._scan_path(tailer.default_sessions_dir(), ".json")
+    state = json.loads(record.read_text())
+    record.write_text(json.dumps({**state, "first": [0, state["first"][1]]}))
+
+
 def test_first_scan_takes_only_the_latest_rollout(server):
     rollout("old", ["a"], age=7200)
     rollout("new", ["b"])
     assert scan() == 0
     assert server.calls == [("new", "b")]
+
+
+def test_rollouts_left_out_by_the_first_scan_stay_out(server):
+    """Also when they were written within the time held calls are looked at again."""
+    rollout("earlier", ["a"], age=300)
+    rollout("latest", ["b"], age=60)
+    scan()
+    scan()
+    assert server.calls == [("latest", "b")]
+    rollout("earlier", ["a", "c"])  # resumed
+    scan()
+    assert server.calls == [("latest", "b"), ("earlier", "a"), ("earlier", "c")]
 
 
 def test_end_of_a_session_is_posted_after_a_newer_one_started(server):
@@ -106,7 +126,7 @@ def test_sessions_started_after_an_empty_first_scan_are_all_posted(server):
 
 def test_lost_connection_repeats_the_whole_scan_later(server):
     rollout("one", ["a"], age=7200)
-    scan()
+    first_scan_long_ago()
     rollout("two", ["b"], age=2)
     rollout("three", ["c"], age=1)
     server.error = AWConnectionError("refused")
@@ -120,7 +140,7 @@ def test_lost_connection_repeats_the_whole_scan_later(server):
 
 
 def test_failed_rollout_is_retried_without_stopping_the_others(server, capsys):
-    scan()
+    first_scan_long_ago()
     bad = rollout("bad", ["x"], age=2)
     rollout("good", ["a"])
     server.reject = "x"
@@ -158,7 +178,7 @@ def test_scan_record_that_cannot_be_opened_is_kept(server, capsys):
 def test_held_call_is_posted_without_another_write(server):
     """A call without output is held for ORPHAN_GRACE, and its file may never change again."""
     started = datetime.now(timezone.utc) - timedelta(minutes=9)
-    scan()
+    first_scan_long_ago()
     rollout("one", ["slow", "b"], pending=("slow",), started=started, age=9 * 60)
     scan()
     assert server.calls == []
@@ -174,7 +194,7 @@ def test_held_call_is_posted_without_another_write(server):
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_calls_copied_into_a_fork_are_left_out(server, explicit):
-    scan()
+    first_scan_long_ago()
     parent = rollout("parent", ["a", "spawn"], pending=("spawn",), age=3)
     # The spawning call has no output in the copy, which must not hold the fork back.
     now = datetime.now(timezone.utc)
@@ -224,6 +244,8 @@ def test_second_run_at_the_same_time_is_skipped(server, capsys, explicit):
     with tailer.scan_lock(tailer.default_sessions_dir()) as acquired:
         assert acquired
         assert cli.main(["tail-codex", "--hostname", "h", *extra]) == 0
+        # The running scan covers a second scan, but not a file named by hand.
+        assert cli.main(["--strict", "tail-codex", "--hostname", "h", *extra]) == int(explicit)
     assert server.calls == []
     assert "another tail-codex is running" in capsys.readouterr().err
     assert core.state_dir().exists()
