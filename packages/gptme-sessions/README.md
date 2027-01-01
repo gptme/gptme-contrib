@@ -610,7 +610,7 @@ resolve against `--journal-root` (default: the record's project dir).
 |-------|----------|
 | Record | `post-session`, `sync`, `annotate`, `append` (deprecated), `stamp-attempt-kind` |
 | Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution`, `compare` |
-| Search | `index`, `search`, `read`, `sql`, `schema` |
+| Search | `index`, `search`, `read`, `sql`, `schema`, `launches` |
 | Trajectories | `reasoning`, `prompts`, `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
 | Maintenance | `dedup` (merge duplicate records), `rotate` (archive records older than `--keep-days`, default 30) |
@@ -636,6 +636,75 @@ used for measurement. If no permitted key resolves, the OpenRouter judge returns
 no score before initialization or inference. This key-purpose boundary does not
 attest the provider's effective data policy; retain provider/account privacy
 controls separately. Non-OpenRouter routes are unchanged.
+
+### Direct launches (`launch`, `launches`)
+
+`gptme-sessions launch -- claude -p "…" --session-id UUID` runs the command and appends a
+`start` row before it and an `end` row after to a local JSONL ledger
+(`$GPTME_SESSIONS_LAUNCH_LEDGER`, else `$XDG_DATA_HOME/gptme-sessions/launches.jsonl`). A row has
+the host, the caller's harness and session id (from the harness's own environment variable), the
+child's harness and, when the launcher chose it (`claude --session-id`, `gptme --name`), the
+child's session id, whether persistence was off, and how it ended. It never has the arguments,
+the prompt or the environment. Mail, issue assignments and quoted commands are not launches: only
+the wrapper writes a row.
+
+`gptme-sessions index` loads the local ledger and any `launch_ledgers` listed in
+[config.toml](#extra-roots-configtoml) into the `launches` table. Use that config list for ledgers
+copied from other hosts that should be read on every incremental run and rebuild.
+`--launch-ledger PATH` (repeatable) replaces both the local and configured ledgers **for that run
+only**, like `--root`; it does not save the paths or retain launches absent from those inputs.
+Ledger inputs are read before any index changes. A missing `--launch-ledger` path, an unreadable
+file, or invalid UTF-8 stops the build without clearing the index. A configured ledger that does not
+exist, for example because its host has not synced yet, is skipped with a warning and counted in
+`launches_skipped`; its launches are absent from the index until a later run finds the file. The local
+ledger may be absent quietly, on a host that has not used the launcher.
+
+A launch is never a session. The table holds only what the ledgers say; the state and the
+transcript are worked out from the indexed sessions each time `launches` runs. A transcript and
+its launch can arrive in either order, and an interrupted build cannot leave a launch pointing
+at another session:
+
+- A transcript is linked only when exactly one session on the launch's host has the harness and
+  the child id that the launcher recorded. Time and directory are never used, so two launches in
+  parallel cannot be swapped. A launch that could not start is never linked. Explicit transcript
+  paths outside known local/configured roots have no host evidence; configure a root's `host`
+  before expecting those copied transcripts to link. Merely indexing bytes here does not make
+  their origin this machine.
+- Caller harness and session IDs remain observations in `launches`. Indexing a launch does not
+  write or clear `sessions.parent_session_id` or `parent_reason`, or normalize Codex caller IDs.
+  Native ancestry, session counts, `--no-subagents` and `coverage` are unchanged. Integrating launch
+  evidence into session ancestry remains open in [gptme/gptme-contrib#4263](https://github.com/gptme/gptme-contrib/issues/4263);
+  launch browsing and transcript linkage alone do not complete that requirement.
+- `gptme-sessions launches [--state S] [--since 7d] [--json]` lists launches by state:
+  `linked`; `failed` (could not start; a command that ran and exited nonzero is not failed);
+  `running` (a start row and no valid end row: still running, the wrapper died, or end recording
+  failed; this is not a process-liveness check); `no-transcript` (persistence off);
+  `unresolved` (ended and the child id was never known, as with `codex exec`, even on a remote host);
+  `pending` (child id known, ended on a configured **other host**, transcript not seen yet);
+  `unmatched` (id known, nothing indexed has it); `ambiguous`.
+- Partial ledgers retain the evidence they contain. An end-only row can link a transcript but
+  keeps `started_at = null` (`?` in text). `--since` filters the observed start time, so it excludes
+  end-only rows; they sort after known starts. Wall-clock times are observations, not a duration
+  model: an end before a start can reflect a clock adjustment and is not rejected.
+- Malformed JSON, non-object rows, rows with another schema or fields outside their allowed form
+  are skipped and counted in `index --json` (`launches_skipped`); blank lines are ignored. A launch
+  whose rows disagree on identity or end payload is rejected and counted once. End status must
+  agree with whether an exit code exists (`failed` has none); `ok` requires zero and `nonzero`
+  requires a nonzero code.
+
+Blind spots: a CLI started without the wrapper leaves no row, and the index cannot tell it from
+a session started by hand. A launch whose child id the launcher cannot know (Codex, Grok) has no
+link and shows as `unresolved`. The wrapper does not read through `ssh`: for a remote launch name
+the target and the child yourself,
+
+```bash
+gptme-sessions launch --host far --child-harness claude-code --child-session-id UUID -- \
+  ssh far claude -p "…" --session-id UUID
+```
+
+and sync `far`'s transcripts into a [configured root](#extra-roots-configtoml) with `host = "far"`.
+The launch shows as `pending` until the transcript arrives there, then as `linked`. The ledger
+records the target host as given, not the caller's own host.
 
 ### Session provenance (`blame`)
 
@@ -886,6 +955,9 @@ another file):
 ```toml
 # Directories of sealed bundles, as with `index --archive`.
 archives = ["~/agent-archive/sealed/laptop"]
+
+# Read on every index run, in addition to this host's local launch ledger.
+launch_ledgers = ["~/agent-archive/raw/laptop/launches.jsonl"]
 
 # Scanned in addition to this host's default location. Each path is the directory that holds the
 # sessions, not a parent of it. No globs.

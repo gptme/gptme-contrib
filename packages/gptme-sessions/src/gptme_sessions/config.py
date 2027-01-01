@@ -54,6 +54,7 @@ class Config:
     # Configured directories that are not available now, such as an unmounted disk.
     missing: list[Path] = field(default_factory=list)
     behavior: BehaviorConfig = field(default_factory=BehaviorConfig)
+    launch_ledgers: list[Path] = field(default_factory=list)
 
 
 def config_path() -> Path:
@@ -67,10 +68,14 @@ def config_path() -> Path:
 def load_config() -> Config:
     """The parsed configuration; an empty one if there is no file."""
     path = config_path()
+    return _parse(_read_config(path), path)
+
+
+def _read_config(path: Path) -> dict[str, Any]:
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
-        return Config()
+        return {}
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
     try:
@@ -81,12 +86,12 @@ def load_config() -> Config:
         data = tomllib.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"{path}: {exc}") from exc
-    return _parse(data, path)
+    return data
 
 
 def _parse(data: dict[str, Any], path: Path) -> Config:
     # A misspelled key would silently leave a host's sessions out.
-    if unknown := sorted(data.keys() - {"roots", "archives", "behavior"}):
+    if unknown := sorted(data.keys() - {"roots", "archives", "launch_ledgers", "behavior"}):
         raise ConfigError(f"{path}: unknown key {', '.join(unknown)}")
     config = Config(behavior=_behavior(data.get("behavior", {}), path))
     entries = data.get("roots", [])
@@ -121,7 +126,14 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
     for value in archives:
         directory = _directory(value, path)
         (config.archives if _is_dir(directory) else config.missing).append(directory)
+    config.launch_ledgers.extend(_launch_ledgers(data.get("launch_ledgers", []), path))
     return config
+
+
+def _launch_ledgers(ledgers: object, path: Path) -> list[Path]:
+    if not isinstance(ledgers, list) or not all(isinstance(p, str) and p.strip() for p in ledgers):
+        raise ConfigError(f"{path}: launch_ledgers must be a list of file paths")
+    return [_file(value, path) for value in ledgers]
 
 
 def _behavior(data: object, path: Path) -> BehaviorConfig:
@@ -164,13 +176,26 @@ def _has_entries(directory: Path) -> bool:
         return False
 
 
-def _directory(value: object, path: Path) -> Path:
+def _absolute_path(value: object, path: Path, what: str) -> Path:
+    """A configured path of *what*. Existence is the caller's business, not this check's.
+
+    Neither a directory nor a file is required to exist here: an unmounted disk is a
+    normal state for a roots entry, and a server's launch ledger may not have synced.
+    """
     if not isinstance(value, str) or not value.strip():
-        raise ConfigError(f"{path}: expected a directory path, got {value!r}")
-    directory = Path(os.path.expanduser(value.strip()))
-    if not directory.is_absolute():
+        raise ConfigError(f"{path}: expected an absolute {what} path, got {value!r}")
+    configured = Path(os.path.expanduser(value.strip()))
+    if not configured.is_absolute():
         raise ConfigError(f"{path}: {value!r} must be an absolute path or start with ~")
-    return directory
+    return configured
+
+
+def _directory(value: object, path: Path) -> Path:
+    return _absolute_path(value, path, "directory")
+
+
+def _file(value: object, path: Path) -> Path:
+    return _absolute_path(value, path, "file")
 
 
 def _load_or_warn() -> Config:
@@ -190,6 +215,14 @@ def _load_or_warn() -> Config:
 def configured_roots(harness: str) -> list[Path]:
     """Extra roots for *harness* that are available now."""
     return _load_or_warn().roots.get(harness, [])
+
+
+def configured_launch_ledgers() -> list[Path]:
+    """Extra launch ledgers, kept across index runs alongside the local ledger."""
+    # Library callers with explicit transcript paths do not depend on configured roots.
+    # Validate the ledger setting without making those unrelated settings mandatory.
+    path = config_path()
+    return _launch_ledgers(_read_config(path).get("launch_ledgers", []), path)
 
 
 def configured_hosts() -> dict[Path, str]:

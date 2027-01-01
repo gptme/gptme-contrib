@@ -231,6 +231,7 @@ def test_record_command_table_matches_full_cli() -> None:
         "active",
         "discover",
         "launch",
+        "launches",
         "transcript",
         "search",
         "index",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import importlib.util
 import json
@@ -14,7 +15,7 @@ from typing import Any
 
 import click
 
-from . import lineage, session_index
+from . import launch_index, lineage, session_index
 from .discovery import ROOT_ENV_HELP, parse_root_specs
 from .github_refs import ACTION_RANK, parse_ref
 from .config import load_config
@@ -96,6 +97,15 @@ def chosen_kinds(kinds: tuple[str, ...]) -> tuple[str, ...] | None:
     "left the disk but sits verified in a bundle stays searchable instead of being dropped. "
     "Added to 'archives' in the config file",
 )
+@click.option(
+    "--launch-ledger",
+    "launch_ledgers",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="A launch ledger written by 'gptme-sessions launch' (repeatable), for example one "
+    "copied from another host. Replaces local and configured ledgers for this run only; "
+    "use 'launch_ledgers' in config.toml for persistent extra paths.",
+)
 @click.pass_context
 def index_command(
     ctx: click.Context,
@@ -104,6 +114,7 @@ def index_command(
     as_json: bool,
     root_specs: tuple[str, ...],
     archives: tuple[Path, ...],
+    launch_ledgers: tuple[Path, ...],
 ) -> None:
     """Build or update the full-text index over session transcripts.
 
@@ -141,6 +152,7 @@ def index_command(
             roots=roots,
             records=records,
             archives=archives,
+            launch_ledgers=launch_ledgers or None,
             progress=progress,
         )
     except SessionIndexError as exc:
@@ -154,6 +166,8 @@ def index_command(
         f"{stats.archived} newly archived, {stats.reparsed} re-read from bundles "
         f"({stats.seconds:.1f}s)"
     )
+    if stats.launches or stats.launches_skipped:
+        click.echo(f"{stats.launches} launches ({stats.launches_skipped} ledger entries skipped)")
     if stats.unverified:
         click.echo(
             f"{stats.unverified} sessions left the disk but their bundle could not be verified; "
@@ -351,7 +365,9 @@ def schema_command(as_json: bool) -> None:
         click.echo()
     click.echo("turns_fts.rowid = turns.id; a citation is <session_id>:<seq>.")
     click.echo(
-        "sessions also holds evals (kind) and subagents (parent_reason); filter them in counts."
+        "sessions also holds evals (kind) and subagents (parent_reason); filter them in counts.\n"
+        "A launch (table launches) is not a session and does not change ancestry or counts.\n"
+        "Its state and transcript are not columns; 'gptme-sessions launches' works them out."
     )
     click.echo("For an id prefix use GLOB 'abc*' (indexed), not LIKE 'abc%'.")
 
@@ -567,4 +583,64 @@ def refs_command(
         )
 
 
-index_commands = (index_command, read_command, sql_command, schema_command, refs_command)
+@click.command("launches")
+@click.option(
+    "--state",
+    "states",
+    multiple=True,
+    type=click.Choice(launch_index.STATES),
+    help="Only launches in this state (repeatable).",
+)
+@click.option("--since", default=None, help="Only launches since this time (e.g. 2h, 7d, or ISO)")
+@click.option("--limit", type=click.IntRange(min=1, max=MAX_ROWS), default=50, show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+def launches_command(states: tuple[str, ...], since: str | None, limit: int, as_json: bool) -> None:
+    """List direct agent launches and whether each has a transcript.
+
+    A launch is evidence that a caller started a child; it is not a session. State
+    says what is known: linked (one transcript), failed (could not start), running
+    (no end row), no-transcript (persistence off), unresolved (child id never known),
+    pending (ended on a host whose transcripts come from a configured root), unmatched
+    (id known, no indexed transcript has it) or ambiguous. Launches outside a ledger
+    (a CLI started without the wrapper) are not seen. Counts of sessions do not change.
+    """
+    parsed_since = _parse_since(since)
+    if since is not None and parsed_since is None:
+        raise click.BadParameter(
+            "use a duration (e.g. 2h, 7d) or ISO timestamp", param_hint="--since"
+        )
+    _note_stale()
+    try:
+        with contextlib.closing(session_index.open_reader(allow_older=True)) as conn:
+            stored = session_index._stored_version(conn) or 0
+            if not launch_index.has_table(conn) or stored < launch_index.SINCE_VERSION:
+                raise click.ClickException(
+                    "the session index has no launches yet; run 'gptme-sessions index'"
+                )
+            rows = launch_index.list_launches(conn, states=states, since=parsed_since, limit=limit)
+    except SessionIndexError as exc:
+        raise click.ClickException(_safe(str(exc)))
+    if as_json:
+        click.echo(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        click.echo("No launches.")
+        return
+    for row in rows:
+        caller = f"{row['caller_harness'] or '?'}:{row['caller_session_id'] or '?'}"
+        child = f"{row['child_harness'] or '?'}:{row['child_session_id'] or '?'}"
+        started = row["started_at"] or "?"
+        exit_note = f" exit={row['exit_code']}" if row["exit_code"] is not None else ""
+        click.echo(
+            _safe(f"{started}  {row['state']:<13} {row['host']}  {caller} -> {child}{exit_note}")
+        )
+
+
+index_commands = (
+    index_command,
+    read_command,
+    sql_command,
+    schema_command,
+    refs_command,
+    launches_command,
+)
