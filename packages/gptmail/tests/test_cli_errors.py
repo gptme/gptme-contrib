@@ -21,7 +21,7 @@ def failing_email(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         def read_message(self, message_id):  # noqa: ANN001
             raise ValueError(f"Message not found: {message_id}")
 
-    monkeypatch.setattr(cli_module, "get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli_module, "get_workspace_dir", lambda *, quiet=False: tmp_path)
     monkeypatch.setattr(cli_module, "AgentEmail", FakeEmail)
 
 
@@ -47,7 +47,7 @@ def test_initialization_value_error_is_not_hidden(monkeypatch, tmp_path, command
     def broken_email(*_args, **_kwargs):
         raise ValueError("broken initialization")
 
-    monkeypatch.setattr(cli_module, "get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli_module, "get_workspace_dir", lambda *, quiet=False: tmp_path)
     monkeypatch.setattr(cli_module, "AgentEmail", broken_email)
     result = CliRunner().invoke(cli, [command, "<id@local>"])
 
@@ -69,7 +69,7 @@ def test_editor_value_error_is_not_hidden(monkeypatch, tmp_path):
     def broken_editor():
         raise ValueError("broken editor")
 
-    monkeypatch.setattr(cli_module, "get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli_module, "get_workspace_dir", lambda *, quiet=False: tmp_path)
     monkeypatch.setattr(cli_module, "AgentEmail", FakeEmail)
     monkeypatch.setattr(cli_module, "edit_content", broken_editor)
     result = CliRunner().invoke(cli, ["reply", "<id@local>"])

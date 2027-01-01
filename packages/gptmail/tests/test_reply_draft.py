@@ -19,7 +19,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("AGENT_EMAIL", "bob@agent.org")
     monkeypatch.setenv("EMAIL_ALLOWLIST", "x.com")
     monkeypatch.setenv("EMAIL_SEND_ALLOWLIST", "*")
-    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda *, quiet=False: tmp_path)
     return tmp_path
 
 

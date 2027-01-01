@@ -66,7 +66,7 @@ class _SetupError(click.ClickException):
 
 def _require_workspace_dir() -> Path:
     try:
-        return get_workspace_dir()
+        return get_workspace_dir(quiet=True)
     except subprocess.CalledProcessError as e:
         raise _SetupError(
             "gptmail works on the email/ folder of a git repository. Run it inside your workspace."

@@ -29,7 +29,7 @@ def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgentEmail:
             f"From: alice@example.com\nTo: bob@example.com\nSubject: {name}\n"
             f"Date: {date}\nMessage-ID: <{name}@example.com>\n{extra}\nbody\n"
         )
-    monkeypatch.setattr("gptmail.cli.get_workspace_dir", lambda: workspace)
+    monkeypatch.setattr("gptmail.cli.get_workspace_dir", lambda *, quiet=False: workspace)
     return AgentEmail(workspace, "bob@example.com")
 
 

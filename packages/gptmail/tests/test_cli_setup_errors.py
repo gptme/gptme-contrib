@@ -1,6 +1,7 @@
 """A workspace that isn't set up gives one readable error, not a traceback."""
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -37,9 +38,43 @@ def _error(args: list[str], exit_code: int) -> str:
 
 
 # check-unreplied is the one that matters most: its exit code 1 means "mail found".
-@pytest.mark.parametrize("args", [["check-unreplied"], ["list"], ["compose", "a@b.c", "Hi", "x"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["check-unreplied"],
+        ["list"],
+        ["compose", "a@b.c", "Hi", "x"],
+        ["send", "message-id"],
+        ["read", "message-id"],
+        ["reply", "message-id", "x"],
+        ["archive", "message-id"],
+        ["thread", "message-id"],
+        ["mark-no-reply", "message-id"],
+        ["list-completed"],
+        ["sync-maildir"],
+        ["process-unreplied", "--dry-run"],
+        ["check-completion-status", "message-id"],
+        ["export-maildir", "inbox", "destination"],
+        ["import-maildir", "source", "inbox"],
+        ["check-complexity"],
+        ["forward-untrusted", "--dry-run"],
+    ],
+)
 def test_outside_a_repository(folder: Path, args: list[str]) -> None:
-    assert "Run it inside your workspace" in _error(args, 2)
+    # Capture the real process's stderr, including any inherited by git.
+    result = subprocess.run(
+        [sys.executable, "-m", "gptmail.cli", *args],
+        cwd=folder,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == (
+        "Error: gptmail works on the email/ folder of a git repository. "
+        "Run it inside your workspace.\n"
+    )
 
 
 def test_without_an_address(folder: Path) -> None:

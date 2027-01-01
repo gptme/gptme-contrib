@@ -76,7 +76,7 @@ def test_break_at_the_end_is_trimmed_and_the_mail_is_sent(
 def test_cli_names_the_header_without_a_traceback(
     agent: AgentEmail, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("gptmail.cli.get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr("gptmail.cli.get_workspace_dir", lambda *, quiet=False: tmp_path)
     monkeypatch.setenv("AGENT_EMAIL", "bob@example.com")
     result = CliRunner().invoke(cli, ["compose", "a@example.com", "Hi\nTo: b@example.net", "Body"])
     assert result.exit_code == 1
