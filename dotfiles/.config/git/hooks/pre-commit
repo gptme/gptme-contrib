@@ -90,7 +90,50 @@ else
     fi
 fi
 
-# --- Part 0.5: Validate git commit identity (~1ms, runs unconditionally) ---
+# A throwaway repo: it lives in the temp folder, and every remote it has is a
+# repo in the temp folder without remotes of its own. Nothing can be published
+# from there, so the identity and master checks below have nothing to protect;
+# they only refused test fixtures and repros. A linked worktree counts as the repo
+# it belongs to, not as its own folder.
+_in_temp_folder() {
+    local dir root
+    dir="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
+    for root in /tmp "${TMPDIR:-/tmp}"; do
+        root="$(cd "$root" 2>/dev/null && pwd -P)" || continue
+        [ "$root" != "/" ] || continue
+        case "$dir" in "$root"/*) return 0 ;; esac
+    done
+    return 1
+}
+_remote_urls() {
+    # The addresses git really uses, after insteadOf and pushInsteadOf:
+    # "name<TAB>address (fetch)", with " [filter]" behind it in a partial clone.
+    local remotes
+    remotes="$(git remote -v)" || return 1
+    # $'\t': BSD sed does not know \t.
+    sed -E -e "s/^[^"$'\t'"]*"$'\t'"//" -e 's/ \((fetch|push)\)( \[[^]]*\])?$//' <<< "$remotes"
+}
+_is_throwaway_repo() {
+    local git_dir url urls
+    git_dir="$(git rev-parse --git-common-dir 2>/dev/null)" || return 1
+    _in_temp_folder "$git_dir" || return 1
+    urls="$(_remote_urls)" || return 1
+    while IFS= read -r url; do
+        [ -n "$url" ] || continue
+        url="${url#file://}"
+        _in_temp_folder "$url" || return 1
+        # git runs hooks with GIT_DIR set, which would answer for this repo.
+        # shellcheck disable=SC2046 # a list of variable names
+        urls="$(unset $(git rev-parse --local-env-vars) && cd "$url" &&
+            git_dir="$(git rev-parse --git-common-dir)" && _in_temp_folder "$git_dir" &&
+            _remote_urls)" || return 1
+        [ -z "$urls" ] || return 1
+    done <<< "$urls"
+}
+THROWAWAY_REPO=false
+if _is_throwaway_repo; then THROWAWAY_REPO=true; fi
+
+# --- Part 0.5: Validate git commit identity (~1ms, skipped in throwaway repos) ---
 # Guards against a repo-local user.email override that shadows the correct global
 # identity. Historical corruption: bob@timetobuildbob.com and timetolearnbob@gmail.com
 # (typo-blends of Bob's two real identities) landed in submodules/worktrees whose
@@ -103,7 +146,7 @@ fi
 # writes it from the installing agent's git identity when that identity is not
 # one of the built-ins below, so a forked agent does not have to hand-edit this
 # hook to be able to commit.
-if [ "${ALLOW_GIT_IDENTITY:-0}" != "1" ]; then
+if [ "${ALLOW_GIT_IDENTITY:-0}" != "1" ] && [ "$THROWAWAY_REPO" = false ]; then
     IDENTITY_ALLOWLIST=(
         "bob@superuserlabs.org"
         "timetobuildbob@gmail.com"
@@ -180,9 +223,9 @@ fi
 
 # --- Part 1: Prevent master commits (allowlist approach) ---
 # By default, master/main commits are blocked in ALL repos.
-# Only repos matching ALLOWED_PATTERNS or detected as agent workspaces are allowed.
+# Only repos matching ALLOWED_PATTERNS, agent workspaces and throwaway repos are allowed.
 BRANCH=$(git branch --show-current 2>/dev/null)
-if [ "$BRANCH" = "master" ] || [ "$BRANCH" = "main" ]; then
+if [ "$THROWAWAY_REPO" = false ] && { [ "$BRANCH" = "master" ] || [ "$BRANCH" = "main" ]; }; then
     REMOTE_URL=$(git remote get-url origin 2>/dev/null || echo "")
 
     # Source allowed repos from config file (shared with pre-push hook)
