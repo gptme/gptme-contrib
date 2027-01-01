@@ -11,7 +11,7 @@ from hashlib import sha256
 from html import escape
 from pathlib import Path
 
-from .utils import TaskInfo, load_tasks
+from .utils import TaskInfo, load_tasks, resolve_tasks
 
 
 @dataclass
@@ -552,6 +552,9 @@ def get_dependency_tree(
 
     Returns:
         Formatted dependency tree
+
+    Raises:
+        ValueError: If no task has that name
     """
     tasks_dir = repo_root / "tasks"
     tasks = load_tasks(tasks_dir)
@@ -559,13 +562,7 @@ def get_dependency_tree(
     # Build graph
     nodes = build_dependency_graph(tasks)
 
-    # Find task by name or ID
-    root_name = task_id
-    if task_id not in nodes:
-        for task in tasks:
-            if task.id == task_id:
-                root_name = task.name
-                break
+    root_name = resolve_tasks([task_id], tasks, tasks_dir)[0].name
 
     # Check for circular dependencies
     cycles = detect_circular_dependencies(nodes)

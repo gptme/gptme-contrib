@@ -3503,7 +3503,7 @@ def tags(state: str | None, show_tasks: bool, filter_tags: tuple[str, ...]):
     if state:
         if state not in CONFIGS["tasks"].states:
             console.print(f"[red]Invalid state: {state}[/]")
-            return
+            sys.exit(1)
         tasks = [t for t in tasks if t.state == state]
         if not tasks:
             console.print(f"[yellow]No tasks with state '{state}'[/]")
@@ -7322,20 +7322,10 @@ def subtask_cmd(
 
     # Load all tasks
     tasks = load_tasks(tasks_dir)
-    if not tasks:
-        console.print("[red]No tasks found[/]")
-        return
-
-    # Find parent task
-    parent_task = None
-    for task in tasks:
-        if task.name == parent_id or task.id == parent_id:
-            parent_task = task
-            break
-
-    if not parent_task:
-        console.print(f"[red]Parent task not found: {parent_id}[/]")
-        return
+    try:
+        (parent_task,) = resolve_tasks([parent_id], tasks, tasks_dir)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
 
     # A run that died before the parent update left children the parent does not list.
     listed = parent_task.metadata.get("spawned_tasks") or []
@@ -7523,13 +7513,16 @@ def dep_tree(task_id: str, format: str, direction: str, depth: int):
     console = Console()
     repo_root = find_repo_root(Path.cwd())
 
-    tree = get_dependency_tree(
-        task_id=task_id,
-        repo_root=repo_root,
-        format=format,
-        direction=direction,
-        max_depth=depth,
-    )
+    try:
+        tree = get_dependency_tree(
+            task_id=task_id,
+            repo_root=repo_root,
+            format=format,
+            direction=direction,
+            max_depth=depth,
+        )
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
 
     if format == "mermaid":
         console.print("[bold]Mermaid Graph:[/]")
@@ -7724,6 +7717,9 @@ def checker_cmd(
         gptodo checker my-task
         gptodo checker my-task --poll --interval 60
         gptodo checker my-task --json
+
+    Exits with 1 when a check fails, there is no such task, or --poll runs
+    out of time. An unfinished task without a failed check exits with 0.
     """
     console = Console()
     repo_root = find_repo_root(Path.cwd())
@@ -7783,6 +7779,9 @@ def checker_cmd(
             if check.get("details"):
                 for key, value in check["details"].items():
                     console.print(f"      {key}: {value}")
+
+    if result.status == "failed":
+        sys.exit(1)
 
 
 @cli.command("transitions")
