@@ -3,6 +3,7 @@
 import json
 from unittest.mock import MagicMock, patch
 
+import pytest
 from gptme.message import Message
 from gptme_retrieval import (
     _MAX_TRACKED_CONVS,
@@ -455,3 +456,25 @@ def test_qmd_document_has_one_key_for_every_question():
         with patch("subprocess.run", return_value=_backend_prints(stdout)):
             keys |= {_doc_key(r) for r in retrieve_context(excerpt, backend="qmd")}
     assert keys == {"qmd://n/a.md"}
+
+
+@pytest.mark.parametrize("backend", ["qmd", "gptme-rag"])
+def test_a_message_that_starts_with_a_dash_is_a_query(backend, monkeypatch):
+    """A Markdown list used to be read as an unknown option, and found nothing."""
+    commands = []
+
+    def run(cmd, **_kwargs):
+        commands.append(cmd)
+        return MagicMock(returncode=0, stdout="[]")
+
+    monkeypatch.setattr("gptme_retrieval.subprocess.run", run)
+    message = "- apples\n- pears"
+    retrieve_context(message, backend=backend, collections=["notes"])
+    assert commands[0][-2:] == ["--", message]
+
+
+def test_grep_finds_a_message_that_starts_with_a_dash(tmp_path, monkeypatch):
+    (tmp_path / "list.md").write_text("- apples\n")
+    monkeypatch.chdir(tmp_path)
+    (result,) = retrieve_context("- apples", backend="grep")
+    assert result["source"] == "./list.md"
