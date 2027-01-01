@@ -58,9 +58,10 @@ def advice(reason: str, *, retry: bool) -> str:
         "The size of this PR is not the problem: the reviewer's answer was discarded. "
     )
     if retry:
-        return (
-            discarded
-            + "The next sweep reviews this head once more; nothing to do here."
+        # Not a promise: the sweep skips some authors' PRs and drafts.
+        return discarded + (
+            "If this PR is reviewed automatically, this head gets one more review; "
+            "otherwise **request a review to try again.**"
         )
     return discarded + (
         "This head will not be retried automatically; **a new push or a requested "

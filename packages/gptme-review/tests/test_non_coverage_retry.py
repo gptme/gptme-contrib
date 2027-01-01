@@ -54,12 +54,12 @@ def test_attempts_are_counted_per_head_and_explained(tmp_path):
 
     body, entry = record("a" * 12)
     assert entry["attempts"] == 1 and non_coverage.retry_due(entry)
-    assert "once more" in body and "split the PR" not in body
+    assert "one more review" in body and "split the PR" not in body
 
     body, entry = record("a" * 12)
     assert entry["attempts"] == 2 and not non_coverage.retry_due(entry)
     assert "will not be retried automatically" in body
-    assert "once more" not in body and "split the PR" not in body
+    assert "one more review" not in body and "split the PR" not in body
 
     # A new head starts over, and a diff that is too large keeps its own advice.
     assert record("b" * 12)[1]["attempts"] == 1
