@@ -438,6 +438,47 @@ def test_mutation_lock_never_follows_or_blocks_on_a_planted_lock_file(tmp_path):
     assert list(elsewhere.iterdir()) == []
 
 
+def _enoent_on_dir_fd_create(monkeypatch, failures):
+    """Make os.open(..., dir_fd=...) with O_CREAT fail like macOS does (#4482)."""
+    import os
+
+    real_open = os.open
+    calls: dict[str, int] = {}
+
+    def flaky_open(name, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None and flags & os.O_CREAT:
+            calls[name] = calls.get(name, 0) + 1
+            if calls[name] <= failures:
+                raise FileNotFoundError(2, "No such file or directory", name)
+        return real_open(name, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr("gptodo.lifecycle.os.open", flaky_open)
+    return calls
+
+
+def test_first_edit_survives_spurious_enoent_creating_lock_files(tmp_path, monkeypatch):
+    # First edit of a task: neither the lock dir nor its files exist yet.
+    path = write_task(tmp_path)
+    calls = _enoent_on_dir_fd_create(monkeypatch, failures=3)
+    assert mutate_task(path, patch={"priority": "high"}).written
+    assert frontmatter.load(path).metadata["priority"] == "high"
+    lock_dir = path.parent / ".gptodo-locks"
+    assert (lock_dir / ".gitignore").read_text() == "*\n"
+    assert len(list(lock_dir.glob("*.lock"))) == 1
+    assert calls[".gitignore"] == 4
+    assert [c for n, c in calls.items() if n.endswith(".lock")] == [4]
+
+
+def test_lock_create_gives_up_when_enoent_persists(tmp_path, monkeypatch):
+    path = write_task(tmp_path)
+    before = path.read_text()
+    calls = _enoent_on_dir_fd_create(monkeypatch, failures=10**6)
+    with pytest.raises(FileNotFoundError):
+        mutate_task(path, patch={"priority": "high"})
+    assert path.read_text() == before
+    assert calls[".gitignore"] == 10
+
+
 def test_dry_run_works_in_read_only_task_dir(tmp_path, monkeypatch):
     path = write_task(tmp_path)
     monkeypatch.setattr("gptodo.lifecycle.os.access", lambda *args: False)
