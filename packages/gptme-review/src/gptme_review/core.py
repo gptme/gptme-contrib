@@ -3167,10 +3167,10 @@ PROVIDER_POLICY: dict[str, dict] = {
         # `json_object` is kept as the JSON mode: it is the weaker contract
         # the official endpoint honoured and the one every probed reseller
         # accepted; `json_schema` + require_parameters was never verified on
-        # Inceptron, and a 404 on a merge-critical call is worse than a
-        # prompt contract. With a single-host allowlist, blaming that host
-        # drops the pin (`_pin_blocks_reroute` → unpinned, data-policy still
-        # applied). In-list reroutes return if a second catalog host is added.
+        # these hosts, and a 404 on a merge-critical call is worse than a
+        # prompt contract. Blaming one host retries on the other; the pin is
+        # dropped (`_pin_blocks_reroute` → unpinned, data policy still
+        # applied) only once every listed host is blamed.
         #
         # `deepseek/deepseek-v4.1-flash` is the succession candidate for this
         # slot pending session volume (bandit arm / eval runs) — it is NOT in
