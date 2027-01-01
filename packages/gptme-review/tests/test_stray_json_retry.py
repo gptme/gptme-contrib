@@ -28,7 +28,13 @@ def logged():
 
 
 @pytest.fixture
-def review(monkeypatch, logged):
+def dumped():
+    """The unreadable answers kept during the test."""
+    return []
+
+
+@pytest.fixture
+def review(monkeypatch, logged, dumped):
     """Run one review against scripted answers; return the provider blocks sent."""
 
     def run(answers, *, no_train=False):
@@ -58,7 +64,9 @@ def review(monkeypatch, logged):
     monkeypatch.setattr(core, "quarantined_provider_names", lambda model=None: [])
     monkeypatch.setattr(core, "_log_usage_record", lambda *a, **k: logged.append(k))
     monkeypatch.setattr(core, "_log_failed_attempt", lambda *a, **k: None)
-    monkeypatch.setattr(core, "dump_parse_failure", lambda *a, **k: None)
+    monkeypatch.setattr(
+        core, "dump_parse_failure", lambda text, **k: dumped.append(text)
+    )
     return run
 
 
@@ -74,12 +82,18 @@ def _folded(names):
         '{"role": "assistant", "content": "Let me check."}',
     ],
 )
-def test_stray_object_is_retried_on_another_host(review, logged, stray):
+def test_stray_object_is_retried_on_another_host(review, logged, dumped, stray):
     sent = review([_answer(stray, "Wafer"), _answer(REVIEW, "Inceptron")])
     assert len(sent) == 2
     assert "ignore" not in sent[0]
     assert _folded(sent[1]["ignore"]) == ["wafer"]
     assert "stray JSON object" in [row.get("error") for row in logged]
+    assert dumped == [stray]
+
+
+def test_empty_object_is_retried_without_a_copy(review, dumped):
+    assert len(review([_answer("{}", "Wafer"), _answer(REVIEW, "Inceptron")])) == 2
+    assert dumped == []
 
 
 def test_second_stray_object_is_a_parse_failure(review):
@@ -128,6 +142,15 @@ def test_no_train_review_does_not_repeat_the_404(review):
 
 def test_first_request_404_is_not_a_dead_pin(review):
     """Nothing was skipped, so the 404 is about the account, not our retry."""
+    with pytest.raises(core.ReviewError, match="have been ignored"):
+        review([core.ReviewError(ALL_IGNORED)])
+
+
+def test_404_with_only_a_foreign_host_skipped_keeps_the_pin(review, monkeypatch):
+    """DeepInfra is not in the allowlist, so skipping it can't have emptied it."""
+    monkeypatch.setattr(
+        core, "quarantined_provider_names", lambda model=None: ["DeepInfra"]
+    )
     with pytest.raises(core.ReviewError, match="have been ignored"):
         review([core.ReviewError(ALL_IGNORED)])
 

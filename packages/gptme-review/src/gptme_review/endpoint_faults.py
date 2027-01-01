@@ -37,9 +37,12 @@ def dead_pin_hosts(
     ignored``. Inceptron left the deepseek-v4-flash-0731 catalog this way, and
     all 36 retries that relied on it (2026-12-18..2027-01-01) ended in that 404
     while a dozen other hosts served the model. Empty when the error says
-    something else, or when nothing was ignored: that 404 is about the account.
+    something else, or when no allowed host was ignored: then our ignore did not
+    cause the 404, and it is about the account.
     """
     skipped = {fold(name) for name in ignored}
-    if not skipped or "all providers have been ignored" not in error.lower():
+    hosts = list(allowed)
+    left = [name for name in hosts if fold(name) not in skipped]
+    if len(left) == len(hosts):
         return []
-    return [name for name in allowed if fold(name) not in skipped]
+    return left if "all providers have been ignored" in error.lower() else []

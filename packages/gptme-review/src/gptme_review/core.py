@@ -4283,6 +4283,11 @@ def openrouter_review(
                     else f"empty content (finish_reason={choice.get('finish_reason')!r})"
                 ),
             )
+        if stray_object and not empty_object:
+            # It may be a review in a shape we can't read yet: keep the only copy.
+            dump_parse_failure(
+                content, mode=response_format_mode, provider=data.get("provider")
+            )
         empty_retries += 1
         served_by = data.get("provider")
         if isinstance(served_by, str) and served_by:
