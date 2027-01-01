@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -60,6 +60,67 @@ _BENIGN_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_REPO_OWNER_RE = re.compile(r"^https://github\.com/([^/]+)/[^/]+/")
+
+
+@dataclass(frozen=True)
+class TrustedAccount:
+    """One person a host trusts by account, whatever GitHub calls their role.
+
+    For a repo in a personal account GitHub has no read or triage role: to
+    have an ``author_association`` the operator would need write access. So
+    the host names them instead. Login and numeric id must both match, so a
+    renamed or recreated account under the same login does not inherit it.
+    *repo_owner* limits the entry to comments on that owner's repos (read
+    from the comment's ``html_url``); ``None`` means everywhere.
+    """
+
+    login: str
+    user_id: int
+    repo_owner: str | None = None
+
+
+#: No package default: a host names the people it trusts.
+TRUSTED_ACCOUNTS: frozenset[TrustedAccount] = frozenset()
+
+
+def is_trusted_author(
+    comment: Mapping[str, object],
+    trusted_associations: Collection[str] = TRUSTED_ASSOCIATIONS,
+    trusted_accounts: Collection[TrustedAccount] = (),
+) -> bool:
+    """Whether *comment* comes from a trusted association or a trusted account.
+
+    The one rule behind a review request, a rejecting reply and a disposition
+    stamp. An account entry needs the login, the numeric id and the type
+    ``User`` to match, so a bot or a lookalike does not count; a comment that
+    lacks any of them is not trusted.
+    """
+    if str(comment.get("author_association") or "") in trusted_associations:
+        return True
+    if not trusted_accounts:
+        return False
+    user = comment.get("user")
+    if not isinstance(user, Mapping) or user.get("type") != "User":
+        return False
+    login, user_id = user.get("login"), user.get("id")
+    if not isinstance(login, str) or type(user_id) is not int:
+        return False
+    url = comment.get("html_url")
+    owner_match = _REPO_OWNER_RE.match(url) if isinstance(url, str) else None
+    for account in trusted_accounts:
+        if account.user_id != user_id or account.login.casefold() != login.casefold():
+            continue
+        if account.repo_owner is None:
+            return True
+        if (
+            owner_match
+            and owner_match.group(1).casefold() == account.repo_owner.casefold()
+        ):
+            return True
+    return False
+
+
 REACTION_QUEUED = "eyes"
 MAX_DEGRADED_CONSENSUS_ATTEMPTS = 2
 # After the attempts above, one more consensus run on the same head once this
@@ -262,6 +323,8 @@ class SweepConfig:
     recall_boost_max_passes: int = 3
     subscription_defers_limit: int = SUBSCRIPTION_DEFERS_LIMIT
     trusted_associations: frozenset[str] = TRUSTED_ASSOCIATIONS
+    #: People trusted by account on top of ``trusted_associations``.
+    trusted_accounts: frozenset[TrustedAccount] = TRUSTED_ACCOUNTS
     #: Logins whose draft PRs are still reviewed (casefolded). Draft-first
     #: authors open PRs as drafts so heavy CI waits for ``ready_for_review``;
     #: their review has to run on the draft, before it is marked ready.
@@ -401,8 +464,9 @@ def pending_review_request(
     identity: SweepIdentity,
     *,
     trusted_associations: frozenset[str] = TRUSTED_ASSOCIATIONS,
+    trusted_accounts: Collection[TrustedAccount] = (),
 ) -> dict | None:
-    """Newest unserved ``@<login> review`` from a trusted association."""
+    """Newest unserved ``@<login> review`` from a trusted author."""
     newest: dict | None = None
     newest_at: datetime | None = None
     served_at = parse_ts(marker_served_through) if marker_served_through else None
@@ -414,7 +478,7 @@ def pending_review_request(
             continue
         if _is_reviewer_comment(comment, identity) and marker_re.search(body):
             continue
-        if str(comment.get("author_association") or "") not in trusted_associations:
+        if not is_trusted_author(comment, trusted_associations, trusted_accounts):
             continue
         created_at = parse_ts(str(comment.get("created_at") or ""))
         if served_at is not None and created_at is not None and created_at <= served_at:
@@ -857,6 +921,7 @@ def select_candidates(
             marker_served_through,
             identity,
             trusted_associations=config.trusted_associations,
+            trusted_accounts=config.trusted_accounts,
         )
 
         if (
