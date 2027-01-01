@@ -79,6 +79,7 @@ from .local_client import (
 from .missed_call_context import (
     CALLBACK_GREETING,
     CALLBACK_GUIDANCE,
+    SPOKEN_BRIEF_GUIDANCE,
     load_callback_brief,
     load_callback_history_index,
 )
@@ -589,7 +590,8 @@ def _build_standup_instructions_guidance(*, post_call_configured: bool = False) 
         "changed since generation. Frame pending items as 'as of ~30 minutes ago' "
         "rather than definitely pending. Do NOT volunteer stale queue state that "
         "is not mentioned in the brief.\n"
-        f"- {live_feedback_guidance(post_call_configured=post_call_configured)}\n"
+        f"- {live_feedback_guidance(post_call_configured=post_call_configured)}\n\n"
+        f"{SPOKEN_BRIEF_GUIDANCE}\n"
     )
 
 
