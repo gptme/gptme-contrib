@@ -162,3 +162,13 @@ def test_wildcard_cors(server, monkeypatch):
     response = client.get("/", headers={"Origin": "https://example.com"})
     assert response.headers["access-control-allow-origin"] == "*"
     assert "access-control-allow-credentials" not in response.headers
+
+
+def test_list_voices_exits_with_1_when_the_backend_cannot_load(server, monkeypatch):
+    def load(*args):
+        raise RuntimeError("no model")
+
+    monkeypatch.setattr(server.TTSBackendLoader, "load_kokoro_backend", load)
+    result = CliRunner().invoke(server.main, ["--backend", "kokoro", "--list-voices"])
+    assert result.exit_code == 1
+    assert "no model" in result.output

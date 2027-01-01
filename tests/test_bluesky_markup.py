@@ -151,5 +151,16 @@ def test_user_not_found_with_brackets(monkeypatch) -> None:
     bad_handle = "bad[/handle]"
     result = CliRunner().invoke(bluesky.cli, ["user", bad_handle])
 
-    assert result.exit_code == 0, result.exception
+    assert result.exit_code == 1, result.exception
     assert bad_handle in out.getvalue()
+
+
+def test_replies_with_a_bad_time_exits_with_1(monkeypatch) -> None:
+    out = StringIO()
+    monkeypatch.setattr(bluesky, "console", Console(file=out, width=200))
+    monkeypatch.setattr(bluesky, "load_bluesky_client", MagicMock)
+
+    result = CliRunner().invoke(bluesky.cli, ["replies", "--since", "soon"])
+
+    assert result.exit_code == 1
+    assert "Invalid time format" in out.getvalue()
