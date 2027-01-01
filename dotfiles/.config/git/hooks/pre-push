@@ -768,8 +768,10 @@ _may_add_lfs_pointer() {
         fi
     done
     [ "${#new[@]}" -gt 0 ] || return 1
-    count="$(git rev-list --count --max-count=2001 "${new[@]}" "${known[@]}" 2>/dev/null)" || return 0
-    [ "$count" -le 2000 ] || return 0
+    # A new branch has no old tip, so this is its whole history. Reading 5,000
+    # commits takes 0.2 s, asking the server 7 s.
+    count="$(git rev-list --count --max-count=20001 "${new[@]}" "${known[@]}" 2>/dev/null)" || return 0
+    [ "$count" -le 20000 ] || return 0
     # A pointer is a blob under 1024 bytes that starts with a version line.
     found="$(
         git rev-list --objects --no-object-names "${new[@]}" "${known[@]}" 2>/dev/null |
