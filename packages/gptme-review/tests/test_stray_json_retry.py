@@ -119,6 +119,18 @@ def test_retry_leaves_a_pin_whose_other_host_is_gone(review):
     assert _folded(last["ignore"]) == ["wafer", "inceptron"]
 
 
+def test_hard_deadline_then_dead_pin_does_not_send_a_third_request(review):
+    """The hang recovery already spent the attempt's one bounded retry."""
+    with pytest.raises(core.ReviewError, match="have been ignored"):
+        review(
+            [
+                core.ReviewError("OpenRouter hard deadline exceeded"),
+                core.ReviewError(ALL_IGNORED),
+                _answer(REVIEW, "DeepInfra"),
+            ]
+        )
+
+
 def test_quarantined_host_and_a_gone_host_leave_the_pin(review, monkeypatch):
     monkeypatch.setattr(
         core, "quarantined_provider_names", lambda model=None: ["wafer"]

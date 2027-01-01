@@ -4137,12 +4137,17 @@ def openrouter_review(
                 continue
             # The retry above skipped the host that failed, and the rest of the
             # pin is gone from the catalog: drop the pin, as a blamed sole pin does.
-            if not (no_train or failover_no_train) and (
-                dead := dead_pin_hosts(
-                    str(exc),
-                    (provider_block or {}).get("only") or (),
-                    (provider_block or {}).get("ignore") or (),
-                    _fold_provider,
+            # A hang recovery has already spent the attempt's bounded retry.
+            if (
+                not timeout_retries
+                and not (no_train or failover_no_train)
+                and (
+                    dead := dead_pin_hosts(
+                        str(exc),
+                        (provider_block or {}).get("only") or (),
+                        (provider_block or {}).get("ignore") or (),
+                        _fold_provider,
+                    )
                 )
             ):
                 failover_no_train = True
