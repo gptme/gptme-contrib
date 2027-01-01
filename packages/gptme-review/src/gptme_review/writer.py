@@ -4325,6 +4325,15 @@ def _check_unrelated_ci_claim(
     ci_raw = _io.gh_json(
         ["pr", "checks", str(number), "--repo", repo, "--json", "name,state"]
     )
+    if ci_raw is None:
+        # ``gh pr checks`` also fails when the PR simply has no checks: just opened,
+        # or stacked on a branch no workflow runs for. An empty rollup that was
+        # really read means nothing is failing; an unreadable one still raises.
+        rollup = _io.gh_json(
+            ["pr", "view", str(number), "--repo", repo, "--json", "statusCheckRollup"]
+        )
+        if isinstance(rollup, dict) and rollup.get("statusCheckRollup") == []:
+            return []
     if not isinstance(ci_raw, list) or any(
         not isinstance(c, dict)
         or not isinstance(c.get("name"), str)
