@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import random
+import re
 import sqlite3
+import subprocess
+import threading
+import zipfile
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -326,6 +331,64 @@ def test_renames_are_flagged(db, old, new, renamed) -> None:
         add(db, when, 50, {name: 1.0}, tests={f"{name}::{slow}": 9.0})
     changes = report(db)["changes"]
     assert changes["renamed"] == ({new: old} if renamed else {})
+    assert changes["maybe_renamed"] == {}
+
+
+@pytest.mark.parametrize(
+    ("gone", "added", "maybe"),
+    [
+        # Unrelated files of one name, and only one of them has a slow test to compare.
+        (["tests.api.test_utils"], ["tests.cli.test_utils"], True),
+        # Neither has one.
+        (["tests.api.test_utils:"], ["tests.cli.test_utils:"], True),
+        # Two old files of that name: which one would it be?
+        (
+            ["tests.api.test_utils", "tests.db.test_utils"],
+            ["tests.cli.test_utils"],
+            False,
+        ),
+        (
+            ["tests.api.test_utils"],
+            ["tests.cli.test_utils", "tests.web.test_utils"],
+            False,
+        ),
+    ],
+)
+def test_the_same_file_name_alone_is_only_a_maybe_rename(
+    db, gone, added, maybe
+) -> None:
+    """A trailing ':' marks a file with no test slow enough to be kept by name."""
+    for when in history():
+        modules = {"tests.test_keep": 100.0}
+        tests = {}
+        for name in gone if when > 5 else added:
+            module = name.rstrip(":")
+            modules[module] = 20.0
+            if not name.endswith(":") and name in gone:
+                tests[f"{module}::test_only_here"] = 9.0
+        # Each file's fast test is below a second, so it is not kept by name.
+        add(db, when, 50, modules, tests=tests)
+        db.execute(
+            "DELETE FROM test_times WHERE name LIKE '%::test_fast' AND name NOT LIKE "
+            "'tests.test_keep::%'"
+        )
+    changes = report(db)["changes"]
+    assert changes["renamed"] == {}
+    names = [name.rstrip(":") for name in (*gone, *added)]
+    expected = {names[-1]: names[0]} if maybe else {}
+    assert changes["maybe_renamed"] == expected
+    files = {row["file"]: row for row in changes["files"]}
+    for name in names:
+        assert "renamed_from" not in files[name] and "renamed" not in files[name]
+    if maybe:
+        assert files[names[-1]]["maybe_renamed_from"] == names[0]
+        assert files[names[0]]["maybe_renamed"] is True
+    # A maybe is a note only: the added and removed seconds still make up the change.
+    assert sum(changes["by_change"].values()) == pytest.approx(changes["seconds"])
+    assert changes["by_change"]["added"] == pytest.approx(20 * len(added))
+    # A file's own time holds its slow test too.
+    slow = sum(not name.endswith(":") for name in gone)
+    assert changes["by_change"]["removed"] == pytest.approx(-20 * len(gone) - 9 * slow)
 
 
 def test_weeks_without_reports_say_which_days_are_compared(db) -> None:
@@ -398,20 +461,194 @@ def test_one_lost_report_at_an_edge_does_not_rename_half_the_suite(db, edge) -> 
     assert set(report(db)["changes"]["by_change"]) <= {"slower", "faster", "general"}
 
 
-@pytest.mark.parametrize(("junit_jobs", "budget"), [(("Test (*",), 250), ((), 500)])
-def test_only_suite_reads_make_the_job_budget_smaller(
-    db, monkeypatch, junit_jobs, budget
+class FakeGh:
+    """GitHub behind ``gh api``, counting every call on one hourly quota.
+
+    Each run has a matrix of 250 jobs, so each jobs listing takes three pages.
+    """
+
+    JOBS = 250
+
+    def __init__(self, quota: int, others: int = 0) -> None:
+        self.quota = quota
+        #: Calls someone else on the account makes while the reports are downloaded.
+        self.others = others
+        self.made = 0
+        self.asked: list[str] = []
+        self.lock = threading.Lock()
+        self.runs: list[dict[str, Any]] = []
+
+    @property
+    def left(self) -> int:
+        return self.quota - self.made
+
+    def api_run(self, run_id: int, created: datetime, conclusion: str) -> dict:
+        return {
+            "id": run_id,
+            "path": ".github/workflows/test.yml",
+            "event": "merge_group",
+            "head_branch": f"gh-readonly-queue/master/pr-{run_id}-abc",
+            "head_sha": "sha",
+            "status": "completed",
+            "conclusion": conclusion,
+            "run_attempt": 1,
+            "created_at": github.iso(created),
+            "updated_at": github.iso(created + timedelta(minutes=10)),
+            "tree": "tree",
+            "head_repo": "o/r",
+        }
+
+    def jobs(self, run_id: int, page: int) -> list[dict[str, Any]]:
+        failed = any(
+            r["id"] == run_id and r["conclusion"] != "success" for r in self.runs
+        )
+        when = github.iso(NOW - timedelta(hours=1))
+        return [
+            {
+                "id": run_id * 1000 + n,
+                "name": f"Test ({n + 1}/{self.JOBS})",
+                "conclusion": "failure" if failed and n < 3 else "success",
+                "created_at": when,
+                "started_at": when,
+                "completed_at": github.iso(NOW - timedelta(minutes=50)),
+                "runner_name": "r",
+                "run_attempt": 1,
+                "labels": ["ubuntu"],
+            }
+            for n in range((page - 1) * 100, min(page * 100, self.JOBS))
+        ]
+
+    def answer(self, path: str, args: list[str]) -> bytes:
+        query = dict(
+            part.split("=", 1) for part in path.partition("?")[2].split("&") if part
+        )
+        if path == "repos/o/r" and "-i" in args:
+            return f"HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: {self.left}\r\n\r\n{{}}".encode()
+        if path == "repos/o/r":
+            return b"master\n"
+        if path == "graphql":
+            page = {"pageInfo": {"hasNextPage": False}, "nodes": []}
+            return json.dumps({"data": {"repository": {"pullRequests": page}}}).encode()
+        if path.startswith("repos/o/r/actions/runs?"):
+            start, end = query["created"].split("..")
+            found = [r for r in self.runs if start <= r["created_at"] < end]
+            return json.dumps({"total": len(found), "runs": found}).encode()
+        if match := re.fullmatch(r"repos/o/r/actions/runs/(\d+)/jobs\?.*", path):
+            return json.dumps(self.jobs(int(match[1]), int(query["page"]))).encode()
+        if re.fullmatch(r"repos/o/r/actions/jobs/\d+/logs", path):
+            return b"2026-03-20T10:00:00Z FAILED tests/test_a.py::test_x - assert 0\n"
+        if match := re.fullmatch(r"repos/o/r/actions/runs/(\d+)/artifacts\?.*", path):
+            run = int(match[1])
+            names = [
+                {"id": run * 10 + n, "name": f"junit-{n}", "expired": False}
+                for n in (1, 2)
+            ]
+            return json.dumps(names).encode()
+        if re.fullmatch(r"repos/o/r/actions/artifacts/\d+/zip", path):
+            self.made += self.others  # someone else uses the account meanwhile
+            self.others = 0
+            blob = io.BytesIO()
+            with zipfile.ZipFile(blob, "w") as archive:
+                archive.writestr(
+                    "junit.xml",
+                    '<testsuite><testcase classname="tests.test_a" name="test_y" '
+                    'time="3"/></testsuite>',
+                )
+            return blob.getvalue()
+        if "/contents/.github/workflows/" in path:
+            return b"blob\n"
+        raise AssertionError(f"unexpected call {path} {args}")
+
+    def __call__(self, command: list[str], **_: Any) -> subprocess.CompletedProcess:
+        assert command[:2] == ["gh", "api"]
+        path, *args = command[2:]
+        with self.lock:
+            self.made += 1
+            self.asked.append(path)
+            if path.endswith("/contents/.github/ci-budget.json"):
+                return subprocess.CompletedProcess(
+                    command, 1, b"", b"HTTP 404: Not Found"
+                )
+            return subprocess.CompletedProcess(command, 0, self.answer(path, args), b"")
+
+
+@pytest.mark.parametrize("others", [0, 20])
+def test_a_whole_pass_leaves_the_reserve_and_reads_what_would_be_lost_first(
+    db, monkeypatch, others
 ) -> None:
-    asked = []
-    monkeypatch.setattr(github, "calls_left", lambda _: collect.CALLS_RESERVED + 1000)
-    monkeypatch.setattr(github, "default_branch", lambda _: "master")
-    monkeypatch.setattr(github, "budget", lambda _: None)
-    for name in ("pull_requests", "runs"):
-        monkeypatch.setattr(github, name, lambda *_: [])
-    monkeypatch.setattr(collect, "_read_jobs", lambda *args: asked.append(args[-1]))
-    repo = Repo("o/r", junit_artifacts=("junit-*",), junit_jobs=junit_jobs)
-    collect.collect(db, repo, NOW, timedelta(hours=1), 1000)
-    assert asked == [budget]
+    """A long backfill, large job matrices, failure logs and reports, at a low quota."""
+    gh = FakeGh(collect.CALLS_RESERVED + 60, others)
+    # In the last hour: a failure the guards need and a run whose reports expire soon.
+    gh.runs = [
+        gh.api_run(1, NOW - timedelta(minutes=30), "failure"),
+        gh.api_run(2, NOW - timedelta(minutes=20), "success"),
+    ]
+    # Four weeks of full runs whose jobs were never read.
+    old = [
+        gh.api_run(100 + n, NOW - timedelta(days=2 + n / 3), "success")
+        for n in range(78)
+    ]
+    collect.store_runs(db, "o/r", old)
+    monkeypatch.setattr(github.subprocess, "run", gh)
+    collect.collect(db, REPO, NOW, timedelta(hours=1), 40)
+
+    assert gh.left >= collect.CALLS_RESERVED
+    # The failure was read with its logs, and the reports of the fresh run are kept.
+    assert (
+        db.execute(
+            "SELECT count(DISTINCT test) FROM failures WHERE run = 1"
+        ).fetchone()[0]
+        == 1
+    )
+    assert db.execute("SELECT tests_read FROM runs WHERE id = 2").fetchone()[0] == 1
+    assert db.execute(
+        "SELECT seconds FROM test_times WHERE run = 2 AND name = 'tests.test_a'"
+    ).fetchone()[0] == pytest.approx(6)
+    # The backfill got what was left, and the rest waits for the next pass.
+    backfilled = db.execute(
+        "SELECT count(DISTINCT run) FROM run_jobs WHERE run >= 100"
+    ).fetchone()[0]
+    assert 0 < backfilled < len(old)
+    # Reads cut off by the bound leave nothing half stored.
+    assert (
+        db.execute(
+            "SELECT count(*) FROM runs WHERE minutes IS NOT NULL AND id NOT IN "
+            "(SELECT run FROM run_jobs)"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_a_broken_budget_file_fails_the_pass_only_after_the_reads(
+    db, monkeypatch
+) -> None:
+    gh = FakeGh(collect.CALLS_RESERVED + 5000)
+    gh.runs = [gh.api_run(1, NOW - timedelta(minutes=30), "failure")]
+    monkeypatch.setattr(github.subprocess, "run", gh)
+
+    def broken(repo: str) -> None:
+        raise github.ApiError(f"{repo}: .github/ci-budget.json is not valid")
+
+    monkeypatch.setattr(github, "budget", broken)
+    with pytest.raises(github.ApiError, match="ci-budget.json"):
+        collect.collect(db, REPO, NOW, timedelta(hours=1), 40)
+    assert db.execute("SELECT count(*) FROM failures WHERE run = 1").fetchone()[0] == 1
+
+
+def test_with_enough_quota_the_sample_and_the_backfill_are_read(
+    db, monkeypatch
+) -> None:
+    gh = FakeGh(collect.CALLS_RESERVED + 5000)
+    gh.runs = [gh.api_run(2, NOW - timedelta(minutes=20), "success")]
+    old = [
+        gh.api_run(100 + n, NOW - timedelta(days=2 + n), "success") for n in range(5)
+    ]
+    collect.store_runs(db, "o/r", old)
+    monkeypatch.setattr(github.subprocess, "run", gh)
+    collect.collect(db, REPO, NOW, timedelta(hours=1), 40)
+    assert db.execute("SELECT count(DISTINCT run) FROM run_jobs").fetchone()[0] == 6
+    # Each listing of 250 jobs took its three pages.
+    assert sum("/jobs?" in path for path in gh.asked) == 18
 
 
 def test_a_day_with_few_read_runs_is_filled_first(db, monkeypatch) -> None:

@@ -7,10 +7,12 @@ import io
 import json
 import re
 import subprocess
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -55,6 +57,47 @@ class QuotaError(ApiError):
     """The account's calls for this hour are used up."""
 
 
+class Allowance:
+    """The calls a pass may still make. Past them a call raises QuotaError, unmade.
+
+    Every ``gh api`` call counts, so pages, logs, artifacts and retries are all in it.
+    """
+
+    def __init__(self, calls: int) -> None:
+        self.left = max(0, calls)
+        self.made = 0
+        self._lock = threading.Lock()
+
+    def take(self, what: str) -> None:
+        with self._lock:
+            if self.left <= 0:
+                raise QuotaError(
+                    f"gh api {what}: this pass has made the {self.made} calls it may "
+                    "make; the rest is left for others this hour"
+                )
+            self.left -= 1
+            self.made += 1
+
+    def limit(self, calls: int) -> None:
+        """Never more than ``calls`` from now on: others may have used some meanwhile."""
+        with self._lock:
+            self.left = max(0, min(self.left, calls))
+
+
+_allowance: Allowance | None = None
+
+
+@contextmanager
+def allowance(calls: int) -> Iterator[Allowance]:
+    """Bound every call made inside, in any thread, to ``calls`` together."""
+    global _allowance
+    previous, _allowance = _allowance, Allowance(calls)
+    try:
+        yield _allowance
+    finally:
+        _allowance = previous
+
+
 def iso(when: datetime) -> str:
     return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -64,6 +107,8 @@ def parse_time(value: str) -> datetime:
 
 
 def _gh(*args: str) -> bytes:
+    if _allowance is not None:
+        _allowance.take(args[0])
     try:
         result = subprocess.run(["gh", "api", *args], capture_output=True, timeout=90)
     except subprocess.TimeoutExpired as exc:
