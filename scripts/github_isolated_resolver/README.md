@@ -102,6 +102,10 @@ not establish why the agent failed. Agent stdout/stderr remain discarded. The
 JSON line is a diagnostic record within stderr, not a promise that all stderr is
 JSON; a launcher refusal can also emit its existing `refused:` line.
 
+A successful run can show up to three `proxy_request_rejected`. gptme asks its
+small default model for a chat name after each of its first replies, and the
+proxy allows only the configured model. Those refusals do no harm.
+
 ## Verification
 
 - `pytest scripts/github_isolated_resolver`: 166 passed, 1 skipped. No network,
