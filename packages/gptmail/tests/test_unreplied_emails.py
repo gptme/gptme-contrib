@@ -578,7 +578,7 @@ def test_private_reply_targets_sender_only(tmp_path: Path, monkeypatch: pytest.M
         (email_dir / subdir).mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("EMAIL_ALLOWLIST", "friend@example.com")
     monkeypatch.setenv("AGENT_EMAIL", "test@example.com")
-    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda *, quiet=False: tmp_path)
 
     message_id = "<private-bcc@example.com>"
     agent = AgentEmail(str(tmp_path), "test@example.com")

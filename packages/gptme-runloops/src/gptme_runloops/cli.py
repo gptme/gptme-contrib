@@ -10,13 +10,22 @@ from gptme_runloops.autonomous import AutonomousRun
 from gptme_runloops.email import EmailRun
 from gptme_runloops.project_monitoring import ProjectMonitoringRun
 from gptme_runloops.team import TeamRun
-from gptme_runloops.utils.executor import get_executor, list_backends
+from gptme_runloops.utils.executor import Executor, get_executor, list_backends
 
 
 @click.group()
 def main():
     """Run loop framework for autonomous AI agent operation."""
     pass
+
+
+def _get_executor(backend: str) -> Executor:
+    try:
+        return get_executor(backend)
+    except RuntimeError as e:  # the backend's command isn't installed
+        raise click.ClickException(
+            f"{e}. Install it, or choose another one with --backend."
+        ) from e
 
 
 def _backend_option(f=None, *, default: str = "gptme", note: str | None = None):
@@ -58,7 +67,7 @@ def autonomous(
     workspace: Path, model: str | None, tool_format: str | None, backend: str
 ):
     """Run autonomous operation loop."""
-    executor = get_executor(backend)
+    executor = _get_executor(backend)
     run = AutonomousRun(
         workspace, model=model, tool_format=tool_format, executor=executor
     )
@@ -87,7 +96,7 @@ def autonomous(
 @_backend_option
 def email(workspace: Path, model: str | None, tool_format: str | None, backend: str):
     """Run email processing loop."""
-    executor = get_executor(backend)
+    executor = _get_executor(backend)
     run = EmailRun(workspace, model=model, tool_format=tool_format, executor=executor)
     exit_code = run.run()
     sys.exit(exit_code)
@@ -129,7 +138,7 @@ def team(
     The coordinator agent runs with restricted tools and delegates
     all work to subagents via gptodo. Inspired by Claude Code Agent Teams.
     """
-    executor = get_executor(backend)
+    executor = _get_executor(backend)
     run = TeamRun(
         workspace,
         tools=tools,
@@ -207,7 +216,7 @@ def monitoring(
     gptme remains available as an explicit --backend gptme override for
     testing or quota-diversion scenarios.
     """
-    executor = get_executor(backend)
+    executor = _get_executor(backend)
     run = ProjectMonitoringRun(
         workspace,
         target_orgs=list(orgs) if orgs else None,
@@ -776,7 +785,7 @@ def run_cmd(
         prompt = prompt_file.read_text(encoding="utf-8")
     if not prompt:
         raise click.UsageError("PROMPT or --prompt-file is required")
-    executor = get_executor(backend)
+    executor = _get_executor(backend)
     tools = list(allowed_tools) or None
 
     def _once(text: str, resume_id: str | None):
