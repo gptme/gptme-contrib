@@ -323,12 +323,12 @@ class SweepConfig:
     recall_boost_max_passes: int = 3
     subscription_defers_limit: int = SUBSCRIPTION_DEFERS_LIMIT
     trusted_associations: frozenset[str] = TRUSTED_ASSOCIATIONS
-    #: People trusted by account on top of ``trusted_associations``.
-    trusted_accounts: frozenset[TrustedAccount] = TRUSTED_ACCOUNTS
     #: Logins whose draft PRs are still reviewed (casefolded). Draft-first
     #: authors open PRs as drafts so heavy CI waits for ``ready_for_review``;
     #: their review has to run on the draft, before it is marked ready.
     draft_authors: frozenset[str] = frozenset()
+    #: People trusted by account on top of ``trusted_associations``.
+    trusted_accounts: frozenset[TrustedAccount] = TRUSTED_ACCOUNTS
 
 
 class SweepHost(Protocol):

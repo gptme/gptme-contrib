@@ -140,3 +140,12 @@ def test_the_writer_reads_the_hosts_accounts_for_stamps_and_dismissals():
     reply = _comment(id=11, in_reply_to_id=10, body="not a bug, false positive")
     assert plain.rejected_findings([finding, reply]) == []
     assert [e["fp"] for e in trusting.rejected_findings([finding, reply])] == ["a1"]
+
+
+def test_sweep_config_keeps_its_positional_order():
+    # draft_authors was the last positional field before trusted_accounts existed.
+    config = SweepConfig(
+        IDENTITY, None, frozenset(), 180, False, 3, 3, frozenset(), frozenset({"a"})
+    )
+    assert config.draft_authors == frozenset({"a"})
+    assert not config.trusted_accounts
