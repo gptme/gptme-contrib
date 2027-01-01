@@ -1102,3 +1102,92 @@ def test_blame_cli_says_why_there_is_nothing_to_show(brain: Path, monkeypatch):
         result = CliRunner().invoke(cli, ["blame", *args])
         assert result.exit_code == 2, args
         assert reason in result.output
+
+
+def _track_symlink(brain: Path, link_rel: str, target: Path, message: str) -> Path:
+    link = brain / link_rel
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    _git(brain, "add", link_rel)
+    _git(brain, "commit", "-qm", message)
+    return link
+
+
+def test_blame_tracked_symlink_outside_any_repo(brain: Path, monkeypatch):
+    """A tracked symlink to a file outside every repo keeps the link's own history.
+
+    ``gptme-sessions blame config/app.conf`` is the command. Resolving the link
+    first used to leave git outside a work tree and exit 2.
+    """
+    target = brain.parent / "app.conf"
+    target.write_text("value\n")
+    link = _track_symlink(
+        brain,
+        "config/app.conf",
+        target,
+        "chore: link app config\n\nGit-Session-Id: sess-link",
+    )
+    monkeypatch.chdir(brain)
+    cli_result = CliRunner().invoke(cli, ["blame", "config/app.conf"])
+    assert cli_result.exit_code == 0, cli_result.output
+    assert "chore: link app config" in cli_result.output
+    assert "sess-link" in cli_result.output
+
+    for cwd, path in (
+        (brain, "config/app.conf"),
+        (brain / "scripts", "config/app.conf"),
+        (brain, str(link)),
+    ):
+        monkeypatch.chdir(cwd)
+        result = blame(path)
+        assert [a.subject for a in result.attributions] == ["chore: link app config"]
+        assert result.attributions[0].session_id == "sess-link"
+        assert result.path == "config/app.conf"
+        lined = blame(path, line=1)
+        assert [a.subject for a in lined.attributions] == ["chore: link app config"]
+
+
+def test_blame_tracked_symlink_into_another_repo_uses_the_link(brain: Path, monkeypatch):
+    """The link's commit wins when the target file has a history of its own."""
+    other = brain.parent / "other"
+    other.mkdir()
+    target = other / "app.conf"
+    target.write_text("x\n")
+    _git(other, "init", "-q")
+    _git(other, "add", "app.conf")
+    _git(other, "commit", "-qm", "feat: outside\n\nGit-Session-Id: sess-out")
+    _track_symlink(
+        brain,
+        "config/app.conf",
+        target,
+        "chore: link app config\n\nGit-Session-Id: sess-link",
+    )
+    monkeypatch.chdir(brain)
+    result = blame("config/app.conf")
+    assert [a.subject for a in result.attributions] == ["chore: link app config"]
+    assert result.attributions[0].session_id == "sess-link"
+    assert result.path == "config/app.conf"
+
+
+def test_blame_dangling_tracked_symlink(brain: Path, monkeypatch):
+    """A tracked symlink whose target is gone still has the commit that added it."""
+    _track_symlink(
+        brain,
+        "config/missing.conf",
+        brain.parent / "no-such-file",
+        "chore: dangling config link\n\nGit-Session-Id: sess-link",
+    )
+    monkeypatch.chdir(brain)
+    result = blame("config/missing.conf")
+    assert [a.subject for a in result.attributions] == ["chore: dangling config link"]
+    assert result.attributions[0].session_id == "sess-link"
+    assert result.path == "config/missing.conf"
+
+
+def test_blame_untracked_symlink_follows_an_in_repo_file(brain: Path, monkeypatch):
+    """A link with no commit of its own still blames the file it points at."""
+    (brain / "run.link").symlink_to("scripts/run.py")
+    monkeypatch.chdir(brain)
+    result = blame("run.link")
+    assert [a.session_id for a in result.attributions] == ["sess-run"]
+    assert result.path == "scripts/run.py"

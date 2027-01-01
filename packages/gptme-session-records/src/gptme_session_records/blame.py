@@ -114,8 +114,34 @@ def _run(args: list[str], cwd: Path | None = None) -> str:
     return subprocess.run(args, capture_output=True, text=True, check=True, cwd=cwd).stdout.strip()
 
 
+def _path_keeping_symlink(path: Path) -> Path:
+    """Absolute ``path`` with parents resolved and a final symlink left in place.
+
+    Parents are resolved so ``packages/lib.py`` follows the ``packages`` directory
+    symlink into the submodule. The last component is not: ``config/app.conf``
+    stays the symlink the repo tracks when it points outside, including at a
+    file that is not in any work tree.
+    """
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return path.parent.resolve() / path.name
+
+
+def _path_forms(reading: Path) -> list[Path]:
+    """The symlink path first, then the file it points at, without duplicates."""
+    kept = _path_keeping_symlink(reading)
+    resolved = reading.resolve()
+    return [kept] if kept == resolved else [kept, resolved]
+
+
 def _repo_root(path: Path) -> Path | None:
-    """Root of the git repo that holds ``path``, which may be a deleted file."""
+    """Root of the git repo that holds ``path``, which may be a deleted file.
+
+    A symlink is not entered. Git would run in the target and miss the repo
+    that records the link.
+    """
+    if path.is_symlink():
+        path = path.parent
     while not path.is_dir() and path != path.parent:
         path = path.parent
     try:
@@ -851,12 +877,27 @@ def _commits_for_file(
     Git is asked in the repo that holds the file, which is not the caller's repo
     for a submodule, another checkout, or a symlink into one of them. A relative
     path is tried from the current directory first, then from the repo root.
+    A trailing symlink is asked about before the file it points at, so a tracked
+    link keeps its own history when the target is outside this repo. A link with
+    no commits of its own still falls through to that file.
     """
-    candidates = [Path(path).resolve()]
-    if here is not None and (from_root := (here / path).resolve()) not in candidates:
-        candidates.append(from_root)
-    # A deleted file exists nowhere, so both readings of its path are tried.
-    candidates = [c for c in candidates if c.exists()][:1] or candidates
+    readings = [Path(path)]
+    if here is not None:
+        readings.append(here / path)
+    candidates: list[Path] | None = None
+    for reading in readings:
+        forms = _path_forms(reading)
+        # A dangling symlink counts: exists() follows the link and would miss it.
+        if any(form.exists() or form.is_symlink() for form in forms):
+            candidates = forms
+            break
+    if candidates is None:
+        # A deleted file exists nowhere, so both readings of its path are tried.
+        candidates = []
+        for reading in readings:
+            for form in _path_forms(reading):
+                if form not in candidates:
+                    candidates.append(form)
 
     in_repo = [(c, root) for c in candidates if (root := _repo_root(c)) is not None]
     if not in_repo:
