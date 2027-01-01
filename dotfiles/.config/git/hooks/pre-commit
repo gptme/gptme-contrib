@@ -106,15 +106,18 @@ _in_temp_folder() {
     return 1
 }
 _remote_urls() {
-    # Exit 1 from git means no remote; anything else is a config we can't read.
-    git config --get-regexp '^remote\..*\.(push)?url$' || [ $? -eq 1 ]
+    # The addresses git really uses, after insteadOf and pushInsteadOf:
+    # "name<TAB>address (fetch)", with " [filter]" behind it in a partial clone.
+    local remotes
+    remotes="$(git remote -v)" || return 1
+    sed -E 's/^[^\t]*\t//; s/ \((fetch|push)\)( \[[^]]*\])?$//' <<< "$remotes"
 }
 _is_throwaway_repo() {
     local git_dir url urls
     git_dir="$(git rev-parse --git-common-dir 2>/dev/null)" || return 1
     _in_temp_folder "$git_dir" || return 1
     urls="$(_remote_urls)" || return 1
-    while read -r _ url; do
+    while IFS= read -r url; do
         [ -n "$url" ] || continue
         url="${url#file://}"
         _in_temp_folder "$url" || return 1

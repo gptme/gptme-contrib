@@ -84,6 +84,16 @@ def test_any_real_remote_keeps_both_checks(temp: Path, key: str) -> None:
     assert MASTER in _run_hook(repo, temp).stdout
 
 
+@pytest.mark.parametrize("key", ["insteadOf", "pushInsteadOf"])
+def test_a_temp_address_that_git_rewrites_to_a_real_one(temp: Path, key: str) -> None:
+    repo = _repo(temp / "repo")
+    _git(temp, "init", "-q", "--bare", "origin.git")
+    _git(repo, "remote", "add", "origin", str(temp / "origin.git"))
+    assert _run_hook(repo, temp).returncode == 0
+    _git(repo, "config", f"url.https://github.com/test/.{key}", f"{temp}/")
+    assert IDENTITY in _run_hook(repo, temp).stdout
+
+
 def test_a_clone_of_a_temp_clone_of_a_real_repo_is_checked(temp: Path) -> None:
     # What is committed here can be pushed to the clone and published from there.
     repo, middle = _repo(temp / "repo"), _repo(temp / "middle")
