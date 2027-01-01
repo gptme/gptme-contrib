@@ -223,7 +223,7 @@ check_repo() {
     # default branch as its head, so these rows never describe default-branch
     # health. GitHub also files every issue-triggered run under the default
     # branch, though it tests no commit: a failed issue-resolver run reported
-    # ErikBjare/bob as Failing with all code checks green (2027-01-01).
+    # a repo as Failing with all its code checks green (2027-01-01).
     # Drop both without fallback; the push fallback below still runs.
     run_json=$(echo "$run_json" | jq '[.[] | select(
         (.event // "") | IN("pull_request", "pull_request_target",
