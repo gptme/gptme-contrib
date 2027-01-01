@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 
 FORWARD_HEADERS = ("content-type", "anthropic-version", "anthropic-beta")
+# Anthropic answers an empty balance with the same 400 as a malformed request.
+NO_CREDIT = b"credit balance is too low"
 ALLOWED_TOP_KEYS = frozenset(
     {
         "model",
@@ -234,12 +236,15 @@ class _Handler(BaseHTTPRequestHandler):
                 502, "upstream response too large", "upstream_response_too_large"
             )
         # Do not parse or log provider errors: they can echo credentials or prompts.
+        # Looking for one fixed phrase is fine, because only its category is kept.
         if 200 <= resp.status < 300:
             outcome = "upstream_success"
         elif 300 <= resp.status < 400:
             outcome = "upstream_redirect"
         elif 500 <= resp.status < 600:
             outcome = "upstream_server_error"
+        elif resp.status == 400 and NO_CREDIT in data:
+            outcome = "upstream_payment_required"
         else:
             outcome = {
                 400: "upstream_bad_request",
