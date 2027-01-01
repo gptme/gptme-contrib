@@ -1276,3 +1276,19 @@ def test_blame_line_of_a_staged_new_file_is_uncommitted(brain: Path, monkeypatch
 def test_blame_limit_zero_asks_for_no_commits(brain: Path, monkeypatch):
     monkeypatch.chdir(brain)
     assert blame("scripts/run.py", limit=0).attributions == []
+
+
+def test_blame_limit_zero_of_a_deleted_file_asks_for_no_commits(brain: Path, monkeypatch):
+    _git(brain, "rm", "-q", "scripts/run.py")
+    _git(brain, "commit", "-qm", "chore: drop run")
+    monkeypatch.chdir(brain)
+    assert blame("scripts/run.py", limit=0).attributions == []
+
+
+def test_blame_tracked_symlink_loop_names_its_own_history(brain: Path, monkeypatch):
+    (brain / "loop").symlink_to("loop")
+    _git(brain, "add", "loop")
+    _git(brain, "commit", "-qm", "chore: add loop\n\nGit-Session-Id: sess-run")
+    monkeypatch.chdir(brain)
+    result = blame("loop")
+    assert [a.subject for a in result.attributions] == ["chore: add loop"]

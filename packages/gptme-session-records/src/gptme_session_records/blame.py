@@ -130,7 +130,10 @@ def _path_keeping_symlink(path: Path) -> Path:
 def _path_forms(reading: Path) -> list[Path]:
     """The symlink path first, then the file it points at, without duplicates."""
     kept = _path_keeping_symlink(reading)
-    resolved = reading.resolve()
+    try:
+        resolved = reading.resolve()
+    except (OSError, RuntimeError):  # a symlink loop: git can still name the link
+        return [kept]
     return [kept] if kept == resolved else [kept, resolved]
 
 
@@ -968,7 +971,7 @@ def _commits_for_file(
             commits = commits_for_path(rel_path, limit, cwd=root)
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(_git_error(exc)) from exc
-        if not commits and limit <= 0 and _tracked(rel_path, root):
+        if not commits and limit <= 0 and commits_for_path(rel_path, 1, cwd=root):
             return abs_path, root, []  # --limit 0 asked for no commits
         if commits and line is not None:
             raise ValueError(f"{path} was deleted, so it has no line {line}; drop --line")
