@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 from typing import Any
 
-from .collect import SUITE_WINDOW, module_of, suite_workflows
+from .collect import SUITE_WINDOW, has_suite, module_of, suite_workflows
 from .config import Repo
 from .github import iso, parse_time
 
@@ -32,6 +32,8 @@ BACK = timedelta(days=7)
 HOLD_HOURS = range(0, 49, 6)
 #: Comparable runs a day or period needs before its median says anything.
 MIN_RUNS = 5
+#: Runs at the start and the end that say which files there were.
+EDGE_RUNS = 3
 #: Modules listed as the largest contributors.
 TOP = 15
 _SHARD = re.compile(r"^(.*)\((\d+)/(\d+)\)$")
@@ -290,8 +292,10 @@ def _changes(
         return {name: seconds / len(period) for name, seconds in total.items()}
 
     old, new = means(before), means(after)
-    # A file can come or go in the middle of a period: the two ends decide.
-    at_first, at_last = times[before[0]["id"]], times[after[-1]["id"]]
+    # A file can come or go in the middle of a period, so the two ends decide. Several
+    # runs at each, because a single one may have lost a report.
+    at_first = {name for run in before[:EDGE_RUNS] for name in times[run["id"]]}
+    at_last = {name for run in after[-EDGE_RUNS:] for name in times[run["id"]]}
     added = {n for n in new if n not in at_first and n in at_last}
     removed = {n for n in old if n in at_first and n not in at_last}
     added |= new.keys() - old.keys()
@@ -387,7 +391,7 @@ def suite_growth(
     db: sqlite3.Connection, repo: Repo, now: datetime
 ) -> dict[str, Any] | None:
     """For each workflow with junit files: its full runs by day and week, and the growth."""
-    if not repo.junit_artifacts:
+    if not has_suite(repo):
         return None
     found = {}
     for workflow, runs in _load(db, repo, iso(now - SUITE_WINDOW), iso(now)).items():

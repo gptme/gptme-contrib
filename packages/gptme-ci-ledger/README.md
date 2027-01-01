@@ -61,7 +61,7 @@ For each repository, over the last 7 days unless a key says otherwise:
 | `outcomes` | finished runs that were ok (also neutral), failed, cancelled (also stale) or skipped, per day too, and the minutes the cancelled ones had used |
 | `jobs` | the jobs inside the runs by how they `ended`, estimated from `read_runs` read runs; `covered` is the share of runs whose kind has at least one read run |
 | `workflows` | minutes, outcomes and minutes per pull request of the ten most expensive workflows; the rest is `(other)` |
-| `suite` | the full test runs of 28 days, see below. `null` without `junit_artifacts` |
+| `suite` | the full test runs of 28 days, see below. `null` without `junit_artifacts` and `junit_jobs` |
 | `collected_at` | every run up to this time was listed. It stops at a gap (no successful pass for longer than `--hours`, because passes failed or none ran) until one `collect --hours N` reaches back over it |
 
 The averages have different denominators, so compare each one only with its own past. A
@@ -102,9 +102,9 @@ workflow:
   read; each pass reads some until every day of the 28 has 20.
 - `growth` holds the smallest of the last 3 days' differences to the same 3 days a week
   before. One slow day is not growth, and a step that stays is over after two weeks. With
-  under 5 comparable runs on a side it is `null`, and the guard has no value. The guard
-  uses `peak`, the largest growth seen in the last 2 days, so that a value near the
-  limit, or a quiet day without enough runs, gives one alert and not several.
+  under 5 comparable runs on a side it is `null`. The guard uses `peak`, the largest
+  growth seen in the last 2 days, so that a value near the limit, or a quiet day without
+  enough runs, gives one alert and not several. It has no value when `peak` is `null`.
 - `changes` splits the change in test time by file: `added`, `removed`, `slower`, `faster`
   and `general` (all files alike, as on a slower machine). The parts add up to `seconds`.
   Files only, because their single tests are in their sums. Each has a run as an example.

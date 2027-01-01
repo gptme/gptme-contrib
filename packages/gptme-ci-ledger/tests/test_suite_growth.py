@@ -319,6 +319,27 @@ def test_a_workflow_without_test_reports_is_no_suite(db) -> None:
     assert list(found) == ["test.yml"]
 
 
+def test_without_the_jobs_that_write_the_reports_there_is_no_suite(db) -> None:
+    for when in history():
+        add(db, when, 90 if when < 4 else 50, {"tests.test_a": 9.0})
+    repo = Repo("o/r", partial_on_pr=("test.yml",), junit_artifacts=("junit-*",))
+    data = measure.report(db, Config((repo,), DEFAULT_LIMITS), NOW)["repos"]["o/r"]
+    assert data["suite"] is None
+    assert "suite_growth" not in data["guards"]
+
+
+@pytest.mark.parametrize("edge", ["first", "last"])
+def test_one_lost_report_at_an_edge_does_not_rename_half_the_suite(db, edge) -> None:
+    times = history(days=10)
+    bad = times[0] if edge == "first" else times[-1]
+    for when in times:
+        modules = {"tests.test_a": 100.0} | (
+            {} if when == bad else {"tests.test_b": 100.0}
+        )
+        add(db, when, 50, modules, reports=0)  # nobody can tell that one was lost
+    assert set(report(db)["changes"]["by_change"]) <= {"slower", "faster", "general"}
+
+
 @pytest.mark.parametrize(("junit_jobs", "budget"), [(("Test (*",), 250), ((), 500)])
 def test_only_suite_reads_make_the_job_budget_smaller(
     db, monkeypatch, junit_jobs, budget

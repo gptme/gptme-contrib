@@ -354,7 +354,7 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
         )
 
 
-def _has_suite(repo: Repo) -> bool:
+def has_suite(repo: Repo) -> bool:
     return bool(repo.junit_artifacts and repo.junit_jobs)
 
 
@@ -378,7 +378,7 @@ def _read_suite_jobs(
     The sample of ``_read_jobs`` follows the cost, so a day can have few full runs in
     it. GitHub keeps the jobs of a run for months, so a gap can still be filled.
     """
-    if not _has_suite(repo):
+    if not has_suite(repo):
         return
     workflows = suite_workflows(db, repo)
     marks = ", ".join("?" * len(workflows))
@@ -546,7 +546,7 @@ def collect(
     if (left := github.calls_left(repo.name)) < CALLS_RESERVED:
         raise github.QuotaError(f"only {left} API calls left this hour; not started")
     # Two calls for each run of the sample, and two for each full test run if there are any.
-    calls = 4 if _has_suite(repo) else 2
+    calls = 4 if has_suite(repo) else 2
     budget = min(budget, (left - CALLS_RESERVED) // calls)
     since = now - lookback
     default_branch = github.default_branch(repo.name)
