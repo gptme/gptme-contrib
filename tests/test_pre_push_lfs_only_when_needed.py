@@ -54,6 +54,40 @@ def test_ordinary_push_makes_no_lfs_call(
     assert log.read_text() == ""
 
 
+@pytest.mark.parametrize(
+    ("commits", "pointer", "asks"),
+    [(5_000, False, False), (5_000, True, True), (20_001, False, True)],
+)
+def test_new_branch_of_a_large_repository(
+    tmp_path: Path,
+    lfs: tuple[dict[str, str], Path],
+    commits: int,
+    pointer: bool,
+    asks: bool,
+) -> None:
+    """A new branch has no old tip on the server, so its whole history is read."""
+    env, log = lfs
+    repo, _ = _repo(tmp_path, None)
+    text = POINTER if pointer else "plain\n"
+    stream = [f"blob\nmark :1\ndata {len(text)}\n{text}\n"]
+    for i in range(commits):
+        stream.append(
+            f"commit refs/heads/long\ncommitter T <t@example.com> {1_700_000_000 + i} +0000\n"
+            "data 1\nx\n" + ("M 100644 :1 file\n" if i == 0 else "") + "\n"
+        )
+    subprocess.run(
+        ["git", "fast-import", "--quiet"],
+        cwd=repo,
+        input="".join(stream),
+        text=True,
+        check=True,
+    )
+    # The mass-deletion guard asks the (made-up) server about history this long.
+    env = {**env, "ALLOW_MASS_DELETE": "1", "MASS_DELETE_LS_REMOTE_TIMEOUT": "1"}
+    _push(repo, env, _git(repo, "rev-parse", "long"))
+    assert (log.read_text() != "") is asks
+
+
 def test_new_pointer_is_uploaded(
     tmp_path: Path, lfs: tuple[dict[str, str], Path]
 ) -> None:
