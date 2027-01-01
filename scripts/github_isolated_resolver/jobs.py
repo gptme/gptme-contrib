@@ -173,11 +173,12 @@ def generate(
                 disable_userns=disable_userns,
             )
         finally:
+            # Snapshot before teardown, including unfinished handler requests.
+            # Trusted metadata only: no agent/provider text, artifact change, or
+            # need to wait for a slow upstream before producing diagnostics.
+            print(json.dumps({"proxy_outcomes": policy.outcomes()}), file=sys.stderr)
             server.shutdown()
             server.server_close()
-            # Trusted metadata only; keep agent/provider text out of runner logs
-            # and leave the publisher's strict two-file artifact schema unchanged.
-            print(json.dumps({"proxy_outcomes": policy.outcomes()}), file=sys.stderr)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "patch.diff").write_text(res.patch, encoding="utf-8")
     status = {

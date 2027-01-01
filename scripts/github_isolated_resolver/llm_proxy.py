@@ -74,6 +74,8 @@ class ProxyPolicy:
     def outcomes(self) -> dict[str, int]:
         with self._lock:
             result = dict(self._outcomes)
+            # Only take() starts an upstream attempt. Every post-take terminal
+            # path records upstream_*; pre-take policy/budget refusals do not.
             completed = sum(n for k, n in result.items() if k.startswith("upstream_"))
             if unfinished := self._requests_started - completed:
                 result["upstream_unfinished"] = unfinished

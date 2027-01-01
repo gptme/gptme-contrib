@@ -82,8 +82,8 @@ this input before using it.
 
 ## Generation diagnostics
 
-After generation, the trusted launcher writes one `proxy_outcomes` JSON line to
-stderr (the Actions step log). It contains counts of fixed categories, never
+After generation, before proxy teardown, the trusted launcher writes one
+`proxy_outcomes` JSON line to stderr (the Actions step log). It contains counts of fixed categories, never
 agent output, provider error bodies, headers, keys, model names or prompts.
 The two-file artifact and the publisher's status validation are unchanged.
 

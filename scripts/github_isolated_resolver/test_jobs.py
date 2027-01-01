@@ -536,3 +536,58 @@ def test_agent_cannot_forge_proxy_diagnostics(world, upstream, tmp_path, capfd):
     assert captured.out == ""
     assert json.loads(captured.err) == {"proxy_outcomes": {}}
     assert seen == []
+
+
+@NEEDS_BWRAP
+def test_timeout_emits_unfinished_snapshot_before_proxy_shutdown(
+    world, upstream, tmp_path, capfd, monkeypatch
+):
+    port, _ = upstream
+    policy = policy_for(port)
+    entered, release = threading.Event(), threading.Event()
+    connect = policy.connect
+    observed = []
+    finished = threading.Event()
+    serve = jobs.serve
+
+    def delayed_connect():
+        entered.set()
+        assert release.wait(10)
+        return connect()
+
+    def observed_serve(*args):
+        server = serve(*args)
+        shutdown = server.shutdown
+
+        def observed_shutdown():
+            observed.append(capfd.readouterr().err)
+            shutdown()
+
+        monkeypatch.setattr(server, "shutdown", observed_shutdown)
+        # Once the timed-out agent closes its socket, the delayed response will
+        # hit BrokenPipeError. Keep that expected teardown traceback out of the
+        # test runner and wait for it below instead of leaking a daemon thread.
+        monkeypatch.setattr(server, "handle_error", lambda *_: finished.set())
+        return server
+
+    monkeypatch.setattr(policy, "connect", delayed_connect)
+    monkeypatch.setattr(jobs, "serve", observed_serve)
+    try:
+        res = jobs.generate(
+            world["checkout"],
+            world["trigger"].base_sha,
+            ["/usr/bin/python3", "-c", AGENT],
+            tmp_path / "artifact",
+            policy,
+            timeout=1,
+            disable_userns=USERNS_FLAG,
+        )
+        assert entered.is_set()
+        assert res.status == "timeout"
+        assert len(observed) == 1 and observed[0]
+        assert json.loads(observed[0]) == {"proxy_outcomes": {"upstream_unfinished": 1}}
+        status = json.loads((tmp_path / "artifact" / "status.json").read_text())
+        assert status["requests_used"] == 1
+    finally:
+        release.set()
+        assert finished.wait(5)
