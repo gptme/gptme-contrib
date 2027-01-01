@@ -52,7 +52,8 @@ from .launch import run_launch
     "--only-agents",
     is_flag=True,
     default=False,
-    help="Record only agent launches (a known harness, also behind ssh HOST); "
+    help="Record only agent launches (a known harness, also behind ssh HOST, "
+    "nohup, env, timeout, nice or setsid); "
     "run any other command without a ledger row.",
 )
 @click.argument("cmd", nargs=-1, required=True, type=click.UNPROCESSED)

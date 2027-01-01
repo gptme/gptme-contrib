@@ -23,6 +23,7 @@ from gptme_sessions.launch import (
     LAUNCH_CHILD_HARNESS_ENV,
     LAUNCH_ID_ENV,
     LAUNCH_LEDGER_ENV,
+    CommandMetadata,
     _unwrap_nested_launch,
     _unwrap_with_overrides as _unwrap_nested_launch_with_flags,
     detect_caller,
@@ -1212,3 +1213,97 @@ def test_nested_cli_sigterm_halves_grace_and_reaps_ignoring_child(
                 os.kill(child, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        ["nohup"],
+        ["/usr/bin/nohup", "--"],
+        ["env", "A=1", "B=x y"],
+        ["env", "-i", "-u", "HOME", "-uPATH", "--chdir=/tmp", "A=1"],
+        ["env", "-C", "/tmp", "--unset", "HOME", "--", "A=1"],
+        ["timeout", "5"],
+        ["timeout", "-k", "3", "-sINT", "--foreground", "5m"],
+        ["timeout", "--kill-after", "3", "--signal=INT", "-v", "5"],
+        ["nice"],
+        ["nice", "-n", "5"],
+        ["nice", "-n5"],
+        ["nice", "-10"],
+        ["nice", "--adjustment", "5"],
+        ["setsid"],
+        ["setsid", "-fw"],
+        ["nohup", "env", "A=1", "timeout", "5", "nice"],
+    ],
+)
+def test_inspect_command_looks_behind_prefix_commands(prefix: list[str]) -> None:
+    meta = inspect_command(
+        [*prefix, "claude", "-p", "hi", "--session-id", _UUID, "--no-session-persistence"]
+    )
+    assert meta.child_harness == "claude-code"
+    assert meta.child_session_id == _UUID
+    assert meta.persistence_off is True
+    assert meta.target_host is None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["nohup"],
+        ["nohup", "ls", "claude"],
+        ["env"],
+        ["env", "claude=1"],
+        ["env", "-u", "claude"],
+        ["env", "-S", "claude -p hi"],  # not read: holds a command line of its own
+        ["timeout", "claude"],  # the duration, not the command
+        ["timeout", "-s", "claude", "5", "ls"],
+        ["nice", "-n", "claude", "ls"],
+    ],
+)
+def test_inspect_command_ignores_prefix_commands_that_start_no_agent(argv: list[str]) -> None:
+    assert inspect_command(argv) == CommandMetadata()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["timeout", "5", "ssh", "-p", "22", "gordon", "claude", "-p", "hi"],
+        ["ssh", "gordon", "nohup", "claude", "-p", "hi"],
+    ],
+)
+def test_prefix_command_and_ssh_work_together(argv: list[str]) -> None:
+    meta = inspect_command(argv)
+    assert (meta.child_harness, meta.target_host) == ("claude-code", "gordon")
+
+
+def test_only_agents_records_an_agent_behind_a_prefix_command(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    stub = _make_stub_bin(tmp_path, "claude")
+    cmd = ["env", "TOKEN=SECRET_VALUE", str(stub), "-p", "SECRET_PROMPT"]
+    assert run_launch(cmd, ledger_path=ledger, only_agents=True) == 0
+    assert [(e["event"], e["child_harness"]) for e in read_launch_events(ledger)] == [
+        ("start", "claude-code"),
+        ("end", "claude-code"),
+    ]
+    assert "SECRET" not in ledger.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("only_agents", [True, False])
+def test_wrapper_behind_a_prefix_command_records_the_agent_once(
+    tmp_path: Path, only_agents: bool
+) -> None:
+    """The inner ``gptme-sessions launch`` names the agent, the outer one doesn't."""
+    ledger = tmp_path / "launches.jsonl"
+    stub = _make_stub_bin(tmp_path, "claude")
+    inner = _make_stub_bin(
+        tmp_path,
+        "gptme-sessions",
+        f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n',
+    )
+    cmd = ["env", "A=1", str(inner), "launch", "--ledger", str(ledger), "--", str(stub), "-p", "x"]
+    assert run_launch(cmd, ledger_path=ledger, only_agents=only_agents) == 0
+    events = read_launch_events(ledger)
+    agents = [(e["event"], e["child_harness"]) for e in events if e["child_harness"]]
+    assert agents == [("start", "claude-code"), ("end", "claude-code")]
+    # Without --only-agents every wrapped command has its own two rows.
+    assert len(events) == (2 if only_agents else 4)
