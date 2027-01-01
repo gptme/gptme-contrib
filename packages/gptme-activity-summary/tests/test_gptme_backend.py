@@ -18,6 +18,7 @@ Covers:
 
 import json
 
+
 from gptme_activity_summary.cc_backend import extract_json_from_response
 from gptme_activity_summary.gptme_backend import (
     _DEFAULT_MODEL,
@@ -474,29 +475,6 @@ def test_default_model_is_deepseek_flash():
     assert _DEFAULT_MODEL == (
         "openrouter/deepseek/deepseek-v4.1-flash-1017@inference-net,deepinfra,parasail"
     )
-
-
-def _assistant(content: str) -> str:
-    return json.dumps({"type": "message", "role": "assistant", "content": content})
-
-
-def test_summary_only_in_complete_call_is_returned():
-    """deepseek-v4.1-flash sent its only answer this way in 1 of 8 live runs."""
-    summary = json.dumps({"accomplishments": ["a"], "narrative": "Fixed login."}, indent=2)
-    call = "<think>hm</think>\n@complete(call_1): " + json.dumps({"result": summary})
-    assert json.loads(_extract_assistant_text(_assistant(call))) == json.loads(summary)
-
-
-def test_direct_summary_wins_over_complete_call():
-    full = json.dumps({"accomplishments": ["a", "b"], "narrative": "Full."})
-    call = "@complete(call_1): " + json.dumps({"result": '{"narrative": "Short."}'})
-    stdout = _assistant(full) + "\n" + _assistant(call)
-    assert json.loads(_extract_assistant_text(stdout)) == json.loads(full)
-
-
-def test_complete_call_without_a_summary_is_not_unwrapped():
-    call = "@complete(call_1): " + json.dumps({"result": "All done."})
-    assert _extract_assistant_text(_assistant(call)) == call
 
 
 def test_call_gptme_returns_empty_when_disabled(monkeypatch):

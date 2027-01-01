@@ -157,7 +157,6 @@ _THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", re.DOTALL)
 # gptme.tools.complete ("No tool call detected" / "... in last message").
 _GPTME_TRAILER_MARKER = "No tool call detected"
 _COMPLETE_TOOL_FENCE_RE = re.compile(r"^```complete\s*```$", re.DOTALL)
-_COMPLETE_CALL_RE = re.compile(r"@complete\([^)\n]*\):\s*")
 _SUMMARY_KEYS = ("narrative", "month_narrative")
 
 
@@ -292,24 +291,6 @@ def _has_summary_json(text: str) -> bool:
     return False
 
 
-def _summary_in_complete_call(text: str) -> str | None:
-    """Summary JSON passed as the ``result`` of a ``complete`` tool call, if any.
-
-    A model can put its whole answer there: ``@complete(ID): {"result": "{...}"}``.
-    The summary is then a string inside the call's arguments, which the
-    summary-key checks do not look into.
-    """
-    for call in _COMPLETE_CALL_RE.finditer(text):
-        try:
-            args, _ = json.JSONDecoder().raw_decode(text, call.end())
-        except json.JSONDecodeError:
-            continue
-        result = args.get("result") if isinstance(args, dict) else None
-        if isinstance(result, str) and _has_summary_json(result):
-            return result
-    return None
-
-
 def _extract_assistant_text(stdout: str) -> str:
     """Collect assistant message contents from gptme NDJSON output."""
     contents: list[str] = []
@@ -339,11 +320,6 @@ def _extract_assistant_text(stdout: str) -> str:
     if not contents:
         logger.warning("gptme fallback produced no assistant messages")
         return ""
-    # Only when no message carries the summary directly: a direct answer wins.
-    if not any(_has_summary_json(c) for c in contents):
-        for content in reversed(contents):
-            if (summary := _summary_in_complete_call(content)) is not None:
-                return summary
     # Reasoning models (e.g. deepseek) emit a thinking/preamble first, which
     # may itself be valid JSON (e.g. {"thinking": "..."}).  Collect all
     # JSON-parseable candidates, then prefer the one that contains a recognised
