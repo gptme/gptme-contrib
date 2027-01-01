@@ -174,7 +174,9 @@ def extract_tool_breakdown(records: list[dict], harness: str) -> dict[str, Any]:
                 compactions += 1
             elif kind == "event_msg" and payload.get("type") == "context_compacted":
                 compaction_events += 1
-            if kind == "response_item" and payload.get("type") in {
+            if kind == "response_item" and payload.get("type") == "web_search_call":
+                add("web_search", payload.get("id"))
+            elif kind == "response_item" and payload.get("type") in {
                 "function_call",
                 "custom_tool_call",
             }:

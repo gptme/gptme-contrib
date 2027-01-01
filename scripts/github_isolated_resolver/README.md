@@ -27,7 +27,7 @@ issue_comment (/gptme-resolve, OWNER/MEMBER/COLLABORATOR)
 | `patch_gate.py` | Deny-by-default patch parser. It accepts only mode-100644 text modify/add/delete and refuses `.git*`, `.github/`, symlinks, submodules, renames, binary or quoted paths, and lines smuggled past a hunk's count. |
 | `publish.py` | Trusted publisher. Trigger-derived metadata; refuses a dirty or off-base checkout, auth persisted in local config, URL rewrites, and its own code inside the checkout. Hooks are off and auth lives only in the push env. |
 | `jobs.py` | One CLI entry point per job: `generate` (bwrap preflight that refuses without a working sandbox, `git archive` export with the repository's export attributes off) and `publish` (artifact as bounded data, `base_sha` must equal `GITHUB_SHA`). |
-| `agent-requirements.txt` | Hash-locked, wheels-only agent install (`gptme==0.39.0`, 79 pins), compiled from `agent-requirements.in` with `uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_39`. |
+| `agent-requirements.txt` | Hash-locked, wheels-only agent install (`gptme==0.41.2`, 80 pins), compiled from `agent-requirements.in` with `uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_39`. |
 | `resolve-workflow.template.yml` | The two-job workflow. Copy it into the target repository. |
 
 ## Deploying to a repository
@@ -80,10 +80,37 @@ This selects the initial workspace, not a patch allowlist; the publication
 rules above still apply. Pin the reusable workflow to a commit containing
 this input before using it.
 
+## Generation diagnostics
+
+After generation, before proxy teardown, the trusted launcher writes one
+`proxy_outcomes` JSON line to stderr (the Actions step log). It contains counts of fixed categories, never
+agent output, provider error bodies, headers, keys, model names or prompts.
+The two-file artifact and the publisher's status validation are unchanged.
+
+Categories distinguish proxy policy rejection and local request-budget exhaustion
+from upstream success, redirects, bad requests (400), authentication/authorization
+errors (401/403), payment required (402, or Anthropic's 400 for an empty credit
+balance), missing endpoint (404), rate limiting
+(429), server errors, other HTTP errors, transport errors, and oversized replies.
+Requests that consumed a budget slot but have no recorded completion at snapshot
+time appear as `upstream_unfinished` (for example a slow request when the agent
+times out). The launcher does not wait indefinitely for handler threads.
+
+These are observations, not a diagnosis of the agent's exit: HTTP 200 does not
+prove that an edit succeeded, and payment required does not identify which spending limit
+was reached. Empty counts mean no classified proxy outcome was observed; they do
+not establish why the agent failed. Agent stdout/stderr remain discarded. The
+JSON line is a diagnostic record within stderr, not a promise that all stderr is
+JSON; a launcher refusal can also emit its existing `refused:` line.
+
+A successful run can show up to three `proxy_request_rejected`. gptme asks its
+small default model for a chat name after each of its first replies, and the
+proxy allows only the configured model. Those refusals do no harm.
+
 ## Verification
 
-- `pytest scripts/github_isolated_resolver`: 166 passed, 1 skipped. No network,
-  no model, temp Git repos and a local bare remote only. Most tests need `bwrap`
+- `pytest scripts/github_isolated_resolver` passes. It uses no network, no
+  model, temp Git repos and a local bare remote only. Most tests need `bwrap`
   and are skipped without it.
 - Live smoke (2026-12-14, private disposable repository, GitHub-hosted
   ubuntu-24.04): real gptme 0.39.0 in the sandbox reached
@@ -93,11 +120,14 @@ this input before using it.
   published nothing. Fake-agent runs of the same workflow showed that a plain
   comment skips both jobs and that a repeat trigger updates the same branch
   without opening a second PR.
+- Hash-locked agent install on a GitHub-hosted ubuntu-24.04 runner
+  (2026-12-29): [run 52737286451](https://github.com/gptme/gptme-contrib/actions/runs/52737286451)
+  installed the locked agent and opened a draft pull request.
+- Wheel download (2027-01-01): every wheel in the `gptme==0.41.2` lock downloaded
+  with the workflow's pip flags on Python 3.12.
 
-Not yet exercised: the hash-locked install on a runner (the smoke installed
-unhashed `gptme==0.39.0`; all 79 locked wheels download with the workflow's pip
-flags for Python 3.12),
-self-hosted/ARC runners, and a trigger attempt from a non-member account.
+Not yet exercised: self-hosted/ARC runners, and a trigger attempt from a
+non-member account.
 
 ## Limits
 
@@ -123,5 +153,7 @@ self-hosted/ARC runners, and a trigger attempt from a non-member account.
 - Files with CRLF line endings (or any CR or NUL byte in the changed lines or
   their context) cannot be changed. The generate job refuses such a patch and
   names the file.
-- Visible prompt injection is not prevented. The boundary is authority, not
-  text filtering.
+- Prompt injection is not prevented. The boundary is authority, not text
+  filtering. The agent gets the issue's raw title and body, including text
+  GitHub does not show, such as HTML comments. Before you start a run on
+  someone else's issue, read its source: `gh issue view N --json title,body`.

@@ -30,6 +30,9 @@ LOOKBACK = timedelta(hours=12)
 #: After this, a run without a result is lost.
 GIVE_UP = timedelta(days=2)
 SAMPLE_WINDOW = timedelta(days=7)
+#: Full test runs whose jobs are read for each day, back to the start of the window.
+SUITE_READS = 20
+SUITE_WINDOW = timedelta(days=28)
 #: Assumed until a kind of run has a sample.
 UNKNOWN_MINUTES = 20.0
 
@@ -223,6 +226,38 @@ def job_ends(jobs: Iterable[dict[str, Any]]) -> dict[str, int]:
     return count
 
 
+def store_jobs(
+    db: sqlite3.Connection, repo: str, run_id: int, jobs: Iterable[dict[str, Any]]
+) -> None:
+    db.executemany(
+        "INSERT OR REPLACE INTO run_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                repo,
+                run_id,
+                job["id"],
+                job["name"],
+                ",".join(sorted(job["labels"])),
+                job["conclusion"] or "",
+                job["run_attempt"],
+                job["created_at"],
+                job["started_at"] if job["runner_name"] else None,
+                job["completed_at"],
+            )
+            for job in jobs
+        ],
+    )
+
+
+def _store_workflow(
+    db: sqlite3.Connection, repo: str, run_id: int, blob: str | None
+) -> None:
+    if blob is not None:
+        db.execute(
+            "INSERT OR REPLACE INTO run_workflow VALUES (?, ?, ?)", (repo, run_id, blob)
+        )
+
+
 def pick_sample(
     db: sqlite3.Connection, repo: str, since: str, budget: int, rng: random.Random
 ) -> list[int]:
@@ -282,7 +317,7 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
     # sample an overflow required run without its logs and mark its minutes read.
     sample = pick_sample(db, repo.name, since, budget - len(needed), random.Random())
 
-    def read(run_id: int) -> tuple[float, dict[str, int], list[tuple[int, str]]]:
+    def read(run_id: int) -> tuple[list[dict], dict[str, int], list[tuple[int, str]]]:
         jobs = github.jobs(repo.name, run_id)
         failures = []
         if run_id in needed_ids:
@@ -298,16 +333,17 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
             if any(job["run_attempt"] > 1 for job in jobs)
             else jobs
         )
-        return runner_minutes(jobs), job_ends(latest), failures
+        return jobs, job_ends(latest), failures
 
     needed_ids = set(needed)
-    for run_id, (minutes, ends, failures) in _each(
+    for run_id, (jobs, ends, failures) in _each(
         dict.fromkeys([*needed, *sample]), read
     ):
         db.execute(
             "UPDATE runs SET minutes = ? WHERE repo = ? AND id = ?",
-            (minutes, repo.name, run_id),
+            (runner_minutes(jobs), repo.name, run_id),
         )
+        store_jobs(db, repo.name, run_id, jobs)
         db.execute(
             "INSERT OR REPLACE INTO job_ends VALUES (?, ?, ?, ?, ?, ?)",
             (repo.name, run_id, *(ends[end] for end in OUTCOMES)),
@@ -316,6 +352,76 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
             "INSERT OR IGNORE INTO failures VALUES (?, ?, ?, ?, NULL)",
             [(repo.name, run_id, attempt, test) for attempt, test in failures],
         )
+
+
+def has_suite(repo: Repo) -> bool:
+    return bool(repo.junit_artifacts and repo.junit_jobs)
+
+
+def suite_workflows(db: sqlite3.Connection, repo: Repo) -> tuple[str, ...]:
+    """The workflows that run the tests: those named, or all that had a junit report."""
+    return repo.partial_on_pr or tuple(
+        row["workflow"]
+        for row in db.execute(
+            "SELECT DISTINCT workflow FROM runs JOIN run_reports "
+            "ON run_reports.repo = runs.repo AND run = runs.id WHERE runs.repo = ?",
+            (repo.name,),
+        )
+    )
+
+
+def _read_suite_jobs(
+    db: sqlite3.Connection, repo: Repo, now: datetime, most: int
+) -> None:
+    """Read the jobs of enough full test runs of each day, also of days long past.
+
+    The sample of ``_read_jobs`` follows the cost, so a day can have few full runs in
+    it. GitHub keeps the jobs of a run for months, so a gap can still be filled.
+    """
+    if not has_suite(repo):
+        return
+    workflows = suite_workflows(db, repo)
+    marks = ", ".join("?" * len(workflows))
+    unread: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
+    taken: dict[tuple[str, str], int] = defaultdict(int)
+    for row in db.execute(
+        "SELECT id, workflow, head_sha, substr(created, 1, 10) AS day, EXISTS (SELECT 1 "
+        "FROM run_jobs WHERE run_jobs.repo = runs.repo AND run = runs.id) AS known "
+        "FROM runs WHERE repo = ? AND created >= ? AND stage = 'queue' "
+        f"AND conclusion = 'success' AND attempt = 1 AND workflow IN ({marks}) "
+        "ORDER BY RANDOM()",
+        (repo.name, github.iso(now - SUITE_WINDOW), *workflows),
+    ):
+        if row["known"]:
+            taken[row["workflow"], row["day"]] += 1
+        else:
+            unread[row["workflow"], row["day"]].append(row)
+    picked: list[sqlite3.Row] = []
+    while len(picked) < most:
+        short = [day for day in unread if unread[day] and taken[day] < SUITE_READS]
+        if not short:
+            break
+        day = min(short, key=lambda day: taken[day])
+        picked.append(unread[day].pop())
+        taken[day] += 1
+    for row, (jobs, blob) in _each(
+        picked,
+        lambda row: (
+            github.jobs(repo.name, row["id"]),
+            github.workflow_blob(repo.name, row["workflow"], row["head_sha"]),
+        ),
+    ):
+        db.execute(
+            "UPDATE runs SET minutes = ? WHERE repo = ? AND id = ?",
+            (runner_minutes(jobs), repo.name, row["id"]),
+        )
+        ends = job_ends(jobs)
+        db.execute(
+            "INSERT OR REPLACE INTO job_ends VALUES (?, ?, ?, ?, ?, ?)",
+            (repo.name, row["id"], *(ends[end] for end in OUTCOMES)),
+        )
+        store_jobs(db, repo.name, row["id"], jobs)
+        _store_workflow(db, repo.name, row["id"], blob)
 
 
 def module_of(test: str) -> str:
@@ -403,20 +509,30 @@ def _read_test_times(db: sqlite3.Connection, repo: Repo, since: str, most: int) 
     named = f"AND workflow IN ({marks}) " if marks else ""
     # A run's artifacts list the reports of every attempt, so the times of a run
     # that was started again would add up: only first attempts are measurements.
-    full = [
-        row["id"]
-        for row in db.execute(
-            "SELECT id FROM runs WHERE repo = ? AND created >= ? AND tests_read = 0 "
-            "AND stage = 'queue' AND conclusion = 'success' AND attempt = 1 "
-            f"{named}ORDER BY created DESC LIMIT ?",
-            (repo.name, since, *repo.partial_on_pr, most),
-        )
-    ]
-    for run_id, times in _each(
+    full = db.execute(
+        "SELECT id, workflow, head_sha FROM runs WHERE repo = ? AND created >= ? "
+        "AND tests_read = 0 "
+        "AND stage = 'queue' AND conclusion = 'success' AND attempt = 1 "
+        f"{named}ORDER BY created DESC LIMIT ?",
+        (repo.name, since, *repo.partial_on_pr, most),
+    ).fetchall()
+    for row, (reports, blob) in _each(
         full,
-        lambda run_id: github.run_test_times(repo.name, run_id, repo.junit_artifacts),
+        lambda row: (
+            github.junit_artifacts(repo.name, row["id"], repo.junit_artifacts),
+            github.workflow_blob(repo.name, row["workflow"], row["head_sha"]),
+        ),
     ):
-        store_test_times(db, repo.name, run_id, times)
+        run_id = row["id"]
+        store_test_times(db, repo.name, run_id, github.all_times(reports))
+        db.executemany(
+            "INSERT OR REPLACE INTO run_reports VALUES (?, ?, ?, ?)",
+            [
+                (repo.name, run_id, name, None if times is None else len(times))
+                for name, times in reports.items()
+            ],
+        )
+        _store_workflow(db, repo.name, run_id, blob)
         db.execute(
             "UPDATE runs SET tests_read = 1 WHERE repo = ? AND id = ?",
             (repo.name, run_id),
@@ -429,7 +545,9 @@ def collect(
     """One pass over one repository. ``budget`` bounds the job reads."""
     if (left := github.calls_left(repo.name)) < CALLS_RESERVED:
         raise github.QuotaError(f"only {left} API calls left this hour; not started")
-    budget = min(budget, (left - CALLS_RESERVED) // 2)
+    # Two calls for each run of the sample, and two for each full test run if there are any.
+    calls = 4 if has_suite(repo) else 2
+    budget = min(budget, (left - CALLS_RESERVED) // calls)
     since = now - lookback
     default_branch = github.default_branch(repo.name)
     store_prs(db, repo.name, github.pull_requests(repo.name, since))
@@ -483,6 +601,8 @@ def collect(
 
     window = github.iso(now - max(lookback, SAMPLE_WINDOW))
     _read_jobs(db, repo, window, budget)
+    db.commit()
+    _read_suite_jobs(db, repo, now, most=budget)
     db.commit()
     # Artifacts live a day in some repositories.
     recent = github.iso(now - timedelta(days=1))

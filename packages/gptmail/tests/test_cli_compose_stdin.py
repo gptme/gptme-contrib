@@ -29,7 +29,7 @@ def capture_compose(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str
             captured.append(content)
             return "<fake-message-id@local>"
 
-    monkeypatch.setattr(cli_module, "get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli_module, "get_workspace_dir", lambda *, quiet=False: tmp_path)
     monkeypatch.setattr(cli_module, "AgentEmail", FakeEmail)
     return captured
 

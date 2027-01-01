@@ -1548,6 +1548,8 @@ def follow(usernames: tuple[str, ...], dry_run: bool) -> None:
         )
         if results["errors"]:
             console.print(f"[red]Errors: {', '.join(results['errors'])}")
+    if results["errors"]:
+        sys.exit(1)
 
 
 @cli.command()
@@ -1569,6 +1571,7 @@ def create_list(
     Example: ./twitter.py create-list --name "AI Interesting" --add garrytan --add karpathy --add NousResearch
     """
     client = load_twitter_client(require_auth=True)
+    not_added: list[str] = []
 
     try:
         response = client.create_list(
@@ -1598,18 +1601,29 @@ def create_list(
                                 console.print(
                                     f"  [red]Failed to add @{username_clean} (is_member=False)"
                                 )
+                                not_added.append(username_clean)
                         else:
                             console.print(f"  [red]User @{username_clean} not found")
+                            not_added.append(username_clean)
                     except tweepy.TweepyException as e:
                         console.print(f"  [red]Error adding @{username_clean}: {e}")
+                        not_added.append(username_clean)
             console.print(
                 f"\n[dim]Fetch list tweets with: timeline --list-id {list_id}"
             )
         else:
             console.print("[red]Failed to create list")
+            sys.exit(1)
 
     except tweepy.TweepyException as e:
         console.print(f"[red]Error creating list: {e}")
+        sys.exit(1)
+
+    if not_added:
+        # Running create-list again would make a second list.
+        users = " ".join(f"--user {name}" for name in not_added)
+        console.print(f"[red]Add the missing members: list-add {list_id} {users}")
+        sys.exit(1)
 
 
 @cli.command()
@@ -1655,6 +1669,8 @@ def list_add(list_id: str, usernames: tuple[str, ...]) -> None:
     console.print(
         f"\n[bold]Summary:[/bold] added={len(results['added'])}, errors={len(results['errors'])}"
     )
+    if results["errors"]:
+        sys.exit(1)
 
 
 @cli.command()
@@ -1936,11 +1952,11 @@ def thread(
         )
     except Exception as e:
         console.print(f"[red]Error fetching original tweet: {e}")
-        return
+        sys.exit(1)
 
     if not tweet.data:
         console.print("[yellow]Tweet not found")
-        return
+        sys.exit(1)
 
     # Get the conversation ID
     conversation_id = tweet.data.conversation_id or tweet_id
@@ -1955,6 +1971,7 @@ def thread(
     all_users = {}
     next_token = None
     page_count = 0
+    failed = False
 
     # If tweet includes have users, add them to all_users
     if tweet.includes and "users" in tweet.includes:
@@ -2019,6 +2036,7 @@ def thread(
             ):
                 if verbose:
                     console.print("[blue]No more pages available")
+                next_token = None
                 break
 
             next_token = conversation.meta["next_token"]
@@ -2027,6 +2045,7 @@ def thread(
             console.print(
                 f"[red]Error retrieving conversation page {page_count + 1}: {e}"
             )
+            failed = True
             break
 
     # No tweets found
@@ -2117,6 +2136,15 @@ def thread(
             author = all_users.get(tweet_obj.author_id, None)
             author_name = f"@{author.username}" if author else str(tweet_obj.author_id)
             display_tweet(tweet_obj, author_name)
+
+    # Last, so a reader of the thread sees it: replies may be missing above.
+    if failed:
+        console.print("\n[red]Incomplete: a page failed, so replies may be missing")
+        sys.exit(1)
+    if next_token:
+        console.print(
+            f"\n[yellow]Stopped after {page_count} page(s), more exist (--max-pages)"
+        )
 
 
 if __name__ == "__main__":

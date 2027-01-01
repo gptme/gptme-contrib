@@ -721,6 +721,7 @@ SUBSCRIPTION_BACKED_MODELS: set[tuple[str, str]] = {
     # The grok CLI runs on the SuperGrok subscription whichever model it picks.
     ("grok-build", "grok-4.5"),
     ("grok-build", "grok-4.6"),
+    ("grok-build", "grok-4.7"),
     ("codex", "gpt-5.4"),
     ("codex", "gpt-5.5"),
     ("codex", "gpt-5.6-sol"),

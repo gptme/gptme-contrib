@@ -317,6 +317,8 @@ def test_only_time_on_a_runner_counts() -> None:
         "name": "test",
         "run_attempt": 1,
         "runner_name": "r",
+        "labels": ["ubuntu-latest"],
+        "created_at": "2026-03-01T10:00:00Z",
         "started_at": "2026-03-01T10:00:00Z",
         "completed_at": "2026-03-01T10:06:00Z",
     }
@@ -333,6 +335,8 @@ def test_a_partial_rerun_counts_the_jobs_it_did_not_repeat_once() -> None:
             "name": name,
             "run_attempt": attempt,
             "runner_name": runner,
+            "labels": ["ubuntu-latest"],
+            "created_at": "2026-03-01T10:00:00Z",
             "started_at": f"2026-03-01T{start}:00Z",
             "completed_at": f"2026-03-01T{end}:00Z",
         }
@@ -623,6 +627,8 @@ def test_failures_the_guards_need_are_always_read(db, monkeypatch) -> None:
             "name": "test",
             "conclusion": "failure",
             "runner_name": "r",
+            "labels": ["ubuntu-latest"],
+            "created_at": "2026-03-01T10:00:00Z",
             "run_attempt": 1,
             "started_at": "2026-03-01T10:00:00Z",
             "completed_at": "2026-03-01T10:06:00Z",
@@ -677,16 +683,27 @@ def test_test_times_are_read_with_and_without_a_named_workflow(
     db, monkeypatch, partial
 ) -> None:
     add_run(db, 1, ago(hours=5))
-    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::x": 2.0})
+    monkeypatch.setattr(
+        github,
+        "junit_artifacts",
+        lambda *_: {"junit-1": {"tests.test_a::x": 2.0}, "junit-2": None},
+    )
+    monkeypatch.setattr(github, "workflow_blob", lambda *_: "abc")
     repo = Repo("o/r", junit_artifacts=("junit-*",), partial_on_pr=partial)
     collect._read_test_times(db, repo, ago(days=1), most=5)
     assert db.execute("SELECT count(*) FROM test_times").fetchone()[0] == 2
+    reports = db.execute("SELECT artifact, tests FROM run_reports ORDER BY 1")
+    assert [tuple(row) for row in reports] == [("junit-1", 1), ("junit-2", None)]
+    assert db.execute("SELECT blob FROM run_workflow").fetchone()[0] == "abc"
 
 
 def test_a_run_started_again_is_no_test_time_measurement(db, monkeypatch) -> None:
     """Its artifacts hold the reports of both attempts: 90 s would read as 180 s."""
     add_run(db, 1, ago(hours=5), attempt=2)
-    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::x": 180.0})
+    monkeypatch.setattr(
+        github, "junit_artifacts", lambda *_: {"junit-1": {"tests.test_a::x": 180.0}}
+    )
+    monkeypatch.setattr(github, "workflow_blob", lambda *_: "abc")
     collect._read_test_times(db, REPO, ago(days=1), most=5)
     assert db.execute("SELECT count(*) FROM test_times").fetchone()[0] == 0
     # The slowdown guard only looks at runs whose times were read.
@@ -748,6 +765,8 @@ def test_job_budget_never_loses_required_failure_logs(db, monkeypatch, stage, at
                 "name": "test",
                 "conclusion": "failure",
                 "runner_name": "r",
+                "labels": ["ubuntu-latest"],
+                "created_at": "2026-03-01T10:00:00Z",
                 "run_attempt": 1,
                 "started_at": "2026-03-01T10:00:00Z",
                 "completed_at": "2026-03-01T10:06:00Z",
@@ -882,6 +901,8 @@ def test_failed_log_download_keeps_run_retryable(db, monkeypatch):
                 "conclusion": "failure",
                 "run_attempt": 1,
                 "runner_name": "r",
+                "labels": ["ubuntu-latest"],
+                "created_at": "2026-03-01T10:00:00Z",
                 "started_at": "2026-03-01T10:00:00Z",
                 "completed_at": "2026-03-01T10:06:00Z",
             }
@@ -1564,6 +1585,8 @@ def job(name: str, conclusion: str | None, attempt: int = 1) -> dict[str, Any]:
         "started_at": None,
         "completed_at": None,
         "runner_name": None,
+        "labels": ["ubuntu-latest"],
+        "created_at": "2026-03-01T10:00:00Z",
         "run_attempt": attempt,
     }
 
@@ -1629,3 +1652,35 @@ def test_reading_a_run_keeps_how_its_jobs_ended(db, monkeypatch) -> None:
     collect._read_jobs(db, REPO, ago(days=7), 10)
     row = db.execute("SELECT ok, failed, cancelled, skipped FROM job_ends").fetchall()
     assert [tuple(r) for r in row] == [(1, 0, 0, 1)]
+
+
+def test_an_artifact_of_many_large_reports_is_refused(monkeypatch, capsys):
+    """Each report is under the limit; together they would unpack to far more."""
+    import io
+    import zipfile
+
+    monkeypatch.setattr(github, "MAX_JUNIT_BYTES", 1000)
+    report = '<testsuite><testcase classname="tests.test_a" name="x" time="1"/>'
+    report += " " * (600 - len(report)) + "</testsuite>"
+
+    def zipped(count: int) -> bytes:
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+            for i in range(count):
+                archive.writestr(f"junit-{i}.xml", report)
+        return stream.getvalue()
+
+    def gh(url, *args):
+        if "artifacts?per_page=100" in url:
+            run = int(url.split("/runs/")[1].split("/")[0])
+            return json.dumps(
+                [{"id": run, "name": "junit-py", "expired": False}]
+            ).encode()
+        return zipped(2 if url.endswith("/1/zip") else 1)
+
+    monkeypatch.setattr(github, "_gh", gh)
+    read = collect._each(
+        [1, 2], lambda run: github.run_test_times("o/r", run, ("junit-*",))
+    )
+    assert list(read) == [(2, {"tests.test_a::x": 1.0})]
+    assert "junit-py of run 1 can't be read" in capsys.readouterr().err

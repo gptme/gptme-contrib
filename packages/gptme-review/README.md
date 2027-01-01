@@ -202,6 +202,10 @@ SHA-bound. Callback errors propagate rather than accepting unproven evidence;
 hosts can catch probe failures and return false to fall back to fresh review.
 Hosts without the method, including `GhCliHost`, retain exact-head behavior.
 
+A head recorded as `unreviewable` is skipped until someone pushes. The exception
+is `summary_non_coverage` (the review's own summary said it could not read the
+diff): the sweep reviews that head once more, then skips it too.
+
 ### Bounded dispatch
 
 `dispatch_reviews(selected, host, workers=1, started=None, clock=...)` schedules

@@ -18,8 +18,12 @@ MODEL = "allowed-model"
 
 
 @pytest.fixture
-def upstream():
+def upstream(request):
     seen = []
+    param = getattr(request, "param", 200)
+    response_status, out = (
+        param if isinstance(param, tuple) else (param, b'{"ok": true}')
+    )
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -35,8 +39,7 @@ def upstream():
                     "body": self.rfile.read(n),
                 }
             )
-            out = b'{"ok": true}'
-            self.send_response(200)
+            self.send_response(response_status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(out)))
             self.end_headers()
@@ -283,9 +286,58 @@ def test_oversize_body_refused_before_read(proxy):
 
 
 def test_budget_exhaustion_returns_429(proxy):
-    sock, seen, _ = proxy
+    sock, seen, policy = proxy
     assert [post(sock, ok_body())[0] for _ in range(4)] == [200, 200, 200, 429]
     assert len(seen) == 3
+    assert policy.outcomes() == {"upstream_success": 3, "proxy_budget_exhausted": 1}
+
+
+# What Anthropic sends, with a 400, when the account has no credit left.
+NO_CREDIT = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Your credit balance is too low to access the Anthropic API. "
+            "Please go to Plans & Billing to upgrade or purchase credits.",
+        },
+    }
+).encode()
+
+
+@pytest.mark.parametrize(
+    "upstream,category",
+    [
+        ((400, NO_CREDIT), "upstream_payment_required"),
+        ((200, NO_CREDIT), "upstream_success"),  # a model may quote the phrase
+        (200, "upstream_success"),
+        (302, "upstream_redirect"),
+        (400, "upstream_bad_request"),
+        (401, "upstream_auth_error"),
+        (402, "upstream_payment_required"),
+        (403, "upstream_auth_error"),
+        (404, "upstream_not_found"),
+        (422, "upstream_http_error"),
+        (429, "upstream_rate_limited"),
+        (500, "upstream_server_error"),
+        (503, "upstream_server_error"),
+    ],
+    indirect=["upstream"],
+)
+def test_records_only_bounded_upstream_outcome_categories(proxy, category):
+    sock, _, policy = proxy
+    post(sock, ok_body())
+    assert policy.outcomes() == {category: 1}
+    # Callers receive a snapshot, not mutable proxy-owned state.
+    policy.outcomes().clear()
+    assert policy.outcomes() == {category: 1}
+
+
+def test_policy_refusal_is_distinct_from_upstream_failure(proxy):
+    sock, seen, policy = proxy
+    assert post(sock, ok_body(model="untrusted-model-secret"))[0] == 400
+    assert seen == []
+    assert policy.outcomes() == {"proxy_request_rejected": 1}
 
 
 def test_key_never_reaches_client(proxy):
@@ -401,6 +453,7 @@ def test_malformed_upstream_response_returns_502(tmp_path):
     srv = serve(sock, policy)
     try:
         assert post(sock, ok_body())[0] == 502
+        assert policy.outcomes() == {"upstream_transport_error": 1}
     finally:
         srv.shutdown()
         up.close()
@@ -605,3 +658,28 @@ def test_upstream_prefix_is_launcher_fixed_and_not_client_controlled(
         assert len(seen) == 1
     finally:
         srv.shutdown()
+
+
+def test_reports_in_flight_requests_at_snapshot_time(proxy, monkeypatch):
+    sock, _, policy = proxy
+    entered, release = threading.Event(), threading.Event()
+    connect = policy.connect
+
+    def wait_then_connect():
+        entered.set()
+        assert release.wait(5)
+        return connect()
+
+    monkeypatch.setattr(policy, "connect", wait_then_connect)
+    results = []
+    client = threading.Thread(target=lambda: results.append(post(sock, ok_body())[0]))
+    client.start()
+    try:
+        assert entered.wait(5)
+        assert policy.outcomes() == {"upstream_unfinished": 1}
+    finally:
+        release.set()
+        client.join(10)
+    assert not client.is_alive()
+    assert results == [200]
+    assert policy.outcomes() == {"upstream_success": 1}

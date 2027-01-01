@@ -17,6 +17,7 @@ import re
 import shlex
 import stat
 import tempfile
+import time
 import warnings
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -29,7 +30,7 @@ import yaml
 
 from gptodo.frontmatter_compat import frontmatter, read_text_newline, render_update
 from gptodo.fences import unfenced_lines
-from gptodo.gate import check_gate_change, stamp_deadline_push
+from gptodo.gate import check_gate_change, parse_gate, stamp_deadline_push
 from gptodo.utils import (
     _ITEM_PREFIX,
     advance_wait,
@@ -516,8 +517,8 @@ def transform_post(
             ):
                 post.metadata.pop("probe", None)
     # Auto-set waiting_since only when THIS edit explicitly sets state to waiting
-    # AND waiting_for is either already present or being set in the same edit.
-    # Guarding on waiting_for prevents an injected waiting_since from triggering
+    # AND the task says what it waits on: waiting_for (present or set in the same
+    # edit) or a valid gate:. Without either, an injected waiting_since would trigger
     # the pre-commit hook error "waiting_since requires waiting_for".
     transitioning_to_waiting = any(
         op == "set" and field == "state" and value == "waiting" for op, field, value in changes
@@ -525,7 +526,7 @@ def transform_post(
     waiting_for_present = post.metadata.get("waiting_for") or any(
         op == "set" and field == "waiting_for" and value is not None for op, field, value in changes
     )
-    if transitioning_to_waiting and waiting_for_present:
+    if transitioning_to_waiting and (waiting_for_present or parse_gate(post.metadata)):
         # Full ISO datetime for intra-day resolution (ErikBjare request, 2026-06-16).
         # validate_task_frontmatter.py's validate_timestamp() accepts both YYYY-MM-DD
         # and full ISO datetime via datetime.fromisoformat().
@@ -733,6 +734,27 @@ def untick_checklist(content: str) -> str:
     return "\n".join(lines)
 
 
+_CREATE_AT_ATTEMPTS = 10
+
+
+def _create_at(name: str, flags: int, mode: int, dir_fd: int) -> int:
+    """os.open(name, flags, mode, dir_fd=dir_fd), retried on a spurious ENOENT.
+
+    On macOS, O_CREAT relative to a dir_fd can fail with ENOENT while other
+    processes create the same new file (gptme/gptme-contrib#4482); a plain path
+    does not. By the next try the file exists, so a short bounded retry keeps
+    the dir_fd pinning. A directory that is really gone still raises.
+    """
+    for attempt in range(_CREATE_AT_ATTEMPTS):
+        try:
+            return os.open(name, flags, mode, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if attempt == _CREATE_AT_ATTEMPTS - 1:
+                raise
+            time.sleep(0.001 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 @contextmanager
 def mutation_lock(path: Path) -> Iterator[None]:
     # A stable separate inode must survive os.replace. Locking the task inode
@@ -766,11 +788,11 @@ def mutation_lock(path: Path) -> Iterator[None]:
             os.fchmod(dir_fd, parent.st_mode & 0o2777)
         # Create-only: an existing .gitignore (or a planted symlink) is left alone.
         with suppress(FileExistsError):
-            ignore_fd = os.open(
+            ignore_fd = _create_at(
                 ".gitignore",
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                 0o666,
-                dir_fd=dir_fd,
+                dir_fd,
             )
             with os.fdopen(ignore_fd, "w", encoding="utf-8") as handle:
                 handle.write("*\n")
@@ -781,11 +803,11 @@ def mutation_lock(path: Path) -> Iterator[None]:
         # flock needs no write access, so another user's lock file works
         # read-only. O_NOFOLLOW|O_NONBLOCK: never follow or block on a planted
         # symlink or FIFO.
-        fd = os.open(
+        fd = _create_at(
             lock_name,
             os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
             0o666,
-            dir_fd=dir_fd,
+            dir_fd,
         )
     finally:
         os.close(dir_fd)

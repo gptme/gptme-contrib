@@ -31,6 +31,7 @@ from .launch import LAUNCH_SCHEMA_VERSION, default_ledger_path, read_launch_even
 
 logger = logging.getLogger(__name__)
 
+SINCE_VERSION = 23  # the INDEX_VERSION that added the launches table
 
 LAUNCHES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS launches (

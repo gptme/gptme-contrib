@@ -118,6 +118,9 @@ export them if gptme already has them:
   the per-minute rate). Not supported in gateway mode
   (`GPTME_VOICE_GATEWAY_REDEEM_URL` / `GPTME_VOICE_GATEWAY_USAGE_URL`): GPT-Live
   reports no per-reply usage and cannot cancel a reply that exceeds the cap.
+  GPT-Live answers after a short silence, also when the caller has only paused in
+  the middle of a sentence. The server holds a reply back while the caller is
+  talking, and drops it if the model stops to listen.
 
 ## Talk without a browser (local mic client)
 
@@ -535,9 +538,12 @@ endpoint and reads as `no_live_call`. A grant comes from one of two sources:
 
 The scheduler's `caller` must equal the registered number exactly. If the call is
 not registered, whatever the reason, the outcome is `no_live_call` and the
-scheduler dials as it would with no call in progress. Delivery never widens who
-may hear private scheduled notes: configure the allowlist for people who should
-receive them mid-call, and leave everyone else to the ordinary outbound call.
+scheduler dials as it would with no call in progress.
+
+The allowlist therefore decides only who can receive a request on a call they
+made. It does not keep notes from someone the server calls: on that call, a
+request whose `caller` is the dialed number is spoken. To keep private notes from
+a person, don't send a request with their number.
 
 ### Tool activity sounds
 

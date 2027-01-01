@@ -943,7 +943,9 @@ def _install_symlinked_hooks(repo_path: Path) -> Path:
     return hooks_dir
 
 
-def run_pre_commit_hook(repo_path: Path, email: str) -> subprocess.CompletedProcess:
+def run_pre_commit_hook(
+    repo_path: Path, email: str, **extra_env: str
+) -> subprocess.CompletedProcess:
     """Stage a change and invoke the pre-commit hook directly with a given
     committing identity. Runs the hook script directly (the fixture disables
     core.hooksPath) so we exercise the hook logic, not git's dispatch."""
@@ -951,7 +953,7 @@ def run_pre_commit_hook(repo_path: Path, email: str) -> subprocess.CompletedProc
     if not hook_path.exists():
         pytest.skip("pre-commit hook not found")
 
-    clean_env = _clean_git_env()
+    clean_env = {**_clean_git_env(), **extra_env}
     # Put the repo on a feature branch so the master-commit guard is not the
     # thing that aborts (we want to isolate the identity check).
     subprocess.run(
@@ -962,6 +964,14 @@ def run_pre_commit_hook(repo_path: Path, email: str) -> subprocess.CompletedProc
     )
     subprocess.run(
         ["git", "config", "--local", "user.email", email],
+        cwd=repo_path,
+        check=True,
+        capture_output=True,
+        env=clean_env,
+    )
+    # Without a real remote, a repo in the temp folder is a throwaway one.
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/test/repo"],
         cwd=repo_path,
         check=True,
         capture_output=True,
@@ -1123,36 +1133,8 @@ class TestGitIdentityValidation:
 
     def test_bypass_env_skips_identity_check(self, hook_env):
         """ALLOW_GIT_IDENTITY=1 skips the guard for deliberate exceptions."""
-        hook_path = hook_env / ".git" / "hooks" / "pre-commit"
-        clean_env = _clean_git_env()
-        clean_env["ALLOW_GIT_IDENTITY"] = "1"
-        subprocess.run(
-            ["git", "checkout", "-q", "-b", "feature-bypass-test"],
-            cwd=hook_env,
-            capture_output=True,
-            env=clean_env,
-        )
-        subprocess.run(
-            ["git", "config", "--local", "user.email", "timetolearnbob@gmail.com"],
-            cwd=hook_env,
-            check=True,
-            capture_output=True,
-            env=clean_env,
-        )
-        (hook_env / "b.txt").write_text("x")
-        subprocess.run(
-            ["git", "add", "b.txt"],
-            cwd=hook_env,
-            check=True,
-            capture_output=True,
-            env=clean_env,
-        )
-        result = subprocess.run(
-            ["bash", str(hook_path)],
-            cwd=hook_env,
-            capture_output=True,
-            text=True,
-            env=clean_env,
+        result = run_pre_commit_hook(
+            hook_env, "timetolearnbob@gmail.com", ALLOW_GIT_IDENTITY="1"
         )
         assert "NOT an allowed identity" not in (result.stdout + result.stderr)
 

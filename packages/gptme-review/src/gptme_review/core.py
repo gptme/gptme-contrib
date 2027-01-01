@@ -81,6 +81,10 @@ if _AGENT_UTILS_SRC.is_dir() and str(_AGENT_UTILS_SRC) not in sys.path:
 from gptme_agent_utils.jsonl import iter_jsonl  # noqa: E402
 from gptme_block_registry import BlockRegistry  # noqa: E402
 
+from gptme_review.endpoint_faults import (  # noqa: E402
+    dead_pin_hosts,
+    is_stray_json_object,
+)
 from gptme_review.files_api import diff_from_listing  # noqa: E402
 from gptme_review.lockfile_diff import is_lockfile  # noqa: E402
 from gptme_review.policy import blocking_shortfall  # noqa: E402
@@ -3085,9 +3089,7 @@ def primary_model_exhausted(
     return all(_fold_provider(name) in quarantined for name in allowed)
 
 
-#: Ordered allowlist for ``deepseek-v4-flash-0731``. Shared with
-#: ``consensus-merge-gate._GATE_PROVIDER_ALLOWLIST`` (a test pins the two
-#: together) so the reviewer and the gate cannot drift apart again.
+#: Ordered allowlist for ``deepseek-v4-flash-0731``.
 #:
 #: 2026-09-10: the no-train probe set was together/fireworks/inceptron.
 #: 2026-11-06: OpenRouter's live catalog for this model lists only Inceptron
@@ -3099,7 +3101,11 @@ def primary_model_exhausted(
 #: (Inceptron 265 s, n=92), and a public-block probe pinned to Wafer alone
 #: returned 3/3 complete answers at 88-110 s. Two hosts also end the
 #: single-host outage shape the public pin had.
-DEEPSEEK_V4_FLASH_0731_PROVIDERS: tuple[str, ...] = ("wafer", "inceptron")
+#: 2027-01-01: Inceptron left the catalog, so every retry that skipped Wafer got
+#: a 404. DeepInfra replaces it: no errors on 22 seeded-bug reviews, median 42 s,
+#: 13 P0/P1 bugs caught (CoreWeave: 46 s, 13). Pinned to ``fp8`` because the bare
+#: slug can be served by DeepInfra's slower flex tier.
+DEEPSEEK_V4_FLASH_0731_PROVIDERS: tuple[str, ...] = ("wafer", "deepinfra/fp8")
 
 #: Gate-qualified ordered allowlist for ``deepseek-v4.1-flash-1017``.
 #: Shared with ``consensus-merge-gate._GATE_PROVIDER_ALLOWLIST`` (a test pins
@@ -3152,7 +3158,7 @@ PROVIDER_POLICY: dict[str, dict] = {
         # knowledge/research/2026-09-09-openrouter-subprovider-probe-deepseek-v4-flash-glm-5-3-flash.md).
         # 2026-11-06 catalog: only Inceptron still serves this model, so the
         # pin was a single-host allowlist with `allow_fallbacks: false`
-        # (2026-11-17: Wafer added first, see the tuple's comment). Baidu
+        # (Wafer and DeepInfra since, see the tuple's comment). Baidu
         # is out (not in the probe's clean set). Together/Fireworks return
         # only if they re-list and the catalog fixture is refreshed.
         #
@@ -3165,10 +3171,10 @@ PROVIDER_POLICY: dict[str, dict] = {
         # `json_object` is kept as the JSON mode: it is the weaker contract
         # the official endpoint honoured and the one every probed reseller
         # accepted; `json_schema` + require_parameters was never verified on
-        # Inceptron, and a 404 on a merge-critical call is worse than a
-        # prompt contract. With a single-host allowlist, blaming that host
-        # drops the pin (`_pin_blocks_reroute` → unpinned, data-policy still
-        # applied). In-list reroutes return if a second catalog host is added.
+        # these hosts, and a 404 on a merge-critical call is worse than a
+        # prompt contract. Blaming one host retries on the other; the pin is
+        # dropped (`_pin_blocks_reroute` → unpinned, data policy still
+        # applied) only once every listed host is blamed.
         #
         # `deepseek/deepseek-v4.1-flash` is the succession candidate for this
         # slot pending session volume (bandit arm / eval runs) — it is NOT in
@@ -4129,6 +4135,29 @@ def openrouter_review(
                     file=sys.stderr,
                 )
                 continue
+            # The retry above skipped the host that failed, and the rest of the
+            # pin is gone from the catalog: drop the pin, as a blamed sole pin does.
+            # A hang recovery has already spent the attempt's bounded retry.
+            if (
+                not timeout_retries
+                and not (no_train or failover_no_train)
+                and (
+                    dead := dead_pin_hosts(
+                        str(exc),
+                        (provider_block or {}).get("only") or (),
+                        (provider_block or {}).get("ignore") or (),
+                        _fold_provider,
+                    )
+                )
+            ):
+                failover_no_train = True
+                ignored.extend(dead)
+                print(
+                    f"  no allowlisted provider left ({', '.join(dead)} not "
+                    "available); dropping the pin (data_collection=deny)",
+                    file=sys.stderr,
+                )
+                continue
             # A NAMED upstream endpoint failed. That is not the model failing:
             # `deepseek/deepseek-v4-flash-0731` is served by several providers,
             # and on 2026-08-19 the DeepSeek endpoint 402'd `Insufficient
@@ -4228,7 +4257,10 @@ def openrouter_review(
         # recovers it.
         phantom = bool(content.strip()) and _is_unparseable_phantom_no_diff(content)
         empty_object = is_empty_json_object(content)
-        if content.strip() and not phantom and not empty_object:
+        stray_object = empty_object or (
+            is_stray_json_object(content) and parse_review(content) is None
+        )
+        if content.strip() and not phantom and not stray_object:
             break
         # `length` is our own budget, not the provider's fault — retrying spends
         # the same allowance on the same wall and comes back just as empty.
@@ -4251,8 +4283,15 @@ def openrouter_review(
                     if phantom
                     else "empty JSON object"
                     if empty_object
+                    else "stray JSON object"
+                    if stray_object
                     else f"empty content (finish_reason={choice.get('finish_reason')!r})"
                 ),
+            )
+        if stray_object and not empty_object:
+            # It may be a review in a shape we can't read yet: keep the only copy.
+            dump_parse_failure(
+                content, mode=response_format_mode, provider=data.get("provider")
             )
         empty_retries += 1
         served_by = data.get("provider")
@@ -4260,7 +4299,7 @@ def openrouter_review(
             ignored.append(served_by)
         print(
             f"  provider {served_by!r} returned "
-            f"{'a phantom no-diff claim' if phantom else 'an empty JSON object' if empty_object else 'empty content'}; retrying "
+            f"{'a phantom no-diff claim' if phantom else 'a JSON object that is not a review' if stray_object else 'empty content'}; retrying "
             f"({empty_retries}/{EMPTY_CONTENT_RETRIES})",
             file=sys.stderr,
         )
@@ -6084,22 +6123,24 @@ MAX_CONSENSUS_FAILURES = 6
 MAX_CONSENSUS_FAILURE_CHARS = 200
 
 
-def _merge_evidence(keep: dict, other: dict, *, prefer_richer: bool = False) -> None:
-    """Fold ``other``'s evidence into ``keep`` — they describe one defect.
+def _merge_evidence(keep: dict, other: dict) -> None:
+    """Fold ``other``'s evidence into ``keep``.
 
-    ``prefer_richer`` upgrades a thin ``verification``/``suggestion`` to a
-    fuller one from another instance instead of only filling blanks. Consensus
-    wants that (the point is to keep the *best* instance of a recurring
-    finding); plain fan-out dedup keeps its historical first-wins behaviour.
+    ``verification`` and ``suggestion`` explain the body they were written for,
+    and ``_same_defect`` is loose enough to group two different defects. So
+    ``keep`` never trades its own text for another finding's, and a blank is
+    filled only from a near-identical claim. The security flag follows the
+    same rule: a neighbouring defect's classification is not evidence about
+    this one. Taking the longest text published a check of another function
+    under a P1 (gptme/gptme-contrib#4475).
     """
-    if other.get("security"):
+    same_claim = _same_defect(keep, other, min_similarity=MARKER_DEDUP_SIMILARITY)
+    if same_claim and other.get("security"):
         keep["security"] = True
     for attr in ("verification", "suggestion"):
         mine = str(keep.get(attr) or "").strip()
         theirs = str(other.get(attr) or "").strip()
-        if not theirs:
-            continue
-        if not mine or (prefer_richer and len(theirs) > len(mine)):
+        if theirs and not mine and same_claim:
             keep[attr] = theirs
     merged = keep.setdefault("merged_aspects", [])
     for name in (keep.get("aspect"), other.get("aspect")):
@@ -6132,32 +6173,26 @@ def build_aspect_extra_context(aspect_name: str, aspect_instruction: str) -> str
 
 
 #: Two findings in the same file within this many lines are candidates for
-#: being the same defect. Aspect passes anchor one issue wherever they happened
-#: to notice it — on contrib#1387 the same defect was reported at line 557 and
-#: at line 523, **34 lines apart**, because one pass flagged the CI-failure arm
-#: and another the PR-update arm of the same prompt template. An earlier
-#: 12-line guess missed exactly the case this exists to catch.
-#:
-#: The window is deliberately loose: the claim-similarity check below is what
-#: actually separates duplicates from distinct findings (0.167-0.375 vs
-#: 0.000-0.083 measured). This only stops two unrelated regions of a long file
-#: from being compared at all.
+#: being the same defect. Further apart they are never compared.
 DEDUP_LINE_WINDOW = 60
 
-#: Overlap coefficient (|A∩B| / min(|A|,|B|)) above which two findings are
-#: judged to describe the same defect.
-#:
-#: Measured, not guessed — on the real contrib#1387 fan-out plus distinct
-#: findings from the same session:
-#:     same defect, reworded:  0.167  0.188  0.375   (4, 6, 9 shared terms)
-#:     genuinely distinct:     0.000  0.000  0.000  0.083   (0-1 shared terms)
-#: 0.15 sits in the gap. Jaccard was tried first and is unusable here: long
-#: bodies dilute it to 0.07-0.19 for the *same* defect, overlapping the noise
-#: floor. The overlap coefficient is insensitive to one body being longer.
-#:
-#: This is a small sample. Prefer under-merging: a duplicate is untidy, whereas
-#: merging two real defects silently drops one.
+#: Findings at most this many lines apart point at the same place, so a modest
+#: word overlap (``DEDUP_SIMILARITY``) is enough to call them one defect.
+DEDUP_NEAR_LINES = 1
+
+#: Overlap coefficient (|A∩B| / min(|A|,|B|)) for findings at the same place.
+#: Jaccard is unusable here: long bodies dilute it for the *same* defect.
 DEDUP_SIMILARITY = 0.15
+
+#: Overlap coefficient for findings further apart than ``DEDUP_NEAR_LINES``, or
+#: without a line. Two defects in one function share its vocabulary, so 0.15
+#: says little there: of 99 hand-labelled pairs from different passes that the
+#: 0.15 rule grouped, 43 were different defects. With this second limit 4 of
+#: those 43 are still grouped, and 54 of the 56 true repeats are kept.
+#:
+#: Prefer under-merging. A missed repeat costs a duplicate or a vote; a wrong
+#: merge hides a defect and reports agreement that no second pass gave.
+DEDUP_FAR_SIMILARITY = 0.5
 
 #: Minimum shared content words, regardless of ratio. Guards short findings,
 #: where a single coincidental term could clear the ratio on its own.
@@ -6300,9 +6335,11 @@ def _same_defect(a: dict, b: dict, *, min_similarity: float = DEDUP_SIMILARITY) 
         return False
 
     la, lb = a.get("line"), b.get("line")
+    near = False
     if isinstance(la, int) and isinstance(lb, int):
         if abs(la - lb) > DEDUP_LINE_WINDOW:
             return False
+        near = abs(la - lb) <= DEDUP_NEAR_LINES
     elif la != lb:
         return False
 
@@ -6322,6 +6359,8 @@ def _same_defect(a: dict, b: dict, *, min_similarity: float = DEDUP_SIMILARITY) 
     shared = len(ta & tb)
     if shared < DEDUP_MIN_SHARED:
         return False
+    if not near:
+        min_similarity = max(min_similarity, DEDUP_FAR_SIMILARITY)
     return shared / min(len(ta), len(tb)) >= min_similarity
 
 
@@ -6994,13 +7033,13 @@ def deduplicate_findings(findings: list[dict]) -> list[dict]:
     That inflates the finding count without adding information — the exact
     noise Greptile controls for by emitting *fewer* findings.
 
-    So two findings merge when they are in the same file, within
-    ``DEDUP_LINE_WINDOW`` lines, and their content words overlap by at least
-    ``DEDUP_SIMILARITY`` (overlap coefficient, measured against the real
-    #1387 duplicates rather than assumed). The survivor keeps the richest available evidence:
+    So two findings merge when ``_same_defect`` says so: the same place and some
+    shared wording, or a nearby place and mostly the same wording. Of the three
+    #1387 findings, the two on one line merge. The third, 34 lines away and worded
+    differently, stays: real second defects look just like it. The survivor keeps the richest available evidence:
     the caller sorts by severity first, so the higher severity wins, and the
-    ``security`` flag, ``verification`` and ``suggestion`` are carried across
-    from the copies being dropped rather than lost with them.
+    ``security`` flag is carried across from the copies being dropped rather
+    than lost with them; ``_merge_evidence`` says when text is.
     """
     kept: list[dict] = []
     for f in findings:
@@ -7182,10 +7221,8 @@ def consensus_findings(
     dropped as invention. See ``CONSENSUS_PASSES`` for why this is the right
     shape of fix and why a cheap model makes it affordable.
 
-    Cross-pass matching reuses ``_same_defect`` — the same file /
-    ``DEDUP_LINE_WINDOW`` / ``DEDUP_SIMILARITY`` test that fan-out dedup already
-    uses. Those thresholds were measured against real duplicates on
-    contrib#1387, so agreement here means the same thing "duplicate" already
+    Cross-pass matching reuses ``_same_defect``, the test that fan-out dedup
+    already uses, so agreement here means the same thing "duplicate" already
     meant; a second definition of sameness would be a second thing to keep
     calibrated.
 
@@ -7194,9 +7231,8 @@ def consensus_findings(
     all by themselves.
 
     The survivor is the best instance, not the first: the input is severity
-    ordered so the highest severity heads each cluster, and ``prefer_richer``
-    pulls the fullest ``verification``/``suggestion`` across from the copies
-    being dropped. ``agreement``/``passes`` are stamped on it so the count is
+    ordered so the highest severity heads each cluster. It keeps its own
+    ``verification``/``suggestion`` (see ``_merge_evidence``). ``agreement``/``passes`` are stamped on it so the count is
     reportable ("2/3 passes agreed") rather than silently applied.
 
     ``pass_aspects`` — the aspect names that *answered* in each pass, aligned
@@ -7232,7 +7268,7 @@ def consensus_findings(
     for idx, f in tagged:
         for head, seen in clusters:
             if _same_defect(head, f):
-                _merge_evidence(head, f, prefer_richer=True)
+                _merge_evidence(head, f)
                 seen.add(idx)
                 break
         else:
@@ -7415,7 +7451,7 @@ def union_finding_groups(
 
     Returns ``(pool, n_new)`` where ``n_new`` is how many incoming findings
     started a group that was not already in ``existing``. Duplicate evidence
-    is merged onto the surviving group (richer verification/suggestion wins)
+    is merged onto the surviving group (see ``_merge_evidence``)
     rather than dropped, matching consensus.
 
     This is the marginal-yield signal until-dry stopping keys on: a wave that
@@ -7430,7 +7466,7 @@ def union_finding_groups(
             pool.append(incoming_f)
             n_new += 1
         else:
-            _merge_evidence(match, incoming_f, prefer_richer=True)
+            _merge_evidence(match, incoming_f)
     return pool, n_new
 
 
@@ -7476,7 +7512,8 @@ def same_defect(a: Mapping[str, object], b: Mapping[str, object]) -> bool:
     - Reference the same file
     - Are within ``DEDUP_LINE_WINDOW`` lines of each other
       (or both have no line number)
-    - Share enough content words (minimum overlap and similarity thresholds)
+    - Share enough content words: ``DEDUP_SIMILARITY`` when at most
+      ``DEDUP_NEAR_LINES`` apart, ``DEDUP_FAR_SIMILARITY`` otherwise
 
     Returns ``True`` only when the findings describe the same underlying bug or
     issue, not merely similar ones. False positives (marking different defects as

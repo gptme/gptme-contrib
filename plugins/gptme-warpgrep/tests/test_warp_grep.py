@@ -1278,6 +1278,131 @@ class TestLocalProvider:
             ("after.py", "after"),
         ]
 
+    @pytest.mark.parametrize("pattern", ["ranged", "pairs", "groups"])
+    def test_search_finish_large_comma_lists_split_by_ranges(self, tmp_path, pattern):
+        """A ranged entry ends every literal name, so long runs of them are fine."""
+        count = 34 if pattern == "ranged" else 66
+        names = [f"f{i:02}.py" for i in range(count)]
+        for name in names:
+            (tmp_path / name).write_text("".join(f"{name} {n}\n" for n in range(25)))
+        if pattern == "ranged":
+            ranged = set(names)
+        elif pattern == "pairs":
+            ranged = set(names[1::2])  # unranged,ranged,unranged,ranged,...
+        else:
+            ranged = set(names[31::32])  # 31 unranged then one ranged: 32 per group
+        run = ",".join(f"{n}:1-20" if n in ranged else n for n in names)
+        response = f"<tool_call>finish {run}</tool_call>"
+        ambiguities = parse_tool_calls(response)[0].arguments.get("ambiguities", [])
+        # Candidates are probed (none exists), not withheld behind the size limit.
+        assert all("overflow_entries" not in a for a in ambiguities)
+        assert bool(ambiguities) == (pattern != "ranged")
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api", return_value=response
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        lines = {n: 20 if n in ranged else 25 for n in names}
+        assert [(f.path, f.content.strip()) for f in files] == [
+            (n, "\n".join(f"{n} {i}" for i in range(lines[n]))) for n in names
+        ]
+
+    @pytest.mark.parametrize("size", [32, 33])
+    def test_search_finish_bounds_comma_names_between_ranges(self, tmp_path, size):
+        """Only a segment that could form one name is counted and withheld."""
+        names = [f"f{i:02}" for i in range(size)]
+        segment = ",".join(names[:-1]) + f",{names[-1]}:1"
+        for name in names:
+            (tmp_path / name).write_text(f"{name} content\n")
+        (tmp_path / "head.py").write_text("head\n")
+        (tmp_path / "tail.py").write_text("tail\n")
+        (tmp_path / "f00,f01").write_text("literal\n")
+        response = f"<tool_call>finish head.py:1,{segment},tail.py:1</tool_call>"
+        ambiguities = parse_tool_calls(response)[0].arguments["ambiguities"]
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api", return_value=response
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        if size == 32:
+            assert all("overflow_entries" not in a for a in ambiguities)
+            assert files[0].path == "f00,f01"
+            assert "is either a comma-separated file list" in files[0].content
+            # f00 and f01 are the ambiguous alternatives; every other file stays.
+            assert [(f.path, f.content.strip()) for f in files[1:]] == [
+                ("head.py", "head"),
+                *[(n, f"{n} content") for n in names[2:]],
+                ("tail.py", "tail"),
+            ]
+        else:
+            assert [a["literals"] for a in ambiguities] == [[]]
+            assert files[0].content.startswith("# Ambiguous finish entry")
+            assert "too many" in files[0].content
+            assert files[0].path == segment
+            assert [(f.path, f.content.strip()) for f in files[1:]] == [
+                ("head.py", "head"),
+                ("tail.py", "tail"),
+            ]
+
+    def test_search_finish_comma_flood_withholds_only_its_segment(self, tmp_path):
+        """The literal-name limit also stops at the ranged entries around it."""
+        for name in ("head.py", "a", "b.py", "tail.py"):
+            (tmp_path / name).write_text(f"{name} content\n")
+        flood = f"a{',' * 3000}b.py:1"
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish head.py:1,{flood},tail.py:1</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert files[0].path == flood
+        assert files[0].content.startswith("# Ambiguous finish entry: too many")
+        assert [(f.path, f.content.strip()) for f in files[1:]] == [
+            ("head.py", "head.py content"),
+            ("tail.py", "tail.py content"),
+        ]
+
+    def test_search_finish_large_ranged_list_with_literal_span(self, tmp_path):
+        names = [f"f{i:02}.py" for i in range(34)]
+        for name in names:
+            (tmp_path / name).write_text(f"{name} content\n")
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src/a").write_text("a-list\n")
+        (tmp_path / "src/a,b.py").write_text("literal\n")
+        (tmp_path / "b.py").write_text("unrelated root b\n")
+        run = ",".join(f"{n}:1" for n in names[:17])
+        run += ",src/a,b.py:1,"
+        run += ",".join(f"{n}:1" for n in names[17:])
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {run}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert files[0].path == "src/a,b.py"
+        assert files[0].content.startswith("# Ambiguous finish entry")
+        assert [(f.path, f.content.strip()) for f in files[1:]] == [
+            (n, f"{n} content") for n in names
+        ]
+
+    @pytest.mark.parametrize("ranges", ["1-2", "1,2", "1, 3"])
+    def test_search_finish_large_ranged_list_with_comma_ending_literal(
+        self, tmp_path, ranges
+    ):
+        names = [f"f{i:02}.py" for i in range(34)]
+        for name in (*names, "a", "b", "2", "3"):
+            (tmp_path / name).write_text(f"{name} content\n")
+        (tmp_path / "a,b,").write_text("literal\n")
+        run = ",".join(f"{n}:1" for n in names[:17])
+        run += f",a,b,:{ranges},"
+        run += ",".join(f"{n}:1" for n in names[17:])
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            return_value=f"<tool_call>finish {run}</tool_call>",
+        ):
+            files = warp_grep_search("find code", repo_root=tmp_path, api_key="test")
+        assert files[0].path == "a,b,"
+        assert files[0].content.startswith("# Ambiguous finish entry")
+        assert [(f.path, f.content.strip()) for f in files[1:]] == [
+            (n, f"{n} content") for n in names
+        ]
+
     @pytest.mark.parametrize("style", ["boundary", "spaces", "quoted", "ranges"])
     def test_search_finish_large_explicit_selections(self, tmp_path, style):
         count = 32 if style == "boundary" else 40

@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import json
 import os
+import sqlite3
 import sys
 from collections.abc import Callable
 
@@ -279,10 +280,7 @@ def cmd_queue_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_queue_ingest(args: argparse.Namespace) -> int:
-    import json as _json
-
     db_path = args.db or get_db_path()
-    payload = _json.loads(args.payload) if args.payload else None
     with CoordinationDB(db_path) as db:
         queue = EventQueue(db)
         event = queue.ingest(
@@ -294,7 +292,7 @@ def cmd_queue_ingest(args: argparse.Namespace) -> int:
             number=args.number,
             title=args.title,
             url=args.url,
-            payload=payload,
+            payload=args.payload,
             priority=args.priority,
             dedup_window_minutes=args.dedup_window,
         )
@@ -484,6 +482,22 @@ def _positive_minutes(value: str) -> int:
     return minutes
 
 
+def _non_empty(value: str) -> str:
+    """Refuse a blank ID: an unset shell variable would claim the key "" for everyone."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
+def _json_text(value: str) -> object:
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"is not valid JSON: {exc}") from None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gptme-coordination",
@@ -494,13 +508,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     # work-submit
     p = sub.add_parser("work-submit", help="Submit a task as available")
-    p.add_argument("task_id")
+    p.add_argument("task_id", type=_non_empty)
     p.add_argument("--metadata", help="Optional metadata")
 
     # work-claim
     p = sub.add_parser("work-claim", help="Claim a task")
-    p.add_argument("agent_id")
-    p.add_argument("task_id")
+    p.add_argument("agent_id", type=_non_empty)
+    p.add_argument("task_id", type=_non_empty)
     p.add_argument(
         "--ttl",
         type=_positive_minutes,
@@ -510,41 +524,47 @@ def build_parser() -> argparse.ArgumentParser:
 
     # work-complete
     p = sub.add_parser("work-complete", help="Mark task complete")
-    p.add_argument("agent_id")
-    p.add_argument("task_id")
+    p.add_argument("agent_id", type=_non_empty)
+    p.add_argument("task_id", type=_non_empty)
     p.add_argument("--result", help="Optional result text")
 
     # work-abandon
     p = sub.add_parser("work-abandon", help="Abandon a task claim")
-    p.add_argument("agent_id")
-    p.add_argument("task_id")
+    p.add_argument("agent_id", type=_non_empty)
+    p.add_argument("task_id", type=_non_empty)
     p.add_argument("--reason", help="Optional reason")
 
     # work-list
     p = sub.add_parser("work-list", help="List work items")
-    p.add_argument("--agent", help="Filter by agent ID")
+    p.add_argument("--agent", type=_non_empty, help="Filter by agent ID")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--available", action="store_true")
     g.add_argument("--claimed", action="store_true")
 
     # inbox
     p = sub.add_parser("inbox", help="Read messages")
-    p.add_argument("agent_id")
+    p.add_argument("agent_id", type=_non_empty)
 
     # send
     p = sub.add_parser("send", help="Send a message")
-    p.add_argument("agent_id", help="Sender ID")
+    p.add_argument("agent_id", type=_non_empty, help="Sender ID")
     p.add_argument("body")
-    p.add_argument("--to", dest="to", help="Recipient agent ID (omit = broadcast)")
+    p.add_argument(
+        "--to", dest="to", type=_non_empty, help="Recipient agent ID (omit = broadcast)"
+    )
     p.add_argument("--channel", default="general")
 
     # announce
     p = sub.add_parser("announce", help="Announce presence")
-    p.add_argument("agent_id")
+    p.add_argument("agent_id", type=_non_empty)
 
     # fact-publish
     p = sub.add_parser("fact-publish", help="Publish a fact to the shared fact bus")
-    p.add_argument("fact_key", help="Fact key (e.g. cascade:supply-verdict:2026-07-25)")
+    p.add_argument(
+        "fact_key",
+        type=_non_empty,
+        help="Fact key (e.g. cascade:supply-verdict:2026-07-25)",
+    )
     p.add_argument("value", help="Fact value (plain text)")
     p.add_argument("--session", help="Publishing session ID (for attribution)")
     p.add_argument(
@@ -556,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # fact-query
     p = sub.add_parser("fact-query", help="Query a fact from the shared fact bus")
-    p.add_argument("fact_key", help="Fact key to look up")
+    p.add_argument("fact_key", type=_non_empty, help="Fact key to look up")
 
     # fact-list
     p = sub.add_parser("fact-list", help="List non-expired facts")
@@ -616,13 +636,15 @@ def build_parser() -> argparse.ArgumentParser:
         "trigger_type", help="Event trigger type (e.g. pr_update, ci_failure_pr)"
     )
     p.add_argument("source", help="Event source (e.g. github, systemd)")
-    p.add_argument("thread_key", help="Dedup key (e.g. gptme/gptme:2949)")
+    p.add_argument(
+        "thread_key", type=_non_empty, help="Dedup key (e.g. gptme/gptme:2949)"
+    )
     p.add_argument("--external-id", help="External ID (e.g. GitHub notification ID)")
     p.add_argument("--repo", help="Repository (owner/repo)")
     p.add_argument("--number", type=int, help="Issue/PR number")
     p.add_argument("--title", help="Event title")
     p.add_argument("--url", help="Event URL")
-    p.add_argument("--payload", help="JSON payload string")
+    p.add_argument("--payload", type=_json_text, help="JSON payload string")
     p.add_argument(
         "--priority", type=int, help="Override priority (default: from trigger type)"
     )
@@ -677,7 +699,21 @@ def main(argv: list[str] | None = None) -> int:
     if handler is None:
         print(f"Unknown command: {args.command}", file=sys.stderr)
         return 1
-    return handler(args)
+    try:
+        return handler(args)
+    except (
+        FileExistsError,
+        FileNotFoundError,
+        NotADirectoryError,
+        PermissionError,
+        sqlite3.DatabaseError,
+    ) as exc:
+        # Exit 2, as work-claim does: 1 is an answer ("no active claim", "no fact").
+        db_path = args.db or get_db_path()
+        _print_stderr_best_effort(
+            f"error: cannot use the coordination DB {db_path}: {exc}"
+        )
+        return 2
 
 
 if __name__ == "__main__":

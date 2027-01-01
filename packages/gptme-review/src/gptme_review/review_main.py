@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import cast
 
-from gptme_review import lifecycle, marker_store
+from gptme_review import lifecycle, marker_store, non_coverage
 from gptme_review.shard import Shard
 from gptme_review.suppressions import merge_suppressions
 from gptme_review.sweep_outcome import (
@@ -494,6 +494,11 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
             f"{', '.join(str(r) for r in planned_reviewers)}"
         )
 
+    started = datetime.now(UTC)
+    # Every outcome from here on answers the review requests made before it, also
+    # "unreviewable". Left unserved, such a request bypasses the sweep's
+    # quarantine and the same head is attempted again every pass.
+    served_through = started.isoformat().replace("+00:00", "Z")
     diff_proc = _io.run(["gh", "pr", "diff", str(args.number), "--repo", args.repo])
     diff = diff_proc.stdout if diff_proc.returncode == 0 else ""
     if not diff.strip():
@@ -523,7 +528,12 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
                 )
             else:
                 _io.record_unreviewable(
-                    args.repo, args.number, head_sha, existing, state, stderr_text
+                    args.repo,
+                    args.number,
+                    head_sha,
+                    existing,
+                    {**state, "served_through": served_through},
+                    stderr_text,
                 )
             # Marker first: failure_reason takes the last stderr line, which
             # must stay the diagnostic.
@@ -595,7 +605,7 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
                 args.number,
                 head_sha,
                 existing,
-                state,
+                {**state, "served_through": served_through},
                 oversize_detail,
                 reason="diff_too_large",
             )
@@ -721,7 +731,6 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
     )
 
     agent_checkout_lock = None
-    started = datetime.now(UTC)
     # `usage` doubles as the metadata channel from the llm engine (it carries
     # the change description). The agent engine produces neither, and an empty
     # dict is the honest representation of that.
@@ -1425,6 +1434,7 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
             for k, v in state.items()
             if k not in ("sha", "score", "submodule_only")
         }
+        marker_state_without_verdict["served_through"] = served_through
         if args.dry_run:
             print(
                 f"would record {args.repo}#{args.number} as unreviewable at "
@@ -1438,7 +1448,7 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
                 existing,
                 marker_state_without_verdict,
                 detail,
-                reason="summary_non_coverage",
+                reason=non_coverage.NON_COVERAGE_REASON,
             )
         print(f"error: {detail}", file=sys.stderr)
         return 2
@@ -1663,7 +1673,7 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
     # not the summary comment's mutable ``updated_at`` and not completion time.
     # A request posted while the model is already running therefore remains
     # pending for the next sweep instead of being swallowed by the final PATCH.
-    marker_state_out["served_through"] = started.isoformat().replace("+00:00", "Z")
+    marker_state_out["served_through"] = served_through
     if args.outage_single_pass:
         marker_state_out["outage_single_pass"] = True
     # Additive provenance so the precision ledger can stratify by model and

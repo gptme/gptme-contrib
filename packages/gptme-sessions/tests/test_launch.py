@@ -23,7 +23,9 @@ from gptme_sessions.launch import (
     LAUNCH_CHILD_HARNESS_ENV,
     LAUNCH_ID_ENV,
     LAUNCH_LEDGER_ENV,
+    CommandMetadata,
     _unwrap_nested_launch,
+    _unwrap_with_overrides as _unwrap_nested_launch_with_flags,
     detect_caller,
     inspect_command,
     read_launch_events,
@@ -908,3 +910,400 @@ def test_ctrl_c_still_ends_a_child_that_does_not_handle_it(tmp_path: Path) -> No
     code, end = _ctrl_c_in_terminal(tmp_path, child)
     assert code == 130
     assert (end["status"], end["error"]) == ("signaled", "SIGINT")
+
+
+_UUID = "11111111-2222-3333-4444-555555555555"
+
+
+@pytest.mark.parametrize(
+    ("argv", "harness", "sid", "persistence_off", "host"),
+    [
+        (["ssh", "gordon", "claude", "-p", "hi"], "claude-code", None, False, "gordon"),
+        (
+            ["ssh", "-p", "2222", "-i", "k", "me@gordon", "claude", "--session-id", _UUID],
+            "claude-code",
+            _UUID,
+            False,
+            "gordon",
+        ),
+        (
+            ["ssh", "-p2222", "-tt", "gordon", "codex", "exec", "--ephemeral", "x"],
+            "codex",
+            None,
+            True,
+            "gordon",
+        ),
+        (
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "gordon",
+                "claude -p 'hi there' --no-session-persistence",
+            ],
+            "claude-code",
+            None,
+            True,
+            "gordon",
+        ),
+        (
+            ["/usr/bin/ssh", "-l", "bob", "gordon", "gptme", "--name", "n1"],
+            "gptme",
+            None,
+            False,
+            "gordon",
+        ),
+    ],
+)
+def test_inspect_command_reads_the_remote_agent_behind_ssh(
+    argv: list[str], harness: str, sid: str | None, persistence_off: bool, host: str
+) -> None:
+    meta = inspect_command(argv)
+    assert meta.child_harness == harness
+    assert meta.persistence_off is persistence_off
+    assert meta.target_host == host
+    if sid:
+        assert meta.child_session_id == sid
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["ssh", "gordon"],
+        ["ssh", "gordon", "ls", "-la"],
+        ["ssh", "gordon", "echo claude"],  # a word in a command is not a launch
+        ["ssh", "-p"],
+        ["ssh", "gordon", "cd /x && claude -p hi"],  # not read: documented blind spot
+        ["scp", "claude", "gordon:"],
+    ],
+)
+def test_inspect_command_ignores_ssh_that_does_not_start_an_agent(argv: list[str]) -> None:
+    meta = inspect_command(argv)
+    assert meta.child_harness is None
+    assert meta.target_host is None
+
+
+def test_launch_through_ssh_records_the_target_host(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh_stub = _make_stub_bin(bin_dir, "ssh")
+    rc = run_launch(
+        [str(ssh_stub), "gordon", "claude", "-p", "SECRET_PROMPT", "--session-id", _UUID],
+        ledger_path=ledger,
+        env={"PATH": os.environ.get("PATH", "")},
+    )
+    assert rc == 0
+    events = read_launch_events(ledger)
+    assert [e["event"] for e in events] == ["start", "end"]
+    assert events[0]["host"] == "gordon"
+    assert events[0]["child_harness"] == "claude-code"
+    assert events[0]["child_session_id"] == _UUID
+    assert "SECRET_PROMPT" not in ledger.read_text(encoding="utf-8")
+
+
+def test_only_agents_runs_other_commands_without_a_row(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh_stub = _make_stub_bin(bin_dir, "ssh", "#!/bin/sh\nexit 5\n")
+    env = {"PATH": os.environ.get("PATH", "")}
+    assert run_launch(["sh", "-c", "exit 3"], ledger_path=ledger, only_agents=True, env=env) == 3
+    assert (
+        run_launch([str(ssh_stub), "gordon", "ls"], ledger_path=ledger, only_agents=True, env=env)
+        == 5
+    )
+    assert not ledger.exists()
+
+
+def test_only_agents_still_records_an_agent_and_an_explicit_child_harness(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    claude_stub = _make_stub_bin(bin_dir, "claude")
+    env = {"PATH": os.environ.get("PATH", "")}
+    assert (
+        run_launch([str(claude_stub), "-p", "x"], ledger_path=ledger, only_agents=True, env=env)
+        == 0
+    )
+    assert (
+        run_launch(
+            ["sh", "-c", "exit 0"],
+            ledger_path=ledger,
+            only_agents=True,
+            child_harness="codex",
+            env=env,
+        )
+        == 0
+    )
+    starts = [e for e in read_launch_events(ledger) if e["event"] == "start"]
+    assert [e["child_harness"] for e in starts] == ["claude-code", "codex"]
+
+
+def test_cli_only_agents_keeps_exit_code_and_writes_nothing(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "gptme_sessions",
+            "launch",
+            "--ledger",
+            str(ledger),
+            "--only-agents",
+            "--",
+            sys.executable,
+            "-c",
+            "raise SystemExit(4)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 4, proc.stderr
+    assert not ledger.exists()
+
+
+def test_nested_wrapper_reads_only_agents_as_its_own_flag() -> None:
+    inner, overrides = _unwrap_nested_launch_with_flags(
+        ["gptme-sessions", "launch", "--only-agents", "--", "sh", "-c", "true"]
+    )
+    assert inner == ("sh", "-c", "true")
+    assert overrides == {"only_agents": True}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["ssh", "2001:db8::1", "claude", "-p", "x"],
+        ["ssh", "me@fe80::1%eth0", "claude", "-p", "x"],
+        ["ssh", "ssh://gordon:22", "claude", "-p", "x"],
+    ],
+)
+def test_ssh_destination_that_is_not_a_plain_name_still_counts_as_an_agent(argv: list[str]) -> None:
+    meta = inspect_command(argv)
+    assert meta.child_harness == "claude-code"
+    assert meta.target_host is None  # no free text in the ledger
+
+
+def test_outer_wrapper_honors_an_inner_only_agents(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    exe = _make_stub_bin(
+        tmp_path, "gptme-sessions", f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n'
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "gptme_sessions",
+            "launch",
+            "--ledger",
+            str(ledger),
+            "--",
+            str(exe),
+            "launch",
+            "--only-agents",
+            "--",
+            sys.executable,
+            "-c",
+            "raise SystemExit(6)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 6, proc.stderr
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("only_agents", [False, True])
+@pytest.mark.parametrize("ssh_options", [["-P", "work"], ["-Pwork"], ["-vP", "work"]])
+def test_ssh_tag_option_records_the_agent(
+    tmp_path: Path, only_agents: bool, ssh_options: list[str]
+) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    ssh = _make_stub_bin(tmp_path, "ssh")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "gptme_sessions",
+            "launch",
+            "--ledger",
+            str(ledger),
+            *(["--only-agents"] if only_agents else []),
+            "--",
+            str(ssh),
+            *ssh_options,
+            "gordon",
+            "claude",
+            "-p",
+            "hi",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    events = read_launch_events(ledger)
+    assert [event["event"] for event in events] == ["start", "end"]
+    assert events[0]["host"] == "gordon"
+    assert events[0]["child_harness"] == "claude-code"
+
+
+@pytest.mark.parametrize("only_agents", [False, True])
+def test_nested_cli_sigterm_halves_grace_and_reaps_ignoring_child(
+    tmp_path: Path, only_agents: bool
+) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    ready = tmp_path / "ready.json"
+    shim = _make_stub_bin(
+        tmp_path, "gptme-sessions", f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n'
+    )
+    child_code = (
+        "import json, os, pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"pathlib.Path({str(ready)!r}).write_text(json.dumps([os.getpid(), "
+        "os.environ['GPTME_SESSIONS_LAUNCH_GRACE_S']]))\n"
+        "time.sleep(120)\n"
+    )
+    wrapper = subprocess.Popen(
+        [
+            str(shim),
+            "launch",
+            "--",
+            str(shim),
+            "launch",
+            *(["--only-agents"] if only_agents else []),
+            "--",
+            sys.executable,
+            "-c",
+            child_code,
+        ],
+        env={
+            **os.environ,
+            LAUNCH_LEDGER_ENV: str(ledger),
+            "GPTME_SESSIONS_LAUNCH_GRACE_S": "2",
+        },
+    )
+    child = None
+    try:
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+        child, grace = json.loads(ready.read_text())
+        # Both wrappers must halve the inherited grace, with or without a ledger.
+        assert float(grace) == 0.5
+        wrapper.send_signal(signal.SIGTERM)
+        assert wrapper.wait(timeout=20) == 143
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+        if only_agents:
+            assert not ledger.exists()
+        else:
+            assert [event["event"] for event in read_launch_events(ledger)] == ["start", "end"]
+    finally:
+        # Also clean up on the pre-fix failure, which can orphan the ignoring child.
+        if wrapper.poll() is None:
+            wrapper.terminate()
+            wrapper.wait(timeout=20)
+        if child is not None:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        ["nohup"],
+        ["/usr/bin/nohup", "--"],
+        ["env", "A=1", "B=x y"],
+        ["env", "-i", "-u", "HOME", "-uPATH", "--chdir=/tmp", "A=1"],
+        ["env", "-C", "/tmp", "--unset", "HOME", "--", "A=1"],
+        ["timeout", "5"],
+        ["timeout", "-k", "3", "-sINT", "--foreground", "5m"],
+        ["timeout", "--kill-after", "3", "--signal=INT", "-v", "5"],
+        ["nice"],
+        ["nice", "-n", "5"],
+        ["nice", "-n5"],
+        ["nice", "-10"],
+        ["nice", "--adjustment", "5"],
+        ["setsid"],
+        ["setsid", "-fw"],
+        ["nohup", "env", "A=1", "timeout", "5", "nice"],
+    ],
+)
+def test_inspect_command_looks_behind_prefix_commands(prefix: list[str]) -> None:
+    meta = inspect_command(
+        [*prefix, "claude", "-p", "hi", "--session-id", _UUID, "--no-session-persistence"]
+    )
+    assert meta.child_harness == "claude-code"
+    assert meta.child_session_id == _UUID
+    assert meta.persistence_off is True
+    assert meta.target_host is None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["nohup"],
+        ["nohup", "ls", "claude"],
+        ["env"],
+        ["env", "claude=1"],
+        ["env", "-u", "claude"],
+        ["env", "-S", "claude -p hi"],  # not read: holds a command line of its own
+        ["timeout", "claude"],  # the duration, not the command
+        ["timeout", "-s", "claude", "5", "ls"],
+        ["nice", "-n", "claude", "ls"],
+    ],
+)
+def test_inspect_command_ignores_prefix_commands_that_start_no_agent(argv: list[str]) -> None:
+    assert inspect_command(argv) == CommandMetadata()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["timeout", "5", "ssh", "-p", "22", "gordon", "claude", "-p", "hi"],
+        ["ssh", "gordon", "nohup", "claude", "-p", "hi"],
+    ],
+)
+def test_prefix_command_and_ssh_work_together(argv: list[str]) -> None:
+    meta = inspect_command(argv)
+    assert (meta.child_harness, meta.target_host) == ("claude-code", "gordon")
+
+
+def test_only_agents_records_an_agent_behind_a_prefix_command(tmp_path: Path) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    stub = _make_stub_bin(tmp_path, "claude")
+    cmd = ["env", "TOKEN=SECRET_VALUE", str(stub), "-p", "SECRET_PROMPT"]
+    assert run_launch(cmd, ledger_path=ledger, only_agents=True) == 0
+    assert [(e["event"], e["child_harness"]) for e in read_launch_events(ledger)] == [
+        ("start", "claude-code"),
+        ("end", "claude-code"),
+    ]
+    assert "SECRET" not in ledger.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("only_agents", [True, False])
+def test_wrapper_behind_a_prefix_command_records_the_agent_once(
+    tmp_path: Path, only_agents: bool
+) -> None:
+    """The inner ``gptme-sessions launch`` names the agent, the outer one doesn't."""
+    ledger = tmp_path / "launches.jsonl"
+    stub = _make_stub_bin(tmp_path, "claude")
+    inner = _make_stub_bin(
+        tmp_path,
+        "gptme-sessions",
+        f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n',
+    )
+    cmd = ["env", "A=1", str(inner), "launch", "--ledger", str(ledger), "--", str(stub), "-p", "x"]
+    assert run_launch(cmd, ledger_path=ledger, only_agents=only_agents) == 0
+    events = read_launch_events(ledger)
+    agents = [(e["event"], e["child_harness"]) for e in events if e["child_harness"]]
+    assert agents == [("start", "claude-code"), ("end", "claude-code")]
+    # Without --only-agents every wrapped command has its own two rows.
+    assert len(events) == (2 if only_agents else 4)

@@ -1117,13 +1117,30 @@ _MERGE_CONFLICT_ARM = """
 ```bash
 # Check the PR and its conflict status
 gh pr view {number} --repo {repo}
-gh pr view {number} --repo {repo} --json mergeable,mergeStateStatus,headRefName
+gh pr view {number} --repo {repo} --json mergeable,mergeStateStatus,headRefName,baseRefName
 
 # Check what files conflict
 # (will need to clone/worktree and attempt rebase to see actual conflicts)
 ```
 
-To resolve: create a worktree, rebase onto master, resolve conflicts, force-push.
+To resolve: create a worktree, rebase onto its base branch (BASE), resolve
+conflicts, run the checks below, force-push.
+
+Git runs no pre-commit hook during a rebase; do not assume the repo's pre-push
+hook runs the checks either. A rebased branch can fail Lint without a conflict
+in sight (two sides that together push a file over its size limit).
+For repos with `.pre-commit-config.yaml` and `prek` installed, run in the worktree
+before pushing (replace BASE with the PR's base branch):
+
+```bash
+prek run --from-ref origin/BASE --to-ref HEAD
+```
+
+If only `pre-commit` is installed, use it in place of `prek`.
+Without that config or either runner, follow the repo's documented
+lint/test commands instead. Do not install a hook runner just for this instruction
+or treat a missing runner/config as a lint failure. Fix actual check failures before pushing.
+If the rebase changed a lockfile, install from it before you trust a test result.
 """
 
 _GREPTILE_CONVERGENCE_ADJUDICATION_ARM = """

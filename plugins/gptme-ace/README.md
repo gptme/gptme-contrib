@@ -55,8 +55,8 @@ Inside a gptme-contrib checkout it is a uv workspace member
 (`uv sync --all-packages`).
 
 The package registers a `gptme.plugins` entry point (`gptme_ace`). Enabling it
-in gptme adds an `ace` tool whose only effect is to put usage instructions for
-the pipeline into the system prompt — it does not replace gptme's lesson
+in gptme adds an `ace` tool whose only effect is to put short usage instructions
+for the commands into the system prompt — it does not replace gptme's lesson
 matcher on its own.
 
 ## Quickstart
@@ -112,6 +112,13 @@ use.
 > API above directly.
 
 ## Curation pipeline
+
+> **Not connected end to end.** Two links are missing if you only use the
+> commands. The generator reads text logs with `<think>` and `<system>` blocks,
+> not gptme's `conversation.jsonl`. And no command puts insights into the storage
+> that the curator reads: do that from Python with
+> `InsightStorage().store_raw_insight(...)` or `store_refined_insight(...)`.
+> Reviewing and applying deltas works on its own.
 
 Each stage is a Click CLI run with `python -m gptme_ace.<module>`. LLM stages
 need `ANTHROPIC_API_KEY`; the model defaults to gptme's configured Anthropic

@@ -16,6 +16,10 @@ from pathlib import Path
 import click
 import yaml
 
+#: Seconds without data before git gives up on an HTTP origin; by default it never
+#: does. Killing git from here instead would leave its network helper running.
+FETCH_STALL_SECONDS = 60
+
 
 def validate_lesson(lesson_path: Path) -> tuple[bool, list[str]]:
     """
@@ -272,7 +276,17 @@ def create_lesson_pr(
         # would be published along with the lesson.
         base_ref = "refs/remotes/origin/master"
         subprocess.run(
-            ["git", "fetch", "--quiet", "origin", f"+refs/heads/master:{base_ref}"],
+            [
+                "git",
+                "-c",
+                "http.lowSpeedLimit=1",
+                "-c",
+                f"http.lowSpeedTime={FETCH_STALL_SECONDS}",
+                "fetch",
+                "--quiet",
+                "origin",
+                f"+refs/heads/master:{base_ref}",
+            ],
             check=True,
             cwd=repo_root,
         )

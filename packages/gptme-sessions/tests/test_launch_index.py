@@ -486,7 +486,7 @@ def test_index_of_the_previous_version_gains_the_table(home: Path) -> None:
     path = session_index.default_index_path()
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("DROP TABLE launches")
-        conn.execute("UPDATE meta SET value = '21' WHERE key = 'version'")
+        conn.execute("UPDATE meta SET value = '22' WHERE key = 'version'")
         conn.execute("UPDATE sessions SET parent_session_id = NULL, parent_reason = NULL")
         conn.commit()
     # Served read-only until upgraded: the command says so instead of failing in SQL.
@@ -832,16 +832,16 @@ def test_interrupted_upgrade_does_not_report_no_launches(home: Path) -> None:
     _index(home)
     with closing(sqlite3.connect(session_index.default_index_path())) as conn:
         conn.execute("DROP TABLE launches")
-        conn.execute("UPDATE meta SET value = '21' WHERE key = 'version'")
+        conn.execute("UPDATE meta SET value = '22' WHERE key = 'version'")
         conn.commit()
         index_upgrade.begin(conn)
         assert launch_index.has_table(conn)
-        assert session_index._stored_version(conn) == 21
+        assert session_index._stored_version(conn) == 22
     result = _cli(home, "launches")
     assert result.exit_code != 0 and "run 'gptme-sessions index'" in result.output
     # Schema is physical SQL introspection, not a promise of completed CLI migration.
     schema = _cli(home, "schema")
-    assert schema.exit_code == 0 and "version 21" in schema.output
+    assert schema.exit_code == 0 and "version 22" in schema.output
     assert "launches" in [table["table"] for table in session_index.describe(allow_older=True)]
     _index(home)
     assert [row["state"] for row in _launches(home)] == ["linked"]
@@ -958,7 +958,7 @@ def test_interrupted_launch_table_creation_rolls_back_upgrade(home: Path) -> Non
     path = session_index.default_index_path()
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("DROP TABLE launches")
-        conn.execute("UPDATE meta SET value = '21' WHERE key = 'version'")
+        conn.execute("UPDATE meta SET value = '22' WHERE key = 'version'")
         conn.commit()
 
         def deny_table(action, name, *_):
@@ -971,7 +971,7 @@ def test_interrupted_launch_table_creation_rolls_back_upgrade(home: Path) -> Non
             index_upgrade.begin(conn)
     with closing(sqlite3.connect(path)) as conn:
         assert not launch_index.has_table(conn)
-        assert session_index._stored_version(conn) == 21
+        assert session_index._stored_version(conn) == 22
     stats = _index(home)
     assert stats["indexed"] == 0 and stats["launches"] == 1
     assert _launches(home)[0]["transcript_session_id"] == CHILD

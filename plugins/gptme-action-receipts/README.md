@@ -73,9 +73,14 @@ Each tool call appends one line to `$XDG_DATA_HOME/gptme/receipts.jsonl`
   payload. Receipts written before it existed have no `denied` field and still
   verify (each line is hashed on its own; there is no chain).
 
+- `session_id` is the conversation name in the terminal (`gptme --name` resumes
+  it) and the session ID on the server. Receipts of terminal
+  sessions written by older versions say `unknown`.
+
 - `target` is the first 512 characters of the tool content (e.g. the shell
   command). For file-writing tools (`save`, `append`, `patch`,
-  `patch_anchored`, `morph`) it is the **file path**, not the file body.
+  `patch_anchored`, `patch_many`, `morph`) it is the **file path** (or paths), not
+  the file body.
 - `receipt_hash` is a deterministic SHA-256 over the other fields. It detects
   accidental corruption of a line; it is **not** tamper-proof — anyone who can
   write the ledger can rewrite a line and recompute the hash.
@@ -157,8 +162,8 @@ warn → block transition and log interpretation in detail.
 |---|---|---|
 | `GPTME_RECEIPTS_LEDGER` | `$XDG_DATA_HOME/gptme/receipts.jsonl` | Ledger path override |
 | `GPTME_SCOPE_MANIFEST` | `~/.config/gptme/scope.yaml` | Scope manifest path override |
-| `GPTME_SESSION_ID` | `unknown` | Session ID fallback when gptme doesn't provide one |
-| `GPTME_MODEL` | `unknown` | Model attribution; falls back to `CC_MODEL` |
+| `GPTME_SESSION_ID` | conversation name | Session ID where gptme has none of its own (the terminal) |
+| `GPTME_MODEL` | the active model | Model attribution override; `CC_MODEL` is used if neither is known |
 
 ## Limitations
 

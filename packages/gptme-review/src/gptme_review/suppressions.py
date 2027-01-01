@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 from gptme_review.core import finding_fingerprint, matches_entry
-from gptme_review.sweep import TRUSTED_ASSOCIATIONS
+from gptme_review.sweep import TRUSTED_ASSOCIATIONS, TrustedAccount, is_trusted_author
 
 
 def merge_suppressions(
@@ -175,16 +175,18 @@ def is_trusted_replier(
     *,
     is_reviewer: Callable[[Mapping[str, object]], bool],
     trusted_associations: Collection[str] = TRUSTED_ASSOCIATIONS,
+    trusted_accounts: Collection[TrustedAccount] = (),
 ) -> bool:
     """Whether *comment* may settle a finding: the reviewer or a trusted author.
 
     The one rule behind both a rejecting reply and a disposition stamp, so the
     two cannot drift apart. *trusted_associations* is the host's set (the same
     one it uses to let a commenter trigger a review), defaulting to the shared
-    constant.
+    constant. *trusted_accounts* adds people trusted by login and id (see
+    :class:`~gptme_review.sweep.TrustedAccount`).
     """
-    return is_reviewer(comment) or (
-        str(comment.get("author_association") or "") in trusted_associations
+    return is_reviewer(comment) or is_trusted_author(
+        comment, trusted_associations, trusted_accounts
     )
 
 
@@ -194,6 +196,7 @@ def trusted_reply_bodies(
     is_reviewer: Callable[[Mapping[str, object]], bool],
     is_machine: Callable[[str], bool],
     trusted_associations: Collection[str] = TRUSTED_ASSOCIATIONS,
+    trusted_accounts: Collection[TrustedAccount] = (),
 ) -> dict[int, list[str]]:
     """``{root comment id: reply bodies}``, counting only trusted repliers.
 
@@ -220,7 +223,10 @@ def trusted_reply_bodies(
         if not isinstance(parent, int) or is_machine(body):
             continue
         if is_trusted_replier(
-            c, is_reviewer=is_reviewer, trusted_associations=trusted_associations
+            c,
+            is_reviewer=is_reviewer,
+            trusted_associations=trusted_associations,
+            trusted_accounts=trusted_accounts,
         ):
             replies.setdefault(parent, []).append(body)
     return replies

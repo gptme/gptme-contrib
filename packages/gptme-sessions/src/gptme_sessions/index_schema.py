@@ -11,7 +11,7 @@ def describe(
     path: Path | None = None, samples: int = 2, *, allow_older: bool = False
 ) -> list[dict[str, Any]]:
     """Tables, columns, row counts and sample rows, for writing queries."""
-    from . import session_index
+    from . import launch_index, session_index
 
     out: list[dict[str, Any]] = []
     with closing(session_index.open_reader(path, allow_older=allow_older)) as conn:
@@ -21,7 +21,8 @@ def describe(
                 for row in conn.execute(f"PRAGMA table_info({name})")
             ]
             if not columns:  # absent from a readable older index
-                if name == "launches" and (session_index._stored_version(conn) or 0) >= 22:
+                stored = session_index._stored_version(conn) or 0
+                if name == "launches" and stored >= launch_index.SINCE_VERSION:
                     raise session_index.IndexMissing(
                         "the session index is missing its launches table; "
                         "run 'gptme-sessions index'"

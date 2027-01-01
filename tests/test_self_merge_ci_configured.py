@@ -598,6 +598,126 @@ def test_ungated_repo_is_waived(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not any("failing closed" in r for r in result.reasons)
 
 
+def _first_merge_answer(**changes: Any) -> str:
+    """The GraphQL answer for a repo with no CI and no merged PR."""
+    repository: dict[str, Any] = {
+        "pullRequests": {"totalCount": 0},
+        "defaultBranchRef": {"name": "master", "target": {"statusCheckRollup": None}},
+        "workflows": None,
+    }
+    return json.dumps({"data": {"repository": {**repository, **changes}}})
+
+
+@pytest.mark.parametrize(
+    ("answer", "pr_runs", "files", "expected"),
+    [
+        pytest.param(_first_merge_answer(), "0", ["README.md"], True, id="no-ci"),
+        pytest.param(
+            _first_merge_answer(pullRequests={"totalCount": 1}),
+            "0",
+            ["README.md"],
+            False,
+            id="has-merged-prs",
+        ),
+        pytest.param(
+            _first_merge_answer(workflows={"__typename": "Tree"}),
+            "0",
+            ["README.md"],
+            False,
+            id="has-workflows",
+        ),
+        pytest.param(
+            _first_merge_answer(
+                defaultBranchRef={
+                    "name": "master",
+                    "target": {"statusCheckRollup": {"state": "SUCCESS"}},
+                }
+            ),
+            "0",
+            ["README.md"],
+            False,
+            id="external-ci-on-the-branch",
+        ),
+        pytest.param(
+            _first_merge_answer(
+                defaultBranchRef={
+                    "name": "main",
+                    "target": {"statusCheckRollup": None},
+                }
+            ),
+            "0",
+            ["README.md"],
+            False,
+            id="other-base-branch",
+        ),
+        pytest.param(
+            _first_merge_answer(defaultBranchRef=None),
+            "0",
+            ["README.md"],
+            False,
+            id="empty-repo",
+        ),
+        pytest.param(
+            _first_merge_answer(),
+            "0",
+            ["README.md", ".github/workflows/test.yml"],
+            False,
+            id="pr-touches-a-workflow",
+        ),
+        pytest.param(_first_merge_answer(), "3", ["README.md"], False, id="pr-runs"),
+        pytest.param(
+            _first_merge_answer(), "", ["README.md"], False, id="runs-unreadable"
+        ),
+        pytest.param("", "0", ["README.md"], False, id="api-error"),
+        pytest.param("<html>", "0", ["README.md"], False, id="not-json"),
+        pytest.param('{"data": null}', "0", ["README.md"], False, id="no-data"),
+        pytest.param(
+            '{"data": {"repository": {"pullRequests": {"totalCount": 0}}}}',
+            "0",
+            ["README.md"],
+            False,
+            id="fields-missing",
+        ),
+    ],
+)
+def test_first_merge_without_ci(
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+    pr_runs: str,
+    files: list[str],
+    expected: bool,
+) -> None:
+    """Only a repo that is read in full and shows no CI anywhere counts."""
+
+    def _run_gh(args: list[str], **kwargs: Any) -> str:
+        return answer if args[1] == "graphql" else pr_runs
+
+    monkeypatch.setattr(smc, "run_gh", _run_gh)
+    found = smc.first_merge_without_ci(
+        "o/r", "master", files, smc.run_gh, smc.repo_has_pull_request_workflow_runs
+    )
+    assert found is expected
+
+
+def test_first_merge_in_a_repo_without_ci_is_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The history probe can't answer before the first merge, so it must not
+    block that merge where nobody else can make it."""
+    asked: list[tuple[str, str, list[str]]] = []
+
+    def _first(repo: str, base: str, files: list[str], *probes: Any) -> bool:
+        asked.append((repo, base, files))
+        return True
+
+    monkeypatch.setattr(smc, "first_merge_without_ci", _first)
+    result = _evaluate_with(monkeypatch, None)
+    assert result.eligible
+    assert asked == [("o/r", "master", ["tests/test_example.py"])]
+    # The brain's wrapper looks for this text before it double-checks.
+    assert any("No CI gates PRs in this repo" in w for w in result.warnings)
+
+
 class _NoNetwork(RuntimeError):
     """Raised if a test reaches a real subprocess. Not caught by the module.
 

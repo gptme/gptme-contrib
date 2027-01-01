@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import socket
 import subprocess
 from pathlib import Path
 
@@ -394,3 +395,18 @@ def test_commits_merged_since_the_last_fetch_do_not_block(repo, create_pr):
 
     lesson = repo / "lessons" / "tools" / "git-careful.md"
     assert create_pr.create_lesson_pr(lesson) is True
+
+
+def test_origin_that_never_answers_fails_instead_of_hanging(
+    repo, create_pr, monkeypatch, capsys
+):
+    monkeypatch.setattr(create_pr, "FETCH_STALL_SECONDS", 1)
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        port = silent.getsockname()[1]
+        git(repo, "remote", "set-url", "origin", f"http://127.0.0.1:{port}/r.git")
+        lesson = repo / "lessons" / "tools" / "git-careful.md"
+        assert create_pr.create_lesson_pr(lesson) is False
+
+    assert "Error creating PR" in capsys.readouterr().out
+    assert git(repo, "branch", "--list", "lesson/*") == ""
+    assert lesson.read_text() == LESSON

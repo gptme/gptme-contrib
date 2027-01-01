@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     from gptme_review.click_surface import adds_click_surface
     from gptme_review.config_keys import adds_config_key
     from gptme_review.consensus_gate import consensus_shortfall  # noqa: F401
+    from gptme_review.first_merge import first_merge_without_ci
     from gptme_review.greptile_blocking import count_open_blocking_threads
     from gptme_review.internal_modules import new_modules_are_internal
     from gptme_review.logins import login_matches as _login_matches
@@ -192,6 +193,7 @@ else:
     adds_click_surface = _load_review_module("click_surface").adds_click_surface
     adds_config_key = _load_review_module("config_keys").adds_config_key
     consensus_shortfall = _load_review_module("consensus_gate").consensus_shortfall
+    first_merge_without_ci = _load_review_module("first_merge").first_merge_without_ci
     count_open_blocking_threads = _load_review_module(
         "greptile_blocking"
     ).count_open_blocking_threads
@@ -2338,8 +2340,9 @@ def repo_gates_prs_with_checks(repo: str, base_branch: str = "") -> bool | None:
 
     * A repo that *removed* CI reads ``True`` until the sample rolls over.
       That blocks self-merge — the conservative direction — and clears itself.
-    * A repo with no merged PRs at all is ``None`` (fail closed) and
-      self-heals after a single manual merge establishes history.
+    * A repo with no merged PRs at all is ``None`` (fail closed). The caller
+      then asks ``first_merge_without_ci``, which allows the first merge
+      in a repo that has no CI; otherwise a single manual merge is needed.
     * A repo gated exclusively by non-Actions CI *and* with a silent sample
       reads ``None`` rather than ``False``, since the corroborating endpoint
       only knows about Actions. Fail-closed, so this costs a manual merge
@@ -4790,8 +4793,16 @@ def evaluate_pr(
         # None means we could not determine it, so fail closed: the likeliest
         # cause of an indeterminate answer is the same outage that suppressed
         # the checks in the first place.
-        gates_prs = repo_gates_prs_with_checks(repo, pr.get("baseRefName", ""))
-        if gates_prs is None:
+        base_branch = pr.get("baseRefName", "")
+        gates_prs = repo_gates_prs_with_checks(repo, base_branch)
+        if gates_prs is None and first_merge_without_ci(
+            repo, base_branch, touched, run_gh, repo_has_pull_request_workflow_runs
+        ):
+            result.warnings.append(
+                "No CI gates PRs in this repo (no workflow, check or merged PR yet); "
+                "CI requirement satisfied without running checks"
+            )
+        elif gates_prs is None:
             result.reasons.append(
                 "CI checks not found and could not determine whether this repo gates PRs "
                 "with checks (GitHub API error, or no merged-PR history) — failing closed"

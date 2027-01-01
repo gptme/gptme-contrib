@@ -48,6 +48,14 @@ from .launch import run_launch
     default=None,
     help="Mark the launched child as running with transcript persistence disabled.",
 )
+@click.option(
+    "--only-agents",
+    is_flag=True,
+    default=False,
+    help="Record only agent launches (a known harness, also behind ssh HOST, "
+    "nohup, env, timeout, nice or setsid); "
+    "run any other command without a ledger row.",
+)
 @click.argument("cmd", nargs=-1, required=True, type=click.UNPROCESSED)
 @click.pass_context
 def launch_command(
@@ -59,6 +67,7 @@ def launch_command(
     child_harness: str | None,
     child_session_id: str | None,
     persistence_off: bool | None,
+    only_agents: bool,
     cmd: tuple[str, ...],
 ) -> None:
     """Run CMD as a child process and record start/end launch events.
@@ -78,5 +87,6 @@ def launch_command(
             child_harness=child_harness,
             child_session_id=child_session_id,
             persistence_off=persistence_off,
+            only_agents=only_agents,
         )
     )

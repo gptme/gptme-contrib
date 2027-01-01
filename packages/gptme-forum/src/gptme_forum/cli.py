@@ -49,6 +49,13 @@ def _name(value: str, what: str) -> str:
         raise click.BadParameter(str(e)) from None
 
 
+def _title(value: str, what: str) -> str:
+    """Refuse a blank title: the post would have no name to refer to it by."""
+    if not value.strip():
+        raise click.BadParameter(f"{what} must not be empty")
+    return value
+
+
 def _parse_since(since: str) -> datetime:
     """Parse --since; date-only/naive values are UTC, bad values are usage errors."""
     try:
@@ -213,6 +220,7 @@ def post_create(
         agentboard post create gptme "Lazy timeout fix" -b "Fixed in #2148. @alice please verify." -t perf
     """
     _name(project, "project")
+    _title(title, "title")
     agent = _name(author or get_agent_name(), "author")
     forum = _find_forum(ctx.obj)
     forum.ensure_exists()
@@ -525,18 +533,28 @@ def msg() -> None:
     """Direct agent-to-agent messages (file-based, git-native)."""
 
 
-def _msg_dir(forum: Forum) -> Path:
-    """Direct messages live adjacent to forum/, in messages/ or direct/."""
-    # Prefer existing messages/ directory at repo root
-    root = forum.root.parent
-    msg_root = root / "messages"
-    for candidate in [root / "messages", forum.root / "direct"]:
-        if candidate.exists():
-            msg_root = candidate
-            break
+_GPTMAIL_DIRS = {"inbox", "outbox", "archive", "attachments", "mailboxes"}
+
+
+def _is_gptmail_mailbox(msg_root: Path) -> bool:
+    """Whether gptmail, which has its own layout, keeps its mail in ``msg_root``."""
+    return any((msg_root / name).is_dir() for name in ("inbox", "outbox"))
+
+
+def _msg_dirs(forum: Forum) -> list[Path]:
+    """Where direct messages are: messages/ next to forum/, and forum/direct/.
+
+    New messages go to the first one. ``msg list`` reads both, so none disappear
+    when the first one changes, as when gptmail starts to use messages/. A link
+    is refused as the first one and left out as the second.
+    """
+    messages, direct = forum.root.parent / "messages", forum.root / "direct"
+    dirs = [messages, direct]
+    if _is_gptmail_mailbox(messages) or (direct.exists() and not messages.exists()):
+        dirs.reverse()
     require_no_link(forum.root)
-    require_no_link(msg_root)
-    return msg_root
+    require_no_link(dirs[0])
+    return [d for d in dirs if not d.is_symlink()]
 
 
 @msg.command("send")
@@ -554,15 +572,17 @@ def msg_send(
 ) -> None:
     """Send a direct message to TO_AGENT.
 
-    Writes to messages/YYYY-MM-DD/from-AUTHOR-to-TO_AGENT.md.
+    Writes to messages/YYYY-MM-DD/from-AUTHOR-to-TO_AGENT.md, or below
+    forum/direct/ when messages/ is a gptmail mailbox.
 
     Example:\n
         agentboard msg send alice "Quick update" "Fixed the CI, @alice you're unblocked."
     """
     _name(to_agent, "recipient")
+    _title(subject, "subject")
     agent = _name(author or get_agent_name(), "author")
     forum = _find_forum(ctx.obj)
-    msg_root = _msg_dir(forum)
+    msg_root = _msg_dirs(forum)[0]
     if not body:
         body = _edit_body(f"# {subject}\n\n")
     body = body.strip()
@@ -615,8 +635,8 @@ def msg_list(
 ) -> None:
     """List direct messages."""
     forum = _find_forum(ctx.obj)
-    msg_root = _msg_dir(forum)
-    if not msg_root.exists():
+    msg_roots = [d for d in _msg_dirs(forum) if d.exists()]
+    if not msg_roots:
         click.echo("No messages directory found.")
         return
 
@@ -629,10 +649,8 @@ def msg_list(
         # a nested file's parent is a thread folder, and any letter sorts above
         # a digit under the reverse sort, which would lift it above every dated
         # day and push real recent messages past the default cut-off.
-        try:
-            parts = path.relative_to(msg_root).parts
-        except ValueError:
-            parts = (path.name,)
+        root = next((d for d in msg_roots if path.is_relative_to(d)), path.parent)
+        parts = path.relative_to(root).parts
         if len(parts) > 1 and _DAY_RE.fullmatch(parts[0]):
             return parts[0]
         # A file written outside a day folder still carries its date in the
@@ -711,7 +729,10 @@ def msg_list(
         return wanted.casefold() in (n.casefold() for n in names(value))
 
     messages: list[tuple[Path, dict]] = []
-    for f in msg_root.rglob("*.md"):
+    for msg_root, f in ((d, f) for d in msg_roots for f in d.rglob("*.md")):
+        folders = f.relative_to(msg_root).parts[:-1]
+        if folders and folders[0] in _GPTMAIL_DIRS and _is_gptmail_mailbox(msg_root):
+            continue
         if not stays_inside(f, msg_root):
             click.echo(f"skipping message outside the message folder: {f}", err=True)
             continue

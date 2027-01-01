@@ -6,6 +6,9 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
+import pytest
+from gptme_session_records.signals import extract_from_path
+from gptme_session_records.tool_breakdown import extract_tool_breakdown
 from gptme_sessions.transcript import read_transcript
 
 SID = "bbbbbbbb-2222-4333-8444-555555555555"
@@ -88,3 +91,52 @@ def test_a_failed_web_search_is_an_error(tmp_path):
     ok, bad = read_transcript(rollout(tmp_path, SEARCH, {**failed, "id": "ws_f"})).messages
     assert not ok.is_error
     assert bad.is_error
+
+
+def test_session_records_count_web_searches(tmp_path):
+    """The records count the same calls as the transcript, under the same name."""
+    path = rollout(tmp_path, SEARCH, OPEN_PAGE, BARE_OPEN_PAGE)
+    with path.open("a") as f:  # a later turn that only repeats a record
+        f.write(json.dumps({"type": "turn_context", "payload": {}}) + "\n")
+        f.write(json.dumps({"type": "response_item", "payload": SEARCH}) + "\n")
+    signals = extract_from_path(path)
+    assert signals["tool_calls"] == {"web_search": 3}
+    assert signals["steps"] == 1
+
+
+@pytest.mark.parametrize(
+    "action", [SEARCH["action"], OPEN_PAGE["action"], BARE_OPEN_PAGE["action"], None]
+)
+def test_session_records_count_failed_web_search_once(tmp_path, action):
+    failed = {"type": "web_search_call", "id": "ws_failed", "status": "failed"}
+    if action is not None:
+        failed["action"] = action
+    path = rollout(tmp_path, SEARCH, failed)
+    with path.open("a") as f:
+        f.write(json.dumps({"type": "turn_context", "payload": {}}) + "\n")
+        f.write(json.dumps({"type": "response_item", "payload": failed}) + "\n")
+
+    signals = extract_from_path(path)
+    assert signals["tool_calls"] == {"web_search": 2}
+    assert signals["steps"] == 1
+    assert signals["error_count"] == 1
+
+
+def test_session_records_count_later_web_search_failure_once(tmp_path):
+    pending = {**SEARCH, "status": "in_progress"}
+    failed = {**SEARCH, "status": "failed"}
+    path = rollout(tmp_path, pending)
+    with path.open("a") as f:
+        f.write(json.dumps({"type": "turn_context", "payload": {}}) + "\n")
+        for payload in (failed, failed):
+            f.write(json.dumps({"type": "response_item", "payload": payload}) + "\n")
+
+    signals = extract_from_path(path)
+    assert signals["tool_calls"] == {"web_search": 1}
+    assert signals["steps"] == 1
+    assert signals["error_count"] == 1
+
+
+def test_tool_breakdown_counts_each_web_search_once():
+    records = [{"type": "response_item", "payload": p} for p in (SEARCH, OPEN_PAGE, SEARCH)]
+    assert extract_tool_breakdown(records, "codex")["tool_calls"] == {"web_search": 2}

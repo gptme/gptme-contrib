@@ -299,7 +299,7 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 | Command | What it does |
 |---------|--------------|
 | `agents [--all] [--cleanup] [--json]` | Agents registered in `state/agents/`, by heartbeat. |
-| `run <id>` / `spawn <id>` `[--backend gptme\|claude] [--type general\|explore\|plan\|execute] [--model M] [--prompt P]` | Run a sub-agent on a task, in the foreground or in the background (tmux). Session records go in `state/sessions/`. |
+| `run <id>` / `spawn <id>` `[--backend gptme\|claude] [--type general\|explore\|plan\|execute] [--model M] [--prompt P]` | Run a sub-agent on a task, in the foreground or in the background (tmux). Session records go in `state/sessions/`. `--coordination` tells the agent how to claim work and message other agents; it needs [gptme-coordination](https://github.com/gptme/gptme-contrib/blob/master/packages/gptme-coordination/README.md#install). |
 | `sessions [--status S]`, `output <session>`, `kill <session>`, `cleanup-sessions` | Manage spawned sessions. |
 | `loop [-n 5] [--parallel N] [--dry-run]` | Work through ready tasks with sub-agents. |
 | `worktree create <id> [--base origin/master]`, `list`, `status`, `pr`, `merge`, `remove`, `cleanup` | Per-task git worktrees under `.worktrees/` for isolated agent work. |

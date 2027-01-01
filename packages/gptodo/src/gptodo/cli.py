@@ -97,6 +97,7 @@ from gptodo.lib import (
 # Import subagent functionality (Issue #255: Multi-Agent Collaboration)
 from gptodo.subagent import (
     SESSION_STATUSES,
+    CoordinationUnavailable,
     check_session,
     cleanup_sessions,
     get_session_output,
@@ -514,21 +515,16 @@ def effective(task_id: str):
     tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         console.print("[red]No tasks found[/]")
-        return
+        sys.exit(1)
 
     # Build task dictionary
     all_tasks: Dict[str, TaskInfo] = {t.name: t for t in tasks}
 
-    # Find requested task
-    task = None
-    for t in tasks:
-        if t.name == task_id or task_id in str(t.path):
-            task = t
-            break
-
-    if not task:
-        console.print(f"[red]Task not found: {task_id}[/]")
-        return
+    try:
+        (task,) = resolve_tasks([task_id], tasks, tasks_dir)
+    except ValueError as e:
+        console.print(f"[red]{_plain(e)}[/]")
+        sys.exit(1)
 
     # Load issue cache if available
     cache_path = get_cache_path(repo_root)
@@ -540,7 +536,7 @@ def effective(task_id: str):
 
     # Display results
     console.print(f"\n[bold]Task:[/] {task.name}")
-    console.print(f"[bold]File:[/] {task.path}")
+    console.print(f"[bold]File:[/] {_plain(task.path)}", soft_wrap=True)
 
     # Style the states - STATE_STYLES returns (style, emoji) tuples
     actual_style_tuple = STATE_STYLES.get(task.state or "unknown")
@@ -3507,7 +3503,7 @@ def tags(state: str | None, show_tasks: bool, filter_tags: tuple[str, ...]):
     if state:
         if state not in CONFIGS["tasks"].states:
             console.print(f"[red]Invalid state: {state}[/]")
-            return
+            sys.exit(1)
         tasks = [t for t in tasks if t.state == state]
         if not tasks:
             console.print(f"[yellow]No tasks with state '{state}'[/]")
@@ -6576,19 +6572,23 @@ Focus on making progress on this task. When done, summarize what you accomplishe
 
     from typing import Literal, cast
 
-    session = spawn_agent(
-        task_id=f"{store}:{task.name}" if store else task.name,
-        prompt=prompt,
-        agent_type=cast(Literal["general", "explore", "plan", "execute"], agent_type),
-        backend=cast(Literal["gptme", "claude"], backend),
-        background=background,
-        workspace=repo_root,
-        timeout=timeout,
-        model=model,
-        system_prompt_file=system_prompt_file,
-        coordination=coordination or bool(coordination_db),
-        coordination_db=coordination_db,
-    )
+    try:
+        session = spawn_agent(
+            task_id=f"{store}:{task.name}" if store else task.name,
+            prompt=prompt,
+            agent_type=cast(Literal["general", "explore", "plan", "execute"], agent_type),
+            backend=cast(Literal["gptme", "claude"], backend),
+            background=background,
+            workspace=repo_root,
+            timeout=timeout,
+            model=model,
+            system_prompt_file=system_prompt_file,
+            coordination=coordination or bool(coordination_db),
+            coordination_db=coordination_db,
+        )
+    except CoordinationUnavailable as e:
+        console.print(f"[red]✗[/] {markup_escape(str(e))}", soft_wrap=True)
+        return False
 
     if session.status in ("failed", "auth_failed"):
         console.print(f"[red]✗ Failed to {action.lower()} agent:[/] {session.error}")
@@ -7322,20 +7322,10 @@ def subtask_cmd(
 
     # Load all tasks
     tasks = load_tasks(tasks_dir)
-    if not tasks:
-        console.print("[red]No tasks found[/]")
-        return
-
-    # Find parent task
-    parent_task = None
-    for task in tasks:
-        if task.name == parent_id or task.id == parent_id:
-            parent_task = task
-            break
-
-    if not parent_task:
-        console.print(f"[red]Parent task not found: {parent_id}[/]")
-        return
+    try:
+        (parent_task,) = resolve_tasks([parent_id], tasks, tasks_dir)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
 
     # A run that died before the parent update left children the parent does not list.
     listed = parent_task.metadata.get("spawned_tasks") or []
@@ -7523,13 +7513,16 @@ def dep_tree(task_id: str, format: str, direction: str, depth: int):
     console = Console()
     repo_root = find_repo_root(Path.cwd())
 
-    tree = get_dependency_tree(
-        task_id=task_id,
-        repo_root=repo_root,
-        format=format,
-        direction=direction,
-        max_depth=depth,
-    )
+    try:
+        tree = get_dependency_tree(
+            task_id=task_id,
+            repo_root=repo_root,
+            format=format,
+            direction=direction,
+            max_depth=depth,
+        )
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
 
     if format == "mermaid":
         console.print("[bold]Mermaid Graph:[/]")
@@ -7724,6 +7717,9 @@ def checker_cmd(
         gptodo checker my-task
         gptodo checker my-task --poll --interval 60
         gptodo checker my-task --json
+
+    Exits with 1 when a check fails, there is no such task, or --poll runs
+    out of time. An unfinished task without a failed check exits with 0.
     """
     console = Console()
     repo_root = find_repo_root(Path.cwd())
@@ -7783,6 +7779,9 @@ def checker_cmd(
             if check.get("details"):
                 for key, value in check["details"].items():
                     console.print(f"      {key}: {value}")
+
+    if result.status == "failed":
+        sys.exit(1)
 
 
 @cli.command("transitions")

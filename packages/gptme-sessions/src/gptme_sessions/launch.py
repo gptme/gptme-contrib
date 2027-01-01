@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -78,6 +79,9 @@ class CommandMetadata:
     child_harness: str | None = None
     child_session_id: str | None = None
     persistence_off: bool = False
+    # Set only when an agent harness was found behind ``ssh HOST``: the host the
+    # child runs on, which is not the host the wrapper runs on.
+    target_host: str | None = None
 
 
 def default_ledger_path(env: Mapping[str, str] | None = None) -> Path:
@@ -165,7 +169,7 @@ _LAUNCH_VALUE_OPTIONS = frozenset(
         "--child-session-id",
     }
 )
-_LAUNCH_FLAG_OPTIONS = frozenset({"--no-persistence"})
+_LAUNCH_FLAG_OPTIONS = {"--no-persistence": "persistence_off", "--only-agents": "only_agents"}
 
 
 def _parse_launch_wrapper(
@@ -197,7 +201,7 @@ def _parse_launch_wrapper(
                 idx += 2
             continue
         if arg in _LAUNCH_FLAG_OPTIONS:
-            overrides["persistence_off"] = True
+            overrides[_LAUNCH_FLAG_OPTIONS[arg]] = True
             idx += 1
             continue
         positional.append(arg)
@@ -282,9 +286,95 @@ def _extract_flag_value(
     return None
 
 
+# ssh options that take a value as the next token (or attached: ``-p2222``).
+_SSH_VALUE_OPTIONS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _split_ssh(args: Sequence[str]) -> tuple[str | None, tuple[str, ...]]:
+    """Split ``ssh [options] [user@]host [command ...]`` into ``(host, remote command)``.
+
+    The host is returned as written (minus ``user@``): the caller decides whether
+    it is safe to record. Returns ``(None, ())`` when there is no host. The remote command is the
+    tokens after the host; a single token holding spaces is split like the remote
+    shell would. Nothing here is recorded except the host name.
+    """
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if not arg.startswith("-") or arg == "-":
+            break
+        letters = arg[1:]
+        idx += 1
+        for pos, ch in enumerate(letters):
+            if ch in _SSH_VALUE_OPTIONS:
+                if pos == len(letters) - 1:
+                    idx += 1  # value is the next token
+                break  # otherwise the rest of the token is the value
+    if idx >= len(args):
+        return None, ()
+    host = args[idx].rpartition("@")[2]
+    remote = tuple(args[idx + 1 :])
+    if len(remote) == 1 and " " in remote[0]:
+        try:
+            remote = tuple(shlex.split(remote[0]))
+        except ValueError:
+            remote = ()
+    return host, remote
+
+
+# Commands that run the command given after their own arguments, with the options
+# that take a separate value: (short letters, long names, operands before the command).
+_PREFIX_COMMANDS: dict[str, tuple[str, frozenset[str], int]] = {
+    "env": ("uCP", frozenset({"--unset", "--chdir"}), 0),
+    "nice": ("n", frozenset({"--adjustment"}), 0),
+    "nohup": ("", frozenset(), 0),
+    "setsid": ("", frozenset(), 0),
+    "timeout": ("ks", frozenset({"--kill-after", "--signal"}), 1),
+}
+
+
+def _split_prefix_command(name: str, args: Sequence[str]) -> tuple[str, ...]:
+    """Command that the prefix command *name* runs with *args*, or ``()``.
+
+    ``env -S STRING`` isn't read: it holds a command line of its own.
+    """
+    short_values, long_values, operands = _PREFIX_COMMANDS[name]
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if not arg.startswith("-"):
+            break
+        idx += 1
+        if arg.startswith("--"):
+            if name == "env" and arg.startswith("--split-string"):
+                return ()
+            if arg in long_values:
+                idx += 1  # value is the next token
+            continue
+        for pos, ch in enumerate(arg[1:], start=1):
+            if name == "env" and ch == "S":
+                return ()
+            if ch in short_values:
+                if pos == len(arg) - 1:
+                    idx += 1  # value is the next token
+                break  # otherwise the rest of the token is the value
+    if name == "env":
+        while idx < len(args) and "=" in args[idx]:
+            idx += 1
+    return tuple(args[idx + operands :])
+
+
 def inspect_command(cmd: Sequence[str]) -> CommandMetadata:
     """Extract child harness, explicit session ID, and persistence flag from *cmd*.
 
+    Looks behind ``ssh HOST`` and prefix commands such as ``nohup`` or ``env``.
     Only inspects the executable basename and known flag names; never retains
     raw argv or prompt text.
     """
@@ -293,6 +383,26 @@ def inspect_command(cmd: Sequence[str]) -> CommandMetadata:
         return CommandMetadata()
 
     exe = Path(unwrapped[0]).name
+    if exe == "ssh":
+        host, remote = _split_ssh(unwrapped[1:])
+        remote_meta = inspect_command(remote) if host and remote else CommandMetadata()
+        if remote_meta.child_harness is None:
+            return CommandMetadata()
+        # An unusual destination (IPv6, ssh:// URL) is still an agent launch; only
+        # the host name is dropped so free text never reaches the ledger.
+        return CommandMetadata(
+            child_harness=remote_meta.child_harness,
+            child_session_id=remote_meta.child_session_id,
+            persistence_off=remote_meta.persistence_off,
+            target_host=host if host and _SSH_HOST_RE.match(host) else None,
+        )
+    if exe in _PREFIX_COMMANDS:
+        inner = _split_prefix_command(exe, unwrapped[1:])
+        # A ``gptme-sessions launch`` in there records the agent. Naming it here too
+        # would count it twice; without --only-agents this row just names no agent.
+        if _launch_subcommand_index(inner) is not None:
+            return CommandMetadata()
+        return inspect_command(inner)
     harness = _HARNESS_BINARIES.get(exe)
     rest = unwrapped[1:]
     if "--" in rest:  # after the terminator, args are positional (e.g. the prompt)
@@ -487,6 +597,7 @@ def run_launch(
     child_harness: str | None = None,
     child_session_id: str | None = None,
     persistence_off: bool | None = None,
+    only_agents: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> int:
     """Execute *cmd* while recording start/end launch events in the ledger.
@@ -494,6 +605,10 @@ def run_launch(
     If an outer ``gptme-sessions launch`` wrapper already recorded the same
     command (matching ``GPTME_SESSIONS_LAUNCH_ID`` and command fingerprint),
     this call passes through without writing duplicate ledger rows.
+
+    With *only_agents*, a command that is not a known agent harness (directly, or
+    behind ``ssh HOST`` or a prefix command such as ``nohup``) and was given no ``child_harness`` runs without a ledger
+    row, so a caller can wrap every command it starts and keep only agent launches.
     """
     if not cmd:
         raise ValueError("command must not be empty")
@@ -526,7 +641,9 @@ def run_launch(
         target_ledger = default_ledger_path(base_env)
 
     launch_id = uuid.uuid4().hex
-    resolved_host = (host or "").strip() or str(nested.get("host") or "") or host_name()
+    resolved_host = (
+        (host or "").strip() or str(nested.get("host") or "") or meta.target_host or host_name()
+    )
     resolved_caller_harness = _first_set(
         caller_harness, nested.get("caller_harness"), detected_caller_harness
     )
@@ -539,6 +656,12 @@ def run_launch(
     resolved_child_sid = _first_set(
         child_session_id, nested.get("child_session_id"), meta.child_session_id
     )
+    if (only_agents or nested.get("only_agents")) and not resolved_child_harness:
+        grace = _grace_for(base_env)
+        passthrough_env = dict(base_env)
+        passthrough_env[LAUNCH_GRACE_ENV] = str(max(grace / 2, _MIN_TERMINATE_GRACE_S))
+        exit_code, _, _ = _exec_child_recording(cmd, passthrough_env, grace)
+        return exit_code
     resolved_persistence_off = _first_set(
         persistence_off, nested.get("persistence_off"), meta.persistence_off
     )

@@ -196,6 +196,34 @@ def _is_codex_child(row: dict) -> bool:
     )
 
 
+def codex_fork_boundary(rows: list[dict]) -> int:
+    """First ``ordinal`` a forked Codex sub-agent wrote itself, or 0 when nothing is copied.
+
+    Codex starts such a rollout with the parent's rows, stamped with the time of the fork.
+    """
+    meta = rows[0] if rows else {}
+    payload = meta.get("payload") if meta.get("type") == "session_meta" else None
+    boundary = payload.get("subagent_history_start_ordinal") if isinstance(payload, dict) else None
+    return boundary if isinstance(boundary, int) and not isinstance(boundary, bool) else 0
+
+
+def codex_ordinal(row: dict, default: int) -> int:
+    ordinal = row.get("ordinal")
+    return ordinal if isinstance(ordinal, int) else default
+
+
+def split_codex_fork(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """``(rows copied from the parent, the session's own rows)``; its header is its own."""
+    boundary = codex_fork_boundary(rows)
+    if boundary <= 0:
+        return [], rows
+    inherited: list[dict] = []
+    own = rows[:1]
+    for index, row in enumerate(rows[1:], 1):
+        (inherited if codex_ordinal(row, index) < boundary else own).append(row)
+    return inherited, own
+
+
 def thinking_blocks(content: object) -> tuple[str, bool]:
     """Visible thinking and presence of any marker in Claude Code or Pi."""
     marked = False

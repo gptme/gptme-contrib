@@ -55,6 +55,36 @@ CREATE TABLE IF NOT EXISTS job_ends (
     skipped INTEGER NOT NULL,
     PRIMARY KEY (repo, run)
 );
+-- Every execution of every job of a read run. Runs read before this table existed have
+-- no row: which shards and runners they had is unknown until they are read again.
+CREATE TABLE IF NOT EXISTS run_jobs (
+    repo TEXT NOT NULL,
+    run INTEGER NOT NULL,
+    id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    runner TEXT NOT NULL,         -- the labels it asked for, as "a,b"
+    conclusion TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    created TEXT,
+    started TEXT,                 -- NULL: it never got a runner
+    completed TEXT,
+    PRIMARY KEY (repo, run, id)
+) WITHOUT ROWID;
+-- The junit artifacts a run had when its test times were read.
+CREATE TABLE IF NOT EXISTS run_reports (
+    repo TEXT NOT NULL,
+    run INTEGER NOT NULL,
+    artifact TEXT NOT NULL,
+    tests INTEGER,                -- NULL: expired before it was read
+    PRIMARY KEY (repo, run, artifact)
+) WITHOUT ROWID;
+-- The version (git blob) of the workflow file a run used.
+CREATE TABLE IF NOT EXISTS run_workflow (
+    repo TEXT NOT NULL,
+    run INTEGER NOT NULL,
+    blob TEXT NOT NULL,
+    PRIMARY KEY (repo, run)
+) WITHOUT ROWID;
 -- Whole test modules, and single tests of a second or more (name has "::").
 CREATE TABLE IF NOT EXISTS test_times (
     repo TEXT NOT NULL,

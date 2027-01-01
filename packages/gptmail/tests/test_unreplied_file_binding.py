@@ -27,7 +27,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for folder in ("inbox", "sent", "archive", "drafts", "filters"):
         (tmp_path / "email" / folder).mkdir(parents=True)
     monkeypatch.setattr(watcher, "WORKSPACE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "get_workspace_dir", lambda *, quiet=False: tmp_path)
     # Directory order is arbitrary; sort so both file orders are exercised.
     real_glob = Path.glob
     monkeypatch.setattr(Path, "glob", lambda self, pat: iter(sorted(real_glob(self, pat))))

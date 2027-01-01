@@ -46,7 +46,7 @@ from urllib.parse import quote
 
 from gptme_agent_utils.shell import gh_json, gh_paginated_list
 
-from gptme_review import lifecycle, marker_store, peer_hooks
+from gptme_review import lifecycle, marker_store, non_coverage, peer_hooks
 from gptme_review import routing as _routing
 from gptme_review.core import (
     CONSENSUS_MIN_AGREEMENT,
@@ -135,8 +135,10 @@ from gptme_review.suppressions import (
     trusted_reply_bodies,
 )
 from gptme_review.sweep import (
+    TRUSTED_ACCOUNTS,
     TRUSTED_ASSOCIATIONS,
     SweepIdentity,
+    TrustedAccount,
     _is_reviewer_comment,
 )
 
@@ -244,6 +246,7 @@ def default_io(
     identity: SweepIdentity,
     host: DefaultWriterHost | None = None,
     trusted_associations: Collection[str] | None = None,
+    trusted_accounts: Collection[TrustedAccount] | None = None,
 ) -> SimpleNamespace:
     """A peer host's namespace: this module's I/O plus *identity*'s markers.
 
@@ -253,6 +256,8 @@ def default_io(
     finding or carry a disposition stamp. A host that narrows
     ``SweepConfig.trusted_associations`` must pass the same set here, or the
     writer keeps the wider default; ``None`` means ``TRUSTED_ASSOCIATIONS``.
+    *trusted_accounts* adds people trusted by login and id, the same set as
+    ``SweepConfig.trusted_accounts``; ``None`` means none.
     """
     ns = identity.marker_prefix
     return SimpleNamespace(
@@ -263,6 +268,11 @@ def default_io(
             TRUSTED_ASSOCIATIONS
             if trusted_associations is None
             else frozenset(trusted_associations)
+        ),
+        TRUSTED_ACCOUNTS=(
+            TRUSTED_ACCOUNTS
+            if trusted_accounts is None
+            else frozenset(trusted_accounts)
         ),
         review=review,
         fetch_file_contents=fetch_file_contents,
@@ -574,7 +584,7 @@ def _unreviewable_note_re() -> re.Pattern[str]:
     return re.compile(re.escape(start) + ".*?" + re.escape(end), re.DOTALL)
 
 
-def unreviewable_note(reason: str, detail: str) -> str:
+def unreviewable_note(reason: str, detail: str, *, retry: bool = False) -> str:
     """The visible half of the notice — what a human reads on the PR."""
     start, end = unreviewable_note_markers()
     detail = marker_store.defuse_markers(detail.strip()[-300:], _io.MARKER_NAMESPACE)
@@ -582,15 +592,14 @@ def unreviewable_note(reason: str, detail: str) -> str:
         f"{start}\n"
         f"⚠️ **This PR could not be reviewed automatically** ({reason}).\n\n"
         f"> {detail}\n\n"
-        "GitHub will not serve a diff this large over the API, so the reviewer "
-        "has nothing to read. This head will not be retried; **push a smaller "
-        "head, or split the PR, and the next sweep will pick it up "
-        "automatically.**\n"
+        f"{non_coverage.advice(reason, retry=retry)}\n"
         f"{end}"
     )
 
 
-def render_unreviewable_body(existing_body: str, reason: str, detail: str) -> str:
+def render_unreviewable_body(
+    existing_body: str, reason: str, detail: str, *, retry: bool = False
+) -> str:
     """Merge the notice into *existing_body* without destroying a past review.
 
     A PR can have been reviewed at an earlier, smaller head. That review's
@@ -598,7 +607,7 @@ def render_unreviewable_body(existing_body: str, reason: str, detail: str) -> st
     spliced in beside it rather than over it — and any previous notice is
     replaced, never stacked.
     """
-    note = unreviewable_note(reason, detail)
+    note = unreviewable_note(reason, detail, retry=retry)
     body = _marker_re().sub("", existing_body or "").strip()
     note_re = _unreviewable_note_re()
     if note_re.search(body):
@@ -750,13 +759,17 @@ def record_unreviewable(
     unreviewed, which is the truth.
     """
     state_out = dict(state)
-    state_out["unreviewable"] = {
+    record: dict[str, object] = {
         "sha": head_sha,
         "reason": reason,
         "at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
     }
+    record = non_coverage.count_attempt(record, state.get("unreviewable"))
+    state_out["unreviewable"] = record
+    old_body = (existing or {}).get("body", "")
+    retry = non_coverage.retry_due(record)
     body = (
-        render_unreviewable_body((existing or {}).get("body", ""), reason, detail)
+        render_unreviewable_body(old_body, reason, detail, retry=retry)
         + f"\n\n{_io.MARKER_PREFIX} {marker_store.state_json(state_out)} -->"
     )
 
@@ -1329,6 +1342,7 @@ def iter_disposition_stamps(
             comment,
             is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
             trusted_associations=_io.TRUSTED_ASSOCIATIONS,
+            trusted_accounts=_io.TRUSTED_ACCOUNTS,
         ):
             continue
         body = str(comment.get("body") or "")
@@ -1581,6 +1595,7 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
         is_machine=_is_machine_comment,
         trusted_associations=_io.TRUSTED_ASSOCIATIONS,
+        trusted_accounts=_io.TRUSTED_ACCOUNTS,
     )
     posted_at = _comment_posting_heads(comments)
     posted_when = _comment_posting_times(comments)
@@ -4325,6 +4340,15 @@ def _check_unrelated_ci_claim(
     ci_raw = _io.gh_json(
         ["pr", "checks", str(number), "--repo", repo, "--json", "name,state"]
     )
+    if ci_raw is None:
+        # ``gh pr checks`` also fails when the PR simply has no checks: just opened,
+        # or stacked on a branch no workflow runs for. An empty rollup that was
+        # really read means nothing is failing; an unreadable one still raises.
+        rollup = _io.gh_json(
+            ["pr", "view", str(number), "--repo", repo, "--json", "statusCheckRollup"]
+        )
+        if isinstance(rollup, dict) and rollup.get("statusCheckRollup") == []:
+            return []
     if not isinstance(ci_raw, list) or any(
         not isinstance(c, dict)
         or not isinstance(c.get("name"), str)

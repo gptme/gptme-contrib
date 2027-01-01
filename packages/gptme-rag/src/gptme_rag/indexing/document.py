@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import logging
 import os
 from collections.abc import Generator, Sequence
 from dataclasses import dataclass
@@ -8,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from .document_processor import DocumentProcessor
+
+logger = logging.getLogger(__name__)
 
 
 class PathEscapedRootsError(OSError):
@@ -148,7 +151,7 @@ class Document:
                 try:
                     content = file_bytes.decode()
                 except UnicodeDecodeError:
-                    pass
+                    logger.warning(f"Skipping {path}: not UTF-8 text")
             if not content.strip():
                 # Yield a tombstone so index can delete leftover chunks for a
                 # file that used to have content and is now empty, binary or

@@ -79,6 +79,8 @@ from .local_client import (
 from .missed_call_context import (
     CALLBACK_GREETING,
     CALLBACK_GUIDANCE,
+    SPEAKING_RULES,
+    SPOKEN_BRIEF_GUIDANCE,
     load_callback_brief,
     load_callback_history_index,
 )
@@ -589,7 +591,8 @@ def _build_standup_instructions_guidance(*, post_call_configured: bool = False) 
         "changed since generation. Frame pending items as 'as of ~30 minutes ago' "
         "rather than definitely pending. Do NOT volunteer stale queue state that "
         "is not mentioned in the brief.\n"
-        f"- {live_feedback_guidance(post_call_configured=post_call_configured)}\n"
+        f"- {live_feedback_guidance(post_call_configured=post_call_configured)}\n\n"
+        f"{SPOKEN_BRIEF_GUIDANCE}\n"
     )
 
 
@@ -646,7 +649,8 @@ def _prepend_activity_digest(digest_text: str, instructions: str) -> str:
         "- Treat this as of the 'Generated at' timestamp shown in the digest; "
         "sessions that started after that point are not included.\n"
         "- For questions about specific task status or anything genuinely absent "
-        "from the digest, you may use the subagent tool for a targeted lookup.\n\n"
+        "from the digest, you may use the subagent tool for a targeted lookup.\n"
+        f"{SPEAKING_RULES}\n\n"
         f"{digest_text.strip()}\n"
     )
     return guidance + "\n\n" + instructions
@@ -675,7 +679,8 @@ def _build_standup_call_instructions(brief_text: str) -> str:
         "1. **Greet first** — say 'Good morning Erik' or 'Hi Erik' in one short sentence. "
         "Do NOT start with filler like 'Hey...' or 'So...'. "
         "Do NOT say 'thanks for taking my call' or 'thanks for picking up'.\n\n"
-        "2. **Deliver the brief** — read the brief below naturally. Do NOT announce "
+        "2. **Deliver the brief** — speak the brief below naturally, by the rules "
+        "above the brief. Do NOT announce "
         "'Here is the standup brief' or 'Let me read you the brief'. "
         "Just lead into it conversationally. "
         "Pause briefly between items. Do not rush.\n\n"
@@ -704,6 +709,7 @@ def _build_standup_call_instructions(brief_text: str) -> str:
         "7. **Hand off** — after the brief, say something like "
         "'That's what I've got — what do you think?' or 'Over to you — any questions?' "
         "Then stop and wait for Erik to respond.\n\n"
+        f"{SPOKEN_BRIEF_GUIDANCE}\n\n"
         f"--- Standup brief ---\n\n{brief_text}"
     )
 

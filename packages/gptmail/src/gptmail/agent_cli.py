@@ -164,6 +164,10 @@ def _reply_expected(meta: dict, patterns: list[re.Pattern[str]]) -> bool:
     return not any(pattern.search(subject) for pattern in patterns)
 
 
+class _NoWorkspaceError(click.ClickException, RuntimeError):
+    """No git workspace here. Click prints it; library callers can catch RuntimeError."""
+
+
 @functools.lru_cache(maxsize=1)
 def _repo_root() -> Path:
     """Workspace root via ``git rev-parse --show-toplevel`` (symlink-correct).
@@ -181,8 +185,8 @@ def _repo_root() -> Path:
         )
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
         if isinstance(e, FileNotFoundError):
-            raise RuntimeError("git not found in PATH; gptmail agent requires git.")
-        raise RuntimeError("Not in a git repository; run gptmail agent from a workspace.")
+            raise _NoWorkspaceError("git not found in PATH; gptmail agent requires git.")
+        raise _NoWorkspaceError("Not in a git repository; run gptmail agent from a workspace.")
     return Path(out.stdout.strip())
 
 

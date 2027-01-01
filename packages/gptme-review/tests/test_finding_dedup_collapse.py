@@ -98,16 +98,18 @@ _1387_NEARBY = {
 
 
 @pytest.mark.parametrize(
-    "left,right",
+    "left,right,same",
     [
-        (_1387_CORRECTNESS, _1387_SECURITY),
-        (_1387_CORRECTNESS, _1387_NEARBY),
-        (_1387_SECURITY, _1387_NEARBY),
+        (_1387_CORRECTNESS, _1387_SECURITY, True),
+        # A true repeat 34 lines away in other words. Different defects in one
+        # function look the same to the matcher, so it stays a separate finding.
+        (_1387_CORRECTNESS, _1387_NEARBY, False),
+        (_1387_SECURITY, _1387_NEARBY, False),
     ],
 )
-def test_full_findings_keep_the_original_fanout_paraphrases(left, right):
-    assert core.same_defect(left, right)
-    assert core.same_defect(right, left)
+def test_original_fanout_paraphrases_merge_only_at_the_same_place(left, right, same):
+    assert core.same_defect(left, right) is same
+    assert core.same_defect(right, left) is same
 
 
 def test_marker_keeps_a_reworded_response_leak_on_its_thread():

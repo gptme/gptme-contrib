@@ -50,7 +50,7 @@ def _reply_draft_to(
     monkeypatch.setenv("EMAIL_ALLOWLIST", "friend@example.com")
     monkeypatch.setenv("EMAIL_SEND_ALLOWLIST", send_allowlist)
     monkeypatch.setenv("AGENT_EMAIL", "test@example.com")
-    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda *, quiet=False: tmp_path)
 
     message_id = "<reply-to-cli@example.com>"
     agent = AgentEmail(str(tmp_path), "test@example.com")
@@ -125,7 +125,7 @@ def test_reply_does_not_stack_the_re_prefix(
     monkeypatch.setenv("EMAIL_ALLOWLIST", "friend@example.com")
     monkeypatch.setenv("EMAIL_SEND_ALLOWLIST", "friend@example.com")
     monkeypatch.setenv("AGENT_EMAIL", "test@example.com")
-    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda *, quiet=False: tmp_path)
 
     message_id = "<reply-subject@example.com>"
     agent = AgentEmail(str(tmp_path), "test@example.com")

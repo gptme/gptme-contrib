@@ -4254,6 +4254,17 @@ def format_repo_map(repo_map: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def no_symbols_message(directory: Path) -> str:
+    """Say why a directory has no symbols: a missing grammar reads like empty code."""
+    message = "No symbols found in directory"
+    missing = cast(
+        list[dict[str, object]],
+        build_repo_map(directory, max_files=0)["missing_grammars"],
+    )
+    reasons = [f"{m['files_skipped']} file(s) skipped: {m['message']}" for m in missing]
+    return ". ".join([message, *reasons])
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Structural code retrieval via tree-sitter"
@@ -4382,7 +4393,7 @@ def main():
         cache.close()
 
         if not search_index or not search_index.all_names():
-            sys.exit("No symbols found in directory")
+            sys.exit(no_symbols_message(index_dir))
 
         # Extract search documents
         from gptme_codegraph.search import (
@@ -4462,8 +4473,9 @@ def main():
         if result.diagnostic is not None:
             if args.json:
                 print(format_json({"file": str(filepath), **result.diagnostic}))
-            else:
-                print(result.diagnostic["message"])
+                sys.exit(1)
+            # The file was not read at all, so this is no answer about its code.
+            sys.exit(result.diagnostic["message"])
         else:
             print("No symbols found.")
         return

@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 from collections.abc import Generator
 from contextvars import ContextVar
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from gptme.hooks import StopPropagation
     from gptme.hooks.types import ToolExecutePreData
     from gptme.message import Message
+    from gptme.tools.base import ToolUse
 
 from .scope_gate import check_scope_decision
 
@@ -68,6 +70,33 @@ def _ledger_path() -> Path:
     return Path(override) if override else _DEFAULT_LEDGER
 
 
+def _conversation_id() -> str | None:
+    """Name of the running conversation (the one ``gptme --name`` resumes).
+
+    ``current_session_id`` is only set by the server; without this every
+    receipt of a terminal session said ``unknown``.
+    """
+    try:
+        from gptme.logmanager import LogManager  # noqa: PLC0415
+
+        manager = LogManager.get_current_log()
+        return manager.chat_id if manager else None
+    except Exception:  # older gptme; a receipt without a name beats none
+        logger.debug("action-receipts: no conversation name", exc_info=True)
+        return None
+
+
+def _active_model() -> str | None:
+    try:
+        from gptme.llm.models import get_default_model  # noqa: PLC0415
+
+        model = get_default_model()
+        return model.full if model else None
+    except Exception:
+        logger.debug("action-receipts: no active model", exc_info=True)
+        return None
+
+
 def _make_receipt(
     tool_name: str,
     target: str,
@@ -78,9 +107,17 @@ def _make_receipt(
 ) -> dict:
     ts = timestamp or datetime.now(timezone.utc).isoformat(timespec="seconds")
     payload = {
-        "session_id": session_id or os.environ.get("GPTME_SESSION_ID", "unknown"),
+        "session_id": (
+            session_id
+            or os.environ.get("GPTME_SESSION_ID")
+            or _conversation_id()
+            or "unknown"
+        ),
         "model": (
-            os.environ.get("GPTME_MODEL") or os.environ.get("CC_MODEL") or "unknown"
+            os.environ.get("GPTME_MODEL")
+            or _active_model()
+            or os.environ.get("CC_MODEL")
+            or "unknown"
         ),
         "action_type": tool_name,
         "target": target[:512],
@@ -94,7 +131,7 @@ def _make_receipt(
     return payload
 
 
-def _target_descriptor(tool_use: object) -> str:
+def _target_descriptor(tool_use: ToolUse) -> str:
     """Return the action target without logging file-write bodies.
 
     Tool-format (function-calling) calls carry their arguments in ``kwargs``
@@ -114,6 +151,9 @@ def _target_descriptor(tool_use: object) -> str:
         raw = args[0] if args else kwargs.get("path")
         return str(raw or getattr(tool_use, "content", None) or "").strip()
 
+    if tool_name == "patch_many":
+        return _patch_many_paths(tool_use)
+
     if tool_name in _PATH_TARGET_TOOLS:
         raw = args[0] if args else kwargs.get("path") or kwargs.get("filename")
         # gptme's markdown parser keeps the fence line whole for these tools
@@ -129,6 +169,46 @@ def _target_descriptor(tool_use: object) -> str:
                 raw_content = value
                 break
     return raw_content.strip()
+
+
+def _patch_many_paths(tool_use: ToolUse) -> str:
+    """The files a ``patch_many`` call names; it has three input shapes."""
+    try:
+        from gptme.tools.patch_many import get_patch_many_targets  # noqa: PLC0415
+
+        targets = get_patch_many_targets(tool_use, resolve_symlinks=False) or []
+        paths = [str(path) for path, _ in targets]
+    except Exception:  # gptme without that helper; Python 3.10 installs get one
+        paths = _patch_many_named_paths(tool_use)
+    return ", ".join(dict.fromkeys(paths))
+
+
+_PATCH_MANY_HEADER_RE = re.compile(r"(?m)^=== PATH: (.+?) ===$")
+
+
+def _patch_many_named_paths(tool_use: ToolUse) -> list[str]:
+    """Read the paths of a ``patch_many`` call without gptme's own parser."""
+    content = getattr(tool_use, "content", None)
+    names: list[str] = []
+    if content is None:
+        entries = (getattr(tool_use, "kwargs", None) or {}).get("patches")
+        if isinstance(entries, str):
+            try:
+                entries = json.loads(entries)
+            except ValueError:  # the tool refuses this call too
+                entries = None
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                names.append(entry["path"])
+                # A header inside a patch starts another file when the tool runs.
+                names += _PATCH_MANY_HEADER_RE.findall(str(entry.get("patch") or ""))
+    else:
+        names = _PATCH_MANY_HEADER_RE.findall(content)
+    names = names or list(getattr(tool_use, "args", None) or [])
+    try:
+        return [os.path.abspath(os.path.expanduser(name)) for name in names]
+    except OSError:  # the cwd was removed
+        return names
 
 
 def _gh_command(args: list, content: str | None, kwargs: dict) -> str:
@@ -185,7 +265,8 @@ def _receipt_pre(
     target = _target_descriptor(data.tool_use)
 
     # Scope-check gate, decided before the receipt so the receipt records
-    # whether this call will run.
+    # whether this call will run. The gate gets no conversation name: it follows
+    # the process's one shell, which outlives a switch to another conversation.
     session_id = current_session_id.get() or os.environ.get("GPTME_SESSION_ID")
     deny = getattr(data, "deny", None)  # absent before gptme 0.37
     decision = check_scope_decision(

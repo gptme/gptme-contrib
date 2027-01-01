@@ -1316,7 +1316,11 @@ def extract_refs(
     default_cwd: str | None = None,
     repo_cache: dict[str, str | None] | None = None,
 ) -> list[RefEvent]:
-    """Extract GitHub ref events from a sequence of ``NormalizedMessage`` turns."""
+    """Extract GitHub ref events from a sequence of ``NormalizedMessage`` turns.
+
+    Turns a fork copied from its parent are the parent's actions. They are read for
+    what a later command refers to (the branch pushed last), but give no events.
+    """
     msg_list = list(messages)
     cache = repo_cache if repo_cache is not None else {}
 
@@ -1383,7 +1387,7 @@ def extract_refs(
         else:
             events.extend(_extract_from_mcp_or_fetch(msg, paired_result=paired, seq=seq))
 
-    return events
+    return [event for event in events if not msg_list[event.seq].inherited]
 
 
 def extract_transcript_refs(
