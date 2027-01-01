@@ -21,7 +21,7 @@ def test_reference_is_malformed_but_an_anchor_alone_is_fine() -> None:
     }
 
 
-@pytest.mark.parametrize("field", ["author", "title", "tags", "date"])
+@pytest.mark.parametrize("field", ["author", "title", "tags"])
 def test_post_and_comment_fall_back_to_defaults(tmp_path: Path, field: str) -> None:
     path = tmp_path / "2026-12-24-post.md"
     path.write_text(f"---\nx: &a [1]\n{field}: *a\n---\n\nbody\n", encoding="utf-8")

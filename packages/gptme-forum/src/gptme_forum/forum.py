@@ -237,12 +237,14 @@ class _FrontmatterLoader(yaml.SafeLoader):
     It reads plain values only: no forum file uses ``&name`` / ``*name`` references.
     """
 
-    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node | None:
+    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node:
         if self.check_event(yaml.AliasEvent):
             raise yaml.composer.ComposerError(
                 None, None, "references are not allowed", self.peek_event().start_mark
             )
-        return super().compose_node(parent, index)
+        node = super().compose_node(parent, index)
+        assert node is not None  # the base never returns None here
+        return node
 
 
 def _construct_timestamp(
