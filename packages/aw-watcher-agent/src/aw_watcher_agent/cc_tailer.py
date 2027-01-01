@@ -28,9 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import sqlite3
-from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -169,33 +167,13 @@ def _cursor_path(transcript: Path, server: str = "", hostname: str = "") -> Path
     return core.state_dir() / f"cc-cursor-{digest}.json"
 
 
-@contextmanager
-def _process_lock(lock_path: Path) -> Iterator[bool]:
-    """Hold ``lock_path`` for the block, or yield False if another process has it."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # SQLite provides a cross-platform process lock, released even on a crash.
-    # Keep this separate from the JSON cursor and never unlink the lock file.
-    lock = sqlite3.connect(lock_path, timeout=0)
-    try:
-        acquired = True
-        try:
-            lock.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as exc:
-            if str(exc) != "database is locked":
-                raise
-            acquired = False
-        yield acquired
-    finally:
-        lock.close()
-
-
 def _lock_path(path: Path, client: AWClient, hostname: str) -> Path:
     return _cursor_path(path, client.server, hostname).with_suffix(".lock.sqlite3")
 
 
 def scan_lock(client: AWClient, hostname: str) -> AbstractContextManager[bool]:
     """Let one scan at a time decide which transcript each copied row belongs to."""
-    return _process_lock(_lock_path(default_projects_dir(), client, hostname))
+    return core.process_lock(_lock_path(default_projects_dir(), client, hostname))
 
 
 def scan_order(client: AWClient, hostname: str, paths: Iterable[Path]) -> list[Path]:
@@ -308,7 +286,7 @@ def emit_file(
     recorded in its cursor so that later runs skip the same rows even if the
     original is gone. Leave it ``None`` to process the transcript on its own.
     """
-    with _process_lock(_lock_path(path, client, hostname)) as acquired:
+    with core.process_lock(_lock_path(path, client, hostname)) as acquired:
         if not acquired:
             if claimed is not None and _cursor_path(path, client.server, hostname).exists():
                 claimed |= _row_uuids(read_transcript_source(path, owner=owner).rows)

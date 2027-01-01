@@ -88,7 +88,10 @@ def test_disconnected_server_stops_after_first_request(
     assert server in output.err
     assert ("use http://" if invalid_server else "Start ActivityWatch") in output.err
     assert "--server" in output.err
-    assert not list((tmp_path / "state").rglob("*.json"))
+    # No progress is recorded; a Codex scan only notes what it still has to do.
+    state = list((tmp_path / "state").rglob("*.json"))
+    assert [p for p in state if not p.name.endswith(".scan.json")] == []
+    assert all(json.loads(p.read_text())["unfinished"] for p in state)
 
 
 @pytest.mark.parametrize(

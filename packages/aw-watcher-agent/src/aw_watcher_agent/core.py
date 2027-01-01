@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +94,26 @@ def clear_state(session_id: str) -> None:
         path.unlink()
     except FileNotFoundError:
         pass
+
+
+@contextmanager
+def process_lock(lock_path: Path) -> Iterator[bool]:
+    """Hold ``lock_path`` for the block, or yield False if another process has it."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # SQLite provides a cross-platform process lock, released even on a crash.
+    # Keep this separate from the JSON cursor and never unlink the lock file.
+    lock = sqlite3.connect(lock_path, timeout=0)
+    try:
+        acquired = True
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "database is locked":
+                raise
+            acquired = False
+        yield acquired
+    finally:
+        lock.close()
 
 
 def session_data(args: dict[str, Any], *, outcome: str | None = None) -> dict[str, str]:

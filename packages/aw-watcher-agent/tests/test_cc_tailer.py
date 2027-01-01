@@ -285,7 +285,7 @@ def test_sqlite_errors_obey_cli_strict_flag(tmp_path, monkeypatch, capsys, stric
             raise sqlite3.OperationalError("cannot open lock")
         return BrokenLock()
 
-    monkeypatch.setattr(cc_tailer.sqlite3, "connect", connect)
+    monkeypatch.setattr(sqlite3, "connect", connect)
     argv = (["--strict"] if strict else []) + ["tail-claude-code", "--file", str(transcript)]
     assert cli.main(argv) == int(strict)
     assert "aw-watcher-agent:" in capsys.readouterr().err
