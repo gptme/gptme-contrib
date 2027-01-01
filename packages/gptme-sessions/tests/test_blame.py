@@ -1262,3 +1262,17 @@ def test_blame_a_submodule_as_a_whole_lists_the_commits_that_moved_it(
     monkeypatch.chdir(brain / cwd)
     result = blame(path)
     assert [a.subject for a in result.attributions] == ["chore: add shared"]
+
+
+def test_blame_line_of_a_staged_new_file_is_uncommitted(brain: Path, monkeypatch):
+    """A file in the index but not in HEAD has a line git blames as not committed yet."""
+    (brain / "new.py").write_text("x\n")
+    _git(brain, "add", "new.py")
+    monkeypatch.chdir(brain)
+    result = blame("new.py", line=1)
+    assert [a.subject for a in result.attributions] == ["(uncommitted change in working tree)"]
+
+
+def test_blame_limit_zero_asks_for_no_commits(brain: Path, monkeypatch):
+    monkeypatch.chdir(brain)
+    assert blame("scripts/run.py", limit=0).attributions == []

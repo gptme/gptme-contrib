@@ -134,14 +134,14 @@ def _path_forms(reading: Path) -> list[Path]:
     return [kept] if kept == resolved else [kept, resolved]
 
 
-def _in_head(rel_path: str, cwd: Path) -> bool:
-    """True when ``rel_path`` is in ``HEAD``.
+def _tracked(rel_path: str, cwd: Path) -> bool:
+    """True when ``rel_path`` is in the index, which includes a file staged but not committed.
 
-    ``git blame`` on a path that is not there exits with ``no such path``.
-    That text is translated, so the lookup is the check instead of the message.
+    ``git blame`` on an untracked path exits with ``no such path``. That text is
+    translated, so the lookup is the check instead of the message.
     """
     try:
-        _run(["git", "cat-file", "-e", f"HEAD:{rel_path}"], cwd=cwd)
+        _run(["git", "ls-files", "--error-unmatch", "--", rel_path], cwd=cwd)
     except subprocess.CalledProcessError:
         return False
     return True
@@ -958,16 +958,18 @@ def _commits_for_file(
     for abs_path, root in in_repo:
         rel_path = str(abs_path.relative_to(root))
         try:
-            # An untracked symlink exists on disk but not in HEAD. Skip it and
+            # An untracked symlink exists on disk but not in the index. Skip it and
             # try the file it points at; a tracked file still gets git's own
             # line-count error. exists() follows links, so a dangling tracked
             # symlink has to be recognized with is_symlink().
             on_disk = abs_path.exists() or abs_path.is_symlink()
-            if line is not None and on_disk and _in_head(rel_path, root):
+            if line is not None and on_disk and _tracked(rel_path, root):
                 return abs_path, root, commit_for_line(rel_path, line, cwd=root)
             commits = commits_for_path(rel_path, limit, cwd=root)
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(_git_error(exc)) from exc
+        if not commits and limit <= 0 and _tracked(rel_path, root):
+            return abs_path, root, []  # --limit 0 asked for no commits
         if commits and line is not None:
             raise ValueError(f"{path} was deleted, so it has no line {line}; drop --line")
         if commits:
