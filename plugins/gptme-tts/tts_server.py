@@ -416,7 +416,7 @@ def main(
                 )
             else:
                 click.echo(f"Unknown backend: {backend}", err=True)
-                return
+                sys.exit(1)
             voices = temp_backend.list_voices()
             click.echo(f"Available voices for {backend}:")
             for v in voices:
@@ -424,7 +424,7 @@ def main(
             return
         except Exception as e:
             click.echo(f"Error listing voices: {e}", err=True)
-            return
+            sys.exit(1)
         finally:
             try:
                 temp_backend.close()

@@ -566,8 +566,10 @@ def generate(insight_id: str, dry_run: bool):
     # Load insight from storage
     insight = curator.storage.get_insight(insight_id, source_agent="refined")
     if not insight:
-        click.echo(f"Error: Insight {insight_id} not found in refined storage")
-        return
+        click.echo(
+            f"Error: Insight {insight_id} not found in refined storage", err=True
+        )
+        raise SystemExit(1)
 
     click.echo(f"Generating delta for insight: {insight.title}")
 
@@ -613,12 +615,17 @@ def batch(status: str, dry_run: bool, limit: int | None):
         insights = insights[:limit]
 
     click.echo(f"Processing {len(insights)} {status} insights...")
+    failed = 0
 
     for insight_data in insights:
         insight = curator.storage.get_insight(
             insight_data["insight_id"], source_agent="refined"
         )
         if not insight:
+            click.echo(
+                f"\n✗ Error: Insight {insight_data['insight_id']} could not be loaded"
+            )
+            failed += 1
             continue
 
         click.echo(f"\n→ {insight.title}")
@@ -631,7 +638,11 @@ def batch(status: str, dry_run: bool, limit: int | None):
             )
         except Exception as e:
             click.echo(f"  ✗ Error: {e}")
+            failed += 1
 
+    if failed:
+        click.echo(f"\n✗ {failed} of {len(insights)} insights failed", err=True)
+        raise SystemExit(1)
     click.echo("\n✓ Batch processing complete")
 
 

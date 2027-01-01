@@ -577,7 +577,7 @@ def user(handle: str, limit: int, cursor: str | None) -> None:
             did = resolved.did
         except Exception:
             console.print(f"[red]Error: User '{escape(handle)}' not found", emoji=False)
-            return
+            sys.exit(1)
 
         # Get author feed using proper namespace
         feed = client.app.bsky.feed.get_author_feed(
@@ -655,7 +655,7 @@ def replies(since: str, limit: int, unanswered: bool) -> None:
                     f"[red]Error: Invalid time format '{escape(str(since))}'. Use format: 24h, 7d, etc.",
                     emoji=False,
                 )
-                return
+                sys.exit(1)
         else:
             since_time = None
 
