@@ -163,16 +163,15 @@ def cmd_tail_codex(args: argparse.Namespace) -> int:
     host = _hostname(args.hostname)
 
     bid = core.activity_bucket_id(host)
-    if args.file:
-        path = Path(args.file)
-        count = tailer.emit_file(client, host, path, pulsetime=args.pulsetime)
-        print(f"codex activity emitted: {bid} events={count} file={path.name}")
-        return 0
-
     sessions = tailer.default_sessions_dir()
     with tailer.scan_lock(sessions) as acquired:
         if not acquired:
-            print("another tail-codex scan is running, skipping this one", file=sys.stderr)
+            print("another tail-codex is running, skipping this one", file=sys.stderr)
+            return 0
+        if args.file:
+            path = Path(args.file)
+            count = tailer.emit_file(client, host, path, pulsetime=args.pulsetime)
+            print(f"codex activity emitted: {bid} events={count} file={path.name}")
             return 0
         files = tailer.begin_scan(sessions)
         if not files:

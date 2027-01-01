@@ -349,12 +349,25 @@ def _copied_call_ids(path: Path, lines: Iterable[str]) -> set[str]:
     """Calls a forked rollout repeats from the session it was forked from.
 
     Codex starts a fork, and a sub-agent that gets its parent's context, with the
-    parent's rows, stamped with the time of the fork. They keep their ``call_id``.
-    Empty when this is no fork or the parent's rollout is gone.
+    parent's rows, stamped with the time of the fork. A sub-agent's header says at
+    which row its own work starts. Otherwise the copies are the calls whose ``call_id``
+    is in the parent's rollout too; if that is gone, they cannot be told apart.
     """
-    meta = next((r for r in _iter_records(lines) if r.get("type") == "session_meta"), {})
+    records = list(_iter_records(lines))
+    meta = next((r for r in records if r.get("type") == "session_meta"), {})
     payload = meta.get("payload")
-    parent_id = payload.get("forked_from_id") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return set()
+    boundary = payload.get("subagent_history_start_ordinal")
+    if isinstance(boundary, int) and boundary > 0:
+        return {
+            str(r["payload"].get("call_id"))
+            for r in records
+            if isinstance(r.get("payload"), dict)
+            and isinstance(r.get("ordinal"), int)
+            and r["ordinal"] < boundary
+        }
+    parent_id = payload.get("forked_from_id")
     if not isinstance(parent_id, str) or not re.fullmatch(r"[\w-]+", parent_id):
         return set()
     name = f"rollout-*-{parent_id}.jsonl"

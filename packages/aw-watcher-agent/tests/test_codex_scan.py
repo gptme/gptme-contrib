@@ -49,12 +49,15 @@ def rollout(
     parent: str | None = None,
     pending: tuple[str, ...] = (),
     started: datetime | None = None,
+    own_from: int | None = None,
 ) -> Path:
     """Write a rollout whose calls use their tool name as call id."""
     stamp = (started or datetime(2026, 12, 31, 9, tzinfo=timezone.utc)).isoformat()
-    meta = {"id": session}
+    meta: dict[str, object] = {"id": session}
     if parent:
         meta["forked_from_id"] = parent
+    if own_from is not None:
+        meta["subagent_history_start_ordinal"] = own_from
     rows = [("session_meta", meta)]
     for tool in tools:
         rows.append(("response_item", {"type": "function_call", "name": tool, "call_id": tool}))
@@ -64,8 +67,8 @@ def rollout(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         "".join(
-            json.dumps({"timestamp": stamp, "type": kind, "payload": payload}) + "\n"
-            for kind, payload in rows
+            json.dumps({"timestamp": stamp, "ordinal": i, "type": kind, "payload": payload}) + "\n"
+            for i, (kind, payload) in enumerate(rows)
         )
     )
     os.utime(path, (time.time() - age,) * 2)
@@ -180,11 +183,19 @@ def test_fork_without_its_parent_is_posted_as_it_is(server):
     assert server.calls == [("fork", "a"), ("fork", "own")]
 
 
-def test_second_scan_at_the_same_time_is_skipped(server, capsys):
-    rollout("one", ["a"])
+def test_sub_agent_says_itself_where_its_work_starts(server):
+    rollout("fork", ["a", "own"], parent="gone", own_from=3)
+    scan()
+    assert server.calls == [("fork", "own")]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_second_run_at_the_same_time_is_skipped(server, capsys, explicit):
+    path = rollout("one", ["a"])
+    extra = ["--file", str(path)] if explicit else []
     with tailer.scan_lock(tailer.default_sessions_dir()) as acquired:
         assert acquired
-        assert scan() == 0
+        assert cli.main(["tail-codex", "--hostname", "h", *extra]) == 0
     assert server.calls == []
-    assert "another tail-codex scan" in capsys.readouterr().err
+    assert "another tail-codex is running" in capsys.readouterr().err
     assert core.state_dir().exists()
