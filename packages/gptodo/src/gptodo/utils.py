@@ -42,7 +42,7 @@ from typing import (
     Tuple,
 )
 
-from .load_cache import CacheMap, cache_path_for, read_cache, write_cache
+from .load_cache import CacheMap, cache_path_for, fresh_hit, make_entry, read_cache, write_cache
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
@@ -1558,7 +1558,10 @@ def load_tasks(
 
     use_cache = single_file is None and not os.environ.get("GPTODO_NO_CACHE")
     cache_path = cache_path_for(tasks_dir, recursive) if use_cache else None
-    cache_entries = read_cache(cache_path) if cache_path is not None else {}
+    cache_entries: CacheMap = {}
+    cache_mtime_ns: int | None = None
+    if cache_path is not None:
+        cache_entries, cache_mtime_ns = read_cache(cache_path)
     new_cache_entries: CacheMap = {}
     cache_dirty = False
 
@@ -1571,29 +1574,29 @@ def load_tasks(
             stats = file.stat()
             cache_key = str(file) if use_cache else ""
             if use_cache:
-                cached = cache_entries.get(cache_key)
-                if cached is not None:
-                    c_mtime, c_size, c_ctime, c_task, c_has_subtasks, c_multi_dep = cached
-                    if (c_mtime, c_size, c_ctime) == (
-                        stats.st_mtime_ns,
-                        stats.st_size,
-                        stats.st_ctime_ns,
-                    ) and (not include_subtasks or c_has_subtasks):
-                        if c_multi_dep:
-                            warnings.warn(
-                                f"Task '{file.stem}' has multiple dependency fields: {c_multi_dep}. "
-                                f"Using 'requires' (canonical). Note: 'blocks' has different semantics and is ignored.",
-                                DeprecationWarning,
-                                stacklevel=2,
-                            )
-                        task_out = (
-                            replace(c_task, subtasks=SubtaskCount(0, 0, 0))
-                            if (not include_subtasks and c_has_subtasks)
-                            else c_task
+                hit = fresh_hit(
+                    cache_entries.get(cache_key),
+                    stats,
+                    cache_mtime_ns,
+                    include_subtasks=include_subtasks,
+                )
+                if hit is not None:
+                    cached_entry, c_task, c_has_subtasks, c_multi_dep = hit
+                    if c_multi_dep:
+                        warnings.warn(
+                            f"Task '{file.stem}' has multiple dependency fields: {c_multi_dep}. "
+                            f"Using 'requires' (canonical). Note: 'blocks' has different semantics and is ignored.",
+                            DeprecationWarning,
+                            stacklevel=2,
                         )
-                        tasks.append(task_out)
-                        new_cache_entries[cache_key] = cached
-                        continue
+                    task_out = (
+                        replace(c_task, subtasks=SubtaskCount(0, 0, 0))
+                        if (not include_subtasks and c_has_subtasks)
+                        else c_task
+                    )
+                    tasks.append(task_out)
+                    new_cache_entries[cache_key] = cached_entry
+                    continue
 
             # Read frontmatter and content
             post = frontmatter.load(file)
@@ -1730,10 +1733,8 @@ def load_tasks(
             )
             tasks.append(task)
             if use_cache:
-                new_cache_entries[cache_key] = (
-                    stats.st_mtime_ns,
-                    stats.st_size,
-                    stats.st_ctime_ns,
+                new_cache_entries[cache_key] = make_entry(
+                    stats,
                     task,
                     include_subtasks,
                     fields_present if len(fields_present) > 1 else [],
