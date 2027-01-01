@@ -5249,6 +5249,34 @@ def test_index_html_no_filter_note_when_all_nonterminal(
     assert '<p class="filter-note">' not in html
 
 
+def test_templates_option_lists_every_bundled_template(workspace: Path, tmp_path: Path):
+    """A --templates folder with exactly the files REFERENCE.md lists builds a site.
+
+    The list once left out base.html, which every page extends (#4473).
+    """
+    import shutil
+
+    package_dir = Path(__file__).resolve().parents[1]
+    reference = (package_dir / "REFERENCE.md").read_text(encoding="utf-8")
+    row = next(line for line in reference.splitlines() if line.startswith("| `--templates DIR`"))
+    listed = {n.removesuffix(".html") + ".html" for n in re.findall(r"`(\w+(?:\.html)?)`", row)}
+    bundled_dir = package_dir / "src" / "gptme_dashboard" / "templates"
+    assert listed == {p.name for p in bundled_dir.glob("*.html")}
+
+    template_dir = tmp_path / "tpl"
+    template_dir.mkdir()
+    for name in listed:
+        shutil.copy(bundled_dir / name, template_dir / name)
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "a.md").write_text("---\nstate: active\ncreated: 2026-03-01\n---\n# A\n")
+
+    output = tmp_path / "site"
+    generate(workspace, output, template_dir=template_dir)
+    assert (output / "index.html").exists()
+    assert (output / "tasks" / "index.html").exists()
+
+
 def test_generate_writes_tasks_index_page(workspace: Path, tmp_path: Path):
     """The 'Browse all N tasks' link target (tasks/index.html) is generated.
 
