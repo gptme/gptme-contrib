@@ -14,6 +14,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping, Sequence
 
+from .missed_call_context import SPOKEN_BRIEF_GUIDANCE
+
 logger = logging.getLogger(__name__)
 
 MAX_PLAN_AGE = timedelta(hours=24)
@@ -420,6 +422,8 @@ def planned_call_guidance(
         "call fulfill_planned_call with their exact words and the covered summary. "
         "An unrelated, partial, or interrupted discussion does not fulfill a plan. "
         "A yes qualifies only after an explicit question confirming both full purpose coverage and skipping the later call. Never report cancellation before the tool succeeds.\n\n"
+        + SPOKEN_BRIEF_GUIDANCE
+        + "\n\n"
         + json.dumps(plans, ensure_ascii=False)
     )
 

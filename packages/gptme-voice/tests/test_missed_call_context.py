@@ -1644,3 +1644,38 @@ def test_history_keeps_records_with_unicode_line_separators(tmp_path, separator)
     assert load_callback_candidate(str(tmp_path), now=now) is not None
     index = load_callback_history_index(str(tmp_path))
     assert index is not None and PHONE in index
+
+
+def test_every_prepared_brief_path_says_how_to_speak_it():
+    """Callback, outbound standup and early call all load a brief with lookup data."""
+    from gptme_voice.realtime.missed_call_context import (
+        CALLBACK_GUIDANCE,
+        SPOKEN_BRIEF_GUIDANCE,
+    )
+    from gptme_voice.realtime.planned_calls import planned_call_guidance
+    from gptme_voice.realtime.server import (
+        _build_standup_call_instructions,
+        _build_standup_instructions_guidance,
+    )
+
+    assert "Never say pull request, issue or task numbers" in SPOKEN_BRIEF_GUIDANCE
+    for guidance in (
+        CALLBACK_GUIDANCE,
+        _build_standup_instructions_guidance(),
+        # The opening turn has its own prompt, which can replace the session's.
+        _build_standup_call_instructions("{}"),
+        planned_call_guidance([]),
+    ):
+        assert SPOKEN_BRIEF_GUIDANCE in guidance
+
+
+def test_activity_digest_follows_the_same_speaking_rules():
+    """An ordinary call loads the digest instead of a brief, with the same numbers in it."""
+    from gptme_voice.realtime.missed_call_context import (
+        SPEAKING_RULES,
+        SPOKEN_BRIEF_GUIDANCE,
+    )
+    from gptme_voice.realtime.server import _prepend_activity_digest
+
+    assert SPEAKING_RULES in SPOKEN_BRIEF_GUIDANCE
+    assert SPEAKING_RULES in _prepend_activity_digest("- closed a thread", "be nice")

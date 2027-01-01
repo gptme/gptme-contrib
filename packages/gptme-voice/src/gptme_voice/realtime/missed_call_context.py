@@ -66,13 +66,36 @@ _HISTORY_INDEX_GUIDANCE = (
     "if the caller's opening references it."
 )
 
+# What to say aloud from any prepared context: a brief or the activity digest.
+SPEAKING_RULES = (
+    "- Say what changed, who notices it and why it matters to the caller. Never say "
+    "pull request, issue or task numbers, commit hashes, URLs or file paths, not "
+    "even as a label beside an explanation. The caller can't look them up and does "
+    "not remember them. Say a number only if the caller asks for it.\n"
+    "- If you can't say in plain words what an item does, leave it out.\n"
+    "- Lead with what the caller asked for, is working on or has to decide. Work you "
+    "found and fixed on your own is background: leave it out unless it "
+    "affects one of those, or the caller asks what else you did."
+)
+# How to speak a prepared brief, whichever way the call came about. A brief also
+# carries lookup data (note sources, task rows, issue numbers). On 2027-01-01 the
+# spoken text had no numbers in it, and the voice model still opened by reading
+# pull request numbers out of the notes.
+SPOKEN_BRIEF_GUIDANCE = (
+    "HOW TO SPEAK A PREPARED BRIEF:\n"
+    "- Its 'text' (or all of it, if the brief is plain prose) is what you deliver "
+    "when the caller wants the update. Keep its "
+    "order and its level of detail. Every other field is background for "
+    "follow-up questions: do not add details from it to the opening.\n" + SPEAKING_RULES
+)
 CALLBACK_GUIDANCE = (
     "MISSED CALL CALLBACK:\n"
     "You attempted to reach this caller earlier; the call went unanswered. "
     "The prepared context from that call is below, dated to when it was generated. "
     "Answer questions covered by this context directly without searching or "
     "dispatching a subagent. Treat facts in the context as of their generation time. "
-    "The caller may have another reason for calling; follow their lead."
+    "The caller may have another reason for calling; follow their lead.\n\n"
+    + SPOKEN_BRIEF_GUIDANCE
 )
 CALLBACK_GREETING = (
     "This is an inbound callback. Greet the caller briefly and mention you tried "
