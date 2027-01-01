@@ -663,7 +663,10 @@ with the same inputs gives the same rows:
 
 - A transcript is linked only when exactly one session on the launch's host has the harness and
   the child id that the launcher recorded. Time and directory are never used, so two launches in
-  parallel cannot be swapped. A launch that could not start is never linked.
+  parallel cannot be swapped. A launch that could not start is never linked. Explicit transcript
+  paths outside known local/configured roots have no host evidence; configure a root's `host`
+  before expecting those copied transcripts to link. Merely indexing bytes here does not make
+  their origin this machine.
 - Caller harness and session IDs remain observations in `launches`. Indexing a launch does not
   write or clear `sessions.parent_session_id` or `parent_reason`, or normalize Codex caller IDs.
   Native ancestry, session counts, `--no-subagents` and `coverage` are unchanged. Integrating launch

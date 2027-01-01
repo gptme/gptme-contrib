@@ -354,7 +354,7 @@ def read_launch_events(
                 continue
             try:
                 obj = json.loads(stripped)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):  # JSON syntax, integer or nesting limits
                 if on_invalid is not None:
                     on_invalid()
                 continue

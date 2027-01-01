@@ -674,16 +674,23 @@ def test_contradictory_end_status_and_exit_code_are_skipped(
         }
 
 
-def test_index_counts_malformed_json_and_non_object_rows(home: Path) -> None:
+@pytest.mark.parametrize(
+    "extra",
+    [None, "9" * 5000, "[" * 20000 + "0" + "]" * 20000],
+    ids=["ordinary", "integer-limit", "nesting-limit"],
+)
+def test_index_counts_malformed_json_and_non_object_rows(home: Path, extra: str | None) -> None:
     _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
     ledger = home / "launches.jsonl"
     with ledger.open("a") as stream:
         stream.write('\n{"event":\n[]\nnull\n42\n')
+        if extra is not None:
+            stream.write(extra + "\n")
     _launch(home, str(home / "bin" / "claude"), "-p", "x", "--session-id", OTHER)
     assert len(read_launch_events(ledger)) == 4  # existing reader API still skips junk
     for options in ((), (), ("--rebuild",)):
         stats = _index(home, *options)
-        assert (stats["launches"], stats["launches_skipped"]) == (2, 4)
+        assert (stats["launches"], stats["launches_skipped"]) == (2, 4 + int(extra is not None))
         assert {r["child_session_id"] for r in _launches(home)} == {CHILD, OTHER}
 
 
@@ -1024,3 +1031,32 @@ def test_remote_launch_without_child_id_stays_unresolved(home: Path) -> None:
         None,
         None,
     )
+
+
+@pytest.mark.parametrize("value", ["   ", "yesterdayy", ""])
+def test_launches_rejects_an_invalid_since_filter(home: Path, value: str) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _index(home)
+    result = _cli(home, "launches", "--since", value, "--json")
+    assert result.exit_code != 0 and "--since" in result.output
+    assert CHILD not in result.output
+
+
+def test_launches_preserves_bare_numeric_day_filters(home: Path) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _index(home)
+    assert _launches(home, "--since", "70")[0]["child_session_id"] == CHILD
+
+
+def test_explicit_transcript_outside_known_roots_needs_host_evidence(home: Path) -> None:
+    transcript = _claude(home / "copied-projects", CHILD)
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    session_index.build_index(paths=[transcript])
+    assert _rows("SELECT host FROM sessions") == [(None,)]
+    assert _launches(home)[0]["state"] == "unmatched"
+    # A configured host, not the mere presence of copied bytes, supplies provenance.
+    (home / "no-config.toml").write_text(
+        f'[[roots]]\nharness = "claude-code"\npath = "{home / "copied-projects"}"\nhost = "{HOST}"\n'
+    )
+    session_index.build_index(paths=[transcript])
+    assert _launches(home)[0]["transcript_session_id"] == CHILD

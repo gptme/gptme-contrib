@@ -604,6 +604,11 @@ def launches_command(states: tuple[str, ...], since: str | None, limit: int, as_
     (id known, no indexed transcript has it) or ambiguous. Launches outside a ledger
     (a CLI started without the wrapper) are not seen. Counts of sessions do not change.
     """
+    parsed_since = _parse_since(since)
+    if since is not None and parsed_since is None:
+        raise click.BadParameter(
+            "use a duration (e.g. 2h, 7d) or ISO timestamp", param_hint="--since"
+        )
     _note_stale()
     try:
         with contextlib.closing(session_index.open_reader(allow_older=True)) as conn:
@@ -611,9 +616,7 @@ def launches_command(states: tuple[str, ...], since: str | None, limit: int, as_
                 raise click.ClickException(
                     "the session index has no launches yet; run 'gptme-sessions index'"
                 )
-            rows = launch_index.list_launches(
-                conn, states=states, since=_parse_since(since), limit=limit
-            )
+            rows = launch_index.list_launches(conn, states=states, since=parsed_since, limit=limit)
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))
     if as_json:
