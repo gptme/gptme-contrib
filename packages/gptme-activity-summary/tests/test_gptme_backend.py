@@ -468,13 +468,35 @@ def test_is_enabled_off_by_default(monkeypatch):
 def test_default_model_is_deepseek_flash():
     """The default fallback model is the cheap privacy-gated deepseek opt-in.
 
-    Official @deepseek for 0731 404s since 2026-09-10; the live pin is the
-    no-train allowlist from the 09-09 subprovider probe.
+    The hosts are pinned because journal content is sent to them: an unpinned
+    model could be routed to a host that trains on it.
     """
     assert _DEFAULT_MODEL == (
-        "openrouter/deepseek/deepseek-v4-flash-0731@together,fireworks,inceptron"
+        "openrouter/deepseek/deepseek-v4.1-flash-1017@inference-net,deepinfra,parasail"
     )
-    assert "@together,fireworks,inceptron" in _DEFAULT_MODEL
+
+
+def _assistant(content: str) -> str:
+    return json.dumps({"type": "message", "role": "assistant", "content": content})
+
+
+def test_summary_only_in_complete_call_is_returned():
+    """deepseek-v4.1-flash sent its only answer this way in 1 of 8 live runs."""
+    summary = json.dumps({"accomplishments": ["a"], "narrative": "Fixed login."}, indent=2)
+    call = "<think>hm</think>\n@complete(call_1): " + json.dumps({"result": summary})
+    assert json.loads(_extract_assistant_text(_assistant(call))) == json.loads(summary)
+
+
+def test_direct_summary_wins_over_complete_call():
+    full = json.dumps({"accomplishments": ["a", "b"], "narrative": "Full."})
+    call = "@complete(call_1): " + json.dumps({"result": '{"narrative": "Short."}'})
+    stdout = _assistant(full) + "\n" + _assistant(call)
+    assert json.loads(_extract_assistant_text(stdout)) == json.loads(full)
+
+
+def test_complete_call_without_a_summary_is_not_unwrapped():
+    call = "@complete(call_1): " + json.dumps({"result": "All done."})
+    assert _extract_assistant_text(_assistant(call)) == call
 
 
 def test_call_gptme_returns_empty_when_disabled(monkeypatch):
