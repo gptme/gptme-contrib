@@ -592,7 +592,14 @@ class GPTLiveClient(OpenAIRealtimeClient):
             text = "".join(text for text, _ in self._held).strip()
             self._clear_held()
             logger.info("GPT-Live reply not played, the caller was talking: %s", text)
-            return [{"type": _REPLY_UNHEARD, "text": text}] if text else []
+            out = self._end_reply()
+            if out:
+                # A delegate run started it, perhaps with a hangup: the caller took
+                # the floor, even if his words counted as the tail of his last turn.
+                out.append({"type": "input_audio_buffer.speech_started"})
+            if text:
+                out.append({"type": _REPLY_UNHEARD, "text": text})
+            return out
         if (
             self._caller_talking()
             and min(self._held_seconds, self._words_quiet) < _HOLD_WITHOUT_WORDS_SECONDS

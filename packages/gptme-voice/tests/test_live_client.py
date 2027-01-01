@@ -849,6 +849,28 @@ def test_words_during_a_held_goodbye_cancel_the_hangup() -> None:
     _call_test(_script)
 
 
+def test_a_dropped_goodbye_cancels_the_hangup() -> None:
+    """The caller's words come so early that they count as the tail of "Bye"."""
+
+    async def _script(call: _Call) -> None:
+        events: list[str] = []
+        call.client.on_speech_started = lambda: events.append("caller")
+        call.client.on_response_end = lambda: events.append("reply over")
+        call.ws.push(_heard("Bye"))
+        call.ws.push(_delegate("response.created"))
+        call.ws.push(_said("Goodbye."))
+        await call.run(0.4, caller=3000, bob=True)
+        call.ws.push(_heard(" wait, actually"))
+        await call.run(0.9, caller=3000)  # the model gives way
+        assert events == ["caller", "reply over", "caller"]
+        call.ws.push(_delegate("response.completed"))
+        await call.run(2.0)
+        assert events == ["caller", "reply over", "caller"]
+        assert call.played == 0
+
+    _call_test(_script)
+
+
 def test_trailing_words_do_not_cancel_a_held_goodbye() -> None:
     async def _script(call: _Call) -> None:
         interrupted: list[float] = []
