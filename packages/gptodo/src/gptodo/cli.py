@@ -7718,7 +7718,8 @@ def checker_cmd(
         gptodo checker my-task --poll --interval 60
         gptodo checker my-task --json
 
-    Exits with 1 when there is no such task or --poll runs out of time.
+    Exits with 1 when a check fails, there is no such task, or --poll runs
+    out of time. An unfinished task without a failed check exits with 0.
     """
     console = Console()
     repo_root = find_repo_root(Path.cwd())
@@ -7779,7 +7780,7 @@ def checker_cmd(
                 for key, value in check["details"].items():
                     console.print(f"      {key}: {value}")
 
-    if result.status == "failed":  # no such task, or --poll ran out of time
+    if result.status == "failed":
         sys.exit(1)
 
 

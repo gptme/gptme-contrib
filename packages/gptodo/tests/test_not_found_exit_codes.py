@@ -78,3 +78,32 @@ def test_a_number_beyond_the_list_is_just_not_found() -> None:
     assert result.exit_code == 1
     assert "Task not found: 3" in result.output
     assert "gptodo list" not in result.output
+
+
+def test_no_name_is_guessed_from_a_number_with_several_stores(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``list`` numbers every store together, so row 1 of one store may be another task."""
+    other = workspace / "other" / "tasks"
+    other.mkdir(parents=True)
+    (other / "first.md").write_text(
+        "---\nstate: todo\ncreated: 2025-01-01T00:00:00+00:00\n---\n\n# first\n"
+    )
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"here={workspace / 'tasks'}:other={other}")
+
+    result = run("dep", "tree", "1")
+
+    assert result.exit_code == 1, result.output
+    assert "Task not found: 1" in result.output
+    assert "zebra" not in result.output
+
+
+@pytest.mark.parametrize(("state", "exit_code"), [("done", 1), ("active", 0)])
+def test_checker_fails_only_on_a_failed_check(workspace: Path, state: str, exit_code: int) -> None:
+    (workspace / "tasks" / "open.md").write_text(
+        f"---\nstate: {state}\ncreated: 2026-01-03T00:00:00+00:00\n---\n\n# open\n\n- [ ] step\n"
+    )
+
+    result = run("checker", "open")
+
+    assert result.exit_code == exit_code, result.output
