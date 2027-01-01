@@ -15,24 +15,31 @@ def changed_files(workspace: Path) -> list[str]:
     """
 
     def git(*args: str) -> set[str]:
-        listed = subprocess.run(
-            ["git", *args, "-z"],
-            cwd=workspace,
-            capture_output=True,
-            encoding="utf-8",
-            errors="surrogateescape",
-            timeout=10,
-        ).stdout
+        try:
+            listed = subprocess.run(
+                ["git", *args, "-z"],
+                cwd=workspace,
+                capture_output=True,
+                encoding="utf-8",
+                errors="surrogateescape",
+                timeout=10,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.debug(f"git {args[0]} failed in {workspace}: {e}")
+            return set()
         return set(filter(None, listed.split("\0")))
+
+    def age(name: str) -> tuple[float, str]:
+        try:
+            return -(workspace / name).lstat().st_mtime, name
+        except OSError:  # removed since git listed it
+            return 0.0, name
 
     diff = ("diff", "--name-only", "--relative")
     # The first one fails before the first commit.
     tracked = git(*diff, "HEAD") | git(*diff, "--cached")
     new = git("ls-files", "--others", "--exclude-standard") - tracked
-    latest_first = sorted(
-        new, key=lambda name: (-(workspace / name).lstat().st_mtime, name)
-    )
-    return sorted(tracked) + latest_first
+    return sorted(tracked) + sorted(new, key=age)
 
 
 def tracked_files(workspace: Path, patterns: list[str]) -> list[Path]:

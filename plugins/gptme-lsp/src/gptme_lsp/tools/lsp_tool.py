@@ -1289,11 +1289,19 @@ def execute(
 
             all_results = []
             files_checked = 0
-            for lsp_file in lsp_files[:MAX_CHECK_FILES]:
-                full_path = workspace / lsp_file
-                diag_result = _get_lsp_diagnostics(full_path, workspace)
+            unserved: set[str] = set()  # suffixes no language server answers for
+            unchecked = 0
+            for lsp_file in lsp_files:
+                suffix = Path(lsp_file).suffix.lower()
+                if suffix in unserved:
+                    continue
+                if files_checked >= MAX_CHECK_FILES:
+                    unchecked += 1
+                    continue
+                diag_result = _get_lsp_diagnostics(workspace / lsp_file, workspace)
                 if diag_result is None:
                     # No LSP server available for this file type, skip
+                    unserved.add(suffix)
                     continue
                 files_checked += 1
                 if (
@@ -1310,10 +1318,9 @@ def execute(
                     "Install appropriate LSP servers (pyright, typescript-language-server, gopls, rust-analyzer).",
                 )
 
-            not_checked = len(lsp_files) - MAX_CHECK_FILES
             skipped = (
-                f"\n\n{not_checked} more changed file(s) not checked."
-                if not_checked > 0
+                f"\n\n{unchecked} more changed file(s) not checked."
+                if unchecked
                 else ""
             )
 

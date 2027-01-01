@@ -58,3 +58,51 @@ def test_check_says_how_many_files_it_left_out(repo: Path):
         content = lsp_tool.execute("check", [], None).content
     assert "All 10 checked" in content
     assert "2 more changed file(s) not checked." in content
+
+
+def test_files_no_server_answers_for_do_not_use_up_the_cap(repo: Path):
+    (repo / "src.py").write_text("x = 1\n", encoding="utf-8")
+    os.utime(repo / "src.py", (1000, 1000))
+    (repo / "node_modules").mkdir()
+    for i in range(12):
+        path = repo / "node_modules" / f"m{i:02}.js"
+        path.write_text("x = 1\n", encoding="utf-8")
+        os.utime(path, (2000 + i, 2000 + i))
+
+    def diagnostics(file: Path, workspace: Path | None = None) -> str | None:
+        return "✅ No errors" if file.suffix == ".py" else None
+
+    with (
+        patch.object(lsp_tool, "_get_workspace", return_value=repo),
+        patch.object(lsp_tool, "_get_lsp_diagnostics", side_effect=diagnostics),
+    ):
+        content = lsp_tool.execute("check", [], None).content
+    assert "All 1 checked" in content
+
+
+def test_a_file_removed_after_listing_does_not_lose_the_others(repo: Path):
+    for name in ("a.py", "gone.py"):
+        (repo / name).write_text("x = 1\n", encoding="utf-8")
+    real_lstat = Path.lstat
+
+    def lstat(self: Path, *args, **kwargs):
+        if self.name == "gone.py":
+            raise FileNotFoundError(self)
+        return real_lstat(self, *args, **kwargs)
+
+    with patch.object(Path, "lstat", lstat):
+        assert sorted(changed_files(repo)) == ["a.py", "gone.py"]
+
+
+def test_a_slow_listing_of_new_files_keeps_the_tracked_ones(repo: Path):
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "a.py")
+    real_run = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if "ls-files" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 10)
+        return real_run(cmd, *args, **kwargs)
+
+    with patch.object(subprocess, "run", run):
+        assert changed_files(repo) == ["a.py"]
