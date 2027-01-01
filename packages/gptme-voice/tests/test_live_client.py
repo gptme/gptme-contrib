@@ -809,15 +809,20 @@ def test_a_pause_inside_the_turn_does_not_release_a_held_reply() -> None:
 def test_a_cough_only_delays_a_short_reply() -> None:
     async def _script(call: _Call) -> None:
         call.ws.push(_said("Paris."))
-        cleared: list[bool] = []
-        call.client.on_speech_started = lambda: cleared.append(True)
+        users: list[tuple[str, str]] = []
+        cleared_at: list[float] = []
+        call.client.on_user_transcript = lambda text, item: users.append((text, item))
+        call.client.on_speech_started = lambda: cleared_at.append(call.played)
+        call.client._user_turns = 1  # an earlier turn, already answered
         await call.run(0.4, caller=3000, bob=True)
-        await call.run(0.6)
+        await call.run(1.4)
         call.ws.push(_heard("Uh"))  # its words trail the sound
         await call.run(1.0)
         assert call.said == ["Paris."]
         assert call.played == pytest.approx(0.4)
-        assert cleared == []
+        # A turn of its own, which cancels a hangup but cuts nothing off.
+        assert users == [("Uh", "live_user_2")]
+        assert cleared_at == [0]
 
     _call_test(_script)
 

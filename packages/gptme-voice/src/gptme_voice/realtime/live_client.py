@@ -78,9 +78,10 @@ _CALLER_QUIET_SECONDS = 0.5
 # Caller sound that outlasts a held reply by less than this is a cough or an "uh",
 # which the model does not answer: play the reply late instead of dropping it.
 _CALLER_TURN_SECONDS = 0.7
-# After more than that the caller is mid-turn, so a pause has to be this long: more
-# than the 1.3 s after which the model answers afresh.
-_CALLER_TURN_QUIET_SECONDS = 1.6
+# A caller heard during the hold may only be pausing, so the reply then waits this
+# long: more than the 1.3 s after which the model answers afresh, and long enough
+# for his words to arrive and open their turn before the reply is played.
+_CALLER_PAUSE_SECONDS = 1.6
 # A reply that pauses this long is held again if the caller is talking.
 _REPLY_PAUSE_SECONDS = 0.3
 # Sound without words (a TV, a street) holds a reply no longer than this. Words
@@ -564,9 +565,8 @@ class GPTLiveClient(OpenAIRealtimeClient):
         return [{"type": "response.output_audio.delta", "delta": delta}]
 
     def _caller_talking(self) -> bool:
-        mid_turn = self._held_voice_seconds >= _CALLER_TURN_SECONDS
         return self._caller_quiet < (
-            _CALLER_TURN_QUIET_SECONDS if mid_turn else _CALLER_QUIET_SECONDS
+            _CALLER_PAUSE_SECONDS if self._held_voice_seconds else _CALLER_QUIET_SECONDS
         )
 
     def _must_hold(self) -> bool:
@@ -600,16 +600,12 @@ class GPTLiveClient(OpenAIRealtimeClient):
             or self._words_quiet < _HOLD_WITHOUT_WORDS_SECONDS
         ):
             return []
-        held, held_seconds = self._held, self._held_seconds
-        waited = self._held_voice_seconds > 0
+        held = self._held
+        # After a wait the last words of the caller's turn can still be on their way.
+        elapsed = 0.0 if self._held_voice_seconds else self._held_seconds
         self._clear_held()
         out = self._start_reply()
-        if waited:
-            # The words this reply waited for are still to come: not a barge-in.
-            self._answering_reply = self._replies
-            self._reply_seconds = 0.0
-        else:
-            self._reply_seconds += held_seconds
+        self._reply_seconds += elapsed
         self._speaking = True
         for text, audio in held:
             if text:
