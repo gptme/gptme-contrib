@@ -565,10 +565,16 @@ def analyze(
     click.echo(f"Extracted {len(chains)} thought-action-observation chains")
 
     if not chains:
-        raise click.ClickException(
-            "nothing to analyze: this command reads text logs with <think> and "
-            "<system> blocks, not gptme's conversation.jsonl."
-        )
+        if log_file.suffix == ".jsonl":
+            raise click.ClickException(
+                "can't read a .jsonl log: this command reads text logs with "
+                "<think> and <system> blocks, not gptme's conversation.jsonl."
+            )
+        # A text log without a think block followed by a shell/python block is
+        # a valid log with nothing to extract: keep the old exit 0 so a batch
+        # loop over many sessions doesn't abort on the first such log.
+        click.echo("No chains found in log. Exiting.")
+        return
 
     if dry_run:
         click.echo("\nParsed Thought-Action-Observation chains:\n")
