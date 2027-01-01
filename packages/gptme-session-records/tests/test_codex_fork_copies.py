@@ -87,6 +87,46 @@ def test_transcript_keeps_and_marks_the_copied_turns(tmp_path: Path) -> None:
     assert [r.number for r in extract_transcript_refs(transcript)] == [6]
 
 
+def test_rows_without_an_ordinal_are_counted_by_position(tmp_path: Path) -> None:
+    rows = fork()
+    # A message and its mirror are two rows but one turn.
+    text = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]}
+    mirror = {"type": "event_msg", "payload": {"type": "user_message", "message": "go"}}
+    rows[1:1] = [{"type": "response_item", "payload": text}, mirror]
+    rows[0]["payload"]["subagent_history_start_ordinal"] = BOUNDARY + 2
+    for row in rows:
+        row.pop("ordinal", None)
+        row["timestamp"] = "2026-12-31T10:10:40.330Z"
+    assert extract_signals_codex(rows)["tool_calls"] == {"exec_command": 2}
+    transcript = read_transcript(write(tmp_path, CHILD, rows))
+    assert [turn.inherited for turn in transcript.turns] == [True] * 5 + [False] * 4
+    assert [r.number for r in extract_transcript_refs(transcript)] == [6]
+
+
+def test_late_usage_of_a_copied_reply_does_not_move_the_line(tmp_path: Path) -> None:
+    """Hidden reasoning gets its usage message only at the next token count."""
+    reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "x"}
+    usage = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+    count = {
+        "type": "token_count",
+        "info": {"last_token_usage": usage, "total_token_usage": usage},
+    }
+    call_1, result_1, call_2, result_2 = PARENT_WORK
+    copied = [call_1, call_2, result_1, reasoning, result_2]
+    rows = rollout(
+        {
+            "id": CHILD,
+            "forked_from_id": PARENT,
+            "source": {"subagent": "other"},
+            "subagent_history_start_ordinal": len(copied) + 1,
+        },
+        [*copied, count, *CHILD_WORK],
+    )
+    rows[len(copied) + 1]["type"] = "event_msg"
+    transcript = read_transcript(write(tmp_path, CHILD, rows))
+    assert [turn.inherited for turn in transcript.turns] == [True] * 4 + [False] * 4
+
+
 def test_rollout_without_a_boundary_is_all_its_own(tmp_path: Path) -> None:
     path = write(tmp_path, CHILD, fork())
     transcript = read_transcript(path)

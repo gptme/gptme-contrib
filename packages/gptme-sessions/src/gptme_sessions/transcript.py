@@ -1050,11 +1050,14 @@ def _normalize_codex(
     model_starts: list[tuple[int, object]] = []
     compactions: list[tuple[int, dict[str, Any]]] = []
     boundary = codex_fork_boundary(msgs)
-    own_start = None if boundary > 0 else 0
+    copying = boundary > 0
 
-    for record in msgs:
-        if own_start is None and codex_ordinal(record, boundary) >= boundary:
-            own_start = len(normalized)
+    for index, record in enumerate(msgs):
+        if copying and index and codex_ordinal(record, index) >= boundary:
+            copying = False
+            # Mark them now: a later record can still insert a message before these.
+            for message in normalized:
+                message.inherited = True
         record = project_legacy_record(record)
         rec_type = record.get("type", "")
         ts = _ts_str(record_datetime(record.get("timestamp", "")))
@@ -1233,8 +1236,9 @@ def _normalize_codex(
 
     annotate_models(normalized, model_starts)
     annotate_compactions(normalized, compactions)
-    for message in normalized[:own_start]:
-        message.inherited = True
+    if copying:
+        for message in normalized:
+            message.inherited = True
     return normalized
 
 
