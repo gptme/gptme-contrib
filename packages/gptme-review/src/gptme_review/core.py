@@ -6171,32 +6171,26 @@ def build_aspect_extra_context(aspect_name: str, aspect_instruction: str) -> str
 
 
 #: Two findings in the same file within this many lines are candidates for
-#: being the same defect. Aspect passes anchor one issue wherever they happened
-#: to notice it — on contrib#1387 the same defect was reported at line 557 and
-#: at line 523, **34 lines apart**, because one pass flagged the CI-failure arm
-#: and another the PR-update arm of the same prompt template. An earlier
-#: 12-line guess missed exactly the case this exists to catch.
-#:
-#: The window is deliberately loose: the claim-similarity check below is what
-#: actually separates duplicates from distinct findings (0.167-0.375 vs
-#: 0.000-0.083 measured). This only stops two unrelated regions of a long file
-#: from being compared at all.
+#: being the same defect. Further apart they are never compared.
 DEDUP_LINE_WINDOW = 60
 
-#: Overlap coefficient (|A∩B| / min(|A|,|B|)) above which two findings are
-#: judged to describe the same defect.
-#:
-#: Measured, not guessed — on the real contrib#1387 fan-out plus distinct
-#: findings from the same session:
-#:     same defect, reworded:  0.167  0.188  0.375   (4, 6, 9 shared terms)
-#:     genuinely distinct:     0.000  0.000  0.000  0.083   (0-1 shared terms)
-#: 0.15 sits in the gap. Jaccard was tried first and is unusable here: long
-#: bodies dilute it to 0.07-0.19 for the *same* defect, overlapping the noise
-#: floor. The overlap coefficient is insensitive to one body being longer.
-#:
-#: This is a small sample. Prefer under-merging: a duplicate is untidy, whereas
-#: merging two real defects silently drops one.
+#: Findings at most this many lines apart point at the same place, so a modest
+#: word overlap (``DEDUP_SIMILARITY``) is enough to call them one defect.
+DEDUP_NEAR_LINES = 1
+
+#: Overlap coefficient (|A∩B| / min(|A|,|B|)) for findings at the same place.
+#: Jaccard is unusable here: long bodies dilute it for the *same* defect.
 DEDUP_SIMILARITY = 0.15
+
+#: Overlap coefficient for findings further apart than ``DEDUP_NEAR_LINES``, or
+#: without a line. Two defects in one function share its vocabulary, so 0.15
+#: says little there: of 99 hand-labelled pairs from different passes that the
+#: 0.15 rule grouped, 43 were different defects. With this second limit 4 of
+#: those 43 are still grouped, and 54 of the 56 true repeats are kept.
+#:
+#: Prefer under-merging. A missed repeat costs a duplicate or a vote; a wrong
+#: merge hides a defect and reports agreement that no second pass gave.
+DEDUP_FAR_SIMILARITY = 0.5
 
 #: Minimum shared content words, regardless of ratio. Guards short findings,
 #: where a single coincidental term could clear the ratio on its own.
@@ -6339,9 +6333,11 @@ def _same_defect(a: dict, b: dict, *, min_similarity: float = DEDUP_SIMILARITY) 
         return False
 
     la, lb = a.get("line"), b.get("line")
+    near = False
     if isinstance(la, int) and isinstance(lb, int):
         if abs(la - lb) > DEDUP_LINE_WINDOW:
             return False
+        near = abs(la - lb) <= DEDUP_NEAR_LINES
     elif la != lb:
         return False
 
@@ -6361,6 +6357,8 @@ def _same_defect(a: dict, b: dict, *, min_similarity: float = DEDUP_SIMILARITY) 
     shared = len(ta & tb)
     if shared < DEDUP_MIN_SHARED:
         return False
+    if not near:
+        min_similarity = max(min_similarity, DEDUP_FAR_SIMILARITY)
     return shared / min(len(ta), len(tb)) >= min_similarity
 
 
@@ -7033,10 +7031,10 @@ def deduplicate_findings(findings: list[dict]) -> list[dict]:
     That inflates the finding count without adding information — the exact
     noise Greptile controls for by emitting *fewer* findings.
 
-    So two findings merge when they are in the same file, within
-    ``DEDUP_LINE_WINDOW`` lines, and their content words overlap by at least
-    ``DEDUP_SIMILARITY`` (overlap coefficient, measured against the real
-    #1387 duplicates rather than assumed). The survivor keeps the richest available evidence:
+    So two findings merge when ``_same_defect`` says so: the same place and some
+    shared wording, or a nearby place and mostly the same wording. Of the three
+    #1387 findings, the two on one line merge. The third, 34 lines away and worded
+    differently, stays: real second defects look just like it. The survivor keeps the richest available evidence:
     the caller sorts by severity first, so the higher severity wins, and the
     ``security`` flag, ``verification`` and ``suggestion`` are carried across
     from the copies being dropped rather than lost with them.
@@ -7221,10 +7219,8 @@ def consensus_findings(
     dropped as invention. See ``CONSENSUS_PASSES`` for why this is the right
     shape of fix and why a cheap model makes it affordable.
 
-    Cross-pass matching reuses ``_same_defect`` — the same file /
-    ``DEDUP_LINE_WINDOW`` / ``DEDUP_SIMILARITY`` test that fan-out dedup already
-    uses. Those thresholds were measured against real duplicates on
-    contrib#1387, so agreement here means the same thing "duplicate" already
+    Cross-pass matching reuses ``_same_defect``, the test that fan-out dedup
+    already uses, so agreement here means the same thing "duplicate" already
     meant; a second definition of sameness would be a second thing to keep
     calibrated.
 
@@ -7515,7 +7511,8 @@ def same_defect(a: Mapping[str, object], b: Mapping[str, object]) -> bool:
     - Reference the same file
     - Are within ``DEDUP_LINE_WINDOW`` lines of each other
       (or both have no line number)
-    - Share enough content words (minimum overlap and similarity thresholds)
+    - Share enough content words: ``DEDUP_SIMILARITY`` when at most
+      ``DEDUP_NEAR_LINES`` apart, ``DEDUP_FAR_SIMILARITY`` otherwise
 
     Returns ``True`` only when the findings describe the same underlying bug or
     issue, not merely similar ones. False positives (marking different defects as
