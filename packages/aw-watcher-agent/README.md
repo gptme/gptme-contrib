@@ -155,6 +155,33 @@ passing the same `--session-id` to both. Do not use Claude Code's `Stop` hook fo
 and each later turn posts an empty 0s event. Keep the `SessionEnd` hook
 synchronous (not `async`) so the post finishes before the process exits.
 
+Give the `SessionStart` hook the matcher `startup|resume|clear`. Claude Code also
+fires `SessionStart` after a compaction, with the same session id. A second
+`emit-start` replaces the saved start, so the block would only cover the time after
+the last compaction:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [{ "type": "command", "command": "~/.claude/aw-hook.sh start", "async": true }]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [{ "type": "command", "command": "~/.claude/aw-hook.sh end", "timeout": 15 }]
+      }
+    ]
+  }
+}
+```
+
+`aw-hook.sh` reads the session id from the JSON on stdin and calls `emit-start` or
+`emit-end`; the [setup guide](https://timetobuildbob.com/blog/aw-watcher-agent-claude-code-setup/)
+has a complete one.
+
 ### Per-tool activity
 
 Tool calls go to a sibling bucket, `aw-watcher-agent-activity_<hostname>`
