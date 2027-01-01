@@ -905,16 +905,17 @@ def blame(
     Returns:
         A :class:`BlameResult` with attributions populated.
     """
-    here = _repo_root(Path.cwd())
-
     # GitHub ref path (owner/repo#N) — no local git history needed.
     if GITHUB_REF_RE.match(path_or_ref):
         if line is not None:
             raise ValueError("--line is not supported for GitHub refs")
         attributions = commits_for_github_ref(path_or_ref)
-        attribute_all(attributions, load_windows(records or _default_records(here)))
+        attribute_all(
+            attributions, load_windows(records or _default_records(_repo_root(Path.cwd())))
+        )
         return BlameResult(path=path_or_ref, line=None, attributions=attributions)
 
+    here = _repo_root(Path.cwd())
     abs_path, root, attributions = _commits_for_file(path_or_ref, here, line, limit)
     rel_path = str(abs_path.relative_to(root))
     windows = load_windows(records or _default_records(here, root))
@@ -928,4 +929,8 @@ def blame(
             ):
                 enrich_with_trajectory(a, rel_path, abs_path_str, windows, trajectories_dirs)
 
-    return BlameResult(path=rel_path, line=line, attributions=attributions)
+    # Name the file as seen from the caller's repo, not from the submodule that holds it.
+    shown = abs_path
+    if here is not None and abs_path.is_relative_to(here):
+        shown = abs_path.relative_to(here)
+    return BlameResult(path=str(shown), line=line, attributions=attributions)

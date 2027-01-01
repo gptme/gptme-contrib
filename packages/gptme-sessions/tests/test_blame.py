@@ -1018,6 +1018,7 @@ def _git(cwd: Path, *args: str) -> None:
 def brain(tmp_path: Path, monkeypatch) -> Path:
     """A repo with session records, a submodule ``shared`` and a symlink into it."""
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setenv("LC_ALL", "C")  # git's messages are translated
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         monkeypatch.delenv(name, raising=False)
     upstream, root = tmp_path / "upstream", tmp_path / "brain"
@@ -1047,25 +1048,34 @@ def brain(tmp_path: Path, monkeypatch) -> Path:
 
 @pytest.mark.parametrize("line", [None, 2])
 @pytest.mark.parametrize(
-    "cwd,path,session",
+    "cwd,path,session,shown",
     [
-        (".", "scripts/run.py", "sess-run"),
-        ("scripts", "run.py", "sess-run"),
-        ("scripts", "scripts/run.py", "sess-run"),
-        (".", "shared/src/lib.py", "sess-lib"),
-        (".", "packages/lib.py", "sess-lib"),
-        ("shared", "src/lib.py", "sess-lib"),
-        ("..", "brain/scripts/run.py", "sess-run"),
+        (".", "scripts/run.py", "sess-run", "scripts/run.py"),
+        ("scripts", "run.py", "sess-run", "scripts/run.py"),
+        ("scripts", "scripts/run.py", "sess-run", "scripts/run.py"),
+        (".", "shared/src/lib.py", "sess-lib", "shared/src/lib.py"),
+        (".", "packages/lib.py", "sess-lib", "shared/src/lib.py"),
+        ("shared", "src/lib.py", "sess-lib", "src/lib.py"),
+        ("..", "brain/scripts/run.py", "sess-run", "{root}/scripts/run.py"),
     ],
 )
 def test_blame_asks_the_repo_that_holds_the_file(
-    brain: Path, monkeypatch, cwd: str, path: str, session: str, line: int | None
+    brain: Path, monkeypatch, cwd: str, path: str, session: str, shown: str, line: int | None
 ):
     monkeypatch.chdir(brain / cwd)
     result = blame(path, line=line)
     assert [a.session_id for a in result.attributions] == [session]
     # The category comes from the session records, so those were found as well.
     assert result.attributions[0].category == "code"
+    assert result.path == shown.format(root=brain.resolve())
+
+
+def test_blame_github_ref_with_records_needs_no_git(tmp_path: Path, monkeypatch):
+    def _no_git(args, **kwargs):
+        raise FileNotFoundError(args[0])
+
+    monkeypatch.setattr(subprocess, "run", _no_git)
+    assert blame("owner/repo#1", records=tmp_path / "none.jsonl").attributions == []
 
 
 @pytest.mark.parametrize("cwd", [".", "scripts"])
