@@ -1667,3 +1667,15 @@ def test_every_prepared_brief_path_says_how_to_speak_it():
         planned_call_guidance([]),
     ):
         assert SPOKEN_BRIEF_GUIDANCE in guidance
+
+
+def test_activity_digest_follows_the_same_speaking_rules():
+    """An ordinary call loads the digest instead of a brief, with the same numbers in it."""
+    from gptme_voice.realtime.missed_call_context import (
+        SPEAKING_RULES,
+        SPOKEN_BRIEF_GUIDANCE,
+    )
+    from gptme_voice.realtime.server import _prepend_activity_digest
+
+    assert SPEAKING_RULES in SPOKEN_BRIEF_GUIDANCE
+    assert SPEAKING_RULES in _prepend_activity_digest("- closed a thread", "be nice")
