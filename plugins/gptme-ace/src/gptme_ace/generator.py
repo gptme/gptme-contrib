@@ -565,8 +565,10 @@ def analyze(
     click.echo(f"Extracted {len(chains)} thought-action-observation chains")
 
     if not chains:
-        click.echo("No chains found in log. Exiting.")
-        return
+        raise click.ClickException(
+            "nothing to analyze: this command reads text logs with <think> and "
+            "<system> blocks, not gptme's conversation.jsonl."
+        )
 
     if dry_run:
         click.echo("\nParsed Thought-Action-Observation chains:\n")

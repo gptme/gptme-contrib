@@ -68,6 +68,25 @@ def _ledger_path() -> Path:
     return Path(override) if override else _DEFAULT_LEDGER
 
 
+def _conversation_id() -> str | None:
+    """Name of the running conversation (the one ``gptme --name`` resumes).
+
+    ``current_session_id`` is only set by the server; without this every
+    receipt of a terminal session said ``unknown``.
+    """
+    from gptme.logmanager import LogManager  # noqa: PLC0415
+
+    manager = LogManager.get_current_log()
+    return manager.chat_id if manager else None
+
+
+def _active_model() -> str | None:
+    from gptme.llm.models import get_default_model  # noqa: PLC0415
+
+    model = get_default_model()
+    return model.full if model else None
+
+
 def _make_receipt(
     tool_name: str,
     target: str,
@@ -78,9 +97,17 @@ def _make_receipt(
 ) -> dict:
     ts = timestamp or datetime.now(timezone.utc).isoformat(timespec="seconds")
     payload = {
-        "session_id": session_id or os.environ.get("GPTME_SESSION_ID", "unknown"),
+        "session_id": (
+            session_id
+            or os.environ.get("GPTME_SESSION_ID")
+            or _conversation_id()
+            or "unknown"
+        ),
         "model": (
-            os.environ.get("GPTME_MODEL") or os.environ.get("CC_MODEL") or "unknown"
+            os.environ.get("GPTME_MODEL")
+            or _active_model()
+            or os.environ.get("CC_MODEL")
+            or "unknown"
         ),
         "action_type": tool_name,
         "target": target[:512],
@@ -114,6 +141,9 @@ def _target_descriptor(tool_use: object) -> str:
         raw = args[0] if args else kwargs.get("path")
         return str(raw or getattr(tool_use, "content", None) or "").strip()
 
+    if tool_name == "patch_many":
+        return _patch_many_paths(tool_use)
+
     if tool_name in _PATH_TARGET_TOOLS:
         raw = args[0] if args else kwargs.get("path") or kwargs.get("filename")
         # gptme's markdown parser keeps the fence line whole for these tools
@@ -129,6 +159,16 @@ def _target_descriptor(tool_use: object) -> str:
                 raw_content = value
                 break
     return raw_content.strip()
+
+
+def _patch_many_paths(tool_use: object) -> str:
+    """The files a ``patch_many`` call names; it has three input shapes."""
+    try:
+        from gptme.tools.patch_many import get_patch_many_targets  # noqa: PLC0415
+    except ImportError:  # older gptme
+        return " ".join(getattr(tool_use, "args", None) or [])
+    targets = get_patch_many_targets(tool_use, resolve_symlinks=False) or []
+    return ", ".join(dict.fromkeys(str(path) for path, _ in targets))
 
 
 def _gh_command(args: list, content: str | None, kwargs: dict) -> str:
@@ -185,7 +225,8 @@ def _receipt_pre(
     target = _target_descriptor(data.tool_use)
 
     # Scope-check gate, decided before the receipt so the receipt records
-    # whether this call will run.
+    # whether this call will run. The gate gets no conversation name: it follows
+    # the process's one shell, which outlives a switch to another conversation.
     session_id = current_session_id.get() or os.environ.get("GPTME_SESSION_ID")
     deny = getattr(data, "deny", None)  # absent before gptme 0.37
     decision = check_scope_decision(

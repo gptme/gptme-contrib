@@ -53,7 +53,7 @@ The command can also sit on the fence line (` ```lsp diagnostics src/main.py `).
 |--------|-----------|--------------|
 | `status` | — | Show which language servers are installed |
 | `diagnostics` | `<file>` | Errors and warnings for a file |
-| `check` | — | Diagnostics for every file changed according to `git` |
+| `check` | — | Diagnostics for files changed according to `git`, new ones included (the first 10; it says how many are left) |
 | `definition` | `<file:line:col>` | Where a symbol is defined |
 | `references` | `<file:line:col>` | All references to a symbol |
 | `hover` | `<file:line:col>` | Type information and docs |

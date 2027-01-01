@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 
+import pytest
 from gptme.hooks.types import ToolExecutePreData
 from gptme.tools.base import ToolUse
 from gptme_action_receipts.hooks.receipt_hook import _receipt_pre
@@ -42,6 +43,19 @@ def test_tool_format_save_target_is_path(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
     tu = ToolUse("save", None, None, {"path": "/etc/hosts", "content": "body"})
     assert _run(tu, tmp_path)["target"] == "/etc/hosts"
+
+
+def test_patch_many_records_its_files(tmp_path, monkeypatch):
+    pytest.importorskip("gptme.tools.patch_many")
+    _setup(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    hunk = "<<<<<<< ORIGINAL\nsecret\n=======\nb\n>>>>>>> UPDATED"
+    expected = f"{tmp_path / 'a.py'}, {tmp_path / 'b.py'}"
+    patches = [{"path": name, "patch": hunk} for name in ("a.py", "b.py")]
+    tool_call = ToolUse("patch_many", None, None, {"patches": json.dumps(patches)})
+    markdown = ToolUse("patch_many", ["a.py", "b.py"], f"{hunk}\n{hunk}")
+    for tool_use in (tool_call, markdown):
+        assert _run(tool_use, tmp_path)["target"] == expected
 
 
 def test_scope_gate_sees_tool_format_merge(tmp_path, monkeypatch, caplog):

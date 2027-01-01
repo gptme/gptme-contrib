@@ -48,12 +48,16 @@ from ..lsp_client import (
     TextEdit,
     WorkspaceEdit,
 )
+from ..workspace_files import changed_files
 
 if TYPE_CHECKING:
     from gptme.commands import CommandContext
     from gptme.tools.base import ConfirmFunc  # noqa: F811
 
 logger = logging.getLogger(__name__)
+
+# `lsp check` runs the server once per file, so it stops after this many.
+MAX_CHECK_FILES = 10
 
 # Extension to language mapping for LSP server selection
 EXTENSION_TO_LANGUAGE: dict[str, str] = {
@@ -1262,36 +1266,6 @@ def execute(
             return Message("system", "Error: Could not determine workspace")
 
         try:
-            # Get changed files from git
-            diff_result = subprocess.run(
-                ["git", "diff", "--name-only", "HEAD"],
-                capture_output=True,
-                text=True,
-                cwd=workspace,
-                timeout=10,
-            )
-            changed_files = (
-                diff_result.stdout.strip().split("\n")
-                if diff_result.stdout.strip()
-                else []
-            )
-
-            # Also check staged files
-            staged_result = subprocess.run(
-                ["git", "diff", "--name-only", "--cached"],
-                capture_output=True,
-                text=True,
-                cwd=workspace,
-                timeout=10,
-            )
-            staged_files = (
-                staged_result.stdout.strip().split("\n")
-                if staged_result.stdout.strip()
-                else []
-            )
-
-            all_files = set(changed_files + staged_files)
-
             # Filter to supported file types
             supported_extensions = {
                 ".py",
@@ -1305,7 +1279,7 @@ def execute(
             }
             lsp_files = [
                 f
-                for f in all_files
+                for f in changed_files(workspace)
                 if Path(f).suffix.lower() in supported_extensions
                 and (workspace / f).exists()
             ]
@@ -1315,7 +1289,7 @@ def execute(
 
             all_results = []
             files_checked = 0
-            for lsp_file in lsp_files[:10]:  # Limit to 10 files
+            for lsp_file in lsp_files[:MAX_CHECK_FILES]:
                 full_path = workspace / lsp_file
                 diag_result = _get_lsp_diagnostics(full_path, workspace)
                 if diag_result is None:
@@ -1336,16 +1310,24 @@ def execute(
                     "Install appropriate LSP servers (pyright, typescript-language-server, gopls, rust-analyzer).",
                 )
 
+            not_checked = len(lsp_files) - MAX_CHECK_FILES
+            skipped = (
+                f"\n\n{not_checked} more changed file(s) not checked."
+                if not_checked > 0
+                else ""
+            )
+
             if not all_results:
                 return Message(
                     "system",
-                    f"✅ All {files_checked} checked file(s) pass diagnostics.",
+                    f"✅ All {files_checked} checked file(s) pass diagnostics.{skipped}",
                 )
 
             return Message(
                 "system",
                 f"**Diagnostics for {files_checked} changed file(s):**\n\n"
-                + "\n\n---\n\n".join(all_results),
+                + "\n\n---\n\n".join(all_results)
+                + skipped,
             )
 
         except Exception as e:
