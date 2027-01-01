@@ -846,6 +846,15 @@ def test_sound_without_words_does_not_mute_the_reply() -> None:
         assert call.played == 0
         await call.run(0.6, caller=3000, bob=True)
         assert call.played == pytest.approx(3.0)
+        # Once only, not again after each pause in the reply.
+        await call.run(0.4, caller=3000)
+        await call.run(0.5, caller=3000, bob=True)
+        assert call.played == pytest.approx(3.5)
+        # Words mean that the caller talks after all.
+        await call.run(0.9, caller=3000)
+        call.ws.push(_heard("Wait"))
+        await call.run(1.0, caller=3000, bob=True)
+        assert call.played == pytest.approx(3.5)
 
     _call_test(_script)
 
