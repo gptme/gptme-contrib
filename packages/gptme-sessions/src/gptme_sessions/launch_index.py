@@ -385,16 +385,20 @@ def list_launches(
         "host launch_id started_at ended_at exit_code status error persistence_off"
         " caller_harness caller_session_id child_harness child_session_id"
     ).split()
-    rows = [
-        dict(zip(names, row))
-        for row in conn.execute(
-            f"SELECT {', '.join(names)} FROM launches"  # noqa: S608
-            " WHERE :since IS NULL OR julianday(started_at) >= julianday(:since)"
-            " ORDER BY started_at DESC, host, launch_id",
-            {"since": since},
-        )
-    ]
-    transcripts = _transcripts(conn, {child for row in rows if (child := _child(row))})
+    conn.execute("BEGIN")  # one snapshot: a build may commit between these reads
+    try:
+        rows = [
+            dict(zip(names, row))
+            for row in conn.execute(
+                f"SELECT {', '.join(names)} FROM launches"  # noqa: S608
+                " WHERE :since IS NULL OR julianday(started_at) >= julianday(:since)"
+                " ORDER BY started_at DESC, host, launch_id",
+                {"since": since},
+            )
+        ]
+        transcripts = _transcripts(conn, {child for row in rows if (child := _child(row))})
+    finally:
+        conn.rollback()
     # Hosts whose transcripts arrive from a configured root rather than from this
     # machine's own log directories. A launch recorded for one of them stays ``pending``
     # until its transcript is indexed: the host name in the ledger is the only identity a

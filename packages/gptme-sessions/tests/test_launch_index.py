@@ -1124,3 +1124,34 @@ def test_codex_thread_id_matches_only_its_own_harness(home: Path) -> None:
     _index(home)
     [row] = _launches(home)
     assert (row["state"], row["transcript_path"]) == ("linked", str(transcript))
+
+
+def test_listing_reads_one_snapshot_while_a_build_commits(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two sessions match before and after the other commit, so "linked" is never true."""
+    _launch(home, _stub(home / "bin", "gptme"), "--name", "named-child")
+    for name in ("2026-03-01-named-child", "2026-03-02-named-child"):
+        _write(
+            home / "gptme" / name / "conversation.jsonl",
+            {"role": "user", "content": "child text", "timestamp": STAMP},
+        )
+    _index(home)
+    original = launch_index._names
+    renamed = []
+
+    def rename_then_names(session_id: str) -> set[str]:
+        if not renamed:
+            with closing(sqlite3.connect(session_index.default_index_path())) as other, other:
+                done = other.execute(
+                    "UPDATE sessions SET session_id = '2026-03-03-named-child'"
+                    " WHERE session_id = '2026-03-02-named-child'"
+                )
+                renamed.append(done.rowcount)
+        return original(session_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launch_index, "_names", rename_then_names)
+        states = [r["state"] for r in _launches(home)]
+    assert renamed == [1] and states == ["ambiguous"]
+    assert [r["state"] for r in _launches(home)] == ["ambiguous"]
