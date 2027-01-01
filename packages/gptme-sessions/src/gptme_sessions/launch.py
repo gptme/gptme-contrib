@@ -398,7 +398,8 @@ def inspect_command(cmd: Sequence[str]) -> CommandMetadata:
         )
     if exe in _PREFIX_COMMANDS:
         inner = _split_prefix_command(exe, unwrapped[1:])
-        # A ``gptme-sessions launch`` in there writes its own row for the agent.
+        # A ``gptme-sessions launch`` in there records the agent. Naming it here too
+        # would count it twice; without --only-agents this row just names no agent.
         if _launch_subcommand_index(inner) is not None:
             return CommandMetadata()
         return inspect_command(inner)

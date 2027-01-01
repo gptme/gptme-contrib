@@ -1288,19 +1288,22 @@ def test_only_agents_records_an_agent_behind_a_prefix_command(tmp_path: Path) ->
     assert "SECRET" not in ledger.read_text(encoding="utf-8")
 
 
-def test_wrapper_behind_a_prefix_command_records_the_agent_once(tmp_path: Path) -> None:
-    """The inner ``gptme-sessions launch`` writes the row, so the outer one doesn't."""
+@pytest.mark.parametrize("only_agents", [True, False])
+def test_wrapper_behind_a_prefix_command_records_the_agent_once(
+    tmp_path: Path, only_agents: bool
+) -> None:
+    """The inner ``gptme-sessions launch`` names the agent, the outer one doesn't."""
     ledger = tmp_path / "launches.jsonl"
     stub = _make_stub_bin(tmp_path, "claude")
     inner = _make_stub_bin(
         tmp_path,
         "gptme-sessions",
-        f'#!/bin/sh\nexec {sys.executable} -m gptme_sessions "$@"\n',
+        f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n',
     )
     cmd = ["env", "A=1", str(inner), "launch", "--ledger", str(ledger), "--", str(stub), "-p", "x"]
-    assert run_launch(cmd, ledger_path=ledger, only_agents=True) == 0
+    assert run_launch(cmd, ledger_path=ledger, only_agents=only_agents) == 0
     events = read_launch_events(ledger)
-    assert [(e["event"], e["child_harness"]) for e in events] == [
-        ("start", "claude-code"),
-        ("end", "claude-code"),
-    ]
+    agents = [(e["event"], e["child_harness"]) for e in events if e["child_harness"]]
+    assert agents == [("start", "claude-code"), ("end", "claude-code")]
+    # Without --only-agents every wrapped command has its own two rows.
+    assert len(events) == (2 if only_agents else 4)
