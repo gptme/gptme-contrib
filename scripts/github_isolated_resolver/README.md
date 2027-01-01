@@ -123,6 +123,8 @@ proxy allows only the configured model. Those refusals do no harm.
 - Hash-locked agent install on a GitHub-hosted ubuntu-24.04 runner
   (2026-12-29): [run 52737286451](https://github.com/gptme/gptme-contrib/actions/runs/52737286451)
   installed the locked agent and opened a draft pull request.
+- Wheel download (2027-01-01): every wheel in the `gptme==0.41.2` lock downloaded
+  with the workflow's pip flags on Python 3.12.
 
 Not yet exercised: self-hosted/ARC runners, and a trigger attempt from a
 non-member account.
