@@ -18,6 +18,7 @@ adjacent calls of the same tool merge into a single Timeline block.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -123,16 +124,19 @@ def begin_scan(sessions_dir: Path) -> list[Path]:
     try:
         state = json.loads(record.read_text(encoding="utf-8"))
         pending, recorded = state["unfinished"], state["first"]
-        # A string is iterable, so it would become one "path" per character and
-        # the real retries would be gone with no error. A short ``first`` raises
-        # IndexError, which main() does not treat as non-fatal.
+        # A string ``unfinished`` iterates as characters. A short ``first``
+        # raises IndexError, which main() does not catch. NaN and Infinity
+        # compare false against every mtime, and -Infinity compares true, so
+        # the scan would replace the record and drop or backfill what it names.
         if not isinstance(pending, list):
             raise TypeError(f"unfinished is {type(pending).__name__}, not a list")
         if not isinstance(recorded, list) or len(recorded) < 2:
             raise TypeError(f"first is {recorded!r}, not [time, path]")
-        since = float(state["since"])
-        unfinished = {str(p) for p in pending}
-        first = (float(recorded[0]), str(recorded[1]))
+        since_value, first_time = float(state["since"]), float(recorded[0])
+        if not math.isfinite(since_value) or not math.isfinite(first_time):
+            raise ValueError(f"since/first time is not finite ({since_value!r}, {first_time!r})")
+        since, unfinished = since_value, {str(p) for p in pending}
+        first = (first_time, str(recorded[1]))
     except FileNotFoundError:
         pass
     except (ValueError, LookupError, TypeError) as exc:

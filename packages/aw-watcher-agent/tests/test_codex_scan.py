@@ -164,6 +164,13 @@ def test_failed_rollout_is_retried_without_stopping_the_others(server, capsys):
         '{"since": 1, "unfinished": [], "first": [0]}',
         # A string ``unfinished`` is one character per pending path, so retries vanish.
         '{"since": 1, "unfinished": "left.jsonl", "first": [1, "kept"]}',
+        # float("NaN") and float("Infinity") succeed, then every mtime comparison
+        # is false and the scan replaces the record with a new watermark.
+        '{"since":"NaN","unfinished":[],"first":[0,""]}',
+        '{"since":NaN,"unfinished":[],"first":[0,""]}',
+        '{"since":"Infinity","unfinished":[],"first":[0,""]}',
+        '{"since":1,"unfinished":[],"first":["NaN","kept"]}',
+        '{"since":1,"unfinished":[],"first":["-Infinity","kept"]}',
     ],
 )
 @pytest.mark.parametrize("strict", [False, True])
