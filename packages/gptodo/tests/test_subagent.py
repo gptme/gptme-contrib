@@ -1,5 +1,6 @@
 """Tests for subagent session management."""
 
+import importlib
 import json
 import os
 import re
@@ -156,9 +157,12 @@ def test_setup_coordination_brings_its_own_prompt(tmp_path):
     assert f"{command} work-claim" in Path(prompt_path).read_text(encoding="utf-8")
 
 
-def test_bundled_coordination_prompt_names_real_commands():
+def test_bundled_coordination_prompt_names_real_commands(monkeypatch):
     """Every command in the protocol must parse in the gptme-coordination CLI."""
-    cli_module = pytest.importorskip("gptme_coordination.cli")
+    # From the repository: gptodo doesn't depend on it, so it may not be installed.
+    packages = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(packages / "gptme-coordination" / "src")
+    cli_module = importlib.import_module("gptme_coordination.cli")
     prompt = (Path(subagent_module.__file__).parent / "coordination-prompt.md").read_text()
     commands = re.findall(r"^gptme-coordination (.*)$", prompt, re.MULTILINE)
     assert len(commands) >= 6
