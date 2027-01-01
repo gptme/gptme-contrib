@@ -12,6 +12,11 @@ ALL_IGNORED = (
     'OpenRouter HTTP 404: {"error":{"message":"All providers have been ignored."'
 )
 
+#: A host outside the 0731 allowlist, so skipping it cannot empty the pin.
+#: (The second pin host moved from Inceptron to DeepInfra in #4463; naming a
+#: host the pin never contains keeps these tests about routing, not the list.)
+FOREIGN_HOST = "CoreWeave"
+
 
 def _answer(content, provider, finish_reason="stop"):
     return {
@@ -116,7 +121,8 @@ def test_retry_leaves_a_pin_whose_other_host_is_gone(review):
     assert "only" not in last
     assert "order" not in last
     assert last["data_collection"] == "deny"
-    assert _folded(last["ignore"]) == ["wafer", "inceptron"]
+    # The pin's own hosts are what the retry had skipped, whatever they are.
+    assert _folded(last["ignore"]) == _folded(core.DEEPSEEK_V4_FLASH_0731_PROVIDERS)
 
 
 def test_hard_deadline_then_dead_pin_does_not_send_a_third_request(review):
@@ -137,13 +143,21 @@ def test_quarantined_host_and_a_gone_host_leave_the_pin(review, monkeypatch):
     )
     sent = review([core.ReviewError(ALL_IGNORED), _answer(REVIEW, "DeepInfra")])
     assert len(sent) == 2
-    assert _folded(sent[1]["ignore"]) == ["wafer", "inceptron"]
+    # The quarantined host plus the rest of the pin, whatever the pin holds.
+    assert _folded(sent[1]["ignore"]) == [
+        "wafer",
+        *[
+            host
+            for host in _folded(core.DEEPSEEK_V4_FLASH_0731_PROVIDERS)
+            if host != "wafer"
+        ],
+    ]
 
 
 @pytest.mark.parametrize("no_train", [False, True])
 def test_dead_pin_detection_uses_the_failed_request(review, monkeypatch, no_train):
     """Routing can remove accumulated ignores that would empty the pin."""
-    quarantined = [*core.DEEPSEEK_V4_FLASH_0731_PROVIDERS, "DeepInfra"]
+    quarantined = [*core.DEEPSEEK_V4_FLASH_0731_PROVIDERS, FOREIGN_HOST]
     monkeypatch.setattr(
         core, "quarantined_provider_names", lambda model=None: quarantined
     )
@@ -162,7 +176,7 @@ def test_dead_pin_detection_uses_the_failed_request(review, monkeypatch, no_trai
     expected = (
         []
         if no_train
-        else [(list(core.DEEPSEEK_V4_FLASH_0731_PROVIDERS), ["DeepInfra"])]
+        else [(list(core.DEEPSEEK_V4_FLASH_0731_PROVIDERS), [FOREIGN_HOST])]
     )
     assert observed == expected
 
@@ -186,9 +200,9 @@ def test_first_request_404_is_not_a_dead_pin(review):
 
 
 def test_404_with_only_a_foreign_host_skipped_keeps_the_pin(review, monkeypatch):
-    """DeepInfra is not in the allowlist, so skipping it can't have emptied it."""
+    """A host outside the allowlist was skipped, so it can't have emptied the pin."""
     monkeypatch.setattr(
-        core, "quarantined_provider_names", lambda model=None: ["DeepInfra"]
+        core, "quarantined_provider_names", lambda model=None: [FOREIGN_HOST]
     )
     with pytest.raises(core.ReviewError, match="have been ignored"):
         review([core.ReviewError(ALL_IGNORED)])
