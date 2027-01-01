@@ -134,10 +134,16 @@ class ImportedDefinitions:
         for hub in self._files_for(module, importer):
             if (hub.file, name) in seen:
                 continue
-            for imp in self._imports_of(hub.file):
-                if imp.is_from and imp.module and (imp.alias or imp.name) == name:
+            # Named imports first; ``import *`` leaves out private names.
+            for imp in sorted(self._imports_of(hub.file), key=lambda i: i.name == "*"):
+                star = imp.name == "*" and not name.startswith("_")
+                if (
+                    imp.is_from
+                    and imp.module
+                    and (star or (imp.alias or imp.name) == name)
+                ):
                     passed_on = self.find(
-                        imp.name,
+                        name if star else imp.name,
                         imp.module,
                         Path(hub.file),
                         seen=seen | {(hub.file, name)},

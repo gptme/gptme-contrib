@@ -490,3 +490,34 @@ def test_impact_includes_definitions_without_callers(tmp_path: Path):
     }
     # The full ID of a function nobody calls is not taken for another module's.
     assert impact_radius("app::load", callers) == {"depth_0": {"app::load"}}
+
+
+def test_own_function_replaces_an_imported_stdlib_one(tmp_path: Path):
+    _write(
+        tmp_path,
+        {
+            "codec.py": (
+                "from json import loads\n"
+                "def loads(s):\n    return s\n"
+                "def parse(x):\n    return loads(x)\n"
+                "def plain(x):\n    from json import loads\n    return loads(x)\n"
+            ),
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["codec::parse"] == {"codec::loads"}
+    assert not callees.get("codec::plain")
+
+
+def test_star_import_passes_public_names_on(tmp_path: Path):
+    _write(
+        tmp_path,
+        {
+            "aaa.py": "def load():\n    return 1\n",
+            "pkg/__init__.py": "from .core import *\n",
+            "pkg/core.py": "def load():\n    return 2\n",
+            "use.py": "from pkg import load\ndef go():\n    return load()\n",
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["use::go"] == {"pkg.core::load"}

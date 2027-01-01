@@ -3755,6 +3755,7 @@ def build_cross_file_call_graph(
 
     for file_path, symbols in file_symbols.items():
         module_imports = index.file_imports(file_path)
+        own_functions = {s.name for s in symbols if not s.parent_class}
         for sym in symbols:
             if sym.kind == "class":
                 continue
@@ -3766,7 +3767,11 @@ def build_cross_file_call_graph(
                 )
                 if own:
                     qid_calls.add(own)
-                elif imported_definitions.is_stdlib(
+                elif not (
+                    # The file's own ``def loads`` replaces an imported one.
+                    call in own_functions
+                    and not _import_modules_for_call(call, sym.local_imports)
+                ) and imported_definitions.is_stdlib(
                     _import_modules_for_call(call, imports), Path(file_path)
                 ):
                     continue
