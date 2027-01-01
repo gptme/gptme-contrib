@@ -1,0 +1,281 @@
+"""The growth of the whole test run, from made-up weeks put through the real report."""
+
+from __future__ import annotations
+
+import random
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+from gptme_ci_ledger import collect, github, measure
+from gptme_ci_ledger.config import DEFAULT_LIMITS, Config, Repo
+from gptme_ci_ledger.store import connect
+
+NOW = datetime(2026, 3, 20, 12, 0, tzinfo=timezone.utc)
+REPO = Repo(
+    "o/r",
+    partial_on_pr=("test.yml",),
+    junit_artifacts=("junit-*",),
+    junit_jobs=("Test (*",),
+)
+SHARDS = [f"Test ({n}/4)" for n in range(1, 5)]
+#: What one pull request may add in test seconds before slower_tests says so.
+ONE_PR = DEFAULT_LIMITS["slower_seconds"]
+
+
+@pytest.fixture
+def db() -> sqlite3.Connection:
+    return connect(":memory:")
+
+
+def add(
+    db: sqlite3.Connection,
+    days_ago: float,
+    minutes: float,
+    modules: dict[str, float] | None = None,
+    *,
+    jobs: list[str] = SHARDS,
+    runner: str = "ubuntu",
+    reports: int | None = 4,
+    attempt: int = 1,
+    blob: str = "v1",
+    tests: dict[str, float] | None = None,
+) -> int:
+    """One green queue run of ``minutes`` that took ten minutes of wall time."""
+    run: int = db.execute("SELECT count(*) + 1 FROM runs").fetchone()[0]
+    created = NOW - timedelta(days=days_ago)
+    db.execute(
+        "INSERT INTO runs VALUES ('o/r', ?, 'test.yml', 'queue', 'merge_group', ?, "
+        "'sha', 'tree', 'completed', 'success', ?, ?, ?, ?, ?)",
+        (
+            run,
+            run + 1000,
+            attempt,
+            github.iso(created),
+            github.iso(created),
+            minutes,
+            int(modules is not None),
+        ),
+    )
+    collect.store_jobs(
+        db,
+        "o/r",
+        run,
+        [
+            {
+                "id": n,
+                "name": name,
+                "labels": [runner],
+                "conclusion": "success",
+                "run_attempt": attempt,
+                "runner_name": "r",
+                "created_at": github.iso(created),
+                "started_at": github.iso(created),
+                "completed_at": github.iso(created + timedelta(minutes=10)),
+            }
+            for n, name in enumerate(jobs)
+        ],
+    )
+    db.execute("INSERT INTO run_workflow VALUES ('o/r', ?, ?)", (run, blob))
+    if modules is not None:
+        collect.store_test_times(
+            db,
+            "o/r",
+            run,
+            {f"{m}::test_fast": s for m, s in modules.items()} | (tests or {}),
+        )
+        for n in range(reports or 0):
+            db.execute(
+                "INSERT INTO run_reports VALUES ('o/r', ?, ?, 9)", (run, f"junit-{n}")
+            )
+    return run
+
+
+def report(db: sqlite3.Connection) -> dict[str, Any]:
+    data = measure.report(db, Config((REPO,), DEFAULT_LIMITS), NOW)["repos"]["o/r"]
+    return {**data["suite"]["test.yml"], "guard": data["guards"].get("suite_growth")}
+
+
+def history(per_day: int = 10, days: int = 14) -> list[float]:
+    """Run times in days before NOW, oldest first."""
+    return [
+        day - (n + 0.5) / per_day for day in range(days, 0, -1) for n in range(per_day)
+    ]
+
+
+def test_many_additions_below_the_limit_of_one_pull_request(db) -> None:
+    """30 s a day: no pull request is over the limit, the week is 3.5 minutes."""
+    noise = random.Random(1)
+    for when in history():
+        new = int(14 - when)
+        modules = {"tests.test_old": 600.0}
+        modules |= {f"tests.test_new{n}": 30.0 for n in range(new)}
+        assert 30 < ONE_PR
+        add(db, when, 50 + new * 0.6 + noise.gauss(0, 0.5), modules)
+    found = report(db)
+    assert found["guard"]["broken"]
+    assert not found["guard"]["enabled"]  # shown only, until someone switches it on
+    changes = found["changes"]
+    assert changes["by_change"]["added"] == pytest.approx(changes["seconds"])
+    assert {row["change"] for row in changes["files"]} >= {"added"}
+    newest = changes["files"][0]
+    assert newest["example"]["url"].startswith("https://github.com/o/r/actions/runs/")
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_noise_without_growth(db, seed) -> None:
+    noise = random.Random(seed)
+    for when in history():
+        add(db, when, noise.gauss(50, 4), {"tests.test_a": noise.gauss(600, 40)})
+    found = report(db)
+    assert found["guard"]["ratio"] < 1
+    assert "added" not in found["changes"]["by_change"]
+
+
+def test_one_slow_day_and_an_undone_step_are_no_growth(db) -> None:
+    for when in history():
+        add(db, when, 70 if 1 < when < 3 else 50)
+    assert report(db)["guard"]["ratio"] == 0
+
+
+def test_growth_that_stopped_is_over(db) -> None:
+    """A step ten days old is in both periods: the alert ends by itself."""
+    for when in history():
+        add(db, when, 50 if when > 10 else 60)
+    assert report(db)["guard"]["ratio"] == 0
+
+
+@pytest.mark.parametrize(
+    ("bad", "reason"),
+    [
+        ({"jobs": SHARDS[:3]}, "incomplete"),
+        ({"attempt": 2}, "started_again"),
+        ({"jobs": []}, "unknown"),
+        ({"runner": "big"}, "other_jobs"),
+        ({"jobs": [*SHARDS, "Test on Windows"]}, "other_jobs"),
+    ],
+)
+def test_runs_that_are_not_alike_are_left_out_and_counted(db, bad, reason) -> None:
+    for when in history():
+        add(db, when, 50)
+        add(db, when + 0.01, 500, **bad) if int(when * 10) % 2 else None
+    found = report(db)
+    week = found["weeks"]["2026-03-09"]
+    assert week["minutes"] == 50
+    assert week["elapsed_minutes"] == pytest.approx(10)
+    assert week["left_out"][reason] > 0
+    assert sum(week["left_out"].values()) == week["runs"] - week["compared"]
+    assert found["guard"]["ratio"] == 0
+
+
+def test_a_changed_matrix_makes_the_growth_unknown_not_zero(db) -> None:
+    for when in history():
+        new = when < 5
+        add(db, when, 90 if new else 50, runner="big" if new else "ubuntu")
+    found = report(db)
+    assert found["growth"]["minutes"] is None
+    assert found["guard"] is None
+    assert "Test (1/4) on big" in found["doubts"]["other_jobs"]
+    assert "Test (1/4) on ubuntu" in found["doubts"]["other_jobs"]
+
+
+def test_a_lost_report_is_not_a_removed_test(db) -> None:
+    for when in history():
+        lost = when < 3 and int(when * 10) % 2 == 0
+        modules = {"tests.test_a": 100.0} | ({} if lost else {"tests.test_b": 100.0})
+        add(db, when, 50, modules, reports=3 if lost else 4)
+    found = report(db)
+    assert found["changes"]["seconds"] == pytest.approx(0)
+    assert found["doubts"]["incomplete"] > 0
+    assert found["weeks"]["2026-03-16"]["test_runs"]["incomplete"] > 0
+
+
+@pytest.mark.parametrize(("reports", "change"), [(4, "removed"), (0, "maybe_removed")])
+def test_without_proof_of_all_reports_an_absent_file_is_only_maybe_gone(
+    db, reports, change
+) -> None:
+    for when in history():
+        modules = {"tests.test_a": 100.0}
+        if when > 4:
+            modules["tests.test_b"] = 50.0
+        add(db, when, 50, modules, reports=reports)
+    changes = report(db)["changes"]
+    assert changes["by_change"][change] == pytest.approx(-50)
+    assert changes["after"]["complete"] == (changes["after"]["runs"] if reports else 0)
+
+
+def test_the_parts_add_up_and_a_slow_machine_is_not_every_files_fault(db) -> None:
+    for when in history():
+        late = when < 5
+        speed = 1.1 if late else 1.0
+        modules = {f"tests.test_{n}": 100.0 * speed for n in range(5)}
+        modules["tests.test_slow"] = 40.0 * speed + (30 if late else 0)
+        modules["tests.test_gone" if not late else "tests.test_new"] = 20.0
+        # A single slow test is part of its file's time and must not count again.
+        add(db, when, 50, modules, tests={"tests.test_slow::test_big": 5.0})
+    changes = report(db)["changes"]
+    assert changes["speed"] == pytest.approx(1.1)
+    assert sum(changes["by_change"].values()) == pytest.approx(changes["seconds"])
+    files = {row["file"]: row for row in changes["files"]}
+    assert not any("::" in name for name in files)
+    assert files["tests.test_slow"]["seconds"] == pytest.approx(29.5, abs=0.1)
+    assert files["tests.test_0"]["seconds"] == pytest.approx(0, abs=0.01)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "renamed"),
+    [
+        ("tests.test_a", "tests.sub.test_a", True),
+        ("tests.test_a", "tests.test_b", True),  # the same slow tests in it
+        ("tests.test_a", "tests.test_c", False),
+    ],
+)
+def test_renames_are_flagged(db, old, new, renamed) -> None:
+    for when in history():
+        name = old if when > 5 else new
+        slow = "test_other" if name == "tests.test_c" else "test_slow"
+        add(db, when, 50, {name: 1.0}, tests={f"{name}::{slow}": 9.0})
+    changes = report(db)["changes"]
+    assert changes["renamed"] == ({new: old} if renamed else {})
+
+
+def test_weeks_without_reports_say_which_days_are_compared(db) -> None:
+    for when in history():
+        add(db, when, 50, {"tests.test_a": 100.0} if when < 6 else None)
+    changes = report(db)["changes"]
+    assert changes["before"]["first"] >= github.iso(NOW - timedelta(days=6))
+    assert changes["before"]["last"] < changes["after"]["first"]
+
+
+def test_a_day_with_few_read_runs_is_filled_first(db, monkeypatch) -> None:
+    for day in (1.5, 20.5):
+        for n in range(4):
+            add(db, day + n / 100, 50, jobs=SHARDS if day < 2 else [])
+    asked: list[int] = []
+
+    def jobs(repo: str, run_id: int) -> list[dict[str, Any]]:
+        asked.append(run_id)
+        when = "2026-03-01T10:00:00Z"
+        return [
+            {
+                "id": 1,
+                "name": "Test (1/1)",
+                "labels": ["ubuntu"],
+                "conclusion": "success",
+                "run_attempt": 1,
+                "runner_name": "r",
+                "created_at": when,
+                "started_at": when,
+                "completed_at": "2026-03-01T10:07:00Z",
+            }
+        ]
+
+    monkeypatch.setattr(github, "jobs", jobs)
+    monkeypatch.setattr(github, "workflow_blob", lambda *_: "abc")
+    collect._read_suite_jobs(db, REPO, NOW, most=3)
+    assert len(asked) == 3 and min(asked) > 4  # the day of weeks ago had none
+    collect._read_suite_jobs(db, REPO, NOW, most=3)
+    assert len(set(asked)) == len(asked) == 4
+    minutes = db.execute("SELECT minutes FROM runs WHERE id > 4").fetchall()
+    assert [row[0] for row in minutes] == [7] * 4

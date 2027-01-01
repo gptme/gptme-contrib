@@ -12,7 +12,14 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
-GUARDS = ("cost", "slower_tests", "repeats", "missed_faults", "false_alarms")
+GUARDS = (
+    "cost",
+    "slower_tests",
+    "suite_growth",
+    "repeats",
+    "missed_faults",
+    "false_alarms",
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +34,9 @@ class Repo:
     #: Artifacts with junit files, as name patterns. Needed for slower_tests and
     #: missed_faults.
     junit_artifacts: tuple[str, ...] = ()
+    #: The jobs that write those artifacts, one each, as name patterns. Needed for
+    #: suite_growth: without them nobody can tell a deleted test from a lost report.
+    junit_jobs: tuple[str, ...] = ()
     #: Guards that may raise an alert. The others are measured and shown only.
     guards: tuple[str, ...] = ()
 
@@ -40,6 +50,9 @@ class Config:
 DEFAULT_LIMITS = {
     "cost_over_budget": 0.25,
     "slower_seconds": 60.0,
+    # Measured on 408 full runs of gptme/gptme, 12 December 2026 to 1 January 2027: with
+    # no growth, 1 week in 1,000 shows up to 2.5 minutes at five runs a day.
+    "suite_growth_minutes": 3.0,
     "repeat_share": 0.02,
     "missed_per_merge": 0.01,
     "false_alarms": 3.0,
@@ -64,6 +77,7 @@ def load(path: Path) -> Config:
                 partial_on_pr=tuple(raw.get("partial_on_pr", ())),
                 publish_on_master=tuple(raw.get("publish_on_master", ())),
                 junit_artifacts=tuple(raw.get("junit_artifacts", ())),
+                junit_jobs=tuple(raw.get("junit_jobs", ())),
                 guards=guards,
             )
         )

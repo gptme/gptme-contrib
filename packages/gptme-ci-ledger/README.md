@@ -21,7 +21,8 @@ budget = 180                  # runner minutes per merged PR, until the repo has
 guards = ["cost", "repeats"]  # guards that may raise an alert; the others are only shown
 partial_on_pr = ["test.yml"]  # workflows that run only some of the tests on a pull request
 publish_on_master = ["infra.yml"]  # publish from every master commit, so never a repeat there
-junit_artifacts = ["junit-*"] # artifacts with junit files, for the two test guards
+junit_artifacts = ["junit-*"] # artifacts with junit files, for the three test guards
+junit_jobs = ["Test (*"]      # the jobs that write them, one artifact each
 
 [limits]                      # optional, for all repositories
 cost_over_budget = 0.25
@@ -43,6 +44,7 @@ change in a pull request:
 | `false_alarms` | the same test failed and then passed unchanged 3 times in 14 days |
 | `missed_faults` | the full run fails on a test the PR's own run had left out, in more than 1 of 100 merges |
 | `slower_tests` | a pull request adds more than a minute to the full run |
+| `suite_growth` | on each of the last 3 days a full run took over 3 runner minutes more than a week before |
 
 `report` gives each guard a `ratio` (above 1 is broken) and says whether it is `enabled`.
 Turning a broken guard into a task or a page is up to the caller.
@@ -59,6 +61,7 @@ For each repository, over the last 7 days unless a key says otherwise:
 | `outcomes` | finished runs that were ok (also neutral), failed, cancelled (also stale) or skipped, per day too, and the minutes the cancelled ones had used |
 | `jobs` | the jobs inside the runs by how they `ended`, estimated from `read_runs` read runs; `covered` is the share of runs whose kind has at least one read run |
 | `workflows` | minutes, outcomes and minutes per pull request of the ten most expensive workflows; the rest is `(other)` |
+| `suite` | the full test runs of 28 days, see below. `null` without `junit_artifacts` |
 | `collected_at` | every run up to this time was listed. It stops at a gap (no successful pass for longer than `--hours`, because passes failed or none ran) until one `collect --hours N` reaches back over it |
 
 The averages have different denominators, so compare each one only with its own past. A
@@ -84,6 +87,34 @@ finished run in 14 days is under `missing`; one whose runs were all skipped is n
   have none, so `covered` starts low and rises as new runs are read; the kinds it
   leaves out are not in the sum.
 
+### Is the whole suite growing?
+
+`slower_tests` looks at one pull request at a time, so many small additions pass below
+its limit. `suite` compares the full runs of the merge queue with each other, for each
+workflow:
+
+- `days` and `weeks` (by their Monday): the median runner minutes, minutes from start to
+  end (waiting for a runner included) and seconds of test time. Test time is a sum over
+  parallel tests, so it is not a part of the runner minutes. Nothing here is estimated.
+- Only runs that are alike are `compared`: green at the first attempt, no shard of an
+  "x (1/4)" missing, and the same jobs on the same runner labels as most runs of the last
+  3 days. `left_out` counts the others by reason. `unknown` are runs whose jobs were not
+  read; each pass reads some until every day of the 28 has 20.
+- `growth` holds the smallest of the last 3 days' differences to the same 3 days a week
+  before. One slow day is not growth, and a step that stays is over after a week. With
+  under 5 comparable runs on a side it is `null`, and the guard has no value.
+- `changes` splits the change in test time by file: `added`, `removed`, `slower`, `faster`
+  and `general` (all files alike, as on a slower machine). The parts add up to `seconds`.
+  Files only, because their single tests are in their sums. Each has a run as an example.
+  `maybe_added` and `maybe_removed`: not every report of that period is known to have been
+  there, so the file may only be missing from the data. `renamed` maps new names to old.
+- `doubts` lists what else changed: versions of the workflow file, other jobs or runners,
+  runs that were started again or not complete.
+
+The limit comes from 408 full runs of gptme/gptme from 12 December 2026 to 1 January 2027.
+Weeks without growth, drawn from their scatter, stay below 2.5 minutes in 999 of 1,000
+cases with 5 runs a day. Growth of a minute a day is over the limit in 99 of 100.
+
 ## How far to trust the numbers
 
 - **Minutes are estimates.** Every run is listed, but only a sample has its jobs read. The
@@ -106,7 +137,7 @@ finished run in 14 days is under `missing`; one whose runs were all skipped is n
   approval, and those that failed (a rerun is almost always of a failure). A successful run rerun after it left the listing window
   is not seen.
 - **Failed tests come from the log**: pytest, vitest and playwright are understood.
-- **The two test guards need junit artifacts** and read them within a day, before they expire.
+- **The test guards need junit artifacts** and read them within a day, before they expire.
   `missed_faults` works for pytest only and reports the pull requests it could not check as
   `unknown`.
   `slower_tests` skips runs that were started again: their artifacts mix the reports of all

@@ -22,6 +22,7 @@ from .collect import (
 )
 from .config import GUARDS, Config, Repo
 from .github import iso, parse_time
+from .suite import suite_growth
 
 STAGES = ("draft", "pr", "queue", "master", "nightly", "deploy", "other")
 WEEK = timedelta(days=7)
@@ -658,6 +659,21 @@ def _breaches(repo: Repo, numbers: dict[str, Any], limits: dict[str, float]) -> 
                 or "none over the limit"
             ),
         )
+    # Only a growth that is known: an unknown one must not look like none.
+    grown = {
+        name: suite["growth"]
+        for name, suite in (numbers["suite"] or {}).items()
+        if suite["growth"]["minutes"] is not None
+    }
+    if grown:
+        name = max(grown, key=lambda name: grown[name]["minutes"])
+        g = grown[name]
+        found["suite_growth"] = (
+            max(0.0, g["minutes"]) / limits["suite_growth_minutes"],
+            f"{name}: on each of the last days a full run took at least "
+            f"{g['minutes']:.1f} runner minutes more than a week before "
+            f"({g['before']:.1f})",
+        )
     return {
         name: {
             "ratio": round(found[name][0], 3),
@@ -704,6 +720,7 @@ def report(db: sqlite3.Connection, config: Config, now: datetime) -> dict[str, A
                 db, repo, alarms.pop("alarms"), merged, fortnight
             ),
             "slower_tests": slower_tests(db, repo, now),
+            "suite": suite_growth(db, repo, now),
         }
         numbers["guards"] = _breaches(repo, numbers, config.limits)
         repos[repo.name] = numbers

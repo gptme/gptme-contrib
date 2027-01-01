@@ -140,14 +140,20 @@ def jobs(repo: str, run_id: int, *, latest: bool = False) -> list[dict[str, Any]
             _gh(
                 f"repos/{repo}/actions/runs/{run_id}/jobs?filter={filter_}&per_page=100&page={page}",
                 "--jq",
-                "[.jobs[] | {id, name, conclusion, started_at, completed_at, "
-                "runner_name, run_attempt}]",
+                "[.jobs[] | {id, name, conclusion, created_at, started_at, "
+                "completed_at, runner_name, run_attempt, labels}]",
             )
         )
         found += batch
         if len(batch) < 100:
             return found
         page += 1
+
+
+def workflow_blob(repo: str, workflow: str, commit: str) -> str:
+    """Which version of the workflow file that commit has."""
+    path = f"repos/{repo}/contents/.github/workflows/{workflow}?ref={commit}"
+    return _gh(path, "--jq", ".sha").decode().strip()
 
 
 def pull_requests(repo: str, since: datetime) -> Iterator[dict[str, Any]]:
@@ -264,10 +270,10 @@ def _junit_reports(blob: bytes) -> Iterator[bytes]:
                     yield file.read(MAX_JUNIT_BYTES)
 
 
-def run_test_times(
+def junit_artifacts(
     repo: str, run_id: int, patterns: tuple[str, ...]
-) -> dict[str, float]:
-    """Seconds per test from the run's junit artifacts; empty when they are gone."""
+) -> dict[str, dict[str, float] | None]:
+    """Seconds per test for each junit artifact of the run; None for an expired one."""
     listed: list[dict[str, Any]] = []
     page = 1
     while True:
@@ -282,12 +288,15 @@ def run_test_times(
         if len(batch) < 100:
             break
         page += 1
-    times: dict[str, float] = {}
+    found: dict[str, dict[str, float] | None] = {}
     for artifact in listed:
-        if artifact["expired"] or not any(
-            fnmatch.fnmatch(artifact["name"], pattern) for pattern in patterns
-        ):
+        if not any(fnmatch.fnmatch(artifact["name"], pattern) for pattern in patterns):
             continue
+        if artifact["expired"]:
+            found.setdefault(artifact["name"], None)
+            continue
+        # A run that was started again can list one name twice.
+        times = found.get(artifact["name"]) or {}
         blob = _gh(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip")
         try:
             for report in _junit_reports(blob):
@@ -305,4 +314,21 @@ def run_test_times(
                 f"{repo}: artifact {artifact['name']} of run {run_id} "
                 f"can't be read: {exc}"
             ) from exc
+        found[artifact["name"]] = times
+    return found
+
+
+def all_times(reports: dict[str, dict[str, float] | None]) -> dict[str, float]:
+    """Seconds per test over all reports of a run."""
+    times: dict[str, float] = {}
+    for report in reports.values():
+        for test, seconds in (report or {}).items():
+            times[test] = times.get(test, 0.0) + seconds
     return times
+
+
+def run_test_times(
+    repo: str, run_id: int, patterns: tuple[str, ...]
+) -> dict[str, float]:
+    """Seconds per test from the run's junit artifacts; empty when they are gone."""
+    return all_times(junit_artifacts(repo, run_id, patterns))
