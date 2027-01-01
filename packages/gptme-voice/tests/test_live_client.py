@@ -150,7 +150,7 @@ def test_audio_waits_for_session_started_and_is_translated() -> None:
             ws.push(
                 {
                     "type": "session.output_audio.delta",
-                    "delta": base64.b64encode(b"out").decode(),
+                    "delta": base64.b64encode(b"out!" * 6000).decode(),
                 }
             )
             await _settle()
@@ -158,7 +158,7 @@ def test_audio_waits_for_session_started_and_is_translated() -> None:
                 "type": "session.input_audio.append",
                 "audio": base64.b64encode(b"\x01\x02").decode(),
             }
-            assert received == [b"out"]
+            assert received == [b"out!" * 6000]
             await client.disconnect()
 
     asyncio.run(_run())
@@ -333,7 +333,7 @@ def test_a_waiting_message_goes_in_once_the_caller_has_been_answered() -> None:
             await _settle()
             assert ws.types() == ["session.start"]
             ws.push(_said("Sure."))
-            ws.push(_audio(0.2, loud=True))
+            ws.push(_audio(0.5, loud=True))
             await _settle()
             # Handed over now, the reply under way would not count as covering it.
             assert ws.types() == ["session.start"]
@@ -494,8 +494,10 @@ def test_late_caller_words_extend_the_turn_instead_of_interrupting() -> None:
             )
             client.on_speech_started = lambda: speech.append(True)
             ws.push({"type": "session.started", "session": {}})
-            for event in (_heard(" Hang up"), _said(" Goodbye."), _heard(" now")):
-                ws.push(event)
+            ws.push(_heard(" Hang up"))
+            ws.push(_said(" Goodbye."))
+            ws.push(_audio(0.5, loud=True))
+            ws.push(_heard(" now"))
             await _settle()
             assert users == [
                 ("Hang up", "live_user_1"),
@@ -513,6 +515,7 @@ def test_late_caller_words_extend_the_turn_instead_of_interrupting() -> None:
             ws.push(_said(" Waiting."))
             ws.push(_audio(1.0, loud=False))
             ws.push(_said(" Build passed."))
+            ws.push(_audio(0.5, loud=True))
             ws.push(_heard(" Stop"))
             await _settle()
             assert len(speech) == 3
@@ -699,7 +702,7 @@ def test_typed_message_during_a_reply_neither_cancels_nor_stalls() -> None:
             ws.push({"type": "session.started", "session": {}})
             await client.wait_until_ready()
             ws.push(_said("Working on it"))
-            ws.push(_audio(0.2, loud=True))
+            ws.push(_audio(0.5, loud=True))
             await _settle()
             assert client._reply_active
 
@@ -721,3 +724,159 @@ def test_typed_message_during_a_reply_neither_cancels_nor_stalls() -> None:
             await client.disconnect()
 
     asyncio.run(_run())
+
+
+class _Call:
+    """A connected call that logs what the caller hears and when he interrupts."""
+
+    def __init__(self, client: GPTLiveClient, ws: _QueueWebSocket) -> None:
+        self.client, self.ws = client, ws
+        self.played = 0.0  # seconds of speech
+        self.said: list[str] = []
+        client.on_audio = self._on_audio
+        client.on_transcript = self.said.append
+
+    def _on_audio(self, pcm: bytes) -> None:
+        if pcm[1:2] == b"\x10":
+            self.played += len(pcm) / 48000
+
+    async def run(
+        self, seconds: float, *, caller: int = 0, bob: bool = False, burst: int = 1
+    ) -> None:
+        """Both directions in real-time steps; ``caller`` is the caller's loudness."""
+        for step in range(round(seconds * 10)):
+            for _ in range(5):
+                await self.client.send_audio(caller.to_bytes(2, "little") * 480)
+            if (step + 1) % burst == 0:
+                for _ in range(burst):
+                    self.ws.push(_audio(0.1, loud=bob))
+            await _settle()
+
+
+def _call_test(script) -> None:
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            ws.push({"type": "session.started", "session": {}})
+            await client.wait_until_ready()
+            call = _Call(client, ws)
+            await call.run(1.0)
+            await script(call)
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_a_reply_is_not_played_to_a_caller_who_goes_on_talking() -> None:
+    """2027-01-01: "I will not remember a four digit PR ID in a" - "You're right." """
+
+    async def _script(call: _Call) -> None:
+        await call.run(3.0, caller=3000)
+        call.ws.push(_heard("I will not remember a four digit number in a"))
+        await call.run(1.2)
+        call.ws.push(_said("You're right."))
+        await call.run(0.2, bob=True)
+        await call.run(0.6, caller=3000, bob=True)  # the caller goes on
+        await call.run(1.5, caller=3000)  # and the model gives way
+        call.ws.push(_heard(" meaningful way"))
+        await call.run(1.3)
+        assert (call.played, call.said) == (0, [])
+        # The whole turn is answered.
+        call.ws.push(_said("No more numbers."))
+        await call.run(1.0, bob=True)
+        await call.run(1.0)
+        assert call.played == pytest.approx(1.0)
+        assert call.said == ["No more numbers."]
+
+    _call_test(_script)
+
+
+def test_a_pause_inside_the_turn_does_not_release_a_held_reply() -> None:
+    async def _script(call: _Call) -> None:
+        call.ws.push(_said("No problem. A motorcycle"))
+        await call.run(1.0, caller=3000, bob=True)
+        await call.run(1.3, bob=True)  # "I meant a ..."
+        assert call.played == 0
+        await call.run(1.0, caller=3000, bob=True)
+        call.ws.push(_heard("motorcycle"))
+        # The model never gave way: its reply is played from the start.
+        await call.run(2.0, bob=True)
+        assert call.played == pytest.approx(5.3)
+
+    _call_test(_script)
+
+
+def test_a_cough_only_delays_a_short_reply() -> None:
+    async def _script(call: _Call) -> None:
+        call.ws.push(_said("Paris."))
+        cleared: list[bool] = []
+        call.client.on_speech_started = lambda: cleared.append(True)
+        await call.run(0.4, caller=3000, bob=True)
+        await call.run(0.6)
+        call.ws.push(_heard("Uh"))  # its words trail the sound
+        await call.run(1.0)
+        assert call.said == ["Paris."]
+        assert call.played == pytest.approx(0.4)
+        assert cleared == []
+
+    _call_test(_script)
+
+
+def test_output_arriving_in_a_burst_is_not_silence_from_the_caller() -> None:
+    async def _script(call: _Call) -> None:
+        call.ws.push(_said("Got it."))
+        await call.run(2.0, caller=3000, bob=True, burst=10)
+        assert call.played == 0
+
+    _call_test(_script)
+
+
+def test_sound_without_words_does_not_mute_the_reply() -> None:
+    async def _script(call: _Call) -> None:
+        call.ws.push(_said("Here is the long answer."))
+        await call.run(2.4, caller=3000, bob=True)  # a television
+        assert call.played == 0
+        await call.run(0.6, caller=3000, bob=True)
+        assert call.played == pytest.approx(3.0)
+
+    _call_test(_script)
+
+
+def test_steady_line_noise_does_not_hold_a_reply() -> None:
+    async def _script(call: _Call) -> None:
+        await call.run(15.0, caller=500)
+        call.ws.push(_said("Hello."))
+        await call.run(0.6, caller=500, bob=True)
+        assert call.played == pytest.approx(0.6)
+
+    _call_test(_script)
+
+
+def test_speech_resumed_after_a_pause_in_a_reply_waits_for_the_caller() -> None:
+    async def _script(call: _Call) -> None:
+        call.ws.push(_said("Oh."))
+        await call.run(0.6, bob=True)
+        await call.run(0.4, caller=3000)
+        call.ws.push(_said(" For a motorcycle"))
+        await call.run(1.0, caller=3000, bob=True)
+        assert call.said == ["Oh."]
+        assert call.played == pytest.approx(0.6)
+
+    _call_test(_script)
+
+
+def test_the_caller_still_interrupts_a_reply_being_played() -> None:
+    async def _script(call: _Call) -> None:
+        cleared: list[bool] = []
+        call.client.on_speech_started = lambda: cleared.append(True)
+        call.ws.push(_said("A long explanation"))
+        await call.run(2.0, bob=True)
+        assert call.played == pytest.approx(2.0)
+        await call.run(1.0, caller=3000, bob=True)
+        call.ws.push(_heard("Wait"))
+        await call.run(1.0, caller=3000, bob=True)
+        assert cleared == [True]
+        # What the model still says while the caller talks is not played.
+        assert call.played == pytest.approx(3.0)
+
+    _call_test(_script)

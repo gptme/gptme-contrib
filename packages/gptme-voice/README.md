@@ -118,6 +118,9 @@ export them if gptme already has them:
   the per-minute rate). Not supported in gateway mode
   (`GPTME_VOICE_GATEWAY_REDEEM_URL` / `GPTME_VOICE_GATEWAY_USAGE_URL`): GPT-Live
   reports no per-reply usage and cannot cancel a reply that exceeds the cap.
+  GPT-Live answers after a short silence, also when the caller has only paused in
+  the middle of a sentence. The server holds a reply back while the caller is
+  talking, and drops it if the model stops to listen.
 
 ## Talk without a browser (local mic client)
 

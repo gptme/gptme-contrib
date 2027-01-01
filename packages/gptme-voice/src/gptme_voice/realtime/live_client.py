@@ -22,6 +22,11 @@ call, tool-bridge and server plumbing stay unchanged:
   frames between replies are not forwarded.
 - The caller's transcript trails the audio: its last words can arrive after the
   reply has started, and are not a barge-in.
+- It replies after about 1.3 s of silence, also in the middle of a sentence, so a
+  reply often starts just as the caller goes on. ``speech_eagerness: low`` and
+  instructions did not stop that. Its transcript shows the caller 1-2 s late, so
+  the caller's audio is measured here, and a reply's opening is held back while
+  the caller talks (see ``_hold_speech``).
 
 Wire protocol was measured against the live API; see the PR that added this
 module for the probe results.
@@ -65,6 +70,28 @@ _REPLY_QUIET_SECONDS = 0.8
 _LATE_USER_TEXT_SECONDS = 1.0
 # 16-bit RMS. Between replies the stream measured 0-31, speech 600+.
 _QUIET_RMS = 60
+# A reply's opening waits this long for a caller who is just going on. Most of it is
+# free: the transcript that starts the hold runs ahead of the audio.
+_HOLD_SECONDS = 0.5
+# The caller has stopped after this much quiet; gaps between words are shorter.
+_CALLER_QUIET_SECONDS = 0.5
+# Caller sound that outlasts a held reply by less than this is a cough or an "uh",
+# which the model does not answer: play the reply late instead of dropping it.
+_CALLER_TURN_SECONDS = 0.7
+# After more than that the caller is mid-turn, so a pause has to be this long: more
+# than the 1.3 s after which the model answers afresh.
+_CALLER_TURN_QUIET_SECONDS = 1.6
+# A reply that pauses this long is held again if the caller is talking.
+_REPLY_PAUSE_SECONDS = 0.3
+# Sound without words (a TV, a street) holds a reply no longer than this. Words
+# arrive up to 2 s late.
+_HOLD_WITHOUT_WORDS_SECONDS = 2.5
+# Caller audio is voice when it is this loud, this far above the line's noise, for
+# this long. Phone speech measures 1000+.
+_VOICE_RMS = 240
+_VOICE_OVER_NOISE = 4
+_VOICE_MIN_SECONDS = 0.06
+_NOISE_RISE_PER_SECOND = 0.2
 # Client-side lifecycle events. Not response.created/done: those drive the base
 # class's one-reply-at-a-time gate, which GPT-Live does not have.
 _REPLY_STARTED = "live.reply_started"
@@ -218,6 +245,18 @@ class GPTLiveClient(OpenAIRealtimeClient):
         self._reply_active = False
         self._reply_seconds = 0.0  # output audio since the reply started
         self._quiet_seconds = 0.0  # ... since it last had speech or text
+        self._speaking = False  # the caller hears the current reply
+        # A reply's opening, not yet played: (transcript delta, audio delta).
+        self._held: list[tuple[str, str]] = []
+        self._held_seconds = 0.0
+        self._held_quiet_seconds = 0.0
+        self._held_voice_seconds = 0.0  # caller voice while it was held
+        self._noise_rms = _VOICE_RMS / _VOICE_OVER_NOISE
+        self._voice_run = 0.0  # unbroken loud caller audio
+        # Caller audio since the last voice in it. Not output audio: that can arrive
+        # in bursts, which would look like silence.
+        self._caller_quiet = float("inf")
+        self._words_quiet = float("inf")  # output audio since the caller's last words
         self._delegate_idle = asyncio.Event()
         self._delegate_idle.set()
         self._run = 0
@@ -276,6 +315,8 @@ class GPTLiveClient(OpenAIRealtimeClient):
         the voice reply, so a cleared reply-idle flag would never be set again.
         """
         ws = self._live_ws(event_type)
+        if event_type == "input_audio_buffer.append":
+            self._on_caller_audio(data["audio"])
         item = data.get("item") or {}
         if item.get("type") == "function_call_output":
             await self._send_tool_output(item)
@@ -396,13 +437,11 @@ class GPTLiveClient(OpenAIRealtimeClient):
             return self._on_output_audio(event.get("delta", ""))
         if kind == "session.output_transcript.delta":
             delta = event.get("delta", "")
-            out = self._start_reply()
-            self._quiet_seconds = 0.0
-            self._ai_text.append(delta)
-            out.append(
-                {"type": "response.output_audio_transcript.delta", "delta": delta}
-            )
-            return out
+            if self._must_hold():
+                self._held.append((delta, ""))
+                self._held_quiet_seconds = 0.0
+                return []
+            return self._speak(delta)
         if kind == "session.input_transcript.delta":
             return self._on_user_text(event.get("delta", ""))
         if kind == "session.delegation.created":
@@ -478,29 +517,116 @@ class GPTLiveClient(OpenAIRealtimeClient):
                 ]
         return []
 
-    def _on_output_audio(self, delta: str) -> list[dict]:
+    def _speak(self, text: str) -> list[dict]:
+        self._quiet_seconds = 0.0
+        self._ai_text.append(text)
+        return [{"type": "response.output_audio_transcript.delta", "delta": text}]
+
+    @staticmethod
+    def _measure(delta: str, audio_format: str, sample_rate: int) -> tuple[int, float]:
+        """RMS and seconds of one audio chunk."""
         audio = base64.b64decode(delta)
-        fmt = self.session_config.output_format
-        if fmt == "pcm16":
+        if audio_format == "pcm16":
             pcm = audio[: len(audio) // 2 * 2]
-            seconds = len(pcm) / 2 / self.session_config.output_sample_rate
+            return audioop.rms(pcm, 2), len(pcm) / 2 / sample_rate
+        decode = audioop.ulaw2lin if audio_format == "g711_ulaw" else audioop.alaw2lin
+        return audioop.rms(decode(audio, 2), 2), len(audio) / 8000
+
+    def _on_caller_audio(self, delta: str) -> None:
+        cfg = self.session_config
+        rms, seconds = self._measure(delta, cfg.input_format, cfg.input_sample_rate)
+        loud = rms > max(_VOICE_RMS, self._noise_rms * _VOICE_OVER_NOISE)
+        self._noise_rms = min(
+            self._noise_rms * (1 + _NOISE_RISE_PER_SECOND * seconds),
+            max(rms, _VOICE_RMS / _VOICE_OVER_NOISE),
+        )
+        self._voice_run = self._voice_run + seconds if loud else 0.0
+        if self._voice_run >= _VOICE_MIN_SECONDS:
+            self._caller_quiet = 0.0
+            if self._held:
+                self._held_voice_seconds += seconds
         else:
-            decode = audioop.ulaw2lin if fmt == "g711_ulaw" else audioop.alaw2lin
-            pcm = decode(audio, 2)
-            seconds = len(audio) / 8000
-        quiet = audioop.rms(pcm, 2) < _QUIET_RMS
-        forward = {"type": "response.output_audio.delta", "delta": delta}
+            self._caller_quiet += seconds
+
+    def _on_output_audio(self, delta: str) -> list[dict]:
+        cfg = self.session_config
+        rms, seconds = self._measure(delta, cfg.output_format, cfg.output_sample_rate)
+        quiet = rms < _QUIET_RMS
+        self._words_quiet += seconds
+        if self._held or (not quiet and self._must_hold()):
+            return self._hold_speech(delta, seconds, quiet)
         if not self._reply_active:
-            return [] if quiet else [forward]
+            return []
         self._reply_seconds += seconds
         self._quiet_seconds = self._quiet_seconds + seconds if quiet else 0.0
         if self._quiet_seconds >= _REPLY_QUIET_SECONDS and self._delegate_idle.is_set():
             return self._end_reply()
-        return [forward]
+        return [{"type": "response.output_audio.delta", "delta": delta}]
+
+    def _caller_talking(self) -> bool:
+        mid_turn = self._held_voice_seconds >= _CALLER_TURN_SECONDS
+        return self._caller_quiet < (
+            _CALLER_TURN_QUIET_SECONDS if mid_turn else _CALLER_QUIET_SECONDS
+        )
+
+    def _must_hold(self) -> bool:
+        if self._held or not self._speaking:
+            return True
+        return self._quiet_seconds >= _REPLY_PAUSE_SECONDS and self._caller_talking()
+
+    def _hold_speech(self, delta: str, seconds: float, quiet: bool) -> list[dict]:
+        """Hold a reply's opening until the caller has stopped talking.
+
+        It is then played from its start, or dropped when the model itself gave
+        way to the caller, because it answers the whole turn afterwards.
+        """
+        self._held.append(("", delta))
+        self._held_seconds += seconds
+        self._held_quiet_seconds = self._held_quiet_seconds + seconds if quiet else 0.0
+        if self._held_seconds < _HOLD_SECONDS:
+            return []
+        if (
+            self._held_quiet_seconds >= _REPLY_QUIET_SECONDS
+            and self._held_voice_seconds >= _CALLER_TURN_SECONDS
+        ):
+            logger.info(
+                "GPT-Live reply not played, the caller was talking: %s",
+                "".join(text for text, _ in self._held).strip(),
+            )
+            self._clear_held()
+            return []
+        if self._caller_talking() and (
+            self._held_seconds < _HOLD_WITHOUT_WORDS_SECONDS
+            or self._words_quiet < _HOLD_WITHOUT_WORDS_SECONDS
+        ):
+            return []
+        held, held_seconds = self._held, self._held_seconds
+        waited = self._held_voice_seconds > 0
+        self._clear_held()
+        out = self._start_reply()
+        if waited:
+            # The words this reply waited for are still to come: not a barge-in.
+            self._answering_reply = self._replies
+            self._reply_seconds = 0.0
+        else:
+            self._reply_seconds += held_seconds
+        self._speaking = True
+        for text, audio in held:
+            if text:
+                out += self._speak(text)
+            else:
+                out.append({"type": "response.output_audio.delta", "delta": audio})
+        return out
+
+    def _clear_held(self) -> None:
+        self._held = []
+        self._held_seconds = self._held_quiet_seconds = self._held_voice_seconds = 0.0
 
     def _on_user_text(self, delta: str) -> list[dict]:
         if self._event_notice is not None:
             self._event_notice.set()  # keep the teardown drain open
+        if delta.strip():
+            self._words_quiet = 0.0
         if self._user_open or not delta.strip():
             self._user_text.append(delta)
             return []
@@ -538,7 +664,7 @@ class GPTLiveClient(OpenAIRealtimeClient):
     def _end_reply(self) -> list[dict]:
         if not self._reply_active:
             return []
-        self._reply_active = False
+        self._reply_active = self._speaking = False
         return [*self._flush_ai(), {"type": _REPLY_DONE}]
 
     async def _dispatch_event(self, event: dict) -> None:
