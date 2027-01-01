@@ -335,7 +335,13 @@ def test_chained_precommit_runner_runs_once_and_keeps_guards(
     )
     assert log.read_text().splitlines() == expected
     assert unstaged.read_text() == "another session's unstaged work\n"
-    # Identity guard still runs before executing the suite.
+    # Identity guard still runs before executing the suite. It needs a repo that
+    # can publish: one in the temp folder without a real remote is exempt.
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/t/r"],
+        env=env,
+        check=True,
+    )
     subprocess.run(
         ["git", "-C", str(repo), "config", "user.email", "unknown@example.com"],
         env=env,

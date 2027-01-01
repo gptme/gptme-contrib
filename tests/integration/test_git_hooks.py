@@ -967,6 +967,14 @@ def run_pre_commit_hook(repo_path: Path, email: str) -> subprocess.CompletedProc
         capture_output=True,
         env=clean_env,
     )
+    # Without a real remote, a repo in the temp folder is a throwaway one.
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/test/repo"],
+        cwd=repo_path,
+        check=True,
+        capture_output=True,
+        env=clean_env,
+    )
     (repo_path / "change.txt").write_text("content")
     subprocess.run(
         ["git", "add", "change.txt"],

@@ -23,6 +23,7 @@ MERGE_HEAD is still present at that point, so the pre-commit hook also blocks.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -45,6 +46,16 @@ PRE_COMMIT_HOOK = (
     / "hooks"
     / "pre-commit"
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_global_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the machine's own global hooks out of these repos.
+
+    With them installed, `git checkout` here runs a post-checkout hook that
+    fetches origin, which is the real repo: a full download on every run.
+    """
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
 
 
 def _make_repo(tmp_path: Path, origin: str | None = None) -> Path:
