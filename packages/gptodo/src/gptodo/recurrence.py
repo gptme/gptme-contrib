@@ -5,7 +5,6 @@ from __future__ import annotations
 import calendar
 import re
 from datetime import date, datetime, timedelta
-from typing import TypeVar
 
 # Calendar words repeat on a schedule; "Nd"/"Nh" count from completion. The
 # timedelta is the nominal length only: advance_wait() steps real calendar dates.
@@ -68,11 +67,8 @@ def is_valid_recur_value(recur: str) -> bool:
     return parse_recur_interval(recur) is not None or is_cron_recur_expression(recur)
 
 
-_DateT = TypeVar("_DateT", date, datetime)
-
-
-def _next_on_schedule(anchor: _DateT, recur: str, after: _DateT) -> _DateT:
-    """First date of a calendar recurrence that is later than ``anchor`` and ``after``.
+def _next_on_schedule(anchor: date, recur: str, closed: date) -> date:
+    """First day of a calendar recurrence that is later than ``anchor`` and ``closed``.
 
     Every candidate is counted from ``anchor``, so a cycle closed late keeps its
     weekday or day of month, and missed cycles are skipped rather than queued up.
@@ -87,7 +83,7 @@ def _next_on_schedule(anchor: _DateT, recur: str, after: _DateT) -> _DateT:
             year, month = anchor.year + months // 12, months % 12 + 1
             last_day = calendar.monthrange(year, month)[1]
             candidate = anchor.replace(year=year, month=month, day=min(anchor.day, last_day))
-        if candidate > after:
+        if candidate > closed:
             return candidate
         step += 1
 
@@ -126,7 +122,10 @@ def advance_wait(
         else:
             now = now.astimezone(current_wait.tzinfo)
         if word in _CALENDAR_RECUR:
-            return _next_on_schedule(current_wait, word, now)
+            # Whole days, as for a date-only wait: closing an overdue cycle must
+            # not bring the task back later the same day.
+            day = _next_on_schedule(current_wait.date(), word, now.date())
+            return datetime.combine(day, current_wait.timetz())
         base = now if current_wait < now else current_wait
         return (now + timedelta(days=7)) if interval is None else (base + interval)
 

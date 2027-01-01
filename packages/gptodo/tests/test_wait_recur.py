@@ -152,13 +152,19 @@ def test_advance_wait_calendar_words_keep_the_schedule(
     assert advance_wait(wait, recur, now=now) == expected
 
 
-def test_advance_wait_calendar_word_keeps_the_time_of_day() -> None:
+@pytest.mark.parametrize("hour", [8, 10])
+def test_advance_wait_calendar_word_keeps_the_time_of_day(hour: int) -> None:
+    # Closed on a later scheduled day, before or after 09:30: not back the same day.
     wait = datetime(2026, 12, 5, 9, 30)
-    # Same calendar day, later than 09:30: that occurrence has passed.
-    assert advance_wait(wait, "Monthly", now=datetime(2027, 1, 5, 10)) == datetime(
-        2027, 2, 5, 9, 30
-    )
-    assert advance_wait(wait, "Monthly", now=datetime(2027, 1, 5, 9)) == datetime(2027, 1, 5, 9, 30)
+    result = advance_wait(wait, "Monthly", now=datetime(2027, 1, 5, hour))
+    assert result == datetime(2027, 2, 5, 9, 30)
+
+
+def test_advance_wait_calendar_word_keeps_the_timezone() -> None:
+    # 23:30 UTC on the 5th is already the 6th in the zone the wait is set in.
+    wait = datetime.fromisoformat("2026-12-06T09:00:00+01:00")
+    now = datetime.fromisoformat("2027-01-05T23:30:00+00:00")
+    assert advance_wait(wait, "monthly", now=now).isoformat() == "2027-02-06T09:00:00+01:00"
 
 
 def test_edit_done_on_yearly_task_returns_on_the_same_date(tmp_path: Path, monkeypatch) -> None:
