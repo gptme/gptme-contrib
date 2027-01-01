@@ -135,8 +135,10 @@ from gptme_review.suppressions import (
     trusted_reply_bodies,
 )
 from gptme_review.sweep import (
+    TRUSTED_ACCOUNTS,
     TRUSTED_ASSOCIATIONS,
     SweepIdentity,
+    TrustedAccount,
     _is_reviewer_comment,
 )
 
@@ -244,6 +246,7 @@ def default_io(
     identity: SweepIdentity,
     host: DefaultWriterHost | None = None,
     trusted_associations: Collection[str] | None = None,
+    trusted_accounts: Collection[TrustedAccount] | None = None,
 ) -> SimpleNamespace:
     """A peer host's namespace: this module's I/O plus *identity*'s markers.
 
@@ -253,6 +256,8 @@ def default_io(
     finding or carry a disposition stamp. A host that narrows
     ``SweepConfig.trusted_associations`` must pass the same set here, or the
     writer keeps the wider default; ``None`` means ``TRUSTED_ASSOCIATIONS``.
+    *trusted_accounts* adds people trusted by login and id, the same set as
+    ``SweepConfig.trusted_accounts``; ``None`` means none.
     """
     ns = identity.marker_prefix
     return SimpleNamespace(
@@ -263,6 +268,11 @@ def default_io(
             TRUSTED_ASSOCIATIONS
             if trusted_associations is None
             else frozenset(trusted_associations)
+        ),
+        TRUSTED_ACCOUNTS=(
+            TRUSTED_ACCOUNTS
+            if trusted_accounts is None
+            else frozenset(trusted_accounts)
         ),
         review=review,
         fetch_file_contents=fetch_file_contents,
@@ -1332,6 +1342,7 @@ def iter_disposition_stamps(
             comment,
             is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
             trusted_associations=_io.TRUSTED_ASSOCIATIONS,
+            trusted_accounts=_io.TRUSTED_ACCOUNTS,
         ):
             continue
         body = str(comment.get("body") or "")
@@ -1584,6 +1595,7 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
         is_machine=_is_machine_comment,
         trusted_associations=_io.TRUSTED_ASSOCIATIONS,
+        trusted_accounts=_io.TRUSTED_ACCOUNTS,
     )
     posted_at = _comment_posting_heads(comments)
     posted_when = _comment_posting_times(comments)
