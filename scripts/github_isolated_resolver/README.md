@@ -115,11 +115,12 @@ JSON; a launcher refusal can also emit its existing `refused:` line.
   published nothing. Fake-agent runs of the same workflow showed that a plain
   comment skips both jobs and that a repeat trigger updates the same branch
   without opening a second PR.
+- Hash-locked agent install on a GitHub-hosted ubuntu-24.04 runner
+  (2026-12-29): [run 52737286451](https://github.com/gptme/gptme-contrib/actions/runs/52737286451)
+  installed the locked agent and opened a draft pull request.
 
-Not yet exercised: the hash-locked install on a runner (the smoke installed
-unhashed `gptme==0.39.0`; all 79 locked wheels download with the workflow's pip
-flags for Python 3.12),
-self-hosted/ARC runners, and a trigger attempt from a non-member account.
+Not yet exercised: self-hosted/ARC runners, and a trigger attempt from a
+non-member account.
 
 ## Limits
 
