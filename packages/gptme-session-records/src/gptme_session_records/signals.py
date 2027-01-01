@@ -31,6 +31,7 @@ from typing import Any
 
 from gptme_sessions.codex_exec import exec_command_calls
 from gptme_sessions.codex_results import decode_codex_result
+from gptme_sessions.transcript_source import split_codex_fork
 from .codex_prs import CodexPRTracker
 from gptme_sessions.cc_usage import CCUsage, token_counter as _as_int
 from .github_writes import (
@@ -2379,7 +2380,10 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
     - exec_command (function_call): shell redirect patterns in the command string
     - exec (custom_tool_call): shell redirect patterns in embedded cmd strings
     Git commits are detected from exec_command, write_stdin, and exec outputs.
+
+    Rows a forked sub-agent copied from its parent are left out: the parent did that work.
     """
+    _, msgs = split_codex_fork(msgs)
     tool_calls: dict[str, int] = {}
     error_count = 0
     gh_interactions = 0
