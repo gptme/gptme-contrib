@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 from collections.abc import Generator
 from contextvars import ContextVar
@@ -176,9 +177,38 @@ def _patch_many_paths(tool_use: ToolUse) -> str:
         from gptme.tools.patch_many import get_patch_many_targets  # noqa: PLC0415
 
         targets = get_patch_many_targets(tool_use, resolve_symlinks=False) or []
-    except Exception:  # older gptme, or arguments the tool will refuse
-        return " ".join(getattr(tool_use, "args", None) or [])
-    return ", ".join(dict.fromkeys(str(path) for path, _ in targets))
+        paths = [str(path) for path, _ in targets]
+    except Exception:  # gptme without that helper; Python 3.10 installs get one
+        paths = _patch_many_named_paths(tool_use)
+    return ", ".join(dict.fromkeys(paths))
+
+
+_PATCH_MANY_HEADER_RE = re.compile(r"(?m)^=== PATH: (.+?) ===$")
+
+
+def _patch_many_named_paths(tool_use: ToolUse) -> list[str]:
+    """Read the paths of a ``patch_many`` call without gptme's own parser."""
+    content = getattr(tool_use, "content", None)
+    names: list[str] = []
+    if content is None:
+        entries = (getattr(tool_use, "kwargs", None) or {}).get("patches")
+        if isinstance(entries, str):
+            try:
+                entries = json.loads(entries)
+            except ValueError:  # the tool refuses this call too
+                entries = None
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                names.append(entry["path"])
+                # A header inside a patch starts another file when the tool runs.
+                names += _PATCH_MANY_HEADER_RE.findall(str(entry.get("patch") or ""))
+    else:
+        names = _PATCH_MANY_HEADER_RE.findall(content)
+    names = names or list(getattr(tool_use, "args", None) or [])
+    try:
+        return [os.path.abspath(os.path.expanduser(name)) for name in names]
+    except OSError:  # the cwd was removed
+        return names
 
 
 def _gh_command(args: list, content: str | None, kwargs: dict) -> str:

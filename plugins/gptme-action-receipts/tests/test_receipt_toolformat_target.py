@@ -45,8 +45,11 @@ def test_tool_format_save_target_is_path(tmp_path, monkeypatch):
     assert _run(tu, tmp_path)["target"] == "/etc/hosts"
 
 
-def test_patch_many_records_its_files(tmp_path, monkeypatch):
-    pytest.importorskip("gptme.tools.patch_many")
+@pytest.mark.parametrize("helper", ["installed", "missing"])
+def test_patch_many_records_its_files(tmp_path, monkeypatch, helper):
+    patch_many = pytest.importorskip("gptme.tools.patch_many")
+    if helper == "missing":  # as in gptme 0.35.1, the last one for Python 3.10
+        monkeypatch.delattr(patch_many, "get_patch_many_targets", raising=False)
     _setup(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
     hunk = "<<<<<<< ORIGINAL\nsecret\n=======\nb\n>>>>>>> UPDATED"
@@ -54,8 +57,23 @@ def test_patch_many_records_its_files(tmp_path, monkeypatch):
     patches = [{"path": name, "patch": hunk} for name in ("a.py", "b.py")]
     tool_call = ToolUse("patch_many", None, None, {"patches": json.dumps(patches)})
     markdown = ToolUse("patch_many", ["a.py", "b.py"], f"{hunk}\n{hunk}")
-    for tool_use in (tool_call, markdown):
+    headers = "\n".join(f"=== PATH: {name} ===\n{hunk}" for name in ("a.py", "b.py"))
+    with_headers = ToolUse("patch_many", [], headers)
+    embedded = [{"path": "a.py", "patch": f"{hunk}\n=== PATH: b.py ===\n{hunk}"}]
+    nested = ToolUse("patch_many", None, None, {"patches": json.dumps(embedded)})
+    for tool_use in (tool_call, markdown, with_headers, nested):
         assert _run(tool_use, tmp_path)["target"] == expected
+
+
+@pytest.mark.parametrize("patches", ["{not json", "[1]", "3", None])
+def test_patch_many_without_the_helper_survives_bad_arguments(
+    tmp_path, monkeypatch, patches
+):
+    patch_many = pytest.importorskip("gptme.tools.patch_many")
+    monkeypatch.delattr(patch_many, "get_patch_many_targets", raising=False)
+    _setup(tmp_path, monkeypatch)
+    tool_use = ToolUse("patch_many", None, None, {"patches": patches})
+    assert _run(tool_use, tmp_path)["target"] == ""
 
 
 def test_scope_gate_sees_tool_format_merge(tmp_path, monkeypatch, caplog):
