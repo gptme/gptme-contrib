@@ -1,5 +1,6 @@
 """Which files ``lsp check`` looks at, against a real git repository."""
 
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -34,7 +35,17 @@ def test_changed_staged_and_new_files(repo: Path):
     for name in ("changed.py", "staged.py", "new.py", "ignored.py", "häst.py"):
         (repo / name).write_text("x = 2\n", encoding="utf-8")
     _git(repo, "add", "staged.py")
-    assert changed_files(repo) == ["changed.py", "häst.py", "new.py", "staged.py"]
+    found = changed_files(repo)
+    assert found[:2] == ["changed.py", "staged.py"]
+    assert sorted(found[2:]) == ["häst.py", "new.py"]
+
+
+def test_the_latest_new_file_comes_before_an_unignored_folder(repo: Path):
+    (repo / "deps").mkdir()
+    for path, when in ((repo / "deps" / "a.py", 1000), (repo / "src.py", 2000)):
+        path.write_text("x = 1\n", encoding="utf-8")
+        os.utime(path, (when, when))
+    assert changed_files(repo) == ["src.py", "deps/a.py"]
 
 
 def test_check_says_how_many_files_it_left_out(repo: Path):

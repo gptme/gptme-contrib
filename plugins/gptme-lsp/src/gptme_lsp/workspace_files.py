@@ -10,24 +10,29 @@ logger = logging.getLogger(__name__)
 def changed_files(workspace: Path) -> list[str]:
     """Names, relative to ``workspace``, of files changed since the last commit.
 
-    Includes new files git does not track yet, except ignored ones.
+    Files git tracks come first, then new ones, the latest first: a folder that
+    should have been ignored (``.venv``) must not hide the file just written.
     """
-    names: set[str] = set()
-    for command in (
-        ["diff", "--name-only", "--relative", "-z", "HEAD"],  # fails before a commit
-        ["diff", "--name-only", "--relative", "-z", "--cached"],
-        ["ls-files", "-z", "--others", "--exclude-standard"],
-    ):
+
+    def git(*args: str) -> set[str]:
         listed = subprocess.run(
-            ["git", *command],
+            ["git", *args, "-z"],
             cwd=workspace,
             capture_output=True,
             encoding="utf-8",
             errors="surrogateescape",
             timeout=10,
         ).stdout
-        names.update(filter(None, listed.split("\0")))
-    return sorted(names)
+        return set(filter(None, listed.split("\0")))
+
+    diff = ("diff", "--name-only", "--relative")
+    # The first one fails before the first commit.
+    tracked = git(*diff, "HEAD") | git(*diff, "--cached")
+    new = git("ls-files", "--others", "--exclude-standard") - tracked
+    latest_first = sorted(
+        new, key=lambda name: (-(workspace / name).lstat().st_mtime, name)
+    )
+    return sorted(tracked) + latest_first
 
 
 def tracked_files(workspace: Path, patterns: list[str]) -> list[Path]:

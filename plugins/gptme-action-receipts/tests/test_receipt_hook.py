@@ -91,6 +91,14 @@ class TestMakeReceipt:
         assert r["session_id"] == "2027-01-01-my-chat"
         assert r["model"] == "openai/gpt-4o"
 
+    def test_a_failed_lookup_still_gives_a_receipt(self, monkeypatch):
+        for name in ("GPTME_SESSION_ID", "GPTME_MODEL", "CC_MODEL"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.delattr(LogManager, "get_current_log")
+        monkeypatch.delattr("gptme.llm.models.get_default_model")
+        r = _make_receipt("shell", "ls", None, None)
+        assert (r["session_id"], r["model"]) == ("unknown", "unknown")
+
 
 def test_plugin_manifest_defers_hook_registration():
     clear_hooks()

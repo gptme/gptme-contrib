@@ -75,17 +75,25 @@ def _conversation_id() -> str | None:
     ``current_session_id`` is only set by the server; without this every
     receipt of a terminal session said ``unknown``.
     """
-    from gptme.logmanager import LogManager  # noqa: PLC0415
+    try:
+        from gptme.logmanager import LogManager  # noqa: PLC0415
 
-    manager = LogManager.get_current_log()
-    return manager.chat_id if manager else None
+        manager = LogManager.get_current_log()
+        return manager.chat_id if manager else None
+    except Exception:  # older gptme; a receipt without a name beats none
+        logger.debug("action-receipts: no conversation name", exc_info=True)
+        return None
 
 
 def _active_model() -> str | None:
-    from gptme.llm.models import get_default_model  # noqa: PLC0415
+    try:
+        from gptme.llm.models import get_default_model  # noqa: PLC0415
 
-    model = get_default_model()
-    return model.full if model else None
+        model = get_default_model()
+        return model.full if model else None
+    except Exception:
+        logger.debug("action-receipts: no active model", exc_info=True)
+        return None
 
 
 def _make_receipt(
@@ -166,9 +174,10 @@ def _patch_many_paths(tool_use: ToolUse) -> str:
     """The files a ``patch_many`` call names; it has three input shapes."""
     try:
         from gptme.tools.patch_many import get_patch_many_targets  # noqa: PLC0415
-    except ImportError:  # older gptme
+
+        targets = get_patch_many_targets(tool_use, resolve_symlinks=False) or []
+    except Exception:  # older gptme, or arguments the tool will refuse
         return " ".join(getattr(tool_use, "args", None) or [])
-    targets = get_patch_many_targets(tool_use, resolve_symlinks=False) or []
     return ", ".join(dict.fromkeys(str(path) for path, _ in targets))
 
 
