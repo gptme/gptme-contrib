@@ -1123,7 +1123,19 @@ gh pr view {number} --repo {repo} --json mergeable,mergeStateStatus,headRefName
 # (will need to clone/worktree and attempt rebase to see actual conflicts)
 ```
 
-To resolve: create a worktree, rebase onto master, resolve conflicts, force-push.
+To resolve: create a worktree, rebase onto master, resolve conflicts, run the checks
+below, force-push.
+
+Git runs no pre-commit hook during a rebase and the pre-push hook does not run the
+checks either, so a rebased branch can fail Lint without a conflict in sight (two
+sides that together push a file over its size limit). Before the push, in the
+worktree, with the PR's base branch as BASE:
+
+```bash
+prek run --from-ref origin/BASE --to-ref HEAD
+```
+
+If the rebase changed a lockfile, install from it before you trust a test result.
 """
 
 _GREPTILE_CONVERGENCE_ADJUDICATION_ARM = """
