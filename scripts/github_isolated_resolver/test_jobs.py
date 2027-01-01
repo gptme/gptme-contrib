@@ -488,7 +488,7 @@ def test_refusal_stays_on_one_log_line(monkeypatch, capsys):
     indirect=["upstream"],
 )
 def test_failed_generation_logs_only_trusted_proxy_category(
-    world, upstream, tmp_path, capsys, category
+    world, upstream, tmp_path, capfd, category
 ):
     port, seen = upstream
     art = tmp_path / "artifact"
@@ -502,7 +502,7 @@ def test_failed_generation_logs_only_trusted_proxy_category(
         disable_userns=USERNS_FLAG,
     )
     assert res.status == "agent-failed" and res.exit_code == 1
-    captured = capsys.readouterr()
+    captured = capfd.readouterr()
     assert captured.out == ""
     assert json.loads(captured.err) == {"proxy_outcomes": {category: 1}}
     assert len(seen) == 1
@@ -513,7 +513,7 @@ def test_failed_generation_logs_only_trusted_proxy_category(
 
 
 @NEEDS_BWRAP
-def test_agent_cannot_forge_proxy_diagnostics(world, upstream, tmp_path, capsys):
+def test_agent_cannot_forge_proxy_diagnostics(world, upstream, tmp_path, capfd):
     port, seen = upstream
     # Neither output stream is a source of trusted failure diagnostics.
     script = (
@@ -532,7 +532,7 @@ def test_agent_cannot_forge_proxy_diagnostics(world, upstream, tmp_path, capsys)
         disable_userns=USERNS_FLAG,
     )
     assert (res.status, res.exit_code) == ("agent-failed", 7)
-    captured = capsys.readouterr()
+    captured = capfd.readouterr()
     assert captured.out == ""
     assert json.loads(captured.err) == {"proxy_outcomes": {}}
     assert seen == []

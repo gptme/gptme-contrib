@@ -641,3 +641,28 @@ def test_upstream_prefix_is_launcher_fixed_and_not_client_controlled(
         assert len(seen) == 1
     finally:
         srv.shutdown()
+
+
+def test_reports_in_flight_requests_at_snapshot_time(proxy, monkeypatch):
+    sock, _, policy = proxy
+    entered, release = threading.Event(), threading.Event()
+    connect = policy.connect
+
+    def wait_then_connect():
+        entered.set()
+        assert release.wait(5)
+        return connect()
+
+    monkeypatch.setattr(policy, "connect", wait_then_connect)
+    results = []
+    client = threading.Thread(target=lambda: results.append(post(sock, ok_body())[0]))
+    client.start()
+    try:
+        assert entered.wait(5)
+        assert policy.outcomes() == {"upstream_unfinished": 1}
+    finally:
+        release.set()
+        client.join(10)
+    assert not client.is_alive()
+    assert results == [200]
+    assert policy.outcomes() == {"upstream_success": 1}

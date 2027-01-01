@@ -64,6 +64,7 @@ class ProxyPolicy:
     budget: int = 50
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _outcomes: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _requests_started: int = field(default=0, init=False, repr=False)
 
     def _record(self, outcome: str) -> None:
         # Only code-defined categories enter this map, never request/response text.
@@ -72,13 +73,18 @@ class ProxyPolicy:
 
     def outcomes(self) -> dict[str, int]:
         with self._lock:
-            return dict(self._outcomes)
+            result = dict(self._outcomes)
+            completed = sum(n for k, n in result.items() if k.startswith("upstream_"))
+            if unfinished := self._requests_started - completed:
+                result["upstream_unfinished"] = unfinished
+            return result
 
     def take(self) -> bool:
         with self._lock:
             if self.budget <= 0:
                 return False
             self.budget -= 1
+            self._requests_started += 1
             return True
 
 
