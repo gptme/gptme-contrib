@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -266,15 +267,22 @@ def test_weeks_without_reports_say_which_days_are_compared(db) -> None:
     assert changes["before"]["last"] < changes["after"]["first"]
 
 
-def test_a_workflow_without_a_file_still_has_its_times_read(db, monkeypatch) -> None:
-    """GitHub's own workflows have none. Asking for it again would never succeed."""
+@pytest.mark.parametrize(
+    "error", ["Not Found (HTTP 404)", "HTTP 403", "HTTP 422", "API rate limit exceeded"]
+)
+def test_an_unknown_workflow_version_costs_no_other_data(
+    db, monkeypatch, error
+) -> None:
     run = add(db, 0.1, 50, jobs=[])
     db.execute("DELETE FROM run_workflow")
 
     def gh(path: str, *_: str) -> bytes:
         if "/contents/" in path:
-            raise github.ApiError(f"gh api {path}: Not Found (HTTP 404)")
-        return b"[]"
+            kind = github.QuotaError if "rate limit" in error else github.ApiError
+            raise kind(f"gh api {path}: {error}")
+        job = {"id": 1, "name": "Test (1/1)", "conclusion": "success", "labels": []}
+        job |= dict.fromkeys(["created_at", "started_at", "completed_at"])
+        return json.dumps([job | {"runner_name": "r", "run_attempt": 1}]).encode()
 
     monkeypatch.setattr(github, "_gh", gh)
     monkeypatch.setattr(
@@ -284,7 +292,36 @@ def test_a_workflow_without_a_file_still_has_its_times_read(db, monkeypatch) -> 
     assert db.execute("SELECT tests_read FROM runs").fetchone()[0] == 1
     assert db.execute("SELECT run FROM run_reports").fetchone()[0] == run
     collect._read_suite_jobs(db, REPO, NOW, most=5)
+    assert db.execute("SELECT run FROM run_jobs").fetchone()[0] == run
     assert db.execute("SELECT count(*) FROM run_workflow").fetchone()[0] == 0
+
+
+def test_a_workflow_without_test_reports_is_no_suite(db) -> None:
+    """With no workflow named, the lint runs of the queue must not be compared."""
+    for when in history():
+        add(db, when, 50, {"tests.test_a": 9.0})
+        lint = add(db, when, 90 if when < 4 else 5)
+        db.execute("UPDATE runs SET workflow = 'lint.yml' WHERE id = ?", (lint,))
+    repo = Repo("o/r", junit_artifacts=("junit-*",), junit_jobs=("Test (*",))
+    found = suite.suite_growth(db, repo, NOW)
+    assert found is not None
+    assert list(found) == ["test.yml"]
+
+
+@pytest.mark.parametrize(("junit_jobs", "budget"), [(("Test (*",), 250), ((), 500)])
+def test_only_suite_reads_make_the_job_budget_smaller(
+    db, monkeypatch, junit_jobs, budget
+) -> None:
+    asked = []
+    monkeypatch.setattr(github, "calls_left", lambda _: collect.CALLS_RESERVED + 1000)
+    monkeypatch.setattr(github, "default_branch", lambda _: "master")
+    monkeypatch.setattr(github, "budget", lambda _: None)
+    for name in ("pull_requests", "runs"):
+        monkeypatch.setattr(github, name, lambda *_: [])
+    monkeypatch.setattr(collect, "_read_jobs", lambda *args: asked.append(args[-1]))
+    repo = Repo("o/r", junit_artifacts=("junit-*",), junit_jobs=junit_jobs)
+    collect.collect(db, repo, NOW, timedelta(hours=1), 1000)
+    assert asked == [budget]
 
 
 def test_a_day_with_few_read_runs_is_filled_first(db, monkeypatch) -> None:

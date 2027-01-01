@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 from typing import Any
 
-from .collect import SUITE_WINDOW, module_of
+from .collect import SUITE_WINDOW, module_of, suite_workflows
 from .config import Repo
 from .github import iso, parse_time
 
@@ -50,13 +50,13 @@ def _load(
     db: sqlite3.Connection, repo: Repo, since: str, until: str
 ) -> dict[str, list[dict[str, Any]]]:
     """Successful queue runs by workflow, each with what is known about its parts."""
-    marks = ", ".join("?" * len(repo.partial_on_pr))
-    named = f"AND workflow IN ({marks}) " if marks else ""
+    workflows = suite_workflows(db, repo)
+    marks = ", ".join("?" * len(workflows))
     where = (
-        "runs.repo = ? AND runs.created >= ? AND runs.created < ? "
-        f"AND runs.stage = 'queue' AND runs.conclusion = 'success' {named}"
+        "runs.repo = ? AND runs.created >= ? AND runs.created < ? AND runs.stage = "
+        f"'queue' AND runs.conclusion = 'success' AND workflow IN ({marks})"
     )
-    values = (repo.name, since, until, *repo.partial_on_pr)
+    values = (repo.name, since, until, *workflows)
     jobs: dict[int, list[sqlite3.Row]] = defaultdict(list)
     for row in db.execute(
         "SELECT run_jobs.* FROM runs JOIN run_jobs ON run_jobs.repo = runs.repo "

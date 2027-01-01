@@ -151,17 +151,17 @@ def jobs(repo: str, run_id: int, *, latest: bool = False) -> list[dict[str, Any]
 
 
 def workflow_blob(repo: str, workflow: str, commit: str) -> str | None:
-    """Which version of the workflow file that commit has.
+    """Which version of the workflow file that commit has; None when that is unknown.
 
-    None when there is no such file: GitHub's own workflows, as for CodeQL, have none.
+    GitHub's own workflows have no file, a commit of the merge queue can be gone, and the
+    token may not read contents. It only explains the other numbers, so it must never
+    cost a run its test times, which can't be read a day later.
     """
     path = f"repos/{repo}/contents/.github/workflows/{workflow}?ref={commit}"
     try:
         return _gh(path, "--jq", ".sha").decode().strip()
-    except ApiError as exc:
-        if "404" in str(exc):
-            return None
-        raise
+    except ApiError:
+        return None
 
 
 def pull_requests(repo: str, since: datetime) -> Iterator[dict[str, Any]]:

@@ -354,6 +354,22 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
         )
 
 
+def _has_suite(repo: Repo) -> bool:
+    return bool(repo.junit_artifacts and repo.junit_jobs)
+
+
+def suite_workflows(db: sqlite3.Connection, repo: Repo) -> tuple[str, ...]:
+    """The workflows that run the tests: those named, or all that had a junit report."""
+    return repo.partial_on_pr or tuple(
+        row["workflow"]
+        for row in db.execute(
+            "SELECT DISTINCT workflow FROM runs JOIN run_reports "
+            "ON run_reports.repo = runs.repo AND run = runs.id WHERE runs.repo = ?",
+            (repo.name,),
+        )
+    )
+
+
 def _read_suite_jobs(
     db: sqlite3.Connection, repo: Repo, now: datetime, most: int
 ) -> None:
@@ -362,18 +378,19 @@ def _read_suite_jobs(
     The sample of ``_read_jobs`` follows the cost, so a day can have few full runs in
     it. GitHub keeps the jobs of a run for months, so a gap can still be filled.
     """
-    if not (repo.junit_artifacts and repo.junit_jobs):
+    if not _has_suite(repo):
         return
-    marks = ", ".join("?" * len(repo.partial_on_pr))
-    named = f"AND workflow IN ({marks}) " if marks else ""
+    workflows = suite_workflows(db, repo)
+    marks = ", ".join("?" * len(workflows))
     unread: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
     taken: dict[tuple[str, str], int] = defaultdict(int)
     for row in db.execute(
         "SELECT id, workflow, head_sha, substr(created, 1, 10) AS day, EXISTS (SELECT 1 "
         "FROM run_jobs WHERE run_jobs.repo = runs.repo AND run = runs.id) AS known "
         "FROM runs WHERE repo = ? AND created >= ? AND stage = 'queue' "
-        f"AND conclusion = 'success' AND attempt = 1 {named}ORDER BY RANDOM()",
-        (repo.name, github.iso(now - SUITE_WINDOW), *repo.partial_on_pr),
+        f"AND conclusion = 'success' AND attempt = 1 AND workflow IN ({marks}) "
+        "ORDER BY RANDOM()",
+        (repo.name, github.iso(now - SUITE_WINDOW), *workflows),
     ):
         if row["known"]:
             taken[row["workflow"], row["day"]] += 1
@@ -528,8 +545,9 @@ def collect(
     """One pass over one repository. ``budget`` bounds the job reads."""
     if (left := github.calls_left(repo.name)) < CALLS_RESERVED:
         raise github.QuotaError(f"only {left} API calls left this hour; not started")
-    # Two calls for each run of the sample and two for each full test run.
-    budget = min(budget, (left - CALLS_RESERVED) // 4)
+    # Two calls for each run of the sample, and two for each full test run if there are any.
+    calls = 4 if _has_suite(repo) else 2
+    budget = min(budget, (left - CALLS_RESERVED) // calls)
     since = now - lookback
     default_branch = github.default_branch(repo.name)
     store_prs(db, repo.name, github.pull_requests(repo.name, since))
