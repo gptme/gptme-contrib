@@ -326,9 +326,55 @@ def _split_ssh(args: Sequence[str]) -> tuple[str | None, tuple[str, ...]]:
     return host, remote
 
 
+# Commands that run the command given after their own arguments, with the options
+# that take a separate value: (short letters, long names, operands before the command).
+_PREFIX_COMMANDS: dict[str, tuple[str, frozenset[str], int]] = {
+    "env": ("uCP", frozenset({"--unset", "--chdir"}), 0),
+    "nice": ("n", frozenset({"--adjustment"}), 0),
+    "nohup": ("", frozenset(), 0),
+    "setsid": ("", frozenset(), 0),
+    "timeout": ("ks", frozenset({"--kill-after", "--signal"}), 1),
+}
+
+
+def _split_prefix_command(name: str, args: Sequence[str]) -> tuple[str, ...]:
+    """Command that the prefix command *name* runs with *args*, or ``()``.
+
+    ``env -S STRING`` isn't read: it holds a command line of its own.
+    """
+    short_values, long_values, operands = _PREFIX_COMMANDS[name]
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if not arg.startswith("-"):
+            break
+        idx += 1
+        if arg.startswith("--"):
+            if name == "env" and arg.startswith("--split-string"):
+                return ()
+            if arg in long_values:
+                idx += 1  # value is the next token
+            continue
+        for pos, ch in enumerate(arg[1:], start=1):
+            if name == "env" and ch == "S":
+                return ()
+            if ch in short_values:
+                if pos == len(arg) - 1:
+                    idx += 1  # value is the next token
+                break  # otherwise the rest of the token is the value
+    if name == "env":
+        while idx < len(args) and "=" in args[idx]:
+            idx += 1
+    return tuple(args[idx + operands :])
+
+
 def inspect_command(cmd: Sequence[str]) -> CommandMetadata:
     """Extract child harness, explicit session ID, and persistence flag from *cmd*.
 
+    Looks behind ``ssh HOST`` and prefix commands such as ``nohup`` or ``env``.
     Only inspects the executable basename and known flag names; never retains
     raw argv or prompt text.
     """
@@ -350,6 +396,12 @@ def inspect_command(cmd: Sequence[str]) -> CommandMetadata:
             persistence_off=remote_meta.persistence_off,
             target_host=host if host and _SSH_HOST_RE.match(host) else None,
         )
+    if exe in _PREFIX_COMMANDS:
+        inner = _split_prefix_command(exe, unwrapped[1:])
+        # A ``gptme-sessions launch`` in there writes its own row for the agent.
+        if _launch_subcommand_index(inner) is not None:
+            return CommandMetadata()
+        return inspect_command(inner)
     harness = _HARNESS_BINARIES.get(exe)
     rest = unwrapped[1:]
     if "--" in rest:  # after the terminator, args are positional (e.g. the prompt)
@@ -541,8 +593,8 @@ def run_launch(
     command (matching ``GPTME_SESSIONS_LAUNCH_ID`` and command fingerprint),
     this call passes through without writing duplicate ledger rows.
 
-    With *only_agents*, a command that is not a known agent harness (directly or
-    behind ``ssh HOST``) and was given no ``child_harness`` runs without a ledger
+    With *only_agents*, a command that is not a known agent harness (directly, or
+    behind ``ssh HOST`` or a prefix command such as ``nohup``) and was given no ``child_harness`` runs without a ledger
     row, so a caller can wrap every command it starts and keep only agent launches.
     """
     if not cmd:
