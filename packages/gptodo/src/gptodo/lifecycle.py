@@ -17,6 +17,7 @@ import re
 import shlex
 import stat
 import tempfile
+import time
 import warnings
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -733,6 +734,27 @@ def untick_checklist(content: str) -> str:
     return "\n".join(lines)
 
 
+_CREATE_AT_ATTEMPTS = 10
+
+
+def _create_at(name: str, flags: int, mode: int, dir_fd: int) -> int:
+    """os.open(name, flags, mode, dir_fd=dir_fd), retried on a spurious ENOENT.
+
+    On macOS, O_CREAT relative to a dir_fd can fail with ENOENT while other
+    processes create the same new file (gptme/gptme-contrib#4482); a plain path
+    does not. By the next try the file exists, so a short bounded retry keeps
+    the dir_fd pinning. A directory that is really gone still raises.
+    """
+    for attempt in range(_CREATE_AT_ATTEMPTS):
+        try:
+            return os.open(name, flags, mode, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if attempt == _CREATE_AT_ATTEMPTS - 1:
+                raise
+            time.sleep(0.001 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 @contextmanager
 def mutation_lock(path: Path) -> Iterator[None]:
     # A stable separate inode must survive os.replace. Locking the task inode
@@ -766,11 +788,11 @@ def mutation_lock(path: Path) -> Iterator[None]:
             os.fchmod(dir_fd, parent.st_mode & 0o2777)
         # Create-only: an existing .gitignore (or a planted symlink) is left alone.
         with suppress(FileExistsError):
-            ignore_fd = os.open(
+            ignore_fd = _create_at(
                 ".gitignore",
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                 0o666,
-                dir_fd=dir_fd,
+                dir_fd,
             )
             with os.fdopen(ignore_fd, "w", encoding="utf-8") as handle:
                 handle.write("*\n")
@@ -781,11 +803,11 @@ def mutation_lock(path: Path) -> Iterator[None]:
         # flock needs no write access, so another user's lock file works
         # read-only. O_NOFOLLOW|O_NONBLOCK: never follow or block on a planted
         # symlink or FIFO.
-        fd = os.open(
+        fd = _create_at(
             lock_name,
             os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
             0o666,
-            dir_fd=dir_fd,
+            dir_fd,
         )
     finally:
         os.close(dir_fd)
