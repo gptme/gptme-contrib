@@ -58,7 +58,24 @@ def test_a_new_messages_directory_does_not_hide_direct(tmp_path: Path) -> None:
     assert "first" in listed and "second" in listed
 
 
-def test_other_folders_still_listed_without_gptmail(tmp_path: Path) -> None:
+@pytest.mark.parametrize("linked", ["messages", "forum/direct"])
+def test_a_link_in_the_unused_place_is_left_out(tmp_path: Path, linked: str) -> None:
+    store = tmp_path / "store"
+    (store / "inbox").mkdir(parents=True)
+    (store / "inbox" / "1.md").write_text(MAIL, encoding="utf-8")
+    (tmp_path / "forum").mkdir()
+    if linked != "messages":
+        (tmp_path / "messages").mkdir()
+    (tmp_path / linked).symlink_to(store, target_is_directory=True)
+    _send(tmp_path, "forum-msg")
+    listed = _run(tmp_path, "list")
+    assert "forum-msg" in listed and "gptmail-mail" not in listed
+
+
+@pytest.mark.parametrize("gptmail", [False, True])
+def test_other_folders_are_still_listed(tmp_path: Path, gptmail: bool) -> None:
+    if gptmail:
+        (tmp_path / "messages" / "inbox").mkdir(parents=True)
     note = tmp_path / "messages" / "thread" / "1.md"
     note.parent.mkdir(parents=True)
     note.write_text(MAIL.replace("gptmail-mail", "plain"), encoding="utf-8")

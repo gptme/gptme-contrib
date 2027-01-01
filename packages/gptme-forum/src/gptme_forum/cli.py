@@ -525,6 +525,9 @@ def msg() -> None:
     """Direct agent-to-agent messages (file-based, git-native)."""
 
 
+_GPTMAIL_DIRS = {"inbox", "outbox", "archive", "attachments", "mailboxes"}
+
+
 def _is_gptmail_mailbox(msg_root: Path) -> bool:
     """Whether gptmail, which has its own layout, keeps its mail in ``msg_root``."""
     return any((msg_root / name).is_dir() for name in ("inbox", "outbox"))
@@ -534,16 +537,16 @@ def _msg_dirs(forum: Forum) -> list[Path]:
     """Where direct messages are: messages/ next to forum/, and forum/direct/.
 
     New messages go to the first one. ``msg list`` reads both, so none disappear
-    when the first one changes, as when gptmail starts to use messages/.
+    when the first one changes, as when gptmail starts to use messages/. A link
+    is refused as the first one and left out as the second.
     """
     messages, direct = forum.root.parent / "messages", forum.root / "direct"
     dirs = [messages, direct]
     if _is_gptmail_mailbox(messages) or (direct.exists() and not messages.exists()):
         dirs.reverse()
     require_no_link(forum.root)
-    for msg_root in dirs:
-        require_no_link(msg_root)
-    return dirs
+    require_no_link(dirs[0])
+    return [d for d in dirs if not d.is_symlink()]
 
 
 @msg.command("send")
@@ -719,9 +722,8 @@ def msg_list(
     messages: list[tuple[Path, dict]] = []
     for msg_root, f in ((d, f) for d in msg_roots for f in d.rglob("*.md")):
         folders = f.relative_to(msg_root).parts[:-1]
-        if folders and not _DAY_RE.fullmatch(folders[0]):
-            if _is_gptmail_mailbox(msg_root):
-                continue
+        if folders and folders[0] in _GPTMAIL_DIRS and _is_gptmail_mailbox(msg_root):
+            continue
         if not stays_inside(f, msg_root):
             click.echo(f"skipping message outside the message folder: {f}", err=True)
             continue
