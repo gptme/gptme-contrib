@@ -194,8 +194,11 @@ Behaviour attached to particular fields:
     - type: pr_merged        # also: pr_ci, comment (with `pattern:`), time
       ref: "owner/repo#123"
   ```
-- **Recurring tasks.** With `recur: 7d`, `24h`, `weekly` or `monthly` set, marking the task
-  `done` re-parks it as `waiting` with the next `wait:` date instead of closing it.
+- **Recurring tasks.** With `recur:` set, marking the task `done` re-parks it as `waiting`
+  with the next `wait:` date instead of closing it. `7d` and `24h` count from the day you
+  finish. `weekly`, `monthly` and `yearly` keep to the schedule that `wait:` sets, however
+  late you finish: a yearly task with `wait: 2026-12-27`, closed in January, returns on
+  2027-12-27. Without a `wait:`, the schedule starts on the day you first finish.
   Completed checklist items reopen for the next cycle; fenced examples and documented
   skips remain intact. Cycle-specific skip decisions must be revisited manually. Cron
   expressions are accepted but not evaluated, so such a task closes normally.

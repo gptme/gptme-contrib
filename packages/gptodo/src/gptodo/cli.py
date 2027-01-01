@@ -258,7 +258,7 @@ def cli(verbose, tasks_dir):
     Features:
     - Status views (list, show, status, next, ready)
     - Task metadata editing (edit): state, priority, tags, dependencies, and more
-    - Recurring tasks (recur: 7d, weekly, monthly, or cron expressions)
+    - Recurring tasks (recur: 7d, weekly, monthly, yearly, or cron expressions)
     - Dependency validation and blocking analysis (effective, check-waiting, dep)
     - Sub-agent spawning and management (spawn, sessions, run)
     - GitHub/Linear issue import and syncing (import, fetch, sync)
@@ -272,7 +272,7 @@ def cli(verbose, tasks_dir):
         task_type: project|action
         assigned_to: any name
         created: ISO 8601 date/datetime
-        recur: 7d|14d|24h|weekly|monthly|cron-expression (recurring tasks)
+        recur: 7d|14d|24h|weekly|monthly|yearly|cron-expression (recurring tasks)
         wait: ISO 8601 date/datetime (hide from queue until this date)
         next_action: string (GTD)
         waiting_for: string (GTD)
@@ -2671,15 +2671,19 @@ def edit(
 
     Recurring tasks:
         Set `recur` on any task to make it repeating. When you mark a recurring
-        task as `done`, it auto-resets to `todo` with an updated `wait` date
-        computed from the current time + the recur interval. The task stays
-        hidden from `ready`/`next` until `wait` expires.
+        task as `done`, it auto-resets to `waiting` with the next `wait` date,
+        and stays hidden from `ready`/`next` until that date.
+
+        Nd and Nh count from the day you finish. weekly, monthly and yearly
+        keep to the schedule that `wait` sets, however late you finish: a yearly
+        task with `wait: 2026-12-27` closed in January returns on 2027-12-27.
 
         Supported recur values:
             Nd      N days (e.g. 7d, 14d, 1d)
             Nh      N hours (e.g. 24h, 6h)
-            weekly  7 days
-            monthly 30 days (calendar-approximate)
+            weekly  same weekday as `wait`
+            monthly same day of the month as `wait` (or the month's last day)
+            yearly  same date as `wait`
             cron    Any 5/6-field cron expression (parsed but not evaluated
                     by gptodo — accepted for compatibility with external tools)
 
@@ -2778,7 +2782,7 @@ def edit(
         # strips them automatically (TASKS.md schema).
         "first_waiting_since": {"type": "date"},
         "waiting_spell_count": {"type": "string"},
-        "recur": {"type": "string"},  # Recurrence interval (7d, 24h, weekly, monthly)
+        "recur": {"type": "string"},  # Recurrence (7d, 24h, weekly, monthly, yearly)
         "parent": {"type": "string"},  # Parent task ID (for subtasks)
         "success_criterion": {"type": "string"},  # Verifiable "done" gate
         "verified": {"type": "string"},  # Measured evidence for success_criterion
@@ -2983,7 +2987,7 @@ def edit(
             if field == "recur":
                 if not is_valid_recur_value(value):
                     refuse(
-                        "Invalid recur format. Use 7d, 24h, weekly, monthly, "
+                        "Invalid recur format. Use 7d, 24h, weekly, monthly, yearly, "
                         "or a cron expression like '0 9 * * 1'"
                     )
             # Arbitrary string value - no validation needed

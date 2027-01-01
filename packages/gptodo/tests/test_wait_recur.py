@@ -80,6 +80,10 @@ def test_parse_recur_monthly() -> None:
     assert parse_recur_interval("monthly") == timedelta(days=30)
 
 
+def test_parse_recur_yearly() -> None:
+    assert parse_recur_interval("yearly") == timedelta(days=365)
+
+
 def test_parse_recur_cron_returns_none() -> None:
     # cron expressions are accepted but not yet computed to a timedelta
     assert parse_recur_interval("0 9 * * 1") is None
@@ -114,6 +118,68 @@ def test_advance_wait_from_past_date() -> None:
 def test_advance_wait_from_none() -> None:
     result = advance_wait(None, "7d")
     assert result == date.today() + timedelta(days=7)
+
+
+@pytest.mark.parametrize(
+    ("recur", "wait", "closed", "expected"),
+    [
+        # Closed late: the date, weekday and day of month stay put.
+        ("yearly", date(2026, 12, 27), date(2027, 1, 9), date(2027, 12, 27)),
+        ("monthly", date(2026, 12, 5), date(2026, 12, 20), date(2027, 1, 5)),
+        ("weekly", date(2027, 1, 4), date(2027, 1, 7), date(2027, 1, 11)),
+        # Closed on the day, and closed early: one step on, never the same date.
+        ("yearly", date(2026, 12, 27), date(2026, 12, 27), date(2027, 12, 27)),
+        ("monthly", date(2027, 1, 5), date(2027, 1, 2), date(2027, 2, 5)),
+        # Missed cycles are skipped, including one that falls on the closing day.
+        ("weekly", date(2027, 1, 4), date(2027, 1, 25), date(2027, 2, 1)),
+        ("yearly", date(2024, 12, 27), date(2027, 1, 9), date(2027, 12, 27)),
+        # A day the month lacks falls on its last day, and the day comes back
+        # when the skipped-to month has it.
+        ("monthly", date(2027, 1, 31), date(2027, 2, 1), date(2027, 2, 28)),
+        ("monthly", date(2027, 1, 31), date(2027, 3, 1), date(2027, 3, 31)),
+        ("yearly", date(2028, 2, 29), date(2028, 3, 1), date(2029, 2, 28)),
+        # No wait yet: the schedule starts on the closing day.
+        ("yearly", None, date(2027, 1, 9), date(2028, 1, 9)),
+        # An interval still counts from completion.
+        ("365d", date(2026, 12, 27), date(2027, 1, 9), date(2028, 1, 9)),
+        ("30d", date(2026, 12, 5), date(2026, 12, 20), date(2027, 1, 19)),
+    ],
+)
+def test_advance_wait_calendar_words_keep_the_schedule(
+    recur: str, wait: date | None, closed: date, expected: date
+) -> None:
+    now = datetime(closed.year, closed.month, closed.day, 12)
+    assert advance_wait(wait, recur, now=now) == expected
+
+
+def test_advance_wait_calendar_word_keeps_the_time_of_day() -> None:
+    wait = datetime(2026, 12, 5, 9, 30)
+    # Same calendar day, later than 09:30: that occurrence has passed.
+    assert advance_wait(wait, "Monthly", now=datetime(2027, 1, 5, 10)) == datetime(
+        2027, 2, 5, 9, 30
+    )
+    assert advance_wait(wait, "Monthly", now=datetime(2027, 1, 5, 9)) == datetime(2027, 1, 5, 9, 30)
+
+
+def test_edit_done_on_yearly_task_returns_on_the_same_date(tmp_path: Path, monkeypatch) -> None:
+    """A yearly task closed late does not drift to the date it was closed on."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    lapsed = date.today().replace(day=1) - timedelta(days=40)
+    write_task(tasks_dir, "review", state="active", created="2026-01-01", wait=lapsed.isoformat())
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    result = runner.invoke(cli, ["edit", "review", "--set", "recur", "yearly"])
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(cli, ["edit", "review", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
+
+    metadata = load_tasks(tasks_dir)[0].metadata
+    assert metadata["state"] == "waiting"
+    returns = date.fromisoformat(str(metadata["wait"]))
+    assert returns > date.today()
+    assert returns.month == lapsed.month
 
 
 def test_advance_wait_sub_24h_returns_datetime() -> None:
