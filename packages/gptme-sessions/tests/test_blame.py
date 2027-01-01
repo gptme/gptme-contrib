@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from click.testing import CliRunner
 
 from gptme_sessions.blame import (
     GITHUB_REF_RE,
@@ -18,6 +19,7 @@ from gptme_sessions.blame import (
     _traj_path_matches,
     attribute,
     attribute_all,
+    blame,
     commit_for_line,
     commits_for_github_ref,
     commits_for_path,
@@ -28,6 +30,7 @@ from gptme_sessions.blame import (
     render_text,
     scan_trajectories,
 )
+from gptme_sessions.cli import cli
 
 
 # ---------------------------------------------------------------------------
@@ -997,3 +1000,95 @@ def test_load_windows_ignores_cc_uuid_of_rejected_transcript(tmp_path: Path):
     )
     [window] = load_windows(records)
     assert window.harness_session_id is None
+
+
+# ---------------------------------------------------------------------------
+# blame() against real repositories
+# ---------------------------------------------------------------------------
+
+
+def _git(cwd: Path, *args: str) -> None:
+    config = ["user.name=t", "user.email=t@example.com", "protocol.file.allow=always"]
+    config += ["core.hooksPath=/dev/null", "commit.gpgsign=false"]
+    flags = [part for item in config for part in ("-c", item)]
+    subprocess.run(["git", *flags, *args], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture
+def brain(tmp_path: Path, monkeypatch) -> Path:
+    """A repo with session records, a submodule ``shared`` and a symlink into it."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    upstream, root = tmp_path / "upstream", tmp_path / "brain"
+    for repo, file, subject in (
+        (upstream, "src/lib.py", "feat: lib\n\nGit-Session-Id: sess-lib"),
+        (root, "scripts/run.py", "feat: run\n\nGit-Session-Id: sess-run"),
+    ):
+        (repo / file).parent.mkdir(parents=True)
+        (repo / file).write_text("one\ntwo\n")
+        _git(repo, "init", "-q")
+        _git(repo, "add", file)
+        _git(repo, "commit", "-qm", subject)
+    _git(root, "submodule", "add", "-q", str(upstream), "shared")
+    (root / "packages").symlink_to("shared/src")
+    _git(root, "commit", "-qm", "chore: add shared")
+    records = root / "state/sessions/session-records.jsonl"
+    records.parent.mkdir(parents=True)
+    record = {"timestamp": "2026-06-01T10:30:00+00:00", "duration_seconds": 60}
+    records.write_text(
+        "".join(
+            json.dumps({**record, "session_id": sid, "category": "code"}) + "\n"
+            for sid in ("sess-lib", "sess-run")
+        )
+    )
+    return root
+
+
+@pytest.mark.parametrize("line", [None, 2])
+@pytest.mark.parametrize(
+    "cwd,path,session",
+    [
+        (".", "scripts/run.py", "sess-run"),
+        ("scripts", "run.py", "sess-run"),
+        ("scripts", "scripts/run.py", "sess-run"),
+        (".", "shared/src/lib.py", "sess-lib"),
+        (".", "packages/lib.py", "sess-lib"),
+        ("shared", "src/lib.py", "sess-lib"),
+        ("..", "brain/scripts/run.py", "sess-run"),
+    ],
+)
+def test_blame_asks_the_repo_that_holds_the_file(
+    brain: Path, monkeypatch, cwd: str, path: str, session: str, line: int | None
+):
+    monkeypatch.chdir(brain / cwd)
+    result = blame(path, line=line)
+    assert [a.session_id for a in result.attributions] == [session]
+    # The category comes from the session records, so those were found as well.
+    assert result.attributions[0].category == "code"
+
+
+@pytest.mark.parametrize("cwd", [".", "scripts"])
+def test_blame_deleted_file_still_has_its_history(brain: Path, monkeypatch, cwd: str):
+    _git(brain, "rm", "-q", "scripts/run.py")
+    (brain / "scripts").mkdir(exist_ok=True)
+    _git(brain, "commit", "-qm", "chore: drop run")
+    monkeypatch.chdir(brain / cwd)
+    result = blame("scripts/run.py")
+    assert [a.subject for a in result.attributions] == ["chore: drop run", "feat: run"]
+    with pytest.raises(ValueError, match="was deleted"):
+        blame("scripts/run.py", line=1)
+
+
+def test_blame_cli_says_why_there_is_nothing_to_show(brain: Path, monkeypatch):
+    monkeypatch.chdir(brain)
+    (brain / "new.py").write_text("x\n")
+    for args, reason in (
+        (["scripts/rnu.py"], "does not exist and no commit ever touched it"),
+        (["new.py"], "has no commits yet"),
+        (["scripts/run.py", "--line", "99"], "has only 2 lines"),
+        ([str(brain.parent / "elsewhere.py")], "is not inside a git repository"),
+    ):
+        result = CliRunner().invoke(cli, ["blame", *args])
+        assert result.exit_code == 2, args
+        assert reason in result.output

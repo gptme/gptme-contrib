@@ -3960,8 +3960,9 @@ def blame(
 ) -> None:
     """Attribute a file path or GitHub ref (owner/repo#N) to its authoring session(s).
 
-    PATH_OR_REF is either a repo-relative (or absolute) file path, or a GitHub
-    PR/issue ref in the form ``owner/repo#123``.
+    PATH_OR_REF is either a file path (absolute, or relative to the current
+    directory or the repo root; files in submodules and other checkouts work
+    too), or a GitHub PR/issue ref in the form ``owner/repo#123``.
 
     Examples:
 

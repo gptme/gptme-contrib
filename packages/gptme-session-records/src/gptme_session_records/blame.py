@@ -110,8 +110,24 @@ class BlameResult:
 # ---------------------------------------------------------------------------
 
 
-def _run(args: list[str]) -> str:
-    return subprocess.run(args, capture_output=True, text=True, check=True).stdout.strip()
+def _run(args: list[str], cwd: Path | None = None) -> str:
+    return subprocess.run(args, capture_output=True, text=True, check=True, cwd=cwd).stdout.strip()
+
+
+def _repo_root(path: Path) -> Path | None:
+    """Root of the git repo that holds ``path``, which may be a deleted file."""
+    while not path.is_dir() and path != path.parent:
+        path = path.parent
+    try:
+        return Path(_run(["git", "rev-parse", "--show-toplevel"], cwd=path))
+    except subprocess.CalledProcessError:
+        return None
+
+
+def _git_error(exc: subprocess.CalledProcessError) -> str:
+    """Git's own reason for failing, without the ``fatal:`` prefix."""
+    lines = (exc.stderr or "").strip().splitlines()
+    return lines[-1].removeprefix("fatal: ") if lines else str(exc)
 
 
 def _parse_iso(value: str) -> datetime:
@@ -129,8 +145,11 @@ def _parse_iso(value: str) -> datetime:
 # ---------------------------------------------------------------------------
 
 
-def commits_for_path(path: str, limit: int = 10) -> list[Attribution]:
-    """Return the most recent commits touching ``path``, up to ``limit``."""
+def commits_for_path(path: str, limit: int = 10, cwd: Path | None = None) -> list[Attribution]:
+    """Return the most recent commits touching ``path``, up to ``limit``.
+
+    ``path`` is relative to ``cwd`` (default: the current directory).
+    """
     out = _run(
         [
             "git",
@@ -140,7 +159,8 @@ def commits_for_path(path: str, limit: int = 10) -> list[Attribution]:
             "--format=%H%x1f%aI%x1f%an%x1f%s%x1f%(trailers:key=Git-Session-Id,valueonly,separator=%x1e)",
             "--",
             path,
-        ]
+        ],
+        cwd=cwd,
     )
     result: list[Attribution] = []
     # Use split('\n') not splitlines(): Python's splitlines() treats \x1e (ASCII
@@ -193,14 +213,14 @@ def _uncommitted_attribution(porcelain: str, sha: str) -> Attribution:
     )
 
 
-def commit_for_line(path: str, line: int) -> list[Attribution]:
+def commit_for_line(path: str, line: int, cwd: Path | None = None) -> list[Attribution]:
     """Return the single commit that last touched ``path`` line ``line``.
 
     A line that is only in the working tree has no commit; it is returned as an
     uncommitted Attribution timestamped from the blame porcelain so window
     attribution still works.
     """
-    out = _run(["git", "blame", "-L", f"{line},{line}", "--porcelain", "--", path])
+    out = _run(["git", "blame", "-L", f"{line},{line}", "--porcelain", "--", path], cwd=cwd)
     sha = out.split("\n", 1)[0].split(" ", 1)[0]
     if sha and set(sha) == {"0"}:
         return [_uncommitted_attribution(out, sha)]
@@ -211,7 +231,8 @@ def commit_for_line(path: str, line: int) -> list[Attribution]:
             "-s",
             "--format=%aI%x1f%an%x1f%s%x1f%(trailers:key=Git-Session-Id,valueonly,separator=%x1e)",
             sha,
-        ]
+        ],
+        cwd=cwd,
     )
     parts = meta.split("\x1f", 3)
     when, author, subject = parts[:3]
@@ -811,6 +832,52 @@ def render_json(result: BlameResult) -> str:
 DEFAULT_RECORDS = Path("state/sessions/session-records.jsonl")
 
 
+def _default_records(*roots: Path | None) -> Path:
+    """First session-records file found in ``roots`` or the repos they are submodules of."""
+    for root in roots:
+        while root is not None:
+            if (root / DEFAULT_RECORDS).exists():
+                return root / DEFAULT_RECORDS
+            parent = _run(["git", "rev-parse", "--show-superproject-working-tree"], cwd=root)
+            root = Path(parent) if parent else None
+    return DEFAULT_RECORDS
+
+
+def _commits_for_file(
+    path: str, here: Path | None, line: int | None, limit: int
+) -> tuple[Path, Path, list[Attribution]]:
+    """Resolve ``path`` and return ``(absolute path, its repo root, commits)``.
+
+    Git is asked in the repo that holds the file, which is not the caller's repo
+    for a submodule, another checkout, or a symlink into one of them. A relative
+    path is tried from the current directory first, then from the repo root.
+    """
+    candidates = [Path(path).resolve()]
+    if here is not None and (from_root := (here / path).resolve()) not in candidates:
+        candidates.append(from_root)
+    # A deleted file exists nowhere, so both readings of its path are tried.
+    candidates = [c for c in candidates if c.exists()][:1] or candidates
+
+    in_repo = [(c, root) for c in candidates if (root := _repo_root(c)) is not None]
+    if not in_repo:
+        raise RuntimeError(f"{path} is not inside a git repository")
+    for abs_path, root in in_repo:
+        rel_path = str(abs_path.relative_to(root))
+        try:
+            if line is not None and abs_path.exists():
+                return abs_path, root, commit_for_line(rel_path, line, cwd=root)
+            commits = commits_for_path(rel_path, limit, cwd=root)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(_git_error(exc)) from exc
+        if commits and line is not None:
+            raise ValueError(f"{path} was deleted, so it has no line {line}; drop --line")
+        if commits:
+            return abs_path, root, commits
+    if in_repo[0][0].exists():
+        raise ValueError(f"{path} has no commits yet")
+    raise ValueError(f"{path} does not exist and no commit ever touched it")
+
+
 def blame(
     path_or_ref: str,
     *,
@@ -822,11 +889,13 @@ def blame(
     """Attribute a file path or GitHub ref to its authoring session(s).
 
     Args:
-        path_or_ref: Repo-relative file path, absolute path, or ``owner/repo#N``.
+        path_or_ref: File path (absolute, or relative to the current directory or
+            the repo root) or ``owner/repo#N``.
         line: If given, blame only this line (file path mode only).
         limit: Max commits for whole-file mode.
         records: Path to session-records JSONL; defaults to ``DEFAULT_RECORDS``
-            resolved against the current git root when inside a repo.
+            in the current repo, else in the repo that holds the file. For a
+            submodule, the repo that contains it is searched too.
         trajectories_dirs: Directories containing CC trajectory JSONL files.
             When provided, trajectory-exact attribution is attempted for commits
             that remain ``unattributable`` or ``ambiguous`` after commit-window
@@ -836,41 +905,19 @@ def blame(
     Returns:
         A :class:`BlameResult` with attributions populated.
     """
-    # Resolve the records path.
-    if records is None:
-        try:
-            repo_root = Path(_run(["git", "rev-parse", "--show-toplevel"]))
-            records = repo_root / DEFAULT_RECORDS
-        except subprocess.CalledProcessError:
-            records = DEFAULT_RECORDS
-
-    windows = load_windows(records)
+    here = _repo_root(Path.cwd())
 
     # GitHub ref path (owner/repo#N) — no local git history needed.
     if GITHUB_REF_RE.match(path_or_ref):
         if line is not None:
             raise ValueError("--line is not supported for GitHub refs")
         attributions = commits_for_github_ref(path_or_ref)
-        attribute_all(attributions, windows)
+        attribute_all(attributions, load_windows(records or _default_records(here)))
         return BlameResult(path=path_or_ref, line=None, attributions=attributions)
 
-    # File path — requires a local git repo.
-    try:
-        repo_root = Path(_run(["git", "rev-parse", "--show-toplevel"]))
-    except subprocess.CalledProcessError:
-        raise RuntimeError("not inside a git repository")
-
-    abs_path = Path(path_or_ref).resolve()
-    try:
-        rel_path = str(abs_path.relative_to(repo_root))
-    except ValueError:
-        rel_path = path_or_ref
-
-    if line is not None:
-        attributions = commit_for_line(rel_path, line)
-    else:
-        attributions = commits_for_path(rel_path, limit)
-
+    abs_path, root, attributions = _commits_for_file(path_or_ref, here, line, limit)
+    rel_path = str(abs_path.relative_to(root))
+    windows = load_windows(records or _default_records(here, root))
     attribute_all(attributions, windows)
 
     if trajectories_dirs is not None:
