@@ -2451,6 +2451,12 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                             if len(recent_sigs) > 20:
                                 recent_sigs.pop(0)
 
+            # Built-in search: no name and no output record. gptme-sessions'
+            # transcript calls it web_search too.
+            elif payload_type == "web_search_call":
+                tool_calls["web_search"] = tool_calls.get("web_search", 0) + 1
+                current_turn_has_tool = True
+
             elif payload_type == "function_call":
                 tool = payload.get("name", "")
                 if tool:
