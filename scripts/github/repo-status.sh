@@ -221,9 +221,13 @@ check_repo() {
     # (ActivityWatch/aw-qt 2026-10-19: 0xbrayo/aw-qt PR runs reported as
     # master CI, flagged stale against HEAD). A same-repo PR cannot have the
     # default branch as its head, so these rows never describe default-branch
-    # health. Drop them without fallback; the push fallback below still runs.
+    # health. GitHub also files every issue-triggered run under the default
+    # branch, though it tests no commit: a failed issue-resolver run reported
+    # ErikBjare/bob as Failing with all code checks green (2027-01-01).
+    # Drop both without fallback; the push fallback below still runs.
     run_json=$(echo "$run_json" | jq '[.[] | select(
-        (.event // "") != "pull_request" and (.event // "") != "pull_request_target"
+        (.event // "") | IN("pull_request", "pull_request_target",
+                            "issues", "issue_comment") | not
     )]')
 
     # Filter out runs from manually disabled workflows (e.g. stale fork workflows)
@@ -312,7 +316,7 @@ check_repo() {
     # Both run windows exclude ghosts; an empty result after the push fallback
     # must report No runs rather than falling through to Unknown ().
     if [ "$(echo "$run_json" | jq 'length')" -eq 0 ]; then
-        echo -e "${YELLOW}-${NC} $label: No runs (only fork PR runs or ghost startup_failure runs from deleted workflows)"
+        echo -e "${YELLOW}-${NC} $label: No runs (only fork PR runs, issue-triggered runs or ghost startup_failure runs from deleted workflows)"
         return
     fi
 

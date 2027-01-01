@@ -1339,7 +1339,8 @@ check_master_ci() {
     fi
     [ "$runs" = "[]" ] || [ -z "$runs" ] && return 0
 
-    # Detached/manual failures are unrelated to default-branch health.
+    # Detached/manual and issue-triggered failures are unrelated to
+    # default-branch health.
     # Nightly full-suite failures have their own handler/key — they must not
     # occupy the push-CI master_ci_failure slot after Tests has gone green.
     # A failure superseded by a newer success of the same workflow is recovered.
@@ -1351,7 +1352,8 @@ check_master_ci() {
     local failures
     failures=$(echo "$runs" | jq -c '
         def detached:
-          .event as $e | ["workflow_dispatch", "repository_dispatch", "dynamic"] | index($e);
+          .event as $e | ["workflow_dispatch", "repository_dispatch", "dynamic",
+                         "issues", "issue_comment"] | index($e);
         def nightly:
           ((.name // "") | ascii_downcase | contains("nightly"));
         [ .[] | select(.conclusion == "success") ] as $passes

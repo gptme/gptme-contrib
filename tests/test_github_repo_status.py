@@ -719,6 +719,35 @@ def test_fork_master_pr_run_does_not_mask_head_push_run() -> None:
         assert "stale" not in result.stdout.lower(), pr_run
 
 
+def test_issue_triggered_run_is_not_default_branch_ci() -> None:
+    """GitHub files issue-event runs under the default branch, whatever they did.
+
+    ErikBjare/bob 2027-01-01: a failed issue-resolver run reported the repo as
+    Failing while every check of its code was green.
+    """
+    for event in ("issues", "issue_comment"):
+        failed = _run(
+            "Issue Resolver", "failure", "old9999", "https://example.test/r", event
+        )
+        result = _run_script(
+            extra_env={"FAKE_GH_RUNS": json.dumps([failed, _push_run()])}
+        )
+        assert result.returncode == 0, result.stderr
+        assert "gptme-cloud: Passing" in result.stdout, event
+        assert "Failing" not in result.stdout, event
+
+
+def test_issue_triggered_success_does_not_hide_failed_push() -> None:
+    """A multi-trigger workflow's issue run must not clear its failed push run."""
+    runs = [
+        _run("Build", "success", "abc1234", "https://example.test/i", "issue_comment"),
+        {**_push_run(), "conclusion": "failure"},
+    ]
+    result = _run_script(extra_env={"FAKE_GH_RUNS": json.dumps(runs)})
+    assert result.returncode == 0, result.stderr
+    assert "gptme-cloud: Failing" in result.stdout
+
+
 def test_fork_failure_does_not_mask_skipped_default_branch_run() -> None:
     runs = [
         _fork_master_pr_run("failure"),

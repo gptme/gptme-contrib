@@ -145,6 +145,8 @@ def test_detached_events_are_not_reported_as_master_ci(tmp_path: Path) -> None:
         _failed_run(101, "dynamic"),
         _failed_run(102, "workflow_dispatch"),
         _failed_run(103, "repository_dispatch"),
+        _failed_run(111, "issues"),
+        _failed_run(112, "issue_comment"),
     ]
     result = _run_gate(tmp_path, runs)
 
