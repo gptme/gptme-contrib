@@ -97,6 +97,7 @@ _NOISE_RISE_PER_SECOND = 0.2
 # class's one-reply-at-a-time gate, which GPT-Live does not have.
 _REPLY_STARTED = "live.reply_started"
 _REPLY_DONE = "live.reply_done"
+_REPLY_UNHEARD = "live.reply_unheard"
 # The delegate run whose call the current tool task is answering.
 _TOOL_RUN: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "gptme_voice_live_tool_run", default=None
@@ -577,8 +578,9 @@ class GPTLiveClient(OpenAIRealtimeClient):
     def _hold_speech(self, delta: str, seconds: float, quiet: bool) -> list[dict]:
         """Hold a reply's opening until the caller has stopped talking.
 
-        It is then played from its start, or dropped when the model itself gave
-        way to the caller, because it answers the whole turn afterwards.
+        It is then played from its start. When the model stopped meanwhile, it
+        either gave way or had finished a short answer. Both are dropped and the
+        model is told, so that it answers the whole turn and repeats the answer.
         """
         self._held.append(("", delta))
         self._held_seconds += seconds
@@ -589,12 +591,10 @@ class GPTLiveClient(OpenAIRealtimeClient):
             self._held_quiet_seconds >= _REPLY_QUIET_SECONDS
             and self._held_voice_seconds >= _CALLER_TURN_SECONDS
         ):
-            logger.info(
-                "GPT-Live reply not played, the caller was talking: %s",
-                "".join(text for text, _ in self._held).strip(),
-            )
+            text = "".join(text for text, _ in self._held).strip()
             self._clear_held()
-            return []
+            logger.info("GPT-Live reply not played, the caller was talking: %s", text)
+            return [{"type": _REPLY_UNHEARD, "text": text}] if text else []
         if self._caller_talking() and (
             self._held_seconds < _HOLD_WITHOUT_WORDS_SECONDS
             or self._words_quiet < _HOLD_WITHOUT_WORDS_SECONDS
@@ -665,6 +665,16 @@ class GPTLiveClient(OpenAIRealtimeClient):
 
     async def _dispatch_event(self, event: dict) -> None:
         kind = event.get("type")
+        if kind == _REPLY_UNHEARD:
+            if self._closing:
+                return
+            note = (
+                f'The caller was talking and did not hear you say: "{event["text"]}" '
+                "If that answered a question, say it again once they have finished."
+            )
+            for part in self._append_events("session.thinking.append", note):
+                await self._live_ws(part["type"]).send(json.dumps(part))
+            return
         if kind not in (_REPLY_STARTED, _REPLY_DONE):
             await super()._dispatch_event(event)
             return

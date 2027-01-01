@@ -781,6 +781,9 @@ def test_a_reply_is_not_played_to_a_caller_who_goes_on_talking() -> None:
         call.ws.push(_heard(" meaningful way"))
         await call.run(1.3)
         assert (call.played, call.said) == (0, [])
+        # The model believes it said that, and would not repeat an answer.
+        (note,) = (e for e in call.ws.sent if e["type"] == "session.thinking.append")
+        assert 'did not hear you say: "You\'re right."' in note["content"]
         # The whole turn is answered.
         call.ws.push(_said("No more numbers."))
         await call.run(1.0, bob=True)
