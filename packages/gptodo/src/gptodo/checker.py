@@ -19,6 +19,7 @@ from .utils import (
     TaskInfo,
     build_dependency_universe,
     load_tasks,
+    resolve_tasks,
 )
 
 logger = logging.getLogger(__name__)
@@ -281,20 +282,14 @@ def run_checker(
     all_tasks = {t.name: t for t in tasks}
 
     # Find target task
-    task = all_tasks.get(task_id)
-    if not task:
-        # Try matching by ID
-        for t in tasks:
-            if t.id == task_id:
-                task = t
-                break
-
-    if not task:
+    try:
+        (task,) = resolve_tasks([task_id], tasks, tasks_dir)
+    except ValueError as e:
         return CheckResult(
             task_id=task_id,
             timestamp=datetime.now(timezone.utc).isoformat(),
             status="failed",
-            message=f"Task not found: {task_id}",
+            message=str(e),
         )
 
     # Run checks

@@ -2456,6 +2456,10 @@ def resolve_tasks(task_ids: List[str], tasks: List[TaskInfo], tasks_dir: Path) -
             from gptodo.hints import not_found_detail  # hints imports this module
 
             detail = not_found_detail(task_id, tasks_dir)
+            if task_id.isdigit() and 0 < int(task_id) <= len(tasks):
+                # Numbers shift when tasks are added, so only views accept them.
+                listed = sorted(tasks, key=lambda t: t.created)[int(task_id) - 1]
+                detail = f" (number {task_id} in gptodo list is {listed.name}; use the name)"
             raise ValueError(f"Task not found: {task_id}{detail}")
         matched_tasks.append(task)
 
