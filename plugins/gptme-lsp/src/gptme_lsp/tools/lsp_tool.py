@@ -1277,15 +1277,23 @@ def execute(
                 ".go",  # Go
                 ".rs",  # Rust
             }
+            listed, incomplete = changed_files(workspace)
             lsp_files = [
                 f
-                for f in changed_files(workspace)
+                for f in listed
                 if Path(f).suffix.lower() in supported_extensions
                 and (workspace / f).exists()
             ]
+            partial = (
+                "\n\nListing the changed files failed or timed out, so some may be missing."
+                if incomplete
+                else ""
+            )
 
             if not lsp_files:
-                return Message("system", "No changed files with LSP support to check.")
+                return Message(
+                    "system", "No changed files with LSP support to check." + partial
+                )
 
             all_results = []
             files_checked = 0
@@ -1315,14 +1323,15 @@ def execute(
                 return Message(
                     "system",
                     f"No LSP servers available for the {len(lsp_files)} changed file(s).\n\n"
-                    "Install appropriate LSP servers (pyright, typescript-language-server, gopls, rust-analyzer).",
+                    "Install appropriate LSP servers (pyright, typescript-language-server, gopls, rust-analyzer)."
+                    + partial,
                 )
 
             skipped = (
                 f"\n\n{unchecked} more changed file(s) not checked."
                 if unchecked
                 else ""
-            )
+            ) + partial
 
             if not all_results:
                 return Message(

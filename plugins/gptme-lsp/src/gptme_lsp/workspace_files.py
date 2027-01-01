@@ -7,14 +7,18 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-def changed_files(workspace: Path) -> list[str]:
+def changed_files(workspace: Path) -> tuple[list[str], bool]:
     """Names, relative to ``workspace``, of files changed since the last commit.
 
     Files git tracks come first, then new ones, the latest first: a folder that
     should have been ignored (``.venv``) must not hide the file just written.
+    The flag is True when a git call timed out or could not run, so the list
+    may be missing files.
     """
+    incomplete = False
 
     def git(*args: str) -> set[str]:
+        nonlocal incomplete
         try:
             listed = subprocess.run(
                 ["git", *args, "-z"],
@@ -26,6 +30,7 @@ def changed_files(workspace: Path) -> list[str]:
             ).stdout
         except (OSError, subprocess.SubprocessError) as e:
             logger.debug(f"git {args[0]} failed in {workspace}: {e}")
+            incomplete = True
             return set()
         return set(filter(None, listed.split("\0")))
 
@@ -39,7 +44,7 @@ def changed_files(workspace: Path) -> list[str]:
     # The first one fails before the first commit.
     tracked = git(*diff, "HEAD") | git(*diff, "--cached")
     new = git("ls-files", "--others", "--exclude-standard") - tracked
-    return sorted(tracked) + sorted(new, key=age)
+    return sorted(tracked) + sorted(new, key=age), incomplete
 
 
 def tracked_files(workspace: Path, patterns: list[str]) -> list[Path]:

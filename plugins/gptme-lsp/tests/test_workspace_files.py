@@ -23,7 +23,7 @@ def repo(tmp_path: Path) -> Path:
 
 def test_new_files_count_before_the_first_commit(repo: Path):
     (repo / "new.py").write_text("x = 1\n", encoding="utf-8")
-    assert changed_files(repo) == ["new.py"]
+    assert changed_files(repo) == (["new.py"], False)
 
 
 def test_changed_staged_and_new_files(repo: Path):
@@ -31,11 +31,13 @@ def test_changed_staged_and_new_files(repo: Path):
         (repo / name).write_text("x = 1\n", encoding="utf-8")
     (repo / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
     _git(repo, "add", ".gitignore", "same.py", "changed.py")
-    _git(repo, "commit", "-q", "--no-verify", "-m", "start")
+    _git(
+        repo, "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "start"
+    )
     for name in ("changed.py", "staged.py", "new.py", "ignored.py", "häst.py"):
         (repo / name).write_text("x = 2\n", encoding="utf-8")
     _git(repo, "add", "staged.py")
-    found = changed_files(repo)
+    found, _ = changed_files(repo)
     assert found[:2] == ["changed.py", "staged.py"]
     assert sorted(found[2:]) == ["häst.py", "new.py"]
 
@@ -45,7 +47,7 @@ def test_the_latest_new_file_comes_before_an_unignored_folder(repo: Path):
     for path, when in ((repo / "deps" / "a.py", 1000), (repo / "src.py", 2000)):
         path.write_text("x = 1\n", encoding="utf-8")
         os.utime(path, (when, when))
-    assert changed_files(repo) == ["src.py", "deps/a.py"]
+    assert changed_files(repo) == (["src.py", "deps/a.py"], False)
 
 
 def test_check_says_how_many_files_it_left_out(repo: Path):
@@ -91,7 +93,9 @@ def test_a_file_removed_after_listing_does_not_lose_the_others(repo: Path):
         return real_lstat(self, *args, **kwargs)
 
     with patch.object(Path, "lstat", lstat):
-        assert sorted(changed_files(repo)) == ["a.py", "gone.py"]
+        files, incomplete = changed_files(repo)
+        assert sorted(files) == ["a.py", "gone.py"]
+        assert not incomplete
 
 
 def test_a_slow_listing_of_new_files_keeps_the_tracked_ones(repo: Path):
@@ -105,4 +109,15 @@ def test_a_slow_listing_of_new_files_keeps_the_tracked_ones(repo: Path):
         return real_run(cmd, *args, **kwargs)
 
     with patch.object(subprocess, "run", run):
-        assert changed_files(repo) == ["a.py"]
+        assert changed_files(repo) == (["a.py"], True)
+
+
+def test_check_says_when_the_listing_of_new_files_failed(repo: Path):
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    with (
+        patch.object(lsp_tool, "_get_workspace", return_value=repo),
+        patch.object(lsp_tool, "changed_files", return_value=([], True)),
+    ):
+        content = lsp_tool.execute("check", [], None).content
+    assert "No changed files with LSP support" in content
+    assert "failed or timed out" in content
