@@ -70,6 +70,7 @@ def symbol_dict(sym: Symbol) -> dict[str, object]:
     """JSON-ready view of a symbol, without internal flags."""
     data = asdict(sym)
     data.pop("branch", None)
+    data.pop("local_imports", None)
     return data
 
 

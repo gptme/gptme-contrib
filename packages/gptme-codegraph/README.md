@@ -170,8 +170,9 @@ Also exported: `SymbolIndex`, `SqliteIndexCache`, `parse_file`,
 - Calls through an instance are linked only inside the class that defines the
   method (`self.step()`, `this.step()`). Calls through a variable (`x.step()`)
   and calls to an inherited method are not.
-- A bare name means every function and method with that name. Give the qualified
-  ID (`app::Server.start`) to ask about one of them.
+- A name means every definition it fits: `start` each function and method of that
+  name, `app::start` also the one in `src.app`. The output lists the definitions;
+  give the full qualified ID to ask about one of them.
 - `search` has only the `lexical` backend.
 
 ## Development

@@ -264,3 +264,135 @@ def test_rust_type_path_resolves_to_that_type(tmp_path: Path, path: str, generic
     callees = _graph(tmp_path, {"lib.rs": source})
 
     assert callees[f"lib::B{generics}.make"] == {f"lib::B{generics}.new"}
+
+
+def _write(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+# ``load`` is defined twice, and ``aaa`` sorts before ``pkg``: a call whose
+# import cannot be followed ends up at ``aaa::load``.
+TWO_LOADS = {
+    "aaa.py": "def load():\n    return 1\n",
+    "pkg/core.py": "def load():\n    return 2\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("init", "imported"),
+    [
+        ("from .core import load\n", "load"),
+        # Passed on twice, and under another name.
+        ("from .middle import read\n", "read"),
+    ],
+)
+def test_reexported_name_resolves_to_its_definition(
+    tmp_path: Path, init: str, imported: str
+):
+    _write(
+        tmp_path,
+        TWO_LOADS
+        | {
+            "pkg/__init__.py": init,
+            "pkg/middle.py": "from .core import load as read\n",
+            "use.py": f"from pkg import {imported}\ndef go():\n    return {imported}()\n",
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["use::go"] == {"pkg.core::load"}
+
+
+def test_circular_reexport_ends(tmp_path: Path):
+    _write(
+        tmp_path,
+        TWO_LOADS
+        | {
+            "one.py": "from two import load\n",
+            "two.py": "from one import load\n",
+            "use.py": "from one import load\ndef go():\n    return load()\n",
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert "use::go" in callees
+
+
+def test_import_inside_a_function_counts_there_only(tmp_path: Path):
+    _write(
+        tmp_path,
+        TWO_LOADS
+        | {
+            "pkg/__init__.py": "",
+            "use.py": (
+                "def one():\n    from pkg.core import load\n    return load()\n"
+                "def two():\n    from aaa import load as l\n    return l()\n"
+                "def three():\n    from pkg.core import load as l\n    return l()\n"
+            ),
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["use::one"] == {"pkg.core::load"}
+    assert callees["use::two"] == {"aaa::load"}
+    assert callees["use::three"] == {"pkg.core::load"}
+
+
+def test_import_names_a_function_not_a_method(tmp_path: Path):
+    _write(
+        tmp_path,
+        {
+            "core.py": "def size():\n    return 1\n",
+            "message.py": (
+                "from core import size\nclass Message:\n"
+                "    def size(self):\n        return 1\n"
+            ),
+            "use.py": "from message import size\ndef go():\n    return size()\n",
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["use::go"] == {"core::size"}
+
+
+def test_indexed_package_imports_itself_by_full_name(tmp_path: Path):
+    root = tmp_path / "app"
+    _write(
+        root,
+        TWO_LOADS
+        | {
+            "__init__.py": "",
+            "pkg/__init__.py": "",
+            "use.py": "from app.pkg.core import load\ndef go():\n    return load()\n",
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(root), root)
+    assert callees["use::go"] == {"pkg.core::load"}
+
+
+def test_standard_library_call_is_not_a_caller(tmp_path: Path):
+    _write(
+        tmp_path,
+        {
+            "codec.py": "def loads(s):\n    return s\n",
+            "std.py": (
+                "import json\nfrom json import loads\n"
+                "def one():\n    return json.loads('1')\n"
+                "def two():\n    return loads('1')\n"
+            ),
+            "own.py": "import codec\ndef three():\n    return codec.loads('1')\n",
+        },
+    )
+    _, callers = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callers["codec::loads"] == {"own::three"}
+
+
+def test_local_module_named_like_the_standard_library(tmp_path: Path):
+    _write(
+        tmp_path,
+        {
+            "token.py": "def loads(s):\n    return s\n",
+            "use.py": "import token\ndef go():\n    return token.loads('1')\n",
+        },
+    )
+    _, callers = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callers["token::loads"] == {"use::go"}

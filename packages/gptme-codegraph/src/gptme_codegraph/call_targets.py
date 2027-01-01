@@ -1,0 +1,121 @@
+"""Find what a call refers to: the caller's own method, or an imported definition."""
+
+from __future__ import annotations
+
+import functools
+import re
+import sys
+from collections import defaultdict
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .core import ImportInfo, Symbol
+
+_OWN_CALL_RE = re.compile(r"(?P<receiver>self|cls|this)(?:\.|->)(?P<method>\w+)")
+
+
+def _is_python(path: str | Path) -> bool:
+    return Path(path).suffix == ".py"
+
+
+def own_method_call(call: str, sym: Symbol) -> str | None:
+    """Return ``Class.method`` for a call ``sym`` makes on its own instance.
+
+    Covers ``self.m()`` / ``cls.m()`` in Python and ``this.m()`` / ``this->m()``
+    in the other languages. Only the receiver is known here, so a caller must
+    check that the class defines the method itself (it may be inherited).
+    """
+    if not sym.parent_class:
+        return None
+    match = _OWN_CALL_RE.fullmatch(call)
+    if match is None:
+        return None
+    if _is_python(sym.file) != (match["receiver"] in ("self", "cls")):
+        return None
+    return f"{sym.parent_class}.{match['method']}"
+
+
+def iter_python_imports(node):
+    """Yield every import statement below ``node``, at any depth."""
+    for child in node.named_children:
+        if child.type in ("import_statement", "import_from_statement"):
+            yield child
+        else:
+            yield from iter_python_imports(child)
+
+
+class ImportedDefinitions:
+    """Looks up the definitions an import can mean in an indexed directory.
+
+    ``files`` holds one pseudo-symbol per source file. ``matches(candidates,
+    module, importer)`` returns the candidates defined in ``module``.
+    """
+
+    def __init__(
+        self,
+        files: list[Symbol],
+        defs_by_name: dict[str, list[Symbol]],
+        imports_of: Callable[[str], list[ImportInfo]],
+        matches: Callable[[list[Symbol], str, Path], list[Symbol]],
+    ) -> None:
+        self._defs_by_name = defs_by_name
+        self._imports_of = imports_of
+        self._matches = matches
+        # Keyed by the last part of the module path, because scanning every file
+        # for every import is slow; ``""`` holds the packages (``from . import``).
+        python_files: dict[str, list[Symbol]] = defaultdict(list)
+        for file in files:
+            path = Path(file.file)
+            if _is_python(path):
+                if path.stem == "__init__":
+                    python_files[""].append(file)
+                    python_files[path.parent.name].append(file)
+                else:
+                    python_files[path.stem].append(file)
+
+        @functools.cache
+        def files_for(module: str, importer: Path) -> list[Symbol]:
+            tail = module.rpartition(".")[2]
+            return matches(python_files.get(tail, []), module, importer)
+
+        self._files_for = files_for
+
+    def find(
+        self,
+        name: str,
+        module: str,
+        importer: Path,
+        seen: frozenset[tuple[str, str]] = frozenset(),
+    ) -> list[Symbol]:
+        """Return the definitions ``from module import name`` can mean.
+
+        A Python module that only imports ``name`` itself (``__init__.py``)
+        passes it on, so the search continues with that import.
+        """
+        found = self._matches(self._defs_by_name.get(name, []), module, importer)
+        # An import names a top-level symbol; a method is the last resort.
+        top_level = [c for c in found if c.parent_class is None]
+        if top_level or not _is_python(importer):
+            return top_level or found
+        for hub in self._files_for(module, importer):
+            if (hub.file, name) in seen:
+                continue
+            for imp in self._imports_of(hub.file):
+                if imp.is_from and imp.module and (imp.alias or imp.name) == name:
+                    passed_on = self.find(
+                        imp.name, imp.module, Path(hub.file), seen | {(hub.file, name)}
+                    )
+                    if passed_on:
+                        return passed_on
+        return found
+
+    def is_stdlib(self, modules: list[str], importer: Path) -> bool:
+        """Whether a Python call goes to the standard library, not to this code."""
+        return (
+            bool(modules)
+            and _is_python(importer)
+            and all(m.split(".")[0] in sys.stdlib_module_names for m in modules)
+            and not any(self._files_for(m, importer) for m in modules)
+        )

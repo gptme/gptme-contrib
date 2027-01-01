@@ -26,7 +26,6 @@ import hashlib
 import json
 import os
 import posixpath
-import re
 import sqlite3
 import sys
 import uuid
@@ -45,6 +44,7 @@ if __package__:
         record_calls,
         symbol_dict,
     )
+    from .call_targets import ImportedDefinitions, iter_python_imports, own_method_call
     from .gitprobe import (
         _contents_ignored,
         _git_source_files,
@@ -60,6 +60,11 @@ else:
         iter_python_module_statements,
         record_calls,
         symbol_dict,
+    )
+    from call_targets import (  # type: ignore[no-redef,import-not-found]
+        ImportedDefinitions,
+        iter_python_imports,
+        own_method_call,
     )
     from gitprobe import (  # type: ignore[no-redef,import-not-found]
         _contents_ignored,
@@ -795,6 +800,10 @@ class Symbol:
     # Python only: the if/try/with/loop blocks it is defined under (byte spans,
     # outermost first). Internal; it is left out of the JSON output.
     branch: tuple[tuple[int, int], ...] = field(default=(), repr=False, compare=False)
+    # Python only: imports written inside the function body. Internal, like ``branch``.
+    local_imports: list[ImportInfo] = field(
+        default_factory=list, repr=False, compare=False
+    )
 
     def qualified_id(self) -> str:
         """Return a stable qualified ID for this symbol.
@@ -1177,7 +1186,12 @@ def _strip_include_delimiters(text: str) -> str:
 
 
 def _extract_imports(root) -> list[ImportInfo]:
-    """Extract all import statements from a parsed Python file.
+    """Extract the module-level import statements of a parsed Python file."""
+    return _python_imports(iter_python_module_statements(root))
+
+
+def _python_imports(statements) -> list[ImportInfo]:
+    """Read the imports among Python ``statements``.
 
     Handles:
     - import os
@@ -1188,7 +1202,7 @@ def _extract_imports(root) -> list[ImportInfo]:
     """
     imports: list[ImportInfo] = []
     try:
-        for node in iter_python_module_statements(root):
+        for node in statements:
             if node.type == "import_statement":
                 # import foo, foo.bar
                 # import numpy as np
@@ -1511,6 +1525,11 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
                         docstring=docstring,
                         calls=list(set(calls)),
                         branch=branch,
+                        local_imports=(
+                            _python_imports(iter_python_imports(body_node))
+                            if body_node
+                            else []
+                        ),
                     )
                 )
             return
@@ -3366,27 +3385,6 @@ def build_index(directory: str | Path) -> SymbolIndex:
     return index
 
 
-_OWN_CALL_RE = re.compile(r"(?P<receiver>self|cls|this)(?:\.|->)(?P<method>\w+)")
-
-
-def _own_method_call(call: str, sym: Symbol) -> str | None:
-    """Return ``Class.method`` for a call ``sym`` makes on its own instance.
-
-    Covers ``self.m()`` / ``cls.m()`` in Python and ``this.m()`` / ``this->m()``
-    in the other languages. Only the receiver is known here, so a caller must
-    check that the class defines the method itself (it may be inherited).
-    """
-    if not sym.parent_class:
-        return None
-    match = _OWN_CALL_RE.fullmatch(call)
-    if match is None:
-        return None
-    is_python = _detect_language(Path(sym.file)) == "python"
-    if is_python != (match["receiver"] in ("self", "cls")):
-        return None
-    return f"{sym.parent_class}.{match['method']}"
-
-
 def build_call_graph(
     symbols: list[Symbol],
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
@@ -3430,7 +3428,7 @@ def build_call_graph(
     }
 
     def _resolve_call(call: str, sym: Symbol) -> str | None:
-        qid = name_to_qid.get(_own_method_call(call, sym) or call)
+        qid = name_to_qid.get(own_method_call(call, sym) or call)
         if qid is None:
             return None
         if call in _collision_names and sym.parent_class:
@@ -3611,6 +3609,12 @@ def _import_matches(
     if not wanted:
         return []
 
+    if lang == "python" and (directory / "__init__.py").is_file():
+        # The indexed directory is a package itself, and its files may import
+        # from it by its full name (``from pkg.util import f`` in ``pkg/``).
+        if wanted[0] == directory.resolve().name:
+            return [c for c in candidates if file_parts(c) == wanted[1:]]
+
     if lang != "go":
         matches = [c for c in candidates if file_parts(c)[-len(wanted) :] == wanted]
         if matches or lang != "kotlin":
@@ -3704,12 +3708,9 @@ def build_cross_file_call_graph(
         if own and _detect_language(Path(file_path)) in _IMPLICIT_THIS_LANGS:
             return own[0].qualified_id()
         for module in modules:
-            imported = _import_matches(candidates, module, Path(file_path), directory)
+            imported = imported_definitions.find(name, module, Path(file_path))
             if imported:
-                # An import names a top-level symbol, not a method.
-                return min(
-                    imported, key=lambda c: c.parent_class is not None
-                ).qualified_id()
+                return imported[0].qualified_id()
         if same_file:
             return min(
                 same_file,
@@ -3724,6 +3725,16 @@ def build_cross_file_call_graph(
         if sym.parent_class
     }
 
+    imported_definitions = ImportedDefinitions(
+        [
+            Symbol("", "module", f, start_line=1, end_line=1)
+            for f in sorted(seen_files | set(index.imports))
+        ],
+        defs_by_name,
+        index.file_imports,
+        lambda found, module, path: _import_matches(found, module, path, directory),
+    )
+
     # All qualified IDs — used for precise Rust path-qualified resolution.
     known_qids = {sym.qualified_id() for sym in all_symbols}
 
@@ -3731,17 +3742,23 @@ def build_cross_file_call_graph(
     callers: dict[str, set[str]] = defaultdict(set)
 
     for file_path, symbols in file_symbols.items():
-        imports = index.file_imports(file_path)
+        module_imports = index.file_imports(file_path)
         for sym in symbols:
             if sym.kind == "class":
                 continue
             qid_calls: set[str] = set()
+            # An import inside the function hides a module-level one.
+            imports = [*sym.local_imports, *module_imports]
             for call in sym.calls:
                 own = methods_in_file.get(
-                    (sym.file, _own_method_call(call, sym) or call)
+                    (sym.file, own_method_call(call, sym) or call)
                 )
                 if own:
                     qid_calls.add(own)
+                elif imported_definitions.is_stdlib(
+                    _import_modules_for_call(call, imports), Path(file_path)
+                ):
+                    continue
                 elif call in known_names:
                     # Bare call: an imported name or a same-file definition.
                     modules = _import_modules_for_call(call, imports)
@@ -3755,6 +3772,15 @@ def build_cross_file_call_graph(
                     if resolved and resolved in known_names:
                         modules = _import_modules_for_call(call, imports)
                         qid_calls.add(_qid_for(resolved, file_path, modules))
+                    elif resolved and "::" not in call:
+                        # A package may pass a symbol on under another name.
+                        for module in _import_modules_for_call(call, imports):
+                            renamed = imported_definitions.find(
+                                resolved, module, Path(file_path)
+                            )
+                            if renamed:
+                                qid_calls.add(renamed[0].qualified_id())
+                                break
                     elif "::" in call:
                         # Rust path-qualified call: ``crate::module::fn()`` or
                         # ``super::util::parse()`` — no explicit ``use`` import.
