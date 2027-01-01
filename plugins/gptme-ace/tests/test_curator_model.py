@@ -60,6 +60,8 @@ def test_cli_exits_with_1_when_an_insight_is_missing_or_fails(monkeypatch):
     storage = MagicMock()
     agent = MagicMock(storage=storage)
     monkeypatch.setattr(curator_module, "CuratorAgent", lambda dry_run: agent)
+    # The group reads .env files into os.environ, which would outlive this test.
+    monkeypatch.setattr(curator_module, "load_dotenv", lambda *args, **kwargs: None)
     run = CliRunner().invoke
 
     storage.get_insight.return_value = None
@@ -67,6 +69,13 @@ def test_cli_exits_with_1_when_an_insight_is_missing_or_fails(monkeypatch):
 
     storage.get_insight.return_value = MagicMock(title="t")
     storage.list_insights.return_value = [{"insight_id": "a"}, {"insight_id": "b"}]
+    storage.get_insight.side_effect = [None, None]
+    result = run(curator_module.cli, ["batch"])
+    assert result.exit_code == 1
+    assert "Insight a could not be loaded" in result.output
+    assert "2 of 2 insights failed" in result.output
+
+    storage.get_insight.side_effect = None
     agent.generate_delta.side_effect = [RuntimeError("boom"), MagicMock(operations=[])]
     result = run(curator_module.cli, ["batch"])
     assert result.exit_code == 1

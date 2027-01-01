@@ -622,6 +622,10 @@ def batch(status: str, dry_run: bool, limit: int | None):
             insight_data["insight_id"], source_agent="refined"
         )
         if not insight:
+            click.echo(
+                f"\n✗ Error: Insight {insight_data['insight_id']} could not be loaded"
+            )
+            failed += 1
             continue
 
         click.echo(f"\n→ {insight.title}")
