@@ -153,4 +153,4 @@ non-member account.
 - Prompt injection is not prevented. The boundary is authority, not text
   filtering. The agent gets the issue's raw title and body, including text
   GitHub does not show, such as HTML comments. Before you start a run on
-  someone else's issue, read its source (**Quote reply** or the API shows it).
+  someone else's issue, read its source: `gh issue view N --json title,body`.
