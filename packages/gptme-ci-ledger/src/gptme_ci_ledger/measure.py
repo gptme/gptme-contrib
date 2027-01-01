@@ -668,11 +668,15 @@ def _breaches(repo: Repo, numbers: dict[str, Any], limits: dict[str, float]) -> 
     if grown:
         name = max(grown, key=lambda name: grown[name]["peak"])
         g = grown[name]
+        current = (
+            "too few runs to compare now"
+            if g["minutes"] is None
+            else f"now {g['minutes']:+.1f} on {g['before']:.1f}"
+        )
         found["suite_growth"] = (
             max(0.0, g["peak"]) / limits["suite_growth_minutes"],
             f"{name}: on each of 3 days a full run took at least {g['peak']:.1f} "
-            f"runner minutes more than a week before; now {g['minutes']:+.1f} "
-            f"on {g['before']:.1f}",
+            f"runner minutes more than a week before; {current}",
         )
     return {
         name: {

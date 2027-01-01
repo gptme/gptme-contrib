@@ -165,6 +165,16 @@ def test_growth_near_the_limit_is_one_alert_not_several(db, monkeypatch) -> None
     assert not report(db)["guard"]["broken"]
 
 
+def test_a_quiet_day_does_not_end_an_alert(db) -> None:
+    for when in history():
+        if when > 1:
+            add(db, when, 50 if when > 7 else 60)
+    found = report(db)
+    assert found["growth"]["minutes"] is None
+    assert found["guard"]["broken"]
+    assert "too few runs" in found["guard"]["summary"]
+
+
 @pytest.mark.parametrize(
     ("bad", "reason"),
     [

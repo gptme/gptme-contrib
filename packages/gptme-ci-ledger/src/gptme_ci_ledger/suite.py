@@ -207,8 +207,8 @@ def _peak(
         _growth(runs, matrix, now - timedelta(hours=hours))["minutes"]
         for hours in HOLD_HOURS
     ]
-    # Unknown today is unknown, whatever was seen before.
-    return None if seen[0] is None else max(m for m in seen if m is not None)
+    # A quiet weekend day has too few runs to compare, which doesn't end the growth.
+    return max((minutes for minutes in seen if minutes is not None), default=None)
 
 
 def _example(run: dict[str, Any]) -> dict[str, Any]:
