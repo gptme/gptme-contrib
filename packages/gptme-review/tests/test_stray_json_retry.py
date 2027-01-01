@@ -128,6 +128,33 @@ def test_quarantined_host_and_a_gone_host_leave_the_pin(review, monkeypatch):
     assert _folded(sent[1]["ignore"]) == ["wafer", "inceptron"]
 
 
+@pytest.mark.parametrize("no_train", [False, True])
+def test_dead_pin_detection_uses_the_failed_request(review, monkeypatch, no_train):
+    """Routing can remove accumulated ignores that would empty the pin."""
+    quarantined = [*core.DEEPSEEK_V4_FLASH_0731_PROVIDERS, "DeepInfra"]
+    monkeypatch.setattr(
+        core, "quarantined_provider_names", lambda model=None: quarantined
+    )
+    observed = []
+    detect = core.dead_pin_hosts
+
+    def record(error, allowed, ignored, fold):
+        observed.append((list(allowed), list(ignored)))
+        return detect(error, allowed, ignored, fold)
+
+    monkeypatch.setattr(core, "dead_pin_hosts", record)
+    with pytest.raises(core.ReviewError, match="have been ignored"):
+        review([core.ReviewError(ALL_IGNORED)], no_train=no_train)
+    # Pinned routing removes conflicting ignores. No-train has no pin and
+    # bypasses detection entirely, so an account 404 cannot trigger failover.
+    expected = (
+        []
+        if no_train
+        else [(list(core.DEEPSEEK_V4_FLASH_0731_PROVIDERS), ["DeepInfra"])]
+    )
+    assert observed == expected
+
+
 def test_pin_is_left_only_once(review):
     gone = core.ReviewError(ALL_IGNORED)
     with pytest.raises(core.ReviewError, match="have been ignored"):

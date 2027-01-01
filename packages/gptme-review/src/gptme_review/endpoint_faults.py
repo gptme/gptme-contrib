@@ -32,6 +32,10 @@ def dead_pin_hosts(
 ) -> list[str]:
     """The allowlist hosts to skip when a retry found nobody left to serve it.
 
+    ``allowed`` and ``ignored`` must come from the failed request's provider
+    block, not the policy or accumulated retry state: routing can remove an
+    ignore that would empty the pin, or omit the pin on a no-train route.
+
     After one host is ignored, the other hosts of the allowlist may no longer
     offer the model. OpenRouter then answers ``404: All providers have been
     ignored``. Inceptron left the deepseek-v4-flash-0731 catalog this way, and

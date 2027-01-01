@@ -4140,8 +4140,8 @@ def openrouter_review(
             if not (no_train or failover_no_train) and (
                 dead := dead_pin_hosts(
                     str(exc),
-                    (provider_policy(model) or {}).get("only") or (),
-                    ignored,
+                    (provider_block or {}).get("only") or (),
+                    (provider_block or {}).get("ignore") or (),
                     _fold_provider,
                 )
             ):
