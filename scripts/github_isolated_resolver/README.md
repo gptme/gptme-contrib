@@ -27,7 +27,7 @@ issue_comment (/gptme-resolve, OWNER/MEMBER/COLLABORATOR)
 | `patch_gate.py` | Deny-by-default patch parser. It accepts only mode-100644 text modify/add/delete and refuses `.git*`, `.github/`, symlinks, submodules, renames, binary or quoted paths, and lines smuggled past a hunk's count. |
 | `publish.py` | Trusted publisher. Trigger-derived metadata; refuses a dirty or off-base checkout, auth persisted in local config, URL rewrites, and its own code inside the checkout. Hooks are off and auth lives only in the push env. |
 | `jobs.py` | One CLI entry point per job: `generate` (bwrap preflight that refuses without a working sandbox, `git archive` export with the repository's export attributes off) and `publish` (artifact as bounded data, `base_sha` must equal `GITHUB_SHA`). |
-| `agent-requirements.txt` | Hash-locked, wheels-only agent install (`gptme==0.39.0`, 79 pins), compiled from `agent-requirements.in` with `uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_39`. |
+| `agent-requirements.txt` | Hash-locked, wheels-only agent install (`gptme==0.41.2`, 80 pins), compiled from `agent-requirements.in` with `uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_39`. |
 | `resolve-workflow.template.yml` | The two-job workflow. Copy it into the target repository. |
 
 ## Deploying to a repository
