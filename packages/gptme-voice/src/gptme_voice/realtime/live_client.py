@@ -577,6 +577,10 @@ class GPTLiveClient(OpenAIRealtimeClient):
         """
         self._held.append(("", delta))
         self._held_seconds += seconds
+        if self._reply_active:
+            # A delegate run started the reply: words that come well into the
+            # hold are a new turn, and must still cancel its hangup.
+            self._reply_seconds += seconds
         self._held_quiet_seconds = self._held_quiet_seconds + seconds if quiet else 0.0
         if self._held_seconds < _HOLD_SECONDS:
             return []
@@ -599,7 +603,8 @@ class GPTLiveClient(OpenAIRealtimeClient):
         elapsed = 0.0 if self._held_voice_seconds else self._held_seconds
         self._clear_held()
         out = self._start_reply()
-        self._reply_seconds += elapsed
+        if out:
+            self._reply_seconds += elapsed
         self._speaking = True
         for text, audio in held:
             if text:

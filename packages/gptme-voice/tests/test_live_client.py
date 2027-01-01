@@ -830,6 +830,41 @@ def test_a_cough_only_delays_a_short_reply() -> None:
     _call_test(_script)
 
 
+def test_words_during_a_held_goodbye_cancel_the_hangup() -> None:
+    """ "Bye." - "Goodbye." and a hangup - "Wait, one more thing"."""
+
+    async def _script(call: _Call) -> None:
+        interrupted: list[float] = []
+        call.client.on_speech_started = lambda: interrupted.append(call.played)
+        call.ws.push(_heard("Bye"))
+        call.ws.push(_delegate("response.created"))
+        call.ws.push(_said("Goodbye."))
+        await call.run(0.4, caller=3000, bob=True)
+        assert interrupted == [0]  # the "Bye" itself
+        await call.run(1.0, caller=3000)
+        call.ws.push(_heard("Wait, one more thing"))
+        await call.run(0.1, caller=3000)
+        assert interrupted == [0, 0]
+
+    _call_test(_script)
+
+
+def test_trailing_words_do_not_cancel_a_held_goodbye() -> None:
+    async def _script(call: _Call) -> None:
+        interrupted: list[float] = []
+        call.client.on_speech_started = lambda: interrupted.append(call.played)
+        call.ws.push(_heard("Good"))
+        call.ws.push(_delegate("response.created"))
+        call.ws.push(_said("Goodbye."))
+        await call.run(0.4, caller=3000, bob=True)
+        call.ws.push(_heard("bye"))
+        await call.run(2.5)
+        assert interrupted == [0]
+        assert call.played == pytest.approx(0.4)
+
+    _call_test(_script)
+
+
 def test_output_arriving_in_a_burst_is_not_silence_from_the_caller() -> None:
     async def _script(call: _Call) -> None:
         call.ws.push(_said("Got it."))
