@@ -625,7 +625,7 @@ def launches_command(states: tuple[str, ...], since: str | None, limit: int, as_
     for row in rows:
         caller = f"{row['caller_harness'] or '?'}:{row['caller_session_id'] or '?'}"
         child = f"{row['child_harness'] or '?'}:{row['child_session_id'] or '?'}"
-        started = (row["started_at"] or "?")[:19]
+        started = row["started_at"] or "?"
         exit_note = f" exit={row['exit_code']}" if row["exit_code"] is not None else ""
         click.echo(
             _safe(f"{started}  {row['state']:<13} {row['host']}  {caller} -> {child}{exit_note}")

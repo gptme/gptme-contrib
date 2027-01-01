@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -334,8 +334,16 @@ def append_launch_event(path: Path, event: Mapping[str, Any]) -> None:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def read_launch_events(path: Path, *, missing_ok: bool = True) -> list[dict[str, Any]]:
-    """Read launch events from a JSONL ledger, skipping blank or malformed lines."""
+def read_launch_events(
+    path: Path,
+    *,
+    missing_ok: bool = True,
+    on_invalid: Callable[[], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Read JSON objects, skipping blank, malformed and non-object lines.
+
+    Call ``on_invalid`` once per discarded nonblank line for index skip accounting.
+    """
     if missing_ok and not path.exists():
         return []
     events: list[dict[str, Any]] = []
@@ -347,9 +355,13 @@ def read_launch_events(path: Path, *, missing_ok: bool = True) -> list[dict[str,
             try:
                 obj = json.loads(stripped)
             except json.JSONDecodeError:
+                if on_invalid is not None:
+                    on_invalid()
                 continue
             if isinstance(obj, dict):
                 events.append(obj)
+            elif on_invalid is not None:
+                on_invalid()
     return events
 
 

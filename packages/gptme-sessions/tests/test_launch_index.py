@@ -338,7 +338,7 @@ def test_signed_64_bit_exit_code_is_retained(home: Path, code: int) -> None:
     _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
     ledger = home / "launches.jsonl"
     start, end = read_launch_events(ledger)
-    _write(ledger, start, {**end, "exit_code": code})
+    _write(ledger, start, {**end, "exit_code": code, "status": "nonzero"})
     stats = _index(home)
     assert (stats["launches"], stats["launches_skipped"]) == (1, 0)
     assert _launches(home)[0]["exit_code"] == code
@@ -511,6 +511,8 @@ def test_launches_command_text_output_and_empty(home: Path) -> None:
     _index(home)
     out = _cli(home, "launches").output
     assert "unmatched" in out and f"claude-code:{CHILD}" in out and f"claude-code:{PARENT}" in out
+    [row] = _launches(home)
+    assert row["started_at"] in out  # retain the UTC offset, not just the wall-clock time
 
 
 def test_remote_launch_is_pending_until_its_root_delivers_the_transcript(
@@ -626,6 +628,63 @@ def test_invalid_configured_ledger_is_an_error(home: Path, value: str, message: 
     result = _cli(home, "index")
     assert result.exit_code != 0
     assert message in result.output
+
+
+@pytest.mark.parametrize("options", [(), ("--rebuild",)])
+@pytest.mark.parametrize("paths", [None, []])
+def test_library_invalid_ledger_config_preserves_index(
+    home: Path, options: tuple[str, ...], paths: list[Path] | None
+) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _index(home)
+    before = _digest()
+    (home / "no-config.toml").write_text('launch_ledgers = "one"\n')
+    with pytest.raises(session_index.SessionIndexError, match="launch_ledgers must be a list"):
+        session_index.build_index(paths=paths, rebuild=bool(options))
+    assert _digest() == before
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        ("failed", 0),
+        ("failed", 127),
+        ("ok", None),
+        ("nonzero", None),
+        ("signaled", None),
+        ("interrupted", None),
+        ("ok", 3),
+        ("nonzero", 0),
+    ],
+)
+def test_contradictory_end_status_and_exit_code_are_skipped(
+    home: Path, status: str, code: int | None
+) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    _write(ledger, start, {**end, "status": status, "exit_code": code})
+    _launch(home, str(home / "bin" / "claude"), "-p", "x", "--session-id", OTHER)
+    for options in ((), (), ("--rebuild",)):
+        stats = _index(home, *options)
+        assert (stats["launches"], stats["launches_skipped"]) == (2, 1)
+        assert {r["child_session_id"]: (r["state"], r["status"]) for r in _launches(home)} == {
+            CHILD: ("running", None),
+            OTHER: ("unmatched", "ok"),
+        }
+
+
+def test_index_counts_malformed_json_and_non_object_rows(home: Path) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    with ledger.open("a") as stream:
+        stream.write('\n{"event":\n[]\nnull\n42\n')
+    _launch(home, str(home / "bin" / "claude"), "-p", "x", "--session-id", OTHER)
+    assert len(read_launch_events(ledger)) == 4  # existing reader API still skips junk
+    for options in ((), (), ("--rebuild",)):
+        stats = _index(home, *options)
+        assert (stats["launches"], stats["launches_skipped"]) == (2, 4)
+        assert {r["child_session_id"] for r in _launches(home)} == {CHILD, OTHER}
 
 
 def test_configured_ledger_parse_does_not_require_the_file_yet(
@@ -746,6 +805,10 @@ def test_interrupted_upgrade_does_not_report_no_launches(home: Path) -> None:
         assert session_index._stored_version(conn) == 21
     result = _cli(home, "launches")
     assert result.exit_code != 0 and "run 'gptme-sessions index'" in result.output
+    # Schema is physical SQL introspection, not a promise of completed CLI migration.
+    schema = _cli(home, "schema")
+    assert schema.exit_code == 0 and "version 21" in schema.output
+    assert "launches" in [table["table"] for table in session_index.describe(allow_older=True)]
     _index(home)
     assert [row["state"] for row in _launches(home)] == ["linked"]
 
@@ -880,3 +943,84 @@ def test_interrupted_launch_table_creation_rolls_back_upgrade(home: Path) -> Non
     stats = _index(home)
     assert stats["indexed"] == 0 and stats["launches"] == 1
     assert _launches(home)[0]["transcript_session_id"] == CHILD
+
+
+@pytest.mark.parametrize("command", ["schema", "launches"])
+def test_current_index_with_missing_launch_table_has_recovery_hint(
+    home: Path, command: str
+) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    with closing(sqlite3.connect(session_index.default_index_path())) as conn:
+        conn.execute("DROP TABLE launches")
+        conn.commit()
+    result = _cli(home, command)
+    assert result.exit_code != 0 and "run 'gptme-sessions index'" in result.output
+    stats = _index(home)
+    assert (stats["indexed"], stats["launches"]) == (0, 1)
+    assert _launches(home)[0]["transcript_session_id"] == CHILD
+
+
+def test_fresh_launch_ddl_failure_does_not_commit_partial_schema(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_connect = sqlite3.connect
+
+    def connect_with_failure(*args, **kwargs):
+        conn = original_connect(*args, **kwargs)
+
+        def deny_index(action, name, *_):
+            if action == sqlite3.SQLITE_CREATE_INDEX and name == "launches_by_child":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(deny_index)
+        return conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect_with_failure)
+        result = _cli(home, "index")
+        assert result.exit_code != 0 and "could not initialize" in result.output
+    with closing(original_connect(session_index.default_index_path())) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master").fetchall() == []
+
+
+@pytest.mark.parametrize("start_present", [False, True])
+def test_partial_ledger_retains_only_observed_times(home: Path, start_present: bool) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    _write(ledger, {**(start if start_present else end), "ts": STAMP})
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    digest = _digest()
+    for options in ((), ("--rebuild",)):
+        _index(home, *options)
+        [row] = _launches(home)
+        assert row["transcript_session_id"] == CHILD
+        assert row["state"] == ("running" if start_present else "linked")
+        observed, missing = (
+            ("started_at", "ended_at") if start_present else ("ended_at", "started_at")
+        )
+        assert row[observed] == "2026-03-01T10:00:00+00:00" and row[missing] is None
+        assert len(_launches(home, "--since", STAMP)) == int(start_present)
+        text = _cli(home, "launches").output
+        assert ("2026-03-01T10:00:00+00:00" if start_present else "?") in text
+        assert _digest() == digest
+
+
+def test_remote_launch_without_child_id_stays_unresolved(home: Path) -> None:
+    remote = home / "remote-projects"
+    _claude(remote, OTHER)
+    (home / "no-config.toml").write_text(
+        f'[[roots]]\nharness = "claude-code"\npath = "{remote}"\nhost = "far"\n'
+    )
+    _launch(home, _stub(home / "bin", "ssh"), "far", "cmd", host="far", child_harness="claude-code")
+    _index(home)
+    [row] = _launches(home)
+    assert (row["state"], row["child_session_id"], row["transcript_session_id"]) == (
+        "unresolved",
+        None,
+        None,
+    )

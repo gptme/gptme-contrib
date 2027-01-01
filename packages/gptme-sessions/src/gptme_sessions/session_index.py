@@ -41,6 +41,7 @@ from . import launch_index
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .compressed import DecompressorUnavailable, other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
+from .index_schema import describe as describe
 from .index_stats import BuildStats
 from .config import ConfigError, config_path, load_config
 from .discovery import (
@@ -483,7 +484,8 @@ def _connect_writer(
         conn.execute("PRAGMA cache_size=-65536")
         if fresh:
             full_schema = _SCHEMA + "\n" + ";\n".join(index_upgrade.TURN_META_STATEMENTS) + ";\n"
-            conn.executescript(f"BEGIN;{full_schema}COMMIT;")  # never half a schema on disk
+            # Commit the whole schema, launch DDL and recognition version together.
+            conn.executescript(f"BEGIN;{full_schema}")
             launch_index.ensure_table(conn)
             conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
             conn.commit()
@@ -953,7 +955,7 @@ def build_index(
     began = time.monotonic()
     try:
         launches = launch_index.prepare(launch_ledgers)
-    except OSError as exc:
+    except (OSError, ConfigError) as exc:
         raise SessionIndexError(str(exc)) from exc
     # Use the same target for validation, locking, deletion and creation.
     path = (path or default_index_path()).resolve()
@@ -1667,31 +1669,6 @@ def run_sql(
             raise SessionIndexError(f"SQL error: {exc}{hint}") from exc
         columns = [c[0] for c in cur.description or []]
         return columns, rows, truncated
-
-
-def describe(
-    path: Path | None = None, samples: int = 2, *, allow_older: bool = False
-) -> list[dict[str, Any]]:
-    """Tables, columns, row counts and sample rows, for writing queries."""
-    out: list[dict[str, Any]] = []
-    with closing(open_reader(path, allow_older=allow_older)) as conn:
-        for name in PUBLIC_TABLES:
-            columns = [
-                {"name": row[1], "type": row[2] or ""}
-                for row in conn.execute(f"PRAGMA table_info({name})")
-            ]
-            if not columns:  # absent from a readable older index
-                continue
-            entry: dict[str, Any] = {"table": name, "columns": columns}
-            # The FTS table mirrors turns; counting or sampling it says nothing new.
-            if name != "turns_fts":
-                source = "turn_rows" if name == "turns" else name
-                entry["rows"] = conn.execute(f"SELECT count(*) FROM {source}").fetchone()[0]  # noqa: S608
-                cur = conn.execute(f"SELECT * FROM {name} LIMIT ?", (samples,))  # noqa: S608
-                names = [c[0] for c in cur.description]
-                entry["samples"] = [dict(zip(names, row)) for row in cur]
-            out.append(entry)
-    return out
 
 
 # ---------------------------------------------------------------------------

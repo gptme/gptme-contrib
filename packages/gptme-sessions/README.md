@@ -671,12 +671,20 @@ with the same inputs gives the same rows:
   launch browsing and transcript linkage alone do not complete that requirement.
 - `gptme-sessions launches [--state S] [--since 7d] [--json]` lists launches by state:
   `linked`; `failed` (could not start; a command that ran and exited nonzero is not failed);
-  `running` (a start row and no end row: still running, or the wrapper died); `no-transcript`
-  (persistence off); `unresolved` (ended and the child id was never known, as with `codex exec`);
-  `pending` (ended on a host whose transcripts come from a configured root, not seen yet);
+  `running` (a start row and no valid end row: still running, the wrapper died, or end recording
+  failed; this is not a process-liveness check); `no-transcript` (persistence off);
+  `unresolved` (ended and the child id was never known, as with `codex exec`, even on a remote host);
+  `pending` (child id known, ended on a configured **other host**, transcript not seen yet);
   `unmatched` (id known, nothing indexed has it); `ambiguous`.
-- Rows with another schema, fields outside their allowed form, or a launch whose start and end
-  contradict each other are skipped and counted in `index --json` (`launches_skipped`).
+- Partial ledgers retain the evidence they contain. An end-only row can link a transcript but
+  keeps `started_at = null` (`?` in text). `--since` filters the observed start time, so it excludes
+  end-only rows; they sort after known starts. Wall-clock times are observations, not a duration
+  model: an end before a start can reflect a clock adjustment and is not rejected.
+- Malformed JSON, non-object rows, rows with another schema or fields outside their allowed form
+  are skipped and counted in `index --json` (`launches_skipped`); blank lines are ignored. A launch
+  whose rows disagree on identity or end payload is rejected and counted once. End status must
+  agree with whether an exit code exists (`failed` has none); `ok` requires zero and `nonzero`
+  requires a nonzero code.
 
 Blind spots: a CLI started without the wrapper leaves no row, and the index cannot tell it from
 a session started by hand. A launch whose child id the launcher cannot know (Codex, Grok) has no

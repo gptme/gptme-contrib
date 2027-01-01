@@ -165,6 +165,9 @@ def _event(
             not isinstance(status, str)
             or status not in _END_STATUSES
             or not (code is None or (type(code) is int and -(2**63) <= code < 2**63))
+            or (status == "failed") != (code is None)
+            or (status == "ok" and code != 0)
+            or (status == "nonzero" and code == 0)
             or not (error is None or (isinstance(error, str) and len(error) <= 64))
         ):
             return None
@@ -212,13 +215,17 @@ def load_launches(ledgers: Iterable[Path], *, optional: Path | None = None) -> L
         defaultdict(list)
     )
     out = LaunchLoad({})
+
+    def invalid_row() -> None:
+        out.skipped_rows += 1
+
     for ledger in ledgers:
         try:
             resolved = ledger.resolve()
             if resolved in seen:
                 continue
             seen.add(resolved)
-            ledger_rows = read_launch_events(resolved, missing_ok=False)
+            ledger_rows = read_launch_events(resolved, missing_ok=False, on_invalid=invalid_row)
         except (OSError, UnicodeDecodeError) as exc:
             if isinstance(exc, FileNotFoundError) and ledger == optional:
                 continue
@@ -265,6 +272,7 @@ def has_table(conn: sqlite3.Connection) -> bool:
 
 def reload(conn: sqlite3.Connection, loaded: LaunchLoad) -> None:
     """Replace the ``launches`` rows with the prepared inputs. Caller commits."""
+    ensure_table(conn)  # derived data: a missing table can be recreated from the ledgers
     conn.execute("DELETE FROM launches")
     conn.executemany(
         "INSERT INTO launches (host, launch_id, caller_harness, caller_session_id,"
