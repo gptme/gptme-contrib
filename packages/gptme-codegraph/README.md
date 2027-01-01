@@ -167,6 +167,11 @@ Also exported: `SymbolIndex`, `SqliteIndexCache`, `parse_file`,
 
 - Non-Python import resolution is best-effort, not fully semantic.
 - Python namespace packages (no `__init__.py`) are not resolved yet.
+- Calls through an instance are linked only inside the class that defines the
+  method (`self.step()`, `this.step()`). Calls through a variable (`x.step()`)
+  and calls to an inherited method are not.
+- A bare name means every function and method with that name. Give the qualified
+  ID (`app::Server.start`) to ask about one of them.
 - `search` has only the `lexical` backend.
 
 ## Development

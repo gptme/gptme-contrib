@@ -11,8 +11,10 @@ from pathlib import Path
 
 import pytest
 from gptme_codegraph.core import (
-    _resolve_graph_key,
+    _resolve_graph_keys,
     _split_symbol_ref,
+    build_call_graph,
+    build_cross_file_call_graph,
     build_index,
     find_symbol,
     lookup_index_entries,
@@ -82,30 +84,33 @@ def test_split_symbol_ref():
     assert _split_symbol_ref("helper") == (None, None, "helper")
 
 
-def test_resolve_graph_key_methods():
+def test_resolve_graph_keys_methods():
     graph = {
         "app::Server.start": {"util::helper"},
         "util::helper": set(),
     }
-    assert _resolve_graph_key("app::Server.start", graph) == "app::Server.start"
-    assert _resolve_graph_key("Server.start", graph) == "app::Server.start"
-    # Bare method name falls back to the ``Class.method`` key.
-    assert _resolve_graph_key("start", graph) == "app::Server.start"
+    assert _resolve_graph_keys("app::Server.start", graph) == ["app::Server.start"]
+    assert _resolve_graph_keys("Server.start", graph) == ["app::Server.start"]
+    # A bare method name finds the ``Class.method`` key.
+    assert _resolve_graph_keys("start", graph) == ["app::Server.start"]
     # A longer module path than the key has does not match.
-    assert _resolve_graph_key("src.app::Server.start", graph) is None
-    assert _resolve_graph_key("::helper", graph) == "util::helper"
-    assert _resolve_graph_key("other::Server.start", graph) is None
-    assert _resolve_graph_key("app::Client.start", graph) is None
+    assert _resolve_graph_keys("src.app::Server.start", graph) == []
+    assert _resolve_graph_keys("::helper", graph) == ["util::helper"]
+    assert _resolve_graph_keys("other::Server.start", graph) == []
+    assert _resolve_graph_keys("app::Client.start", graph) == []
 
 
-def test_resolve_graph_key_prefers_top_level_over_method():
-    graph = {"app::Server.start": set(), "util::start": set()}
-    assert _resolve_graph_key("start", graph) == "util::start"
+def test_resolve_graph_keys_bare_name_denotes_every_definition():
+    graph = {"app::Server.start": set(), "util::start": set(), "util::restart": set()}
+    assert _resolve_graph_keys("start", graph) == ["app::Server.start", "util::start"]
+    # A more exact reference still means one definition.
+    assert _resolve_graph_keys("util::start", graph) == ["util::start"]
+    assert _resolve_graph_keys("Server.start", graph) == ["app::Server.start"]
 
 
-def test_resolve_graph_key_module_suffix():
+def test_resolve_graph_keys_module_suffix():
     graph = {"src.app::Server.start": set()}
-    assert _resolve_graph_key("app::Server.start", graph) == "src.app::Server.start"
+    assert _resolve_graph_keys("app::Server.start", graph) == ["src.app::Server.start"]
 
 
 def test_lookup_index_entries_qualified(method_project: Path):
@@ -137,12 +142,12 @@ def test_find_symbol_qualified(method_project: Path):
 @pytest.mark.parametrize("name", ["app::Server.start", "Server.start", "start"])
 def test_cli_callees_and_deps_on_method(method_project, monkeypatch, capsys, name):
     out = _cli(monkeypatch, capsys, method_project, "callees", name)
-    assert out["callees"] == ["util::helper"]
+    assert out["callees"] == ["app::Server.listen", "util::helper"]
     out = _cli(monkeypatch, capsys, method_project, "deps", name)
     assert out["deps"] == {
         "depth_0": ["app::Server.start"],
-        "depth_1": ["util::helper"],
-        "depth_2": ["util::leaf"],
+        "depth_1": ["app::Server.listen", "util::helper"],
+        "depth_2": ["util::leaf", "util::retry_with_backoff"],
     }
 
 
@@ -150,7 +155,10 @@ def test_cli_callees_and_deps_on_method(method_project, monkeypatch, capsys, nam
 def test_cli_impact_on_method(method_project, monkeypatch, capsys, name):
     # The README's headline example used to exit with "Symbol not found".
     out = _cli(monkeypatch, capsys, method_project, "impact", name)
-    assert "depth_0" in out["impact_radius"]
+    assert out["impact_radius"] == {
+        "depth_0": ["app::Server.listen"],
+        "depth_1": ["app::Server.start"],
+    }
 
 
 def test_cli_impact_reaches_method_callers(method_project, monkeypatch, capsys):
@@ -205,7 +213,7 @@ def mcp(monkeypatch):
     return mod
 
 
-@pytest.mark.parametrize("name", ["app::Server.listen", "Server.listen", "listen"])
+@pytest.mark.parametrize("name", ["app::Server.start", "Server.start", "start"])
 def test_mcp_impact_on_method_without_callers(mcp, method_project, name):
     out = json.loads(mcp.codegraph_impact(name=name, directory=str(method_project)))
     assert "error" not in out
@@ -215,10 +223,13 @@ def test_mcp_impact_on_method_without_callers(mcp, method_project, name):
 @pytest.mark.parametrize("name", ["app::Server.start", "Server.start", "start"])
 def test_mcp_callees_and_blast_on_method(mcp, method_project, name):
     out = json.loads(mcp.codegraph_callees(name=name, directory=str(method_project)))
-    assert out["callees"] == ["util::helper"]
+    assert out["callees"] == ["app::Server.listen", "util::helper"]
     out = json.loads(mcp.codegraph_blast(name=name, directory=str(method_project)))
     assert out["depth_breakdown"]["depth_0"] == ["app::Server.start"]
-    assert out["depth_breakdown"]["depth_2"] == ["util::leaf"]
+    assert out["depth_breakdown"]["depth_2"] == [
+        "util::leaf",
+        "util::retry_with_backoff",
+    ]
 
 
 def test_mcp_graph_keys_relative_to_relative_directory(
@@ -248,3 +259,94 @@ def test_mcp_unknown_qualified_method(mcp, method_project):
         mcp.codegraph_impact(name="nope::Server.start", directory=str(method_project))
     )
     assert "not found" in out["error"]
+
+
+# ---------------------------------------------------------------------------
+# Callers are complete: bare names and calls on the own instance
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def same_name_project(tmp_path: Path) -> Path:
+    """``load`` is defined in two files, and each definition has its own caller."""
+    (tmp_path / "app.py").write_text(
+        "def load(): return leaf()\ndef leaf(): return 1\ndef first(): return load()\n"
+    )
+    (tmp_path / "other.py").write_text(
+        "def load(): return twig()\ndef twig(): return 1\ndef second(): return load()\n"
+    )
+    return tmp_path
+
+
+def test_cli_bare_name_covers_every_definition(
+    monkeypatch, capsys, same_name_project: Path
+):
+    def ask(command: str, name: str = "load") -> dict:
+        return _cli(monkeypatch, capsys, same_name_project, command, name)
+
+    both = ["app::first", "other::second"]
+    assert ask("callers")["callers"] == both
+    assert ask("refs")["references"] == both
+    assert ask("callees")["callees"] == ["app::leaf", "other::twig"]
+    assert ask("impact")["impact_radius"] == {
+        "depth_0": ["app::load", "other::load"],
+        "depth_1": both,
+    }
+    assert ask("deps")["deps"]["depth_1"] == ["app::leaf", "other::twig"]
+    # A qualified ID still asks about one definition.
+    assert ask("callers", "app::load")["callers"] == ["app::first"]
+
+
+def test_mcp_bare_name_covers_every_definition(same_name_project: Path):
+    pytest.importorskip("mcp")
+    from gptme_codegraph import mcp_server
+
+    directory = str(same_name_project)
+    both = ["app::first", "other::second"]
+    callers = json.loads(mcp_server.codegraph_callers("load", directory=directory))
+    assert callers["callers"] == both
+    impact = json.loads(mcp_server.codegraph_impact("load", directory=directory))
+    assert impact["depth_breakdown"]["depth_1"] == both
+    callees = json.loads(mcp_server.codegraph_callees("load", directory=directory))
+    assert callees["callees"] == ["app::leaf", "other::twig"]
+    deps = json.loads(mcp_server.codegraph_blast("load", directory=directory))
+    assert deps["depth_breakdown"]["depth_1"] == ["app::leaf", "other::twig"]
+
+
+OWN_CALLS = {
+    "py": "class A:\n    def run(self): return self.step()\n    def step(self): return 1\n",
+    "ts": "class A { run() { return this.step(); } step() { return 1; } }\n",
+    "kt": "class A {\n fun run(): Int { return this.step() }\n fun step(): Int { return 1 }\n}\n",
+    "cs": "class A { int run() { return this.step(); } int step() { return 1; } }\n",
+    "cpp": "class A { int run() { return this->step(); } int step() { return 1; } };\n",
+    "rs": "struct A;\nimpl A { fn run(&self) -> i32 { self.step() } fn step(&self) -> i32 { 1 } }\n",
+    "go": "package a\ntype A struct{}\nfunc (x *A) run() int { return x.step() }\nfunc (x *A) step() int { return 1 }\n",
+}
+
+
+@pytest.mark.parametrize("suffix", OWN_CALLS)
+def test_call_on_own_instance_is_a_caller(tmp_path: Path, suffix: str):
+    source = tmp_path / f"mod.{suffix}"
+    source.write_text(OWN_CALLS[suffix])
+    symbols = parse_file(source).symbols
+    if not symbols:
+        pytest.skip(f"no grammar for .{suffix}")
+    _, callers = build_call_graph(symbols)
+    assert callers["::A.step"] == {"::A.run"}
+    _, callers = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callers["mod::A.step"] == {"mod::A.run"}
+
+
+def test_own_call_stays_in_its_class(tmp_path: Path):
+    """An inherited method, or ``self`` outside a class, gets no guessed caller."""
+    (tmp_path / "mod.py").write_text(
+        "class Other:\n"
+        "    def step(self): return 1\n"
+        "class A(Base):\n"
+        "    def run(self): return self.step()\n"
+        "def loose(self): return self.step()\n"
+    )
+    _, callers = build_call_graph(parse_file(tmp_path / "mod.py").symbols)
+    assert not callers.get("::Other.step")
+    _, callers = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert not callers.get("mod::Other.step")

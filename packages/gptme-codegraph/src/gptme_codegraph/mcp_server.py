@@ -45,7 +45,7 @@ from mcp.server.fastmcp import FastMCP
 from gptme_codegraph.core import (
     SqliteIndexCache,
     SymbolIndex,
-    _resolve_graph_key,
+    _resolve_graph_keys,
     blast_radius,
     build_call_graph,
     build_cross_file_call_graph,
@@ -54,6 +54,7 @@ from gptme_codegraph.core import (
     extract_symbols,
     find_symbol,
     find_symbols,
+    graph_neighbors,
     impact_radius,
     lookup_index_entries,
     no_symbols_message,
@@ -356,8 +357,7 @@ def _cross_file_callers_mcp(name: str, directory: str) -> str:
     dir_path = Path(directory).resolve()
     callees_graph, callers_graph = build_cross_file_call_graph(index, dir_path)
 
-    resolved = _resolve_graph_key(name, callers_graph)
-    direct_callers = sorted(callers_graph.get(resolved, set())) if resolved else []
+    direct_callers = graph_neighbors(name, callers_graph)
     files = {e.file for e in entries}
 
     return json.dumps(
@@ -382,8 +382,7 @@ def _cross_file_callees_mcp(name: str, directory: str) -> str:
     dir_path = Path(directory).resolve()
     callees_graph, _callers_graph = build_cross_file_call_graph(index, dir_path)
 
-    resolved = _resolve_graph_key(name, callees_graph)
-    direct_callees = sorted(callees_graph.get(resolved, set())) if resolved else []
+    direct_callees = graph_neighbors(name, callees_graph)
 
     return json.dumps(
         {
@@ -433,8 +432,7 @@ def codegraph_callers(
             return _cross_file_callers_mcp(name, directory)
         return json.dumps({"error": f"Symbol '{name}' not found in {filepath}"})
 
-    resolved = _resolve_graph_key(name, callers_graph)
-    callers = sorted(callers_graph.get(resolved, set())) if resolved else []
+    callers = graph_neighbors(name, callers_graph)
     result: dict[str, Any] = {
         "symbol": name,
         "callers": callers,
@@ -504,8 +502,7 @@ def codegraph_callees(
                 )
         return json.dumps({"error": f"Symbol '{name}' not found in {filepath}"})
 
-    resolved = _resolve_graph_key(name, callees_graph)
-    callees = sorted(callees_graph.get(resolved, set())) if resolved else []
+    callees = graph_neighbors(name, callees_graph)
     result: dict[str, Any] = {
         "symbol": name,
         "callees": callees,
@@ -579,9 +576,9 @@ def codegraph_blast(
         index = _get_or_build_index(directory)
         dir_path = Path(directory).resolve()
         callees_graph, _callers_graph = build_cross_file_call_graph(index, dir_path)
-        resolved = _resolve_graph_key(name, callees_graph)
+        resolved = _resolve_graph_keys(name, callees_graph)
         entries = lookup_index_entries(index, name)
-        if resolved is None:
+        if not resolved:
             if not entries:
                 return json.dumps({"error": f"Symbol '{name}' not found in index"})
             files = {e.file for e in entries}
@@ -595,7 +592,7 @@ def codegraph_blast(
                 },
                 indent=2,
             )
-        radius = blast_radius(resolved, callees_graph, max_depth=max_depth)
+        radius = blast_radius(name, callees_graph, max_depth=max_depth)
         total = sum(len(names) for names in radius.values())
         files = {e.file for e in entries}
         return json.dumps(
@@ -761,9 +758,9 @@ def codegraph_impact(
         index = _get_or_build_index(directory)
         dir_path = Path(directory).resolve()
         _callees_graph, callers_graph = build_cross_file_call_graph(index, dir_path)
-        resolved = _resolve_graph_key(name, callers_graph)
+        resolved = _resolve_graph_keys(name, callers_graph)
         entries = lookup_index_entries(index, name)
-        if resolved is None:
+        if not resolved:
             if not entries:
                 return json.dumps({"error": f"Symbol '{name}' not found in index"})
             files = {e.file for e in entries}
@@ -777,7 +774,7 @@ def codegraph_impact(
                 },
                 indent=2,
             )
-        radius = impact_radius(resolved, callers_graph, max_depth=max_depth)
+        radius = impact_radius(name, callers_graph, max_depth=max_depth)
         total = sum(len(names) for names in radius.values())
         files = {e.file for e in entries}
         return json.dumps(
