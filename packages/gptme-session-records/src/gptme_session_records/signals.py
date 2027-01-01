@@ -2459,6 +2459,8 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                 if not search_id or search_id not in web_search_ids:
                     web_search_ids.add(search_id)
                     tool_calls["web_search"] = tool_calls.get("web_search", 0) + 1
+                    if payload.get("status") == "failed":
+                        error_count += 1
                     current_turn_has_tool = True
 
             elif payload_type == "function_call":
