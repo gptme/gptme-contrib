@@ -135,3 +135,13 @@ def test_remote_path_outside_the_temp_folder_is_real(temp: Path, outside: Path) 
     (temp / "link").symlink_to(outside)
     _git(repo, "remote", "add", "origin", str(temp / "link" / "origin.git"))
     assert IDENTITY in _run_hook(repo, temp).stdout
+
+
+def test_a_remote_that_is_a_worktree_belongs_to_its_repo(
+    temp: Path, outside: Path
+) -> None:
+    main, repo = _repo(outside / "main"), _repo(temp / "repo")
+    _git(main, "commit", "-q", "-m", "a")
+    _git(main, "worktree", "add", "-q", "-b", "side", str(temp / "side"))
+    _git(repo, "remote", "add", "origin", str(temp / "side"))
+    assert IDENTITY in _run_hook(repo, temp).stdout

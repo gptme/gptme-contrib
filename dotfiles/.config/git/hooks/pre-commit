@@ -124,7 +124,9 @@ _is_throwaway_repo() {
         _in_temp_folder "$url" || return 1
         # git runs hooks with GIT_DIR set, which would answer for this repo.
         # shellcheck disable=SC2046 # a list of variable names
-        urls="$(unset $(git rev-parse --local-env-vars) && cd "$url" && _remote_urls)" || return 1
+        urls="$(unset $(git rev-parse --local-env-vars) && cd "$url" &&
+            git_dir="$(git rev-parse --git-common-dir)" && _in_temp_folder "$git_dir" &&
+            _remote_urls)" || return 1
         [ -z "$urls" ] || return 1
     done <<< "$urls"
 }
