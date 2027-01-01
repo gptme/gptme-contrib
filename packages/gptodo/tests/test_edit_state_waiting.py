@@ -602,3 +602,23 @@ def test_a_gate_only_wait_has_a_history(tmp_path: Path, monkeypatch) -> None:
     assert metadata["waiting_spell_count"] == 1
     # What gptodo wrote must pass its own schema.
     assert validate_schema(path) == []
+
+
+@pytest.mark.parametrize(
+    "gate", ["{kind: pr, ref: 'o/r#1'}", "{kind: pr}"], ids=["valid", "no-ref"]
+)
+def test_parking_a_gated_task_keeps_a_given_date(tmp_path: Path, monkeypatch, gate: str) -> None:
+    """A date the user gives is never overwritten, and an invalid gate stamps nothing else."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    gated = ACTIVE_TASK.replace("state: active", f"state: active\ngate: {gate}")
+    (tasks_dir / "my-task.md").write_text(gated)
+    monkeypatch.chdir(tmp_path)
+
+    args = ["edit", "my-task", "--set", "state", "waiting", "--set", "waiting_since", "2026-12-05"]
+    result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 0, result.output
+    metadata = load_tasks(tasks_dir)[0].metadata
+    assert str(metadata["waiting_since"]) == "2026-12-05"
+    assert metadata.get("waiting_spell_count") == (1 if "ref" in gate else None)

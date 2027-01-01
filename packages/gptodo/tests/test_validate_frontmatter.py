@@ -218,6 +218,8 @@ def test_waiting_since_requires_waiting_for(tmp_path):
     [
         ("waiting", "{kind: pr, ref: 'o/r#1'}", True),
         ("waiting", "{kind: nonsense}", False),  # says nothing about the wait
+        ("waiting", "{kind: pr}", False),  # names no pull request
+        ("Waiting", "{kind: pr, ref: 'o/r#1'}", False),  # not a state gptodo knows
         ("todo", "{kind: pr, ref: 'o/r#1'}", False),
     ],
 )
