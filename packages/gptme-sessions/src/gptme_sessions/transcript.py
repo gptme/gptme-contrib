@@ -53,6 +53,8 @@ from .transcript_metadata import cc_session_metadata
 from .transcript_metadata import parse_session_end_block as parse_session_end_block
 from .transcript_metadata import extract_model as _extract_model
 from .transcript_source import (
+    codex_fork_boundary,
+    codex_ordinal,
     cc_origin,
     message_text,
     codex_source,
@@ -120,6 +122,9 @@ class NormalizedMessage:
     model : str | None
         Model the harness recorded for this assistant message. ``None`` means
         not recorded, not "same as the session's".
+    inherited : bool
+        True for a turn a forked Codex sub-agent copied from its parent. It is
+        context for what follows; the parent did it, at an earlier time.
     compaction : dict | None
         The context was compacted just before this message. Known keys only:
         ``trigger`` (the harness's word), ``tokens_before``, ``tokens_after``,
@@ -153,6 +158,7 @@ class NormalizedMessage:
     approval: dict | None = None
     mid_turn: bool = False
     reply_id: str | None = None
+    inherited: bool = False
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""
@@ -1043,8 +1049,12 @@ def _normalize_codex(
     last_total_usage: dict | None = None
     model_starts: list[tuple[int, object]] = []
     compactions: list[tuple[int, dict[str, Any]]] = []
+    boundary = codex_fork_boundary(msgs)
+    own_start = None if boundary > 0 else 0
 
     for record in msgs:
+        if own_start is None and codex_ordinal(record, boundary) >= boundary:
+            own_start = len(normalized)
         record = project_legacy_record(record)
         rec_type = record.get("type", "")
         ts = _ts_str(record_datetime(record.get("timestamp", "")))
@@ -1223,6 +1233,8 @@ def _normalize_codex(
 
     annotate_models(normalized, model_starts)
     annotate_compactions(normalized, compactions)
+    for message in normalized[:own_start]:
+        message.inherited = True
     return normalized
 
 

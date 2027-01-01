@@ -102,7 +102,8 @@ class IndexRecord(Protocol):
 # 19: retain the archived prefix when a pruned UUID session continues.
 # 20: refs of commands with a heredoc body, and no shell variable stored as a repo.
 # 21: turn_meta side table keeps _ranked_turns off the full-text turn_rows pages.
-INDEX_VERSION = 21
+# 22: a forked Codex sub-agent has no refs for what its parent did before the fork.
+INDEX_VERSION = 22
 # Add an entry to index_upgrade.UPGRADES with every bump.
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15

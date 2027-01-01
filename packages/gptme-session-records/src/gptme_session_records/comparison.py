@@ -14,6 +14,7 @@ from typing import Any
 
 from gptme_sessions.cc_usage import CCUsage
 from gptme_sessions.session_tree import _codex_rollout_linkage_detail
+from gptme_sessions.transcript_source import split_codex_fork
 
 from .cost import _price_usage
 from .record import SessionRecord
@@ -63,18 +64,13 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
     previous: dict[str, int] = {}
     previous_last: object = None
     inherited_model = None
-    if harness == "codex" and msgs and msgs[0].get("type") == "session_meta":
-        boundary = (msgs[0].get("payload") or {}).get("subagent_history_start_ordinal")
-        if isinstance(boundary, int) and not isinstance(boundary, bool) and boundary > 0:
-            inherited = [r for i, r in enumerate(msgs[1:], 1) if r.get("ordinal", i) < boundary]
+    if harness == "codex":
+        inherited, msgs = split_codex_fork(msgs)
+        if inherited:
             prior = extract_usage_codex(inherited)
             previous = {k: prior[k] for k in _TOKEN_KEYS if k in prior}
             # The last inherited turn_context still describes what follows it.
             inherited_model = prior.get("model")
-            msgs = [
-                msgs[0],
-                *(r for i, r in enumerate(msgs[1:], 1) if r.get("ordinal", i) >= boundary),
-            ]
     usage = extractor(msgs)
     if inherited_model and usage:
         usage.setdefault("model", inherited_model)
