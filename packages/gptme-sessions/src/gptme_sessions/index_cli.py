@@ -101,9 +101,10 @@ def chosen_kinds(kinds: tuple[str, ...]) -> tuple[str, ...] | None:
     "--launch-ledger",
     "launch_ledgers",
     multiple=True,
-    type=click.Path(dir_okay=False, path_type=Path),
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="A launch ledger written by 'gptme-sessions launch' (repeatable), for example one "
-    "copied from another host. Replaces this host's own ledger.",
+    "copied from another host. Replaces local and configured ledgers for this run only; "
+    "use 'launch_ledgers' in config.toml for persistent extra paths.",
 )
 @click.pass_context
 def index_command(

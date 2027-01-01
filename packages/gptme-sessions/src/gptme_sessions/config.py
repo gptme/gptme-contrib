@@ -54,6 +54,7 @@ class Config:
     # Configured directories that are not available now, such as an unmounted disk.
     missing: list[Path] = field(default_factory=list)
     behavior: BehaviorConfig = field(default_factory=BehaviorConfig)
+    launch_ledgers: list[Path] = field(default_factory=list)
 
 
 def config_path() -> Path:
@@ -86,7 +87,7 @@ def load_config() -> Config:
 
 def _parse(data: dict[str, Any], path: Path) -> Config:
     # A misspelled key would silently leave a host's sessions out.
-    if unknown := sorted(data.keys() - {"roots", "archives", "behavior"}):
+    if unknown := sorted(data.keys() - {"roots", "archives", "launch_ledgers", "behavior"}):
         raise ConfigError(f"{path}: unknown key {', '.join(unknown)}")
     config = Config(behavior=_behavior(data.get("behavior", {}), path))
     entries = data.get("roots", [])
@@ -121,6 +122,10 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
     for value in archives:
         directory = _directory(value, path)
         (config.archives if _is_dir(directory) else config.missing).append(directory)
+    ledgers = data.get("launch_ledgers", [])
+    if not isinstance(ledgers, list) or not all(isinstance(p, str) and p.strip() for p in ledgers):
+        raise ConfigError(f"{path}: launch_ledgers must be a list of file paths")
+    config.launch_ledgers.extend(_directory(value, path) for value in ledgers)
     return config
 
 
@@ -190,6 +195,11 @@ def _load_or_warn() -> Config:
 def configured_roots(harness: str) -> list[Path]:
     """Extra roots for *harness* that are available now."""
     return _load_or_warn().roots.get(harness, [])
+
+
+def configured_launch_ledgers() -> list[Path]:
+    """Extra launch ledgers, kept across index runs alongside the local ledger."""
+    return _load_or_warn().launch_ledgers
 
 
 def configured_hosts() -> dict[Path, str]:

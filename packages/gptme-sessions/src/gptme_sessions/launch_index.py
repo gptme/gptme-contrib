@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from . import discovery, lineage
-from .config import configured_hosts
+from .config import configured_hosts, configured_launch_ledgers
 from .launch import LAUNCH_SCHEMA_VERSION, default_ledger_path, read_launch_events
 
 logger = logging.getLogger(__name__)
@@ -183,6 +183,21 @@ def _event(
     return raw["event"], host, launch_id, identity, ts, end
 
 
+def ledger_paths(ledgers: Sequence[Path] | None) -> list[Path]:
+    """Validate named inputs before a build can change the index.
+
+    Only the implicit local ledger is optional: a host may never have launched
+    anything. Configured ledgers add to it; explicit paths replace both for this run.
+    """
+    paths = [
+        path.expanduser() for path in (configured_launch_ledgers() if ledgers is None else ledgers)
+    ]
+    for path in paths:
+        if not path.is_file():
+            raise OSError(f"launch ledger is not a file: {path}")
+    return [default_ledger_path(), *paths] if ledgers is None else paths
+
+
 def load_launches(ledgers: Iterable[Path]) -> LaunchLoad:
     """Read and fold the ledgers into one :class:`Launch` per ``(host, launch_id)``.
 
@@ -287,16 +302,6 @@ def reload(conn: sqlite3.Connection, ledgers: Iterable[Path]) -> LaunchLoad:
     return loaded
 
 
-def _matches(harness: str, wanted: str, session_id: str) -> bool:
-    """Whether an indexed ``session_id`` of *harness* is the verified id *wanted*."""
-    if session_id == wanted:
-        return True
-    if harness == "gptme":  # gptme prefixes a day to a name
-        return discovery._strip_date_prefix(session_id) == wanted
-    # A Codex session id ends with its thread id.
-    return harness == "codex" and len(wanted) == 36 and session_id.endswith(wanted)
-
-
 def link(conn: sqlite3.Connection) -> None:
     """Set each launch's transcript and state, and the launch parent of that session.
 
@@ -305,11 +310,20 @@ def link(conn: sqlite3.Connection) -> None:
     harness and the verified child id only; time and directory are never used, so two
     launches in parallel cannot be swapped. A match that is not unique stays unlinked.
     """
-    by_harness: dict[str, list[tuple[int, str, str | None, bool]]] = defaultdict(list)
-    for key, sid, harness, host, parent_reason in conn.execute(
-        "SELECT key, session_id, harness, host, parent_reason FROM sessions"
+    by_identity: dict[tuple[str, str | None, str], set[int]] = defaultdict(set)
+    codex_threads: dict[str, set[str]] = defaultdict(set)
+    for key, sid, harness, host in conn.execute(
+        "SELECT key, session_id, harness, host FROM sessions"
     ):
-        by_harness[harness].append((key, sid, host, parent_reason is None))
+        aliases = {sid}
+        if harness == "gptme":  # gptme prefixes a day to a name
+            aliases.add(discovery._strip_date_prefix(sid))
+        elif harness == "codex":
+            codex_threads[sid[-36:]].add(sid)
+            if len(sid) >= 36:
+                aliases.add(sid[-36:])
+        for alias in aliases:
+            by_identity[harness, host, alias].add(key)
     remote = set(configured_hosts().values()) - {lineage.host_name()}
 
     rows = conn.execute(
@@ -321,11 +335,7 @@ def link(conn: sqlite3.Connection) -> None:
     for host, lid, c_harness, c_sid, harness, child_sid, persistence_off, ended, status in rows:
         found: set[int] = set()
         if status != "failed" and not persistence_off and harness and child_sid:
-            found = {
-                key
-                for key, sid, session_host, _ in by_harness.get(harness, ())
-                if session_host == host and _matches(harness, child_sid, sid)
-            }
+            found = by_identity.get((harness, host, child_sid), set())
         child_key = next(iter(found)) if len(found) == 1 else None
         ambiguous = len(found) > 1
         if child_key is not None:
@@ -351,9 +361,6 @@ def link(conn: sqlite3.Connection) -> None:
         "UPDATE launches SET state = ?, child_key = ? WHERE host = ? AND launch_id = ?", states
     )
 
-    codex_threads = defaultdict(set)
-    for _key, sid, _host, _free in by_harness.get("codex", ()):
-        codex_threads[sid[-36:]].add(sid)
     updates = []
     for child_key, callers in children.items():
         # Two launches that name this session with different callers: no parent.

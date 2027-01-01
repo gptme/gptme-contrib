@@ -648,10 +648,18 @@ child's session id, whether persistence was off, and how it ended. It never has 
 the prompt or the environment. Mail, issue assignments and quoted commands are not launches: only
 the wrapper writes a row.
 
-`gptme-sessions index` loads the ledger into the `launches` table (`--launch-ledger PATH`,
-repeatable, loads those files instead, for ledgers copied from other hosts). A launch is never a
-session. Each build works the rest out again from the ledgers and the sessions it holds, so a
-transcript and its launch can arrive in either order and a rebuild gives the same rows:
+`gptme-sessions index` loads the local ledger and any `launch_ledgers` listed in
+[config.toml](#extra-roots-configtoml) into the `launches` table. Use that config list for ledgers
+copied from other hosts that should be read on every incremental run and rebuild.
+`--launch-ledger PATH` (repeatable) replaces both the local and configured ledgers **for that run
+only**, like `--root`; it does not save the paths or retain launches absent from those inputs.
+An explicitly named or configured ledger must exist: a missing one stops the build before the
+index changes. Only the implicit local ledger may be absent quietly, on a host that has not
+used the launcher.
+
+A launch is never a session. Each build works the rest out again from the ledgers and the
+sessions it holds, so a transcript and its launch can arrive in either order and a rebuild
+with the same inputs gives the same rows:
 
 - A transcript is linked only when exactly one session on the launch's host has the harness and
   the child id that the launcher recorded. Time and directory are never used, so two launches in
@@ -931,6 +939,9 @@ another file):
 ```toml
 # Directories of sealed bundles, as with `index --archive`.
 archives = ["~/agent-archive/sealed/laptop"]
+
+# Read on every index run, in addition to this host's local launch ledger.
+launch_ledgers = ["~/agent-archive/raw/laptop/launches.jsonl"]
 
 # Scanned in addition to this host's default location. Each path is the directory that holds the
 # sessions, not a parent of it. No globs.

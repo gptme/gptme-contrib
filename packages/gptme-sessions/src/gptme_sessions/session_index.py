@@ -951,6 +951,10 @@ def build_index(
     whose archived prefix stays.
     """
     began = time.monotonic()
+    try:
+        launch_ledgers = launch_index.ledger_paths(launch_ledgers)
+    except OSError as exc:
+        raise SessionIndexError(str(exc)) from exc
     # Use the same target for validation, locking, deletion and creation.
     path = (path or default_index_path()).resolve()
     _check_location(path)

@@ -539,3 +539,131 @@ def test_remote_launch_is_pending_until_its_root_delivers_the_transcript(
         f"SELECT host, parent_session_id, parent_reason FROM sessions WHERE session_id = '{CHILD}'"
     )
     assert _rows(query) == [("far", PARENT, "launch")]
+
+
+@pytest.mark.parametrize("options", [(), ("--rebuild",)])
+@pytest.mark.parametrize("entrypoint", ["cli", "library"])
+def test_missing_explicit_ledger_does_not_change_index(
+    home: Path, options: tuple[str, ...], entrypoint: str
+) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    before = _digest()
+    missing = home / "far" / "launchs.jsonl"
+    if entrypoint == "cli":
+        result = _cli(home, "index", "--launch-ledger", str(missing), *options)
+        assert result.exit_code != 0, result.output
+        assert str(missing) in result.output
+    else:
+        with pytest.raises(session_index.SessionIndexError, match="launch ledger"):
+            session_index.build_index(launch_ledgers=[missing], rebuild=bool(options))
+    assert _digest() == before
+    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(PARENT, "launch")]
+
+
+def test_configured_ledgers_survive_plain_index_and_rebuild(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claude = _stub(home / "bin", "claude")
+    _launch(home, claude, "-p", "x", "--session-id", CHILD)
+    remote = home / "far.jsonl"
+    assert (
+        run_launch(
+            [claude, "-p", "x", "--session-id", OTHER],
+            ledger_path=remote,
+            host="far",
+            env={"CLAUDE_CODE_SESSION_ID": PARENT},
+        )
+        == 0
+    )
+    _claude(home / "claude" / "projects", CHILD)
+    remote_root = home / "remote-projects"
+    _claude(remote_root, OTHER)
+    config = home / "config.toml"
+    config.write_text(
+        f'launch_ledgers = ["{remote}"]\n'
+        f'[[roots]]\nharness = "claude-code"\npath = "{remote_root}"\nhost = "far"\n'
+    )
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    _index(home)
+    before = _digest()
+    for options in ((), ("--rebuild",)):
+        _index(home, *options)
+        assert _digest() == before
+        assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [
+            (PARENT, "launch"),
+            (PARENT, "launch"),
+        ]
+        assert len(_launches(home)) == 2
+    # The existing explicit override remains scoped to this run, like --root.
+    _index(home, "--launch-ledger", str(remote))
+    assert [r["child_session_id"] for r in _launches(home)] == [OTHER]
+    _index(home)
+    assert _digest() == before
+    for options in ((), ("--rebuild",)):
+        remote.rename(home / "unmounted.jsonl")
+        result = _cli(home, "index", *options)
+        assert result.exit_code != 0 and "launch ledger" in result.output
+        assert _digest() == before
+        (home / "unmounted.jsonl").rename(remote)
+
+
+@pytest.mark.parametrize("value", ['"/some/file"', "[1]", '["relative.jsonl"]'])
+def test_invalid_configured_ledger_is_an_error(home: Path, value: str) -> None:
+    (home / "no-config.toml").write_text(f"launch_ledgers = {value}\n")
+    result = _cli(home, "index")
+    assert result.exit_code != 0
+    assert "launch_ledgers" in result.output or "absolute path" in result.output
+
+
+def test_linking_work_scales_with_sessions_plus_launches(home: Path) -> None:
+    """Count Python calls, not elapsed time, through a real incremental index run."""
+    import cProfile
+    import pstats
+
+    claude = _stub(home / "bin", "claude")
+    count = 128
+    for i in range(count):
+        sid = f"{i:08x}-2222-4222-8222-222222222222"
+        _claude(home / "claude" / "projects", sid)
+        _launch(home, claude, "-p", "x", "--session-id", sid)
+    _index(home)
+    profiler = cProfile.Profile()
+    with profiler:
+        stats = _index(home)
+    assert stats["indexed"] == 0 and stats["launches"] == count
+    assert {r["state"] for r in _launches(home)} == {"linked"}
+    # Include comprehensions as well as helpers: each launch must not visit every session.
+    calls = sum(
+        values[1]
+        for (filename, _, _), values in pstats.Stats(profiler).stats.items()
+        if filename == launch_index.__file__
+    )
+    assert calls < 50 * count, f"{calls} launch-index calls for {count} sessions and launches"
+
+
+@pytest.mark.parametrize(
+    "names",
+    [("named-child",), ("2026-03-01-named-child",), ("named-child", "2026-03-01-named-child")],
+)
+def test_gptme_lookup_keeps_exact_and_date_stripped_matches(
+    home: Path, names: tuple[str, ...]
+) -> None:
+    _launch(home, _stub(home / "bin", "gptme"), "--name", "named-child")
+    for name in names:
+        _write(
+            home / "gptme" / name / "conversation.jsonl",
+            {"role": "user", "content": "child text", "timestamp": STAMP},
+        )
+    for options in ((), (), ("--rebuild",)):
+        _index(home, *options)
+        [launch] = _launches(home)
+        if len(names) == 1:
+            assert (launch["state"], launch["transcript_session_id"]) == ("linked", names[0])
+            assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [
+                (PARENT, "launch")
+            ]
+        else:
+            assert (launch["state"], launch["transcript_session_id"]) == ("ambiguous", None)
+            assert _rows("SELECT count(*) FROM sessions WHERE parent_reason = 'launch'") == [(0,)]
