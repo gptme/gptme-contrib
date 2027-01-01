@@ -1006,13 +1006,41 @@ def test_main_parse_json_reports_missing_grammar(monkeypatch, tmp_path: Path, ca
         ["gptme-codegraph", str(f), "parse", "--json"],
     )
 
-    main()
+    with pytest.raises(SystemExit) as exc:
+        main()
 
+    assert exc.value.code == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["file"] == str(f)
     assert payload["language"] == "rust"
     assert payload["code"] == "missing-grammar"
     assert "tree_sitter_rust" in payload["message"]
+
+
+@pytest.mark.parametrize(
+    "command", [["parse"], ["callers", "greet"], ["search", "greet"]]
+)
+def test_a_lookup_without_the_grammar_fails_and_says_why(
+    monkeypatch, tmp_path: Path, command: list[str]
+):
+    """An unread file is no answer about its code: "no callers" would be a lie."""
+    f = tmp_path / "lib.rs"
+    f.write_text("pub fn greet() {}\n")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    original = core_module._load_language
+    monkeypatch.setattr(
+        core_module,
+        "_load_language",
+        lambda name: None if name == "rust" else original(name),
+    )
+    monkeypatch.setattr(sys, "argv", ["gptme-codegraph", str(f), *command])
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    # A string code is printed to stderr, and the process exits 1.
+    assert "tree_sitter_rust" in str(exc.value.code)
 
 
 def test_build_repo_map_reports_missing_grammar(monkeypatch, tmp_path: Path):
