@@ -514,21 +514,16 @@ def effective(task_id: str):
     tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         console.print("[red]No tasks found[/]")
-        return
+        sys.exit(1)
 
     # Build task dictionary
     all_tasks: Dict[str, TaskInfo] = {t.name: t for t in tasks}
 
-    # Find requested task
-    task = None
-    for t in tasks:
-        if t.name == task_id or task_id in str(t.path):
-            task = t
-            break
-
-    if not task:
-        console.print(f"[red]Task not found: {task_id}[/]")
-        return
+    try:
+        (task,) = resolve_tasks([task_id], tasks, tasks_dir)
+    except ValueError as e:
+        console.print(f"[red]{_plain(e)}[/]")
+        sys.exit(1)
 
     # Load issue cache if available
     cache_path = get_cache_path(repo_root)
@@ -540,7 +535,7 @@ def effective(task_id: str):
 
     # Display results
     console.print(f"\n[bold]Task:[/] {task.name}")
-    console.print(f"[bold]File:[/] {task.path}")
+    console.print(f"[bold]File:[/] {_plain(task.path)}", soft_wrap=True)
 
     # Style the states - STATE_STYLES returns (style, emoji) tuples
     actual_style_tuple = STATE_STYLES.get(task.state or "unknown")
