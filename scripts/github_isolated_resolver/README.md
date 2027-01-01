@@ -150,5 +150,7 @@ non-member account.
 - Files with CRLF line endings (or any CR or NUL byte in the changed lines or
   their context) cannot be changed. The generate job refuses such a patch and
   names the file.
-- Visible prompt injection is not prevented. The boundary is authority, not
-  text filtering.
+- Prompt injection is not prevented. The boundary is authority, not text
+  filtering. The agent gets the issue's raw title and body, including text
+  GitHub does not show, such as HTML comments. Before you start a run on
+  someone else's issue, read its source (**Quote reply** or the API shows it).
