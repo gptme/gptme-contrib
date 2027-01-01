@@ -1,0 +1,55 @@
+"""agentboard msg keeps out of a messages/ directory that gptmail owns."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from gptme_forum.cli import cli
+
+MAIL = "---\nfrom: erbot\nto: bob\nsubject: gptmail-mail\n---\nx\n"
+
+
+def _run(root: Path, *args: str) -> str:
+    result = CliRunner().invoke(cli, ["--forum-dir", str(root), "msg", *args])
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def _send(root: Path, subject: str) -> None:
+    _run(root, "send", "alice", subject, "body", "--author", "bob")
+
+
+@pytest.mark.parametrize("folder", ["inbox", "outbox"])
+def test_messages_stay_out_of_a_gptmail_mailbox(tmp_path: Path, folder: str) -> None:
+    mail = tmp_path / "messages" / folder / "1.md"
+    mail.parent.mkdir(parents=True)
+    mail.write_text(MAIL, encoding="utf-8")
+
+    _send(tmp_path, "forum-msg")
+
+    assert [p for p in (tmp_path / "messages").rglob("*.md")] == [mail]
+    assert len(list((tmp_path / "forum" / "direct").rglob("*.md"))) == 1
+    listed = _run(tmp_path, "list")
+    assert "forum-msg" in listed and "gptmail-mail" not in listed
+
+
+def test_earlier_messages_stay_visible_when_gptmail_moves_in(tmp_path: Path) -> None:
+    _send(tmp_path, "before")
+    for folder in ("inbox", "archive"):
+        mail = tmp_path / "messages" / folder / "1.md"
+        mail.parent.mkdir(parents=True)
+        mail.write_text(MAIL, encoding="utf-8")
+    _send(tmp_path, "after")
+
+    listed = _run(tmp_path, "list")
+    assert "before" in listed and "after" in listed
+    assert "gptmail-mail" not in listed
+
+
+def test_other_folders_still_listed_without_gptmail(tmp_path: Path) -> None:
+    note = tmp_path / "messages" / "thread" / "1.md"
+    note.parent.mkdir(parents=True)
+    note.write_text(MAIL.replace("gptmail-mail", "plain"), encoding="utf-8")
+    assert "plain" in _run(tmp_path, "list")

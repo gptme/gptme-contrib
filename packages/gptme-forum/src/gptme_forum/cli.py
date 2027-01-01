@@ -525,15 +525,21 @@ def msg() -> None:
     """Direct agent-to-agent messages (file-based, git-native)."""
 
 
+def _is_gptmail_mailbox(msg_root: Path) -> bool:
+    """Whether gptmail, which has its own layout, keeps its mail in ``msg_root``."""
+    return any((msg_root / name).is_dir() for name in ("inbox", "outbox"))
+
+
 def _msg_dir(forum: Forum) -> Path:
     """Direct messages live adjacent to forum/, in messages/ or direct/."""
     # Prefer existing messages/ directory at repo root
-    root = forum.root.parent
-    msg_root = root / "messages"
-    for candidate in [root / "messages", forum.root / "direct"]:
-        if candidate.exists():
-            msg_root = candidate
-            break
+    messages, direct = forum.root.parent / "messages", forum.root / "direct"
+    msg_root = messages if messages.exists() or not direct.exists() else direct
+    # Stay out of gptmail's mailbox, unless our own day folders are there already.
+    if _is_gptmail_mailbox(messages) and not any(
+        _DAY_RE.fullmatch(d.name) for d in messages.iterdir()
+    ):
+        msg_root = direct
     require_no_link(forum.root)
     require_no_link(msg_root)
     return msg_root
@@ -554,7 +560,8 @@ def msg_send(
 ) -> None:
     """Send a direct message to TO_AGENT.
 
-    Writes to messages/YYYY-MM-DD/from-AUTHOR-to-TO_AGENT.md.
+    Writes to messages/YYYY-MM-DD/from-AUTHOR-to-TO_AGENT.md, or below
+    forum/direct/ when messages/ is a gptmail mailbox.
 
     Example:\n
         agentboard msg send alice "Quick update" "Fixed the CI, @alice you're unblocked."
@@ -711,7 +718,11 @@ def msg_list(
         return wanted.casefold() in (n.casefold() for n in names(value))
 
     messages: list[tuple[Path, dict]] = []
+    shared_with_gptmail = _is_gptmail_mailbox(msg_root)
     for f in msg_root.rglob("*.md"):
+        folders = f.relative_to(msg_root).parts[:-1]
+        if shared_with_gptmail and folders and not _DAY_RE.fullmatch(folders[0]):
+            continue
         if not stays_inside(f, msg_root):
             click.echo(f"skipping message outside the message folder: {f}", err=True)
             continue
