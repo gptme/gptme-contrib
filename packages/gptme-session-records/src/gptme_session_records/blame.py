@@ -882,15 +882,18 @@ def _record_archive(primary: Path) -> Path | None:
 def _default_records(*roots: Path | None) -> Path:
     """First session-records file found in ``roots`` or the repos they are submodules of.
 
-    When no primary exists, anchor on the nearest directory that holds rotated
-    records (``session-records-archive-*.jsonl``). ``load_windows`` only sees
-    those siblings if the path points at their directory. A relative fallback
-    would look under the caller's cwd, and anchoring on a submodule would miss
-    an archive that lives in the repo that contains it.
+    Roots are tried in order, so the caller's repo wins over the file's repo. In
+    one root and the repos that contain it, a primary file beats a directory that
+    holds only rotated records (``session-records-archive-*.jsonl``). For such a
+    directory the primary path is returned as the anchor: ``load_windows`` only
+    sees those siblings if the path points at their directory. A relative
+    fallback would look under the caller's cwd, and anchoring on a submodule
+    would miss an archive that lives in the repo that contains it.
     """
     first: Path | None = None
-    with_archives: Path | None = None
-    for root in roots:
+    for start in roots:
+        with_archives: Path | None = None
+        root = start
         while root is not None:
             if first is None:
                 first = root
@@ -901,8 +904,8 @@ def _default_records(*roots: Path | None) -> Path:
                 with_archives = primary
             parent = _run(["git", "rev-parse", "--show-superproject-working-tree"], cwd=root)
             root = Path(parent) if parent else None
-    if with_archives is not None:
-        return with_archives
+        if with_archives is not None:
+            return with_archives
     if first is not None:
         return first / DEFAULT_RECORDS
     return DEFAULT_RECORDS
@@ -938,7 +941,18 @@ def _commits_for_file(
                 if form not in candidates:
                     candidates.append(form)
 
-    in_repo = [(c, root) for c in candidates if (root := _repo_root(c)) is not None]
+    in_repo: list[tuple[Path, Path]] = []
+    for c in candidates:
+        root = _repo_root(c)
+        if root is None:
+            continue
+        if c == root:
+            # A submodule (or nested repo) named as a whole: the repo that
+            # contains it records which commit it points at, so ask that first.
+            outer = _repo_root(c.parent)
+            if outer is not None:
+                in_repo.append((c, outer))
+        in_repo.append((c, root))
     if not in_repo:
         raise RuntimeError(f"{path} is not inside a git repository")
     for abs_path, root in in_repo:

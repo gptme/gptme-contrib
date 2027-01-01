@@ -1233,3 +1233,32 @@ def test_blame_reads_superproject_archive_from_a_submodule(brain: Path, monkeypa
     result = blame("src/lib.py")
     assert [a.session_id for a in result.attributions] == ["sess-lib"]
     assert result.attributions[0].category == "code"
+
+
+def test_blame_records_of_the_callers_repo_win_over_the_files_repo(brain: Path, monkeypatch):
+    """Rotated records in the caller's repo beat a primary file in the file's repo.
+
+    The category is the marker: the caller's archive says ``code`` and the
+    submodule's own primary says ``other`` for the same session.
+    """
+    _rotate_records_to_archive(brain)
+    own = brain / "shared/state/sessions/session-records.jsonl"
+    own.parent.mkdir(parents=True)
+    record = {"timestamp": "2026-06-01T10:30:00+00:00", "duration_seconds": 60}
+    own.write_text(json.dumps({**record, "session_id": "sess-lib", "category": "other"}) + "\n")
+    monkeypatch.chdir(brain)
+    result = blame("shared/src/lib.py")
+    assert [a.session_id for a in result.attributions] == ["sess-lib"]
+    assert result.attributions[0].category == "code"
+
+
+@pytest.mark.parametrize(
+    "cwd,path", [(".", "shared"), ("scripts", "../shared"), ("..", "brain/shared")]
+)
+def test_blame_a_submodule_as_a_whole_lists_the_commits_that_moved_it(
+    brain: Path, monkeypatch, cwd: str, path: str
+):
+    """``blame shared`` asks the containing repo, which recorded the pointer, not the upstream."""
+    monkeypatch.chdir(brain / cwd)
+    result = blame(path)
+    assert [a.subject for a in result.attributions] == ["chore: add shared"]
