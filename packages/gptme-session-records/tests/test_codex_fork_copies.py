@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
 from gptme_session_records.signals import extract_signals_codex
 from gptme_sessions.github_refs import extract_transcript_refs
 from gptme_sessions.session_index import build_index
@@ -103,8 +104,9 @@ def test_rows_without_an_ordinal_are_counted_by_position(tmp_path: Path) -> None
     assert [r.number for r in extract_transcript_refs(transcript)] == [6]
 
 
-def test_late_usage_of_a_copied_reply_does_not_move_the_line(tmp_path: Path) -> None:
-    """Hidden reasoning gets its usage message only at the next token count."""
+@pytest.mark.parametrize("hidden", [True, False])
+def test_usage_after_the_line_does_not_reach_a_copied_reply(tmp_path: Path, hidden: bool) -> None:
+    """A reply, or hidden reasoning, normally gets its usage at the next token count."""
     reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "x"}
     usage = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
     count = {
@@ -112,7 +114,7 @@ def test_late_usage_of_a_copied_reply_does_not_move_the_line(tmp_path: Path) -> 
         "info": {"last_token_usage": usage, "total_token_usage": usage},
     }
     call_1, result_1, call_2, result_2 = PARENT_WORK
-    copied = [call_1, call_2, result_1, reasoning, result_2]
+    copied = [call_1, call_2, result_1, *([reasoning] if hidden else []), result_2]
     rows = rollout(
         {
             "id": CHILD,
@@ -125,6 +127,7 @@ def test_late_usage_of_a_copied_reply_does_not_move_the_line(tmp_path: Path) -> 
     rows[len(copied) + 1]["type"] = "event_msg"
     transcript = read_transcript(write(tmp_path, CHILD, rows))
     assert [turn.inherited for turn in transcript.turns] == [True] * 4 + [False] * 4
+    assert [m for m in transcript.messages if m.inherited and m.usage] == []
 
 
 def test_rollout_without_a_boundary_is_all_its_own(tmp_path: Path) -> None:

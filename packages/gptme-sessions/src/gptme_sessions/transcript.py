@@ -1055,9 +1055,11 @@ def _normalize_codex(
     for index, record in enumerate(msgs):
         if copying and index and codex_ordinal(record, index) >= boundary:
             copying = False
-            # Mark them now: a later record can still insert a message before these.
             for message in normalized:
                 message.inherited = True
+            # Usage from here on is the fork's, so no copied reply may still wait for it.
+            pending_assistant_idx = pending_hidden_reasoning = None
+            reply_ended = False
         record = project_legacy_record(record)
         rec_type = record.get("type", "")
         ts = _ts_str(record_datetime(record.get("timestamp", "")))
