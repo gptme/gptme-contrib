@@ -473,6 +473,18 @@ def test_iter_source_files_descends_into_submodule(tmp_path):
     assert "libs/mod/new.py" in listed, listed
 
 
+def test_iter_source_files_skips_a_submodule_that_was_never_fetched(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    (repo / "app.py").write_text("def app():\n    pass\n")
+    _git(repo, "add", ".")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},libs/mod")
+    _commit(repo)
+    (repo / "libs" / "mod").mkdir(parents=True)  # what a plain clone leaves
+
+    listed = {p.relative_to(repo).as_posix() for p in core._iter_source_files(repo)}
+    assert listed == {"app.py"}
+
+
 def test_non_utf8_subdirectory_prefix_does_not_raise(tmp_path, monkeypatch):
     # ``git rev-parse --show-prefix`` prints the raw bytes of the prefix, so a
     # strict text decode raised UnicodeDecodeError for a non-UTF-8 directory
