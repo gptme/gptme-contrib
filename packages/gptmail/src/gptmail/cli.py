@@ -26,7 +26,13 @@ import click
 
 from gptmail.communication_utils.state.tracking import MessageState
 from gptmail.dedup import _strip_send_audit
-from gptmail.lib import AgentEmail, MsmtpUnavailableError, ReplyStateError, UnrepliedEmail
+from gptmail.lib import (
+    AgentEmail,
+    MailboxSetupError,
+    MsmtpUnavailableError,
+    ReplyStateError,
+    UnrepliedEmail,
+)
 from gptmail.message_ids import bare_message_id
 
 
@@ -50,6 +56,32 @@ def get_workspace_dir(*, quiet: bool = False) -> Path:
             stderr=subprocess.DEVNULL if quiet else None,
         ).strip()
     )
+
+
+class _SetupError(click.ClickException):
+    """gptmail can't start here. Exit 2, because 1 means "mail found" to some callers."""
+
+    exit_code = 2
+
+
+def _require_workspace_dir() -> Path:
+    try:
+        return get_workspace_dir()
+    except subprocess.CalledProcessError as e:
+        raise _SetupError(
+            "gptmail works on the email/ folder of a git repository. Run it inside your workspace."
+        ) from e
+    except FileNotFoundError as e:
+        raise _SetupError("git was not found in PATH; gptmail needs it.") from e
+
+
+def _open_mailbox() -> AgentEmail:
+    """The current workspace's mailbox, or a readable error when it isn't set up."""
+    workspace_dir = _require_workspace_dir()
+    try:
+        return AgentEmail(workspace_dir)
+    except MailboxSetupError as e:
+        raise _SetupError(str(e)) from e
 
 
 @contextmanager
@@ -283,8 +315,7 @@ def compose(
     (ARG_MAX) if passed as an argument.
     Use --from to specify a custom sender address.
     """
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     # Read content from stdin when passed "-" (avoids ARG_MAX for large bodies)
     if content == "-":
@@ -310,8 +341,7 @@ def compose(
 )
 def send(message_id: str, force: bool) -> None:
     """Send draft email."""
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
     try:
         _value_errors_as_cli_errors(email.send, message_id, force=force)
     except MsmtpUnavailableError as exc:
@@ -338,8 +368,7 @@ def send(message_id: str, force: bool) -> None:
 )
 def list_cmd(folder: str, limit: int) -> None:
     """List messages in folder (default: inbox), newest LIMIT in date order."""
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     messages = email.list_messages(folder)
     if not messages:
@@ -376,8 +405,7 @@ def list_cmd(folder: str, limit: int) -> None:
 )
 def read(message_id: str, thread: bool = False, thread_only: bool = False) -> None:
     """Read message, optionally with full conversation thread."""
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     if thread_only:
         # Show just the thread structure
@@ -427,8 +455,7 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
     If CONTENT is not provided, opens an editor to compose the reply.
     Use --from to specify a custom sender address.
     """
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     # Get original message details
     original = _value_errors_as_cli_errors(email.read_message, message_id)
@@ -554,8 +581,7 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
 @click.argument("message_id")
 def archive(message_id: str) -> None:
     """Archive message."""
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
     email.archive(message_id)
 
 
@@ -565,8 +591,7 @@ def archive(message_id: str) -> None:
 @click.option("--stats", is_flag=True, help="Show thread statistics")
 def thread(message_id: str, structure: bool = False, stats: bool = False) -> None:
     """Show conversation thread for a message."""
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     thread_messages = email.get_thread_messages(message_id)
     if not thread_messages:
@@ -646,8 +671,7 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
 @click.option("--reason", default="no reply needed", help="Reason for not replying")
 def mark_no_reply(message_id: str, reason: str) -> None:
     """Mark email as processed but no reply needed."""
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
     email._mark_no_reply_needed(message_id, reason)
     click.echo(f"Marked {message_id} as no reply needed: {reason}")
 
@@ -661,8 +685,7 @@ def mark_no_reply(message_id: str, reason: str) -> None:
 )
 def list_completed(status: str) -> None:
     """List completed emails (replied or marked as no reply needed)."""
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     # Completion state lives in the conversation tracker, not a flat file.
     # Map tracker MessageState -> the display schema used below.
@@ -726,8 +749,7 @@ def sync_maildir(folder: str) -> None:
     If folder is 'all', syncs inbox and sent folders.
     Currently only supports syncing from maildir to markdown.
     """
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     folders = ["inbox", "sent"] if folder == "all" else [folder]
 
@@ -753,10 +775,9 @@ def sync_maildir(folder: str) -> None:
 def check_unreplied(folders: tuple[str, ...] | None) -> None:
     """Check for unreplied emails from allowlisted senders.
 
-    Exit codes: 0 = none, 1 = unreplied emails found, 2 = reply state unreadable.
+    Exit codes: 0 = none, 1 = unreplied emails found, 2 = the check could not run.
     """
-    workspace_dir = get_workspace_dir()
-    agent = AgentEmail(workspace_dir)
+    agent = _open_mailbox()
 
     # Convert tuple to list, or None if empty
     folders_list = list(folders) if folders else None
@@ -793,8 +814,7 @@ def check_unreplied(folders: tuple[str, ...] | None) -> None:
 )
 def process_unreplied(dry_run: bool, folders: tuple[str, ...] | None) -> None:
     """Process unreplied emails with gptme (same as watcher but on-demand)."""
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     # Convert tuple to list, or None if empty (uses library default)
     folders_list = list(folders) if folders else None
@@ -825,7 +845,7 @@ def process_unreplied(dry_run: bool, folders: tuple[str, ...] | None) -> None:
         try:
             result = subprocess.run(
                 gptme_cmd,
-                cwd=workspace_dir,
+                cwd=email.workspace,
                 capture_output=True,
                 text=True,
                 timeout=300,
@@ -854,8 +874,7 @@ def process_unreplied(dry_run: bool, folders: tuple[str, ...] | None) -> None:
 @click.argument("message_id")
 def check_completion_status(message_id: str) -> None:
     """Check if a specific message ID is marked as completed."""
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     # Show various formats to help debug
     normalized_id = bare_message_id(message_id)
@@ -897,8 +916,7 @@ def export_maildir(folder: str, dest_maildir: str) -> None:
         gptmail export-maildir inbox ~/test-maildir
         gptmail export-maildir all ~/test-maildir
     """
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     dest_path = Path(dest_maildir)
     folders = ["inbox", "sent", "drafts", "archive"] if folder == "all" else [folder]
@@ -930,8 +948,7 @@ def import_maildir(source_maildir: str, folder: str) -> None:
         gptmail import-maildir ~/test-maildir inbox
         gptmail import-maildir ~/test-maildir all
     """
-    workspace_dir = get_workspace_dir()
-    email = AgentEmail(workspace_dir)
+    email = _open_mailbox()
 
     source_path = Path(source_maildir)
     if not source_path.exists():
@@ -972,8 +989,7 @@ def check_complexity(threshold: float, mark_complex: bool) -> None:
     from email.parser import Parser
     from email.policy import default as email_policy
 
-    workspace_dir = get_workspace_dir()
-    agent = AgentEmail(workspace_dir)
+    agent = _open_mailbox()
 
     # Inline complexity detection
     SENSITIVE_KEYWORDS = {
@@ -1142,7 +1158,7 @@ def forward_untrusted_cmd(
     from gptmail.forward_untrusted import forward_untrusted
 
     code = forward_untrusted(
-        get_workspace_dir(),
+        _require_workspace_dir(),
         forward_to=forward_to,
         ledger=ledger,
         max_age_days=None if all_ages else max_age_days,

@@ -590,6 +590,10 @@ def _part_text(part: EmailMessage) -> str:
         return str(payload or "")
 
 
+class MailboxSetupError(RuntimeError, ValueError):
+    """The workspace isn't set up for email: no address, or folders are missing."""
+
+
 class MsmtpUnavailableError(RuntimeError):
     """msmtp is missing or does not run, so no mail can be sent."""
 
@@ -766,8 +770,9 @@ class AgentEmail:
         # Ensure own_email is always a string - require AGENT_EMAIL env var if not provided
         self.own_email: str = own_email if own_email is not None else os.getenv("AGENT_EMAIL", "")
         if not self.own_email:
-            raise ValueError(
-                "own_email must be provided or AGENT_EMAIL environment variable must be set"
+            raise MailboxSetupError(
+                "The agent's email address is not set. Set AGENT_EMAIL in the environment or in "
+                "the workspace's .env file (in Python, own_email works too)."
             )
         aliases = [
             _ascii_lower(alias.strip())
@@ -821,14 +826,16 @@ class AgentEmail:
         """Ensure email directory structure exists.
 
         Raises:
-            RuntimeError: If required directories (inbox, sent, archive, drafts, filters) are missing.
+            MailboxSetupError: If required directories (inbox, sent, archive, drafts, filters) are missing.
         """
         # Main folders for markdown messages
         required_dirs = ["inbox", "sent", "archive", "drafts", "filters"]
-        for dir_name in required_dirs:
-            dir_path = self.email_dir / dir_name
-            if not dir_path.exists():
-                raise RuntimeError(f"Required directory missing: {dir_path}")
+        missing = [name for name in required_dirs if not (self.email_dir / name).exists()]
+        if missing:
+            raise MailboxSetupError(
+                f"Required folders are missing in {self.email_dir}: {', '.join(missing)}. "
+                "Create them with mkdir -p."
+            )
 
     def _ensure_processed_state(self) -> None:
         """Ensure processed state file exists (tracker handles reply state)."""
