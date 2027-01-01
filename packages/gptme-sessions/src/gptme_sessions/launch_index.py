@@ -13,7 +13,6 @@ the same answer as an incremental run.
 
 from __future__ import annotations
 
-import logging
 import re
 import sqlite3
 from collections import defaultdict
@@ -26,8 +25,6 @@ from typing import Any
 from . import discovery, lineage
 from .config import configured_hosts, configured_launch_ledgers
 from .launch import LAUNCH_SCHEMA_VERSION, default_ledger_path, read_launch_events
-
-logger = logging.getLogger(__name__)
 
 LAUNCH_REASON = "launch"  # ``sessions.parent_reason`` of a session whose parent is a launch caller
 
@@ -198,7 +195,13 @@ def ledger_paths(ledgers: Sequence[Path] | None) -> list[Path]:
     return [default_ledger_path(), *paths] if ledgers is None else paths
 
 
-def load_launches(ledgers: Iterable[Path]) -> LaunchLoad:
+def prepare(ledgers: Sequence[Path] | None) -> LaunchLoad:
+    """Read all ledger inputs before the build can modify the index."""
+    paths = ledger_paths(ledgers)
+    return load_launches(paths, optional=default_ledger_path() if ledgers is None else None)
+
+
+def load_launches(ledgers: Iterable[Path], *, optional: Path | None = None) -> LaunchLoad:
     """Read and fold the ledgers into one :class:`Launch` per ``(host, launch_id)``.
 
     The same row in two ledgers (a synced copy) changes nothing. A launch whose rows
@@ -213,13 +216,14 @@ def load_launches(ledgers: Iterable[Path]) -> LaunchLoad:
     for ledger in ledgers:
         try:
             resolved = ledger.resolve()
-            if resolved in seen or not resolved.is_file():
+            if resolved in seen:
                 continue
             seen.add(resolved)
-            ledger_rows = read_launch_events(resolved)
+            ledger_rows = read_launch_events(resolved, missing_ok=False)
         except (OSError, UnicodeDecodeError) as exc:
-            logger.warning("cannot read launch ledger %s: %s", ledger, exc)
-            continue
+            if isinstance(exc, FileNotFoundError) and ledger == optional:
+                continue
+            raise OSError(f"cannot read launch ledger {ledger}: {exc}") from exc
         for raw in ledger_rows:
             event = _event(raw)
             if event is None:
@@ -273,9 +277,8 @@ def clear_links(conn: sqlite3.Connection) -> None:
     )
 
 
-def reload(conn: sqlite3.Connection, ledgers: Iterable[Path]) -> LaunchLoad:
-    """Replace the ``launches`` rows with those of *ledgers*. Caller commits."""
-    loaded = load_launches(ledgers)
+def reload(conn: sqlite3.Connection, loaded: LaunchLoad) -> None:
+    """Replace the ``launches`` rows with the prepared inputs. Caller commits."""
     conn.execute("DELETE FROM launches")
     conn.executemany(
         "INSERT INTO launches (host, launch_id, caller_harness, caller_session_id,"
@@ -299,7 +302,6 @@ def reload(conn: sqlite3.Connection, ledgers: Iterable[Path]) -> LaunchLoad:
             for lc in loaded.launches.values()
         ],
     )
-    return loaded
 
 
 def link(conn: sqlite3.Connection) -> None:
@@ -342,12 +344,12 @@ def link(conn: sqlite3.Connection) -> None:
             children[child_key].add((c_harness, c_sid))
         if status == "failed":
             state = "failed"
+        elif ended is None:
+            state = "running"
         elif child_key is not None:
             state = "linked"
         elif ambiguous:
             state = "ambiguous"
-        elif ended is None:
-            state = "running"
         elif persistence_off:
             state = "no-transcript"
         elif not child_sid:
@@ -393,13 +395,12 @@ def digest_queries(conn: sqlite3.Connection) -> tuple[str, ...]:
     return (_DIGEST_QUERY,) if has_table(conn) else ()
 
 
-def sync(conn: sqlite3.Connection, ledgers: Sequence[Path] | None, stats: Any) -> None:
-    """Reload the launches and link them, after sessions have their host.
+def sync(conn: sqlite3.Connection, loaded: LaunchLoad, stats: Any) -> None:
+    """Store the prepared launches and link them after sessions have their host.
 
-    *ledgers* defaults to this host's own ledger. Fills ``stats.launches`` and
-    ``stats.launches_skipped``. Caller commits.
+    Fills ``stats.launches`` and ``stats.launches_skipped``. Caller commits.
     """
-    loaded = reload(conn, [default_ledger_path()] if ledgers is None else ledgers)
+    reload(conn, loaded)
     link(conn)
     stats.launches = len(loaded.launches)
     stats.launches_skipped = loaded.skipped_rows + loaded.rejected

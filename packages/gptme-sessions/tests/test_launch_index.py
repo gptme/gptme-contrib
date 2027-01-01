@@ -609,12 +609,19 @@ def test_configured_ledgers_survive_plain_index_and_rebuild(
         (home / "unmounted.jsonl").rename(remote)
 
 
-@pytest.mark.parametrize("value", ['"/some/file"', "[1]", '["relative.jsonl"]'])
-def test_invalid_configured_ledger_is_an_error(home: Path, value: str) -> None:
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ('"/some/file"', "launch_ledgers must be a list of file paths"),
+        ("[1]", "launch_ledgers must be a list of file paths"),
+        ('["relative.jsonl"]', "must be an absolute path or start with ~"),
+    ],
+)
+def test_invalid_configured_ledger_is_an_error(home: Path, value: str, message: str) -> None:
     (home / "no-config.toml").write_text(f"launch_ledgers = {value}\n")
     result = _cli(home, "index")
     assert result.exit_code != 0
-    assert "launch_ledgers" in result.output or "absolute path" in result.output
+    assert message in result.output
 
 
 def test_linking_work_scales_with_sessions_plus_launches(home: Path) -> None:
@@ -667,3 +674,58 @@ def test_gptme_lookup_keeps_exact_and_date_stripped_matches(
         else:
             assert (launch["state"], launch["transcript_session_id"]) == ("ambiguous", None)
             assert _rows("SELECT count(*) FROM sessions WHERE parent_reason = 'launch'") == [(0,)]
+
+
+def test_running_launch_keeps_its_state_when_transcript_arrives(home: Path) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    _write(ledger, read_launch_events(ledger)[0])
+    _claude(home / "claude" / "projects", CHILD)
+    for options in ((), (), ("--rebuild",)):
+        _index(home, *options)
+        [row] = _launches(home, "--state", "running")
+        assert row["transcript_session_id"] == CHILD
+        assert row["ended_at"] is None
+        assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [
+            (PARENT, "launch")
+        ]
+
+
+@pytest.mark.parametrize("options", [(), ("--rebuild",)])
+@pytest.mark.parametrize("source", ["explicit", "config", "default"])
+def test_unreadable_ledger_leaves_the_index_unchanged(
+    home: Path, options: tuple[str, ...], source: str
+) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    before = _digest()
+    ledger = home / "launches.jsonl"
+    ledger.write_bytes(b"\xff\xfe\n")
+    args = ("--launch-ledger", str(ledger)) if source == "explicit" else ()
+    if source == "config":
+        (home / "no-config.toml").write_text(f'launch_ledgers = ["{ledger}"]\n')
+    result = _cli(home, "index", *args, *options)
+    assert result.exit_code != 0, result.output
+    assert "cannot read launch ledger" in result.output
+    assert _digest() == before
+    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(PARENT, "launch")]
+
+
+def test_interrupted_upgrade_does_not_report_no_launches(home: Path) -> None:
+    from gptme_sessions import index_upgrade
+
+    _claude(home / "claude" / "projects", CHILD)
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _index(home)
+    with closing(sqlite3.connect(session_index.default_index_path())) as conn:
+        conn.execute("DROP TABLE launches")
+        conn.execute("UPDATE meta SET value = '21' WHERE key = 'version'")
+        conn.commit()
+        index_upgrade.begin(conn)
+        assert launch_index.has_table(conn)
+        assert session_index._stored_version(conn) == 21
+    result = _cli(home, "launches")
+    assert result.exit_code != 0 and "run 'gptme-sessions index'" in result.output
+    _index(home)
+    assert [row["state"] for row in _launches(home)] == ["linked"]

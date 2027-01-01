@@ -653,9 +653,9 @@ the wrapper writes a row.
 copied from other hosts that should be read on every incremental run and rebuild.
 `--launch-ledger PATH` (repeatable) replaces both the local and configured ledgers **for that run
 only**, like `--root`; it does not save the paths or retain launches absent from those inputs.
-An explicitly named or configured ledger must exist: a missing one stops the build before the
-index changes. Only the implicit local ledger may be absent quietly, on a host that has not
-used the launcher.
+Ledger inputs are read before any index changes. A missing explicitly named or configured
+ledger, an unreadable file, or invalid UTF-8 stops the build without clearing the index. Only
+the implicit local ledger may be absent quietly, on a host that has not used the launcher.
 
 A launch is never a session. Each build works the rest out again from the ledgers and the
 sessions it holds, so a transcript and its launch can arrive in either order and a rebuild

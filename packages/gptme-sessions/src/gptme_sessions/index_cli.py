@@ -607,7 +607,7 @@ def launches_command(states: tuple[str, ...], since: str | None, limit: int, as_
     _note_stale()
     try:
         with contextlib.closing(session_index.open_reader(allow_older=True)) as conn:
-            if not launch_index.has_table(conn):
+            if not launch_index.has_table(conn) or (session_index._stored_version(conn) or 0) < 22:
                 raise click.ClickException(
                     "the session index has no launches yet; run 'gptme-sessions index'"
                 )

@@ -334,9 +334,9 @@ def append_launch_event(path: Path, event: Mapping[str, Any]) -> None:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def read_launch_events(path: Path) -> list[dict[str, Any]]:
+def read_launch_events(path: Path, *, missing_ok: bool = True) -> list[dict[str, Any]]:
     """Read launch events from a JSONL ledger, skipping blank or malformed lines."""
-    if not path.exists():
+    if missing_ok and not path.exists():
         return []
     events: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as handle:

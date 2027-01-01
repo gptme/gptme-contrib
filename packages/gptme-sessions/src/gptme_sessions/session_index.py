@@ -952,7 +952,7 @@ def build_index(
     """
     began = time.monotonic()
     try:
-        launch_ledgers = launch_index.ledger_paths(launch_ledgers)
+        launches = launch_index.prepare(launch_ledgers)
     except OSError as exc:
         raise SessionIndexError(str(exc)) from exc
     # Use the same target for validation, locking, deletion and creation.
@@ -1075,7 +1075,7 @@ def build_index(
             stats.unverified -= replaced in kept.unverified
         launch_index.clear_links(conn)
         lineage.label_sessions(conn)
-        launch_index.sync(conn, launch_ledgers, stats)
+        launch_index.sync(conn, launches, stats)
         if records is not None:
             _join_records(conn, records)
         index_upgrade.finish(conn)
