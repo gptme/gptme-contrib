@@ -154,7 +154,18 @@ def ingest(
         )
         sys.exit(1)
 
-    text = Path(file).read_text(encoding="utf-8", errors="replace")
+    data = Path(file).read_bytes()
+    # utf-8-sig: a byte order mark would hide the first heading.
+    text = data.decode("utf-8-sig", errors="replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lost = text.count("\ufffd") - data.count("\ufffd".encode())
+    if lost > 0:
+        click.echo(
+            f"warning: {file} is not plain UTF-8 text: {lost} place(s) could not be read, "
+            "so searches for those words will miss. Convert it first, for example with "
+            "`iconv -f WINDOWS-1252 -t UTF-8`, and ingest it again.",
+            err=True,
+        )
     try:
         docs = parse_book_text(
             text,

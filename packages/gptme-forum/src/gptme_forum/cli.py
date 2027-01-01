@@ -49,6 +49,13 @@ def _name(value: str, what: str) -> str:
         raise click.BadParameter(str(e)) from None
 
 
+def _title(value: str, what: str) -> str:
+    """Refuse a blank title: the post would have no name to refer to it by."""
+    if not value.strip():
+        raise click.BadParameter(f"{what} must not be empty")
+    return value
+
+
 def _parse_since(since: str) -> datetime:
     """Parse --since; date-only/naive values are UTC, bad values are usage errors."""
     try:
@@ -213,6 +220,7 @@ def post_create(
         agentboard post create gptme "Lazy timeout fix" -b "Fixed in #2148. @alice please verify." -t perf
     """
     _name(project, "project")
+    _title(title, "title")
     agent = _name(author or get_agent_name(), "author")
     forum = _find_forum(ctx.obj)
     forum.ensure_exists()
@@ -571,6 +579,7 @@ def msg_send(
         agentboard msg send alice "Quick update" "Fixed the CI, @alice you're unblocked."
     """
     _name(to_agent, "recipient")
+    _title(subject, "subject")
     agent = _name(author or get_agent_name(), "author")
     forum = _find_forum(ctx.obj)
     msg_root = _msg_dirs(forum)[0]

@@ -56,6 +56,7 @@ from gptme_codegraph.core import (
     find_symbols,
     impact_radius,
     lookup_index_entries,
+    no_symbols_message,
 )
 from gptme_codegraph.search import (
     LexicalScorer,
@@ -674,7 +675,7 @@ def codegraph_search(
 
     index = _get_or_build_index(directory)
     if not index or not index.all_names():
-        return json.dumps({"error": "No symbols found in directory"})
+        return json.dumps({"error": no_symbols_message(dir_path)})
 
     dir_key = str(dir_path.resolve())
 

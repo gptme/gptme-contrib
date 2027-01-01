@@ -20,6 +20,7 @@ All summarization uses Claude Code backend for high-quality results.
 """
 
 import json
+import re
 from datetime import date, datetime, timedelta, timezone
 
 import click
@@ -625,7 +626,38 @@ def _parse_date_arg(date_str: str) -> date:
     elif date_str == "yesterday":
         return date.today() - timedelta(days=1)
     else:
-        return date.fromisoformat(date_str)
+        try:
+            return date.fromisoformat(date_str)
+        except ValueError:
+            raise click.BadParameter(
+                f"{date_str!r} is not a date: use YYYY-MM-DD, 'today' or 'yesterday'"
+            ) from None
+
+
+def _check_week(week: str) -> None:
+    """Refuse a week that is not written YYYY-Www or that the year doesn't have."""
+    try:
+        if not re.fullmatch(r"[0-9]{4}-W[0-9]{2}", week):
+            raise ValueError
+        date.fromisocalendar(int(week[:4]), int(week[6:]), 1)
+    except ValueError:
+        raise click.BadParameter(
+            f"{week!r} is not a week: use YYYY-Www (like 2026-W07), 'current' or 'last'",
+            param_hint="--week",
+        ) from None
+
+
+def _check_month(month: str) -> None:
+    """Refuse a month that is not written YYYY-MM."""
+    try:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
+            raise ValueError
+        date(int(month[:4]), int(month[5:]), 1)
+    except ValueError:
+        raise click.BadParameter(
+            f"{month!r} is not a month: use YYYY-MM (like 2026-07), 'current' or 'last'",
+            param_hint="--month",
+        ) from None
 
 
 def _run_human_summary(
@@ -912,6 +944,7 @@ def weekly(
     elif week == "last":
         last_week = date.today() - timedelta(days=7)
         week = last_week.strftime("%G-W%V")
+    _check_week(week)
 
     if mode == "human":
         # Parse week string to date range
@@ -998,6 +1031,7 @@ def monthly(
         first_of_month = date.today().replace(day=1)
         last_month = first_of_month - timedelta(days=1)
         month = last_month.strftime("%Y-%m")
+    _check_month(month)
 
     if mode == "human":
         year, month_num = int(month[:4]), int(month[5:])
@@ -1146,8 +1180,11 @@ def backfill(
 ) -> None:
     """Backfill summaries for a date range."""
     verbose = ctx.obj["verbose"]
-    start = date.fromisoformat(from_date)
-    end = date.fromisoformat(to_date) if to_date else date.today()
+    start = _parse_date_arg(from_date)
+    end = _parse_date_arg(to_date) if to_date else date.today()
+    if start > end:
+        what = f"--to {end}" if to_date else f"today ({end})"
+        raise click.UsageError(f"--from {start} is after {what}: no days to backfill")
     repo_list = list(repos) or None
 
     click.echo(f"Backfilling daily summaries from {start} to {end}...")
