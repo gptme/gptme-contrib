@@ -22,7 +22,7 @@ NOISE_FLOOR = {
 DROP_BRANCH = {
     "severity": "P2",
     "file": "live_client.py",
-    "line": 590,
+    "line": 541,  # 590 in the review; next door here, so any matcher groups them
     "body": "The drop branch in `_hold_speech` treats late words of the answered "
     "caller turn as a new turn and deletes the held reply.",
     "verification": "Traced `_on_user_text`, which resets `_words_quiet` on any "
@@ -34,15 +34,18 @@ DROP_BRANCH = {
 
 def _merge_by_consensus(a: dict, b: dict) -> dict:
     kept, _ = core.consensus_findings([[a], [b]], min_agreement=2)
-    return kept[0]
+    merged: dict = kept[0]
+    return merged
 
 
 def _merge_by_dedup(a: dict, b: dict) -> dict:
-    return core.deduplicate_findings([a, b])[0]
+    merged: dict = core.deduplicate_findings([a, b])[0]
+    return merged
 
 
 def _merge_by_union(a: dict, b: dict) -> dict:
-    return core.union_finding_groups([a], [b])[0][0]
+    merged: dict = core.union_finding_groups([a], [b])[0][0]
+    return merged
 
 
 merges = pytest.mark.parametrize(
