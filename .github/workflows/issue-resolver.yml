@@ -96,7 +96,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
         with:
           repository: gptme/gptme-contrib
-          ref: d800e1409988091ce2d5c47e42489ff7ce5b1ae8
+          ref: d55393ce25feb07205d7e99cb2b6831ab6f66705
           path: contrib
           persist-credentials: false
       - name: Install bubblewrap and the agent under /usr (visible read-only in the sandbox)
@@ -189,7 +189,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
         with:
           repository: gptme/gptme-contrib
-          ref: d800e1409988091ce2d5c47e42489ff7ce5b1ae8
+          ref: d55393ce25feb07205d7e99cb2b6831ab6f66705
           path: contrib
           persist-credentials: false
       - name: Download the artifact
