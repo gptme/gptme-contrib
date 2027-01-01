@@ -9,10 +9,13 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def isolated_cache_dir(tmp_path, monkeypatch):
-    """Redirect _CACHE_DIR so tests never write to the real ~/.cache."""
-    from gptme_codegraph import commit_map
+    """Redirect both caches so tests never write to the real home folder."""
+    from gptme_codegraph import commit_map, core
 
-    monkeypatch.setattr(commit_map, "_CACHE_DIR", tmp_path / "gptme-codegraph-cache")
+    # Outside tmp_path: several tests index tmp_path itself.
+    cache = tmp_path.parent / f"{tmp_path.name}-codegraph"
+    monkeypatch.setattr(commit_map, "_CACHE_DIR", cache / "cache")
+    monkeypatch.setattr(core, "_CODEGRAPH_STATE_DIR", cache / "state")
 
 
 @pytest.fixture(autouse=True)

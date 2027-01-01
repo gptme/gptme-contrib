@@ -1183,7 +1183,8 @@ def backfill(
     start = _parse_date_arg(from_date)
     end = _parse_date_arg(to_date) if to_date else date.today()
     if start > end:
-        raise click.UsageError(f"--from {start} is after --to {end}: no days to backfill")
+        what = f"--to {end}" if to_date else f"today ({end})"
+        raise click.UsageError(f"--from {start} is after {what}: no days to backfill")
     repo_list = list(repos) or None
 
     click.echo(f"Backfilling daily summaries from {start} to {end}...")

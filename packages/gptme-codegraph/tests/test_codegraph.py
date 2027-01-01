@@ -1026,8 +1026,6 @@ def test_a_lookup_without_the_grammar_fails_and_says_why(
     """An unread file is no answer about its code: "no callers" would be a lie."""
     f = tmp_path / "lib.rs"
     f.write_text("pub fn greet() {}\n")
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     original = core_module._load_language
     monkeypatch.setattr(
         core_module,
