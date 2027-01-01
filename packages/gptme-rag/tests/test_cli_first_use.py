@@ -59,6 +59,7 @@ def test_search_with_broken_weights_fails(run, extra):
     ("error", "shown"),
     [
         (RuntimeError("model is missing"), "Error: model is missing\n"),
+        (ValueError("the key is not set"), "Error: the key is not set\n"),
         (RuntimeError(), "Error: RuntimeError()\n"),
         (KeyError("documents"), "Error: KeyError('documents')\n"),
     ],

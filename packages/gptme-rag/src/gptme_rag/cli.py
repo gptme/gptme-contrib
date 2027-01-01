@@ -753,10 +753,10 @@ def search(
                             error_output["warnings"] = captured_warnings
                         print(json.dumps(error_output))
                     elif not logger.isEnabledFor(logging.DEBUG):
-                        # Our own messages are RuntimeError or ImportError and read well
-                        # alone; "'documents'" from a KeyError does not.
-                        written = isinstance(e, RuntimeError | ImportError) and str(e)
-                        raise click.ClickException(written or repr(e)) from e
+                        # A sentence reads well alone. An empty message, or the bare
+                        # "'documents'" of a KeyError, needs the type beside it.
+                        message = str(e) if " " in str(e) else repr(e)
+                        raise click.ClickException(message) from e
                     raise
         finally:
             logging.getLogger().removeHandler(warning_handler)
