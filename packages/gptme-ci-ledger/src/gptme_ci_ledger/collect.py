@@ -249,6 +249,15 @@ def store_jobs(
     )
 
 
+def _store_workflow(
+    db: sqlite3.Connection, repo: str, run_id: int, blob: str | None
+) -> None:
+    if blob is not None:
+        db.execute(
+            "INSERT OR REPLACE INTO run_workflow VALUES (?, ?, ?)", (repo, run_id, blob)
+        )
+
+
 def pick_sample(
     db: sqlite3.Connection, repo: str, since: str, budget: int, rng: random.Random
 ) -> list[int]:
@@ -395,10 +404,7 @@ def _read_suite_jobs(
             (repo.name, row["id"], *(ends[end] for end in OUTCOMES)),
         )
         store_jobs(db, repo.name, row["id"], jobs)
-        db.execute(
-            "INSERT OR REPLACE INTO run_workflow VALUES (?, ?, ?)",
-            (repo.name, row["id"], blob),
-        )
+        _store_workflow(db, repo.name, row["id"], blob)
 
 
 def module_of(test: str) -> str:
@@ -509,10 +515,7 @@ def _read_test_times(db: sqlite3.Connection, repo: Repo, since: str, most: int) 
                 for name, times in reports.items()
             ],
         )
-        db.execute(
-            "INSERT OR REPLACE INTO run_workflow VALUES (?, ?, ?)",
-            (repo.name, run_id, blob),
-        )
+        _store_workflow(db, repo.name, run_id, blob)
         db.execute(
             "UPDATE runs SET tests_read = 1 WHERE repo = ? AND id = ?",
             (repo.name, run_id),

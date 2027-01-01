@@ -266,6 +266,27 @@ def test_weeks_without_reports_say_which_days_are_compared(db) -> None:
     assert changes["before"]["last"] < changes["after"]["first"]
 
 
+def test_a_workflow_without_a_file_still_has_its_times_read(db, monkeypatch) -> None:
+    """GitHub's own workflows have none. Asking for it again would never succeed."""
+    run = add(db, 0.1, 50, jobs=[])
+    db.execute("DELETE FROM run_workflow")
+
+    def gh(path: str, *_: str) -> bytes:
+        if "/contents/" in path:
+            raise github.ApiError(f"gh api {path}: Not Found (HTTP 404)")
+        return b"[]"
+
+    monkeypatch.setattr(github, "_gh", gh)
+    monkeypatch.setattr(
+        github, "junit_artifacts", lambda *_: {"junit-1": {"a::b": 2.0}}
+    )
+    collect._read_test_times(db, REPO, github.iso(NOW - timedelta(days=1)), most=5)
+    assert db.execute("SELECT tests_read FROM runs").fetchone()[0] == 1
+    assert db.execute("SELECT run FROM run_reports").fetchone()[0] == run
+    collect._read_suite_jobs(db, REPO, NOW, most=5)
+    assert db.execute("SELECT count(*) FROM run_workflow").fetchone()[0] == 0
+
+
 def test_a_day_with_few_read_runs_is_filled_first(db, monkeypatch) -> None:
     for day in (1.5, 20.5):
         for n in range(4):

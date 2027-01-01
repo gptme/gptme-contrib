@@ -150,10 +150,18 @@ def jobs(repo: str, run_id: int, *, latest: bool = False) -> list[dict[str, Any]
         page += 1
 
 
-def workflow_blob(repo: str, workflow: str, commit: str) -> str:
-    """Which version of the workflow file that commit has."""
+def workflow_blob(repo: str, workflow: str, commit: str) -> str | None:
+    """Which version of the workflow file that commit has.
+
+    None when there is no such file: GitHub's own workflows, as for CodeQL, have none.
+    """
     path = f"repos/{repo}/contents/.github/workflows/{workflow}?ref={commit}"
-    return _gh(path, "--jq", ".sha").decode().strip()
+    try:
+        return _gh(path, "--jq", ".sha").decode().strip()
+    except ApiError as exc:
+        if "404" in str(exc):
+            return None
+        raise
 
 
 def pull_requests(repo: str, since: datetime) -> Iterator[dict[str, Any]]:
