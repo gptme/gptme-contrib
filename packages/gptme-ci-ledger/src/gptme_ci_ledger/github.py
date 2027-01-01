@@ -17,6 +17,7 @@ from typing import Any
 #: GitHub returns at most this many runs for one ``created`` range.
 MAX_RESULTS = 1000
 #: A pull request's artifact is written by its code, so don't unpack just anything.
+#: The limit is for one report and for all reports of one artifact together.
 MAX_JUNIT_BYTES = 50_000_000
 
 _RUN_FIELDS = (
@@ -245,6 +246,7 @@ def junit_times(xml: bytes) -> dict[str, float]:
 
 def _junit_reports(blob: bytes) -> Iterator[bytes]:
     """The XML files in an artifact. Its name was matched already; any may be a report."""
+    unpacked = 0
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         for entry in archive.infolist():
             if (
@@ -253,6 +255,11 @@ def _junit_reports(blob: bytes) -> Iterator[bytes]:
                 # What GitHub's artifacts use, and what read(size) really bounds.
                 and entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
             ):
+                unpacked += entry.file_size
+                if unpacked > MAX_JUNIT_BYTES:
+                    raise zipfile.BadZipFile(
+                        f"its reports unpack to more than {MAX_JUNIT_BYTES} bytes"
+                    )
                 with archive.open(entry) as file:
                     yield file.read(MAX_JUNIT_BYTES)
 

@@ -16,6 +16,9 @@ from pathlib import Path
 import click
 import yaml
 
+#: Seconds. Git itself waits forever for a silent server or an unanswered prompt.
+FETCH_TIMEOUT = 60
+
 
 def validate_lesson(lesson_path: Path) -> tuple[bool, list[str]]:
     """
@@ -274,6 +277,7 @@ def create_lesson_pr(
         subprocess.run(
             ["git", "fetch", "--quiet", "origin", f"+refs/heads/master:{base_ref}"],
             check=True,
+            timeout=FETCH_TIMEOUT,
             cwd=repo_root,
         )
         extra_commits = subprocess.check_output(
@@ -409,7 +413,7 @@ def create_lesson_pr(
         pr_url = pr_result.stdout.strip()
         print(f"✅ PR created: {pr_url}")
 
-    except (subprocess.CalledProcessError, OSError, KeyboardInterrupt) as e:
+    except (subprocess.SubprocessError, OSError, KeyboardInterrupt) as e:
         print(f"❌ Error creating PR: {e}")
         if hasattr(e, "stderr") and e.stderr:
             print(f"   Error output: {e.stderr}")
