@@ -170,9 +170,11 @@ Also exported: `SymbolIndex`, `SqliteIndexCache`, `parse_file`,
 - Calls through an instance are linked only inside the class that defines the
   method (`self.step()`, `this.step()`). Calls through a variable (`x.step()`)
   and calls to an inherited method are not.
+- Methods of one type spread over several files (Go, Rust, C++) are linked only
+  within a file.
 - A name means every definition it fits: `start` each function and method of that
-  name, `app::start` also the one in `src.app`. The output lists the definitions;
-  give the full qualified ID to ask about one of them.
+  name, `app::start` the one in `app` or, without such a module, those in modules
+  ending in `.app`. Give the full qualified ID to ask about one of them.
 - `search` has only the `lexical` backend.
 
 ## Development

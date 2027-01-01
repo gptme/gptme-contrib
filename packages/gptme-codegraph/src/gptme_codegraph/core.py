@@ -3866,10 +3866,10 @@ def _filter_by_symbol_ref(items: list[_SymbolLike], name: str) -> list[_SymbolLi
     ID (``module::name`` / ``module::Class.method``). Bare names match on
     name alone, so a bare method name resolves to the method; ``module::name``
     is the qualified-ID form of a top-level symbol, so it does not match
-    methods.
+    methods. A module that matches exactly wins over longer paths ending in it.
     """
     module, parent, bare = _split_symbol_ref(name)
-    return [
+    found = [
         item
         for item in items
         if item.name == bare
@@ -3880,6 +3880,8 @@ def _filter_by_symbol_ref(items: list[_SymbolLike], name: str) -> list[_SymbolLi
         )
         and _module_matches(module, item.module_path)
     ]
+    exact = [item for item in found if module and item.module_path == module]
+    return exact or found
 
 
 def find_symbols(symbols: list[Symbol], name: str) -> list[Symbol]:

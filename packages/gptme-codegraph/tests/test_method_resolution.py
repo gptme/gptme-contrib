@@ -350,3 +350,25 @@ def test_own_call_stays_in_its_class(tmp_path: Path):
     assert not callers.get("::Other.step")
     _, callers = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
     assert not callers.get("mod::Other.step")
+
+
+def test_full_id_lists_only_its_own_definition(
+    monkeypatch, capsys, same_name_project: Path
+):
+    nested = same_name_project / "sub"
+    nested.mkdir()
+    (nested / "app.py").write_text("def load(): return 3\n")
+    out = _cli(monkeypatch, capsys, same_name_project, "callers", "app::load")
+    assert out["callers"] == ["app::first"]
+    assert [d["file"] for d in out["definitions"]] == [
+        str(same_name_project / "app.py")
+    ]
+
+
+def test_mcp_impact_names_every_definition_without_callers(mcp, tmp_path: Path):
+    for name in ("app", "other"):
+        (tmp_path / f"{name}.py").write_text("def load(): return 1\n")
+    out = json.loads(mcp.codegraph_impact("load", directory=str(tmp_path)))
+    assert out["depth_breakdown"] == {"depth_0": ["app::load", "other::load"]}
+    assert out["total_affected"] == 2
+    assert "No cross-file callers" in out["note"]

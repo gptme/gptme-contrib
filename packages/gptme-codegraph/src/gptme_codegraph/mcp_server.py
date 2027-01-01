@@ -759,32 +759,18 @@ def codegraph_impact(
         dir_path = Path(directory).resolve()
         _callees_graph, callers_graph = build_cross_file_call_graph(index, dir_path)
         entries = lookup_index_entries(index, name)
-        if not graph_neighbors(name, callers_graph):
-            if not entries:
-                return json.dumps({"error": f"Symbol '{name}' not found in index"})
-            files = {e.file for e in entries}
-            return json.dumps(
-                {
-                    "symbol": name,
-                    "total_affected": 1,
-                    "depth_breakdown": {"depth_0": [name]},
-                    "defined_in": sorted(files),
-                    "note": "No cross-file callers found for this symbol",
-                },
-                indent=2,
-            )
+        if not entries:
+            return json.dumps({"error": f"Symbol '{name}' not found in index"})
         radius = impact_radius(name, callers_graph, max_depth=max_depth)
-        total = sum(len(names) for names in radius.values())
-        files = {e.file for e in entries}
-        return json.dumps(
-            {
-                "symbol": name,
-                "total_affected": total,
-                "depth_breakdown": {k: sorted(v) for k, v in sorted(radius.items())},
-                "defined_in": sorted(files),
-            },
-            indent=2,
-        )
+        impact: dict[str, Any] = {
+            "symbol": name,
+            "total_affected": sum(len(names) for names in radius.values()),
+            "depth_breakdown": {k: sorted(v) for k, v in sorted(radius.items())},
+            "defined_in": sorted({e.file for e in entries}),
+        }
+        if not graph_neighbors(name, callers_graph):
+            impact["note"] = "No cross-file callers found for this symbol"
+        return json.dumps(impact, indent=2)
 
     # Single-file mode
     fp = Path(filepath)
