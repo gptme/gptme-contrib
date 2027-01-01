@@ -57,7 +57,10 @@ def test_login_case_does_not_matter():
         pytest.param(_comment(user_type="Bot"), id="a bot"),
         pytest.param(_comment(user_id="1405370"), id="id as a string"),
         pytest.param(_comment(user_id=True), id="id as a bool"),
-        pytest.param({**_comment(), "user": {"login": "ErikBjare"}}, id="no id"),
+        pytest.param(
+            {**_comment(), "user": {"login": "ErikBjare", "type": "User"}},
+            id="no id",
+        ),
         pytest.param({**_comment(), "user": None}, id="no user"),
     ],
 )
