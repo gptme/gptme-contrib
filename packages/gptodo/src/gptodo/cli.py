@@ -2682,7 +2682,7 @@ def edit(
             Nd      N days (e.g. 7d, 14d, 1d)
             Nh      N hours (e.g. 24h, 6h)
             weekly  same weekday as `wait`
-            monthly same day of the month as `wait` (or the month's last day)
+            monthly same day of the month as `wait` (use 1-28: a 31st settles on the 28th)
             yearly  same date as `wait`
             cron    Any 5/6-field cron expression (parsed but not evaluated
                     by gptodo — accepted for compatibility with external tools)
