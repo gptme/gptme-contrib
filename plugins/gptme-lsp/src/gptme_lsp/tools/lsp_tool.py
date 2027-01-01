@@ -130,6 +130,17 @@ def _get_or_start_server(language: str, workspace: Path) -> LSPServer | None:
     return None
 
 
+def _server_installed(suffix: str) -> bool:
+    """Whether a known language server binary exists for this file suffix.
+
+    Only looks at the path; it starts nothing, so it is cheap for files that
+    ``check`` is not going to diagnose anyway.
+    """
+    language = EXTENSION_TO_LANGUAGE.get(suffix)
+    command = KNOWN_SERVERS.get(language) if language else None
+    return bool(command and shutil.which(command[0]))
+
+
 def _get_lsp_diagnostics(file: Path, workspace: Path | None = None) -> str | None:
     """Get diagnostics using proper LSP protocol.
 
@@ -1298,19 +1309,25 @@ def execute(
             all_results = []
             files_checked = 0
             unserved: set[str] = set()  # suffixes no language server answers for
+            served: set[str] = set()  # suffixes a server has diagnosed
             unchecked = 0
             for lsp_file in lsp_files:
                 suffix = Path(lsp_file).suffix.lower()
                 if suffix in unserved:
                     continue
                 if files_checked >= MAX_CHECK_FILES:
-                    unchecked += 1
+                    # Past the cap, only count files a server could have checked.
+                    if suffix not in served and not _server_installed(suffix):
+                        unserved.add(suffix)
+                    else:
+                        unchecked += 1
                     continue
                 diag_result = _get_lsp_diagnostics(workspace / lsp_file, workspace)
                 if diag_result is None:
                     # No LSP server available for this file type, skip
                     unserved.add(suffix)
                     continue
+                served.add(suffix)
                 files_checked += 1
                 if (
                     "No errors" not in diag_result

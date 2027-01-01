@@ -82,6 +82,30 @@ def test_files_no_server_answers_for_do_not_use_up_the_cap(repo: Path):
     assert "All 1 checked" in content
 
 
+def test_files_no_server_is_installed_for_are_not_reported_as_left_out(repo: Path):
+    for i in range(10):
+        path = repo / f"f{i:02}.py"
+        path.write_text("x = 1\n", encoding="utf-8")
+        os.utime(path, (2000 + i, 2000 + i))
+    (repo / "node_modules").mkdir()
+    for i in range(30):
+        path = repo / "node_modules" / f"m{i:02}.js"
+        path.write_text("x = 1\n", encoding="utf-8")
+        os.utime(path, (1000, 1000))
+
+    def diagnostics(file: Path, workspace: Path | None = None) -> str | None:
+        return "✅ No errors" if file.suffix == ".py" else None
+
+    with (
+        patch.object(lsp_tool, "_get_workspace", return_value=repo),
+        patch.object(lsp_tool, "_get_lsp_diagnostics", side_effect=diagnostics),
+        patch.object(lsp_tool.shutil, "which", return_value=None),
+    ):
+        content = lsp_tool.execute("check", [], None).content
+    assert "All 10 checked" in content
+    assert "not checked" not in content
+
+
 def test_a_file_removed_after_listing_does_not_lose_the_others(repo: Path):
     for name in ("a.py", "gone.py"):
         (repo / name).write_text("x = 1\n", encoding="utf-8")
