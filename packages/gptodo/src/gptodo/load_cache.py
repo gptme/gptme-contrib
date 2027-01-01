@@ -91,14 +91,31 @@ def parser_fingerprint() -> str:
     return hasher.hexdigest()[:32]
 
 
-def tz_offset_min() -> int:
-    """Local UTC offset. ``fromtimestamp`` bakes this into cached datetimes."""
+def tz_identity() -> str:
+    """Zone that ``fromtimestamp`` uses, not merely today's UTC offset.
+
+    UTC and Europe/London share a winter offset and disagree in summer, so a
+    cache built in one must not be read in the other. CPython's local
+    ``tzinfo`` is a ``datetime.timezone`` with no IANA key — London in January
+    is just ``GMT`` — so the ``TZ`` variable is what distinguishes them. A
+    missing ``TZ`` falls back to a zone key, then the tzinfo repr, which
+    over-invalidates rather than colliding.
+    """
     from datetime import datetime
 
-    offset = datetime.now().astimezone().utcoffset()
-    if offset is None:
-        return 0
-    return int(offset.total_seconds() // 60)
+    configured = os.environ.get("TZ")
+    if configured:
+        return configured
+    tz = datetime.now().astimezone().tzinfo
+    key = getattr(tz, "key", None)
+    if isinstance(key, str) and key:
+        return key
+    return repr(tz)
+
+
+def stamp() -> int:
+    """Clock at the ``stat`` call, before parsing. Parsing can outlast one tick."""
+    return time.time_ns()
 
 
 def read_cache(cache_path: Path) -> CacheMap:
@@ -112,7 +129,7 @@ def read_cache(cache_path: Path) -> CacheMap:
             isinstance(payload, dict)
             and payload.get("version") == CACHE_VERSION
             and payload.get("fingerprint") == parser_fingerprint()
-            and payload.get("tz_offset_min") == tz_offset_min()
+            and payload.get("tz") == tz_identity()
             and isinstance(payload.get("entries"), dict)
         ):
             return cast(CacheMap, payload["entries"])
@@ -179,6 +196,7 @@ def make_entry(
     task: TaskInfo,
     include_subtasks: bool,
     multi_dep: list[str],
+    observed_at_ns: int,
 ) -> CacheEntry:
     dev, ino, mtime_ns, size, ctime_ns = _identity(stats)
     return (
@@ -187,7 +205,7 @@ def make_entry(
         mtime_ns,
         size,
         ctime_ns,
-        time.time_ns(),
+        observed_at_ns,
         task,
         include_subtasks,
         multi_dep,
@@ -202,7 +220,7 @@ def write_cache(cache_path: Path, entries: CacheMap) -> None:
         payload = {
             "version": CACHE_VERSION,
             "fingerprint": parser_fingerprint(),
-            "tz_offset_min": tz_offset_min(),
+            "tz": tz_identity(),
             "entries": entries,
         }
         with tempfile.NamedTemporaryFile(

@@ -42,7 +42,15 @@ from typing import (
     Tuple,
 )
 
-from .load_cache import CacheMap, cache_path_for, fresh_hit, make_entry, read_cache, write_cache
+from .load_cache import (
+    CacheMap,
+    cache_path_for,
+    fresh_hit,
+    make_entry,
+    read_cache,
+    stamp,
+    write_cache,
+)
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
@@ -1569,6 +1577,8 @@ def load_tasks(
     for file in sorted(files, key=_task_path_order):
         try:
             stats = file.stat()
+            # Before parsing. A multi-second validate must not look like a later observation.
+            observed_at_ns = stamp() if use_cache else 0
             cache_key = str(file) if use_cache else ""
             if use_cache:
                 hit = fresh_hit(
@@ -1734,6 +1744,7 @@ def load_tasks(
                     task,
                     include_subtasks,
                     fields_present if len(fields_present) > 1 else [],
+                    observed_at_ns,
                 )
                 cache_dirty = True
 

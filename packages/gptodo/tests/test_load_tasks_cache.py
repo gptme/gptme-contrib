@@ -321,6 +321,69 @@ def test_load_tasks_racy_stat_is_not_trusted_when_the_cache_is_written_later(
     assert load_tasks(tasks_dir)[0].state == "done"
 
 
+def test_tz_identity_names_the_zone_not_the_current_offset() -> None:
+    """UTC and Europe/London match in January and differ in July."""
+    from gptodo.load_cache import tz_identity
+
+    old = os.environ.get("TZ")
+    try:
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        assert tz_identity() == "UTC"
+        os.environ["TZ"] = "Europe/London"
+        time.tzset()
+        assert tz_identity() == "Europe/London"
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+
+
+def test_load_tasks_slow_parse_keeps_the_stat_clock(tmp_path: Path, monkeypatch) -> None:
+    """Parsing that outlasts the coarse tick must not settle a racy stat.
+
+    The clock is sampled when the file is stat'd. Advancing it inside
+    ``frontmatter.load`` is the slow validate the cache write used to hide.
+    """
+    assert len("todo") == len("done")
+    _enable_cache(monkeypatch, tmp_path)
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    alpha = tasks_dir / "alpha.md"
+    _write_task(alpha, state="todo")
+    observed = time.time_ns()
+    st = alpha.stat()
+    os.utime(alpha, ns=(st.st_atime_ns, observed))
+    cached_stat = alpha.stat()
+
+    import gptodo.load_cache as load_cache
+    import gptodo.utils as utils_mod
+
+    clock = {"now": observed}
+
+    def _clock() -> int:
+        return clock["now"]
+
+    monkeypatch.setattr(load_cache.time, "time_ns", _clock)
+    real_get = utils_mod._get_frontmatter
+
+    class _Slow:
+        @staticmethod
+        def load(path: Path):
+            clock["now"] = observed + 3_000_000_000
+            return real_get().load(path)
+
+    monkeypatch.setattr(utils_mod, "_get_frontmatter", lambda: _Slow)
+    assert load_tasks(tasks_dir)[0].state == "todo"
+
+    _write_task(alpha, state="done")
+    assert alpha.stat().st_size == cached_stat.st_size
+    _freeze_stat(monkeypatch, alpha, cached_stat)
+    assert load_tasks(tasks_dir)[0].state == "done"
+
+
 def test_load_tasks_reparse_when_timezone_offset_changes(tmp_path: Path, monkeypatch) -> None:
     _enable_cache(monkeypatch, tmp_path)
     tasks_dir = tmp_path / "tasks"
@@ -331,9 +394,9 @@ def test_load_tasks_reparse_when_timezone_offset_changes(tmp_path: Path, monkeyp
 
     import gptodo.load_cache as load_cache
 
-    monkeypatch.setattr(load_cache, "tz_offset_min", lambda: 0)
+    monkeypatch.setattr(load_cache, "tz_identity", lambda: "UTC")
     assert load_tasks(tasks_dir)[0].state == "todo"
-    monkeypatch.setattr(load_cache, "tz_offset_min", lambda: -300)
+    monkeypatch.setattr(load_cache, "tz_identity", lambda: "Europe/London")
 
     import gptodo.utils as utils_mod
 
