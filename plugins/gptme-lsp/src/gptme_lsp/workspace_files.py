@@ -17,22 +17,25 @@ def changed_files(workspace: Path) -> tuple[list[str], bool]:
     """
     incomplete = False
 
-    def git(*args: str) -> set[str]:
+    def git(*args: str, unborn_ok: bool = False) -> set[str]:
         nonlocal incomplete
         try:
-            listed = subprocess.run(
+            done = subprocess.run(
                 ["git", *args, "-z"],
                 cwd=workspace,
                 capture_output=True,
                 encoding="utf-8",
                 errors="surrogateescape",
                 timeout=10,
-            ).stdout
+            )
         except (OSError, subprocess.SubprocessError) as e:
             logger.debug(f"git {args[0]} failed in {workspace}: {e}")
             incomplete = True
             return set()
-        return set(filter(None, listed.split("\0")))
+        if done.returncode and not unborn_ok:
+            logger.debug(f"git {args[0]} exited {done.returncode} in {workspace}")
+            incomplete = True
+        return set(filter(None, done.stdout.split("\0")))
 
     def age(name: str) -> tuple[float, str]:
         try:
@@ -42,7 +45,7 @@ def changed_files(workspace: Path) -> tuple[list[str], bool]:
 
     diff = ("diff", "--name-only", "--relative")
     # The first one fails before the first commit.
-    tracked = git(*diff, "HEAD") | git(*diff, "--cached")
+    tracked = git(*diff, "HEAD", unborn_ok=True) | git(*diff, "--cached")
     new = git("ls-files", "--others", "--exclude-standard") - tracked
     return sorted(tracked) + sorted(new, key=age), incomplete
 

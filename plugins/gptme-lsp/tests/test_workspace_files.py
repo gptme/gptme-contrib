@@ -121,3 +121,7 @@ def test_check_says_when_the_listing_of_new_files_failed(repo: Path):
         content = lsp_tool.execute("check", [], None).content
     assert "No changed files with LSP support" in content
     assert "failed or timed out" in content
+
+
+def test_a_folder_that_is_not_a_repository_is_incomplete(tmp_path: Path):
+    assert changed_files(tmp_path) == ([], True)
