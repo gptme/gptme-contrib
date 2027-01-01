@@ -29,7 +29,7 @@ import yaml
 
 from gptodo.frontmatter_compat import frontmatter, read_text_newline, render_update
 from gptodo.fences import unfenced_lines
-from gptodo.gate import check_gate_change, stamp_deadline_push
+from gptodo.gate import check_gate_change, parse_gate, stamp_deadline_push
 from gptodo.utils import (
     _ITEM_PREFIX,
     advance_wait,
@@ -516,8 +516,8 @@ def transform_post(
             ):
                 post.metadata.pop("probe", None)
     # Auto-set waiting_since only when THIS edit explicitly sets state to waiting
-    # AND waiting_for is either already present or being set in the same edit.
-    # Guarding on waiting_for prevents an injected waiting_since from triggering
+    # AND the task says what it waits on: waiting_for (present or set in the same
+    # edit) or a valid gate:. Without either, an injected waiting_since would trigger
     # the pre-commit hook error "waiting_since requires waiting_for".
     transitioning_to_waiting = any(
         op == "set" and field == "state" and value == "waiting" for op, field, value in changes
@@ -525,7 +525,7 @@ def transform_post(
     waiting_for_present = post.metadata.get("waiting_for") or any(
         op == "set" and field == "waiting_for" and value is not None for op, field, value in changes
     )
-    if transitioning_to_waiting and waiting_for_present:
+    if transitioning_to_waiting and (waiting_for_present or parse_gate(post.metadata)):
         # Full ISO datetime for intra-day resolution (ErikBjare request, 2026-06-16).
         # validate_task_frontmatter.py's validate_timestamp() accepts both YYYY-MM-DD
         # and full ISO datetime via datetime.fromisoformat().
