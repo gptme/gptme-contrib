@@ -109,6 +109,7 @@ from gptme_review.lockfile_diff import (
     is_lockfile,
 )
 from gptme_review.logins import bare_login, login_matches
+from gptme_review.non_coverage import advice, count_attempt, retry_due
 from gptme_review.policy import carried_non_blocking_findings, non_blocking_finding_fps
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
@@ -574,7 +575,7 @@ def _unreviewable_note_re() -> re.Pattern[str]:
     return re.compile(re.escape(start) + ".*?" + re.escape(end), re.DOTALL)
 
 
-def unreviewable_note(reason: str, detail: str) -> str:
+def unreviewable_note(reason: str, detail: str, *, retry: bool = False) -> str:
     """The visible half of the notice — what a human reads on the PR."""
     start, end = unreviewable_note_markers()
     detail = marker_store.defuse_markers(detail.strip()[-300:], _io.MARKER_NAMESPACE)
@@ -582,15 +583,14 @@ def unreviewable_note(reason: str, detail: str) -> str:
         f"{start}\n"
         f"⚠️ **This PR could not be reviewed automatically** ({reason}).\n\n"
         f"> {detail}\n\n"
-        "GitHub will not serve a diff this large over the API, so the reviewer "
-        "has nothing to read. This head will not be retried; **push a smaller "
-        "head, or split the PR, and the next sweep will pick it up "
-        "automatically.**\n"
+        f"{advice(reason, retry=retry)}\n"
         f"{end}"
     )
 
 
-def render_unreviewable_body(existing_body: str, reason: str, detail: str) -> str:
+def render_unreviewable_body(
+    existing_body: str, reason: str, detail: str, *, retry: bool = False
+) -> str:
     """Merge the notice into *existing_body* without destroying a past review.
 
     A PR can have been reviewed at an earlier, smaller head. That review's
@@ -598,7 +598,7 @@ def render_unreviewable_body(existing_body: str, reason: str, detail: str) -> st
     spliced in beside it rather than over it — and any previous notice is
     replaced, never stacked.
     """
-    note = unreviewable_note(reason, detail)
+    note = unreviewable_note(reason, detail, retry=retry)
     body = _marker_re().sub("", existing_body or "").strip()
     note_re = _unreviewable_note_re()
     if note_re.search(body):
@@ -750,13 +750,16 @@ def record_unreviewable(
     unreviewed, which is the truth.
     """
     state_out = dict(state)
-    state_out["unreviewable"] = {
+    record: dict[str, object] = {
         "sha": head_sha,
         "reason": reason,
         "at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
     }
+    record = count_attempt(record, state.get("unreviewable"))
+    state_out["unreviewable"] = record
+    old_body = (existing or {}).get("body", "")
     body = (
-        render_unreviewable_body((existing or {}).get("body", ""), reason, detail)
+        render_unreviewable_body(old_body, reason, detail, retry=retry_due(record))
         + f"\n\n{_io.MARKER_PREFIX} {marker_store.state_json(state_out)} -->"
     )
 

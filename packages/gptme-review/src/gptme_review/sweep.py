@@ -33,6 +33,7 @@ from gptme_review.core import (
 )
 from gptme_review.logins import author_matches, bare_login
 from gptme_review.marker_store import last_state_marker
+from gptme_review.non_coverage import retry_due as non_coverage_retry_due
 from gptme_review.round_cap import adjudication_spent
 
 # Re-exported: one classifier for hosts that import it from either module.
@@ -946,6 +947,7 @@ def select_candidates(
         if (
             isinstance(unreviewable, dict)
             and requested is None
+            and not non_coverage_retry_due(unreviewable)
             and (u_sha := str(unreviewable.get("sha") or ""))
             and (
                 head.startswith(u_sha)
