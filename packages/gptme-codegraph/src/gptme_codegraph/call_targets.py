@@ -49,6 +49,29 @@ def iter_python_imports(node):
             yield from iter_python_imports(child)
 
 
+def visible_imports(
+    local: list[ImportInfo], module_level: list[ImportInfo]
+) -> list[ImportInfo]:
+    """Return the imports a function sees: its own hide module-level ones.
+
+    ``import pkg.a`` and ``import pkg.b`` both bind ``pkg`` without hiding
+    each other.
+    """
+
+    def plain(imp: ImportInfo) -> bool:
+        return not imp.is_from and not imp.alias
+
+    return local + [
+        imp
+        for imp in module_level
+        if not any(
+            (own.alias or own.name) == (imp.alias or imp.name)
+            and not (plain(own) and plain(imp))
+            for own in local
+        )
+    ]
+
+
 class ImportedDefinitions:
     """Looks up the definitions an import can mean in an indexed directory.
 

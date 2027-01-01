@@ -44,7 +44,12 @@ if __package__:
         record_calls,
         symbol_dict,
     )
-    from .call_targets import ImportedDefinitions, iter_python_imports, own_method_call
+    from .call_targets import (
+        ImportedDefinitions,
+        iter_python_imports,
+        own_method_call,
+        visible_imports,
+    )
     from .gitprobe import (
         _contents_ignored,
         _git_source_files,
@@ -65,6 +70,7 @@ else:
         ImportedDefinitions,
         iter_python_imports,
         own_method_call,
+        visible_imports,
     )
     from gitprobe import (  # type: ignore[no-redef,import-not-found]
         _contents_ignored,
@@ -3415,7 +3421,9 @@ def build_call_graph(
             known_names.add(qualified_key)
 
     callees: dict[str, set[str]] = {}
+    # A key for every symbol, so that one without callers is still found.
     callers: dict[str, set[str]] = defaultdict(set)
+    callers.update({s.qualified_id(): set() for s in symbols})
 
     # Detect bare-name collisions across types (e.g., two types both
     # defining a "log" method).  When a caller with a known parent_class
@@ -3741,7 +3749,9 @@ def build_cross_file_call_graph(
     known_qids = {sym.qualified_id() for sym in all_symbols}
 
     callees: dict[str, set[str]] = {}
+    # A key for every symbol, so that one without callers is still found.
     callers: dict[str, set[str]] = defaultdict(set)
+    callers.update({s.qualified_id(): set() for s in all_symbols})
 
     for file_path, symbols in file_symbols.items():
         module_imports = index.file_imports(file_path)
@@ -3749,8 +3759,7 @@ def build_cross_file_call_graph(
             if sym.kind == "class":
                 continue
             qid_calls: set[str] = set()
-            # An import inside the function hides a module-level one.
-            imports = [*sym.local_imports, *module_imports]
+            imports = visible_imports(sym.local_imports, module_imports)
             for call in sym.calls:
                 own = methods_in_file.get(
                     (sym.file, own_method_call(call, sym) or call)

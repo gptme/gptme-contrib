@@ -758,9 +758,8 @@ def codegraph_impact(
         index = _get_or_build_index(directory)
         dir_path = Path(directory).resolve()
         _callees_graph, callers_graph = build_cross_file_call_graph(index, dir_path)
-        resolved = _resolve_graph_keys(name, callers_graph)
         entries = lookup_index_entries(index, name)
-        if not resolved:
+        if not graph_neighbors(name, callers_graph):
             if not entries:
                 return json.dumps({"error": f"Symbol '{name}' not found in index"})
             files = {e.file for e in entries}

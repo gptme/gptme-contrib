@@ -5,7 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from gptme_codegraph.core import build_cross_file_call_graph, build_index
+from gptme_codegraph.core import (
+    build_cross_file_call_graph,
+    build_index,
+    impact_radius,
+)
 
 
 def _write_two_modules(tmp_path: Path) -> None:
@@ -432,3 +436,57 @@ def test_rust_associated_function_stays_with_its_type(tmp_path: Path):
     )
     callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
     assert callees["src.main::go"] == {"src.beta::Foo.new"}
+
+
+def test_import_in_a_function_hides_the_module_import_for_dotted_calls(tmp_path: Path):
+    _write(
+        tmp_path,
+        {
+            "codec.py": "def loads(s):\n    return s\n",
+            "pkg/__init__.py": "",
+            "pkg/codec.py": "def loads(s):\n    return s\n",
+            "use.py": (
+                "import codec\n"
+                "def one():\n    from pkg import codec\n    return codec.loads(1)\n"
+                "def two():\n    return codec.loads(1)\n"
+            ),
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["use::one"] == {"pkg.codec::loads"}
+    assert callees["use::two"] == {"codec::loads"}
+
+
+def test_plain_imports_of_one_package_do_not_hide_each_other(tmp_path: Path):
+    _write(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "pkg/a.py": "def f():\n    return 1\n",
+            "pkg/b.py": "def f():\n    return 2\n",
+            "use.py": (
+                "import pkg.a\n"
+                "def go():\n    import pkg.b\n    return pkg.a.f() + pkg.b.f()\n"
+            ),
+        },
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["use::go"] == {"pkg.a::f", "pkg.b::f"}
+
+
+def test_impact_includes_definitions_without_callers(tmp_path: Path):
+    _write(
+        tmp_path,
+        {
+            "app.py": "def load():\n    return 1\n",
+            "sub/app.py": "def load():\n    return 2\ndef first():\n    return load()\n",
+        },
+    )
+    _, callers = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    both = {"app::load", "sub.app::load"}
+    assert impact_radius("load", callers) == {
+        "depth_0": both,
+        "depth_1": {"sub.app::first"},
+    }
+    # The full ID of a function nobody calls is not taken for another module's.
+    assert impact_radius("app::load", callers) == {"depth_0": {"app::load"}}
