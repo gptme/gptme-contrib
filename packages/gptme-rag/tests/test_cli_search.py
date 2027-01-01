@@ -582,7 +582,7 @@ def test_search_invalid_weights_does_not_leak_warning_handler(tmp_path):
         ],
     )
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert root_logger.handlers == handlers_before
 
 
@@ -703,8 +703,7 @@ def test_search_non_json_surfaces_warning_before_failure(tmp_path):
 
     assert result.exit_code != 0
     assert warning in result.output
-    assert isinstance(result.exception, RuntimeError)
-    assert str(result.exception) == "embedding dimension mismatch"
+    assert "Error: embedding dimension mismatch" in result.output
 
 
 def test_search_min_relevance_filters_results(populated_index):

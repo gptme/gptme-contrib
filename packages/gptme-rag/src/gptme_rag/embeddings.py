@@ -19,6 +19,8 @@ from chromadb import Collection
 from chromadb.api.types import Documents, EmbeddingFunction
 from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 
+from ._install import install_hint
+
 logger = logging.getLogger(__name__)
 
 
@@ -172,8 +174,7 @@ def _load_sentence_transformer_cls() -> Any:
         except ModuleNotFoundError as exc:
             raise ImportError(
                 "This embedding model requires the optional 'torch' extra "
-                "(sentence-transformers). Install it with: "
-                'pipx install "gptme-rag[torch]" or uv tool install "gptme-rag[torch]"'
+                f"(sentence-transformers). Install it with: {install_hint('torch')}"
             ) from exc
         _REAL_SENTENCE_TRANSFORMER = _st
         SentenceTransformer = _st

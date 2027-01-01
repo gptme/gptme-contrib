@@ -217,7 +217,7 @@ def cli(verbose: bool):
 
 
 @cli.command()
-@click.argument("paths", nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.argument("paths", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path))
 @click.option("--pattern", "-p", default="**/*.*", help="Glob pattern for files to index")
 @click.option(
     "--persist-dir",
@@ -272,10 +272,6 @@ def index(
     file_limit: int,
 ):
     """Index documents in one or more directories."""
-    if not paths:
-        console.print("❌ No paths provided", style="red")
-        return
-
     try:
         if embedding_function and embedding_function != "auto" and not force_recreate:
             console.print(
@@ -558,7 +554,13 @@ def index(
 @cli.command()
 @click.argument("query")
 @click.argument("paths", nargs=-1, type=click.Path(path_type=Path))
-@click.option("--n-results", "-n", default=5, help="Number of results to return")
+@click.option(
+    "--n-results",
+    "-n",
+    type=click.IntRange(min=1),
+    default=5,
+    help="Number of results to return",
+)
 @click.option(
     "--persist-dir",
     type=click.Path(path_type=Path),
@@ -659,7 +661,7 @@ def search(
                 console.print(
                     f"❌ Invalid weights JSON: {escape(str(e))}", style="red", emoji=False
                 )
-            return
+            raise SystemExit(1) from e
         except Exception as e:
             if output_json:
                 print(json.dumps({"error": f"Error parsing weights: {e}", "query": query}))
@@ -667,7 +669,7 @@ def search(
                 console.print(
                     f"❌ Error parsing weights: {escape(str(e))}", style="red", emoji=False
                 )
-            return
+            raise SystemExit(1) from e
 
     # Capture in both modes: log output is hidden during init/search regardless
     # of --json (the RichHandler is muted), so warnings would otherwise be
@@ -750,6 +752,8 @@ def search(
                         if captured_warnings:
                             error_output["warnings"] = captured_warnings
                         print(json.dumps(error_output))
+                    elif not logger.isEnabledFor(logging.DEBUG):
+                        raise click.ClickException(str(e)) from e
                     raise
         finally:
             logging.getLogger().removeHandler(warning_handler)
@@ -781,6 +785,8 @@ def search(
             )
         else:
             console.print("No results found", style="yellow")
+            if indexer.collection.count() == 0:
+                console.print("The index is empty. Add files with: gptme-rag index PATH")
         return
 
     # Debug info in verbose mode
@@ -1139,6 +1145,8 @@ def clean(persist_dir: Path, force: bool):
 
         shutil.rmtree(persist_dir)
         console.print("✅ Successfully cleared the index", style="green")
+    except click.Abort:
+        raise  # Ctrl-C or no answer at the prompt: click prints "Aborted!"
     except Exception as e:
         console.print(f"❌ Error clearing index: {escape(str(e))}", style="red", emoji=False)
         if logging.getLogger().level <= logging.DEBUG:
@@ -1214,7 +1222,10 @@ def mcp(persist_dir: Path):
     """
     from gptme_rag.mcp_server import run as run_mcp
 
-    run_mcp(persist_dir=persist_dir)
+    try:
+        run_mcp(persist_dir=persist_dir)
+    except ImportError as e:  # the extra is missing
+        raise click.ClickException(str(e)) from e
 
 
 @cli.group()
@@ -1255,6 +1266,7 @@ def indexing(directory: Path, pattern: str, persist_dir: Path | None):
 @click.option(
     "--n-results",
     "-n",
+    type=click.IntRange(min=1),
     default=5,
     help="Number of results per query",
 )

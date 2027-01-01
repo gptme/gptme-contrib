@@ -719,14 +719,6 @@ class Indexer:
                     # ChromaDB raised because of an EF conflict — try to get the
                     # collection without binding an EF (metadata-only handle) and
                     # keep it unchanged.
-                    logger.warning(
-                        "Collection %r could not be opened with the requested embedding "
-                        "function (%r); recreation disabled — reusing existing collection "
-                        "unchanged (re-index with --force-recreate to switch models). Error: %s",
-                        collection_name,
-                        current_model,
-                        e,
-                    )
                     try:
                         self.collection = self.client.get_collection(name=collection_name)
                     except Exception as peek_err:
@@ -744,6 +736,14 @@ class Indexer:
                                 f"creating or deleting it. Error: {peek_err}"
                             ) from peek_err
                     else:
+                        logger.warning(
+                            "Collection %r could not be opened with the requested embedding "
+                            "function (%r); recreation disabled — reusing existing collection "
+                            "unchanged (re-index with --force-recreate to switch models). Error: %s",
+                            collection_name,
+                            current_model,
+                            e,
+                        )
                         # Null out the mismatched embedding function so search() does not
                         # use it and produce a cryptic ChromaDB InvalidDimensionException.
                         # Read the stored model name from metadata so search() can raise a
