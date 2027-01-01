@@ -3085,9 +3085,7 @@ def primary_model_exhausted(
     return all(_fold_provider(name) in quarantined for name in allowed)
 
 
-#: Ordered allowlist for ``deepseek-v4-flash-0731``. Shared with
-#: ``consensus-merge-gate._GATE_PROVIDER_ALLOWLIST`` (a test pins the two
-#: together) so the reviewer and the gate cannot drift apart again.
+#: Ordered allowlist for ``deepseek-v4-flash-0731``.
 #:
 #: 2026-09-10: the no-train probe set was together/fireworks/inceptron.
 #: 2026-11-06: OpenRouter's live catalog for this model lists only Inceptron
@@ -3099,7 +3097,11 @@ def primary_model_exhausted(
 #: (Inceptron 265 s, n=92), and a public-block probe pinned to Wafer alone
 #: returned 3/3 complete answers at 88-110 s. Two hosts also end the
 #: single-host outage shape the public pin had.
-DEEPSEEK_V4_FLASH_0731_PROVIDERS: tuple[str, ...] = ("wafer", "inceptron")
+#: 2027-01-01: Inceptron left the catalog, so every retry that skipped Wafer got
+#: a 404. DeepInfra replaces it: no errors on 22 seeded-bug reviews, median 42 s,
+#: 13 P0/P1 bugs caught (CoreWeave: 46 s, 13). Pinned to ``fp8`` because the bare
+#: slug can be served by DeepInfra's slower flex tier.
+DEEPSEEK_V4_FLASH_0731_PROVIDERS: tuple[str, ...] = ("wafer", "deepinfra/fp8")
 
 #: Gate-qualified ordered allowlist for ``deepseek-v4.1-flash-1017``.
 #: Shared with ``consensus-merge-gate._GATE_PROVIDER_ALLOWLIST`` (a test pins
@@ -3152,7 +3154,7 @@ PROVIDER_POLICY: dict[str, dict] = {
         # knowledge/research/2026-09-09-openrouter-subprovider-probe-deepseek-v4-flash-glm-5-3-flash.md).
         # 2026-11-06 catalog: only Inceptron still serves this model, so the
         # pin was a single-host allowlist with `allow_fallbacks: false`
-        # (2026-11-17: Wafer added first, see the tuple's comment). Baidu
+        # (Wafer and DeepInfra since, see the tuple's comment). Baidu
         # is out (not in the probe's clean set). Together/Fireworks return
         # only if they re-list and the catalog fixture is refreshed.
         #
@@ -3165,10 +3167,10 @@ PROVIDER_POLICY: dict[str, dict] = {
         # `json_object` is kept as the JSON mode: it is the weaker contract
         # the official endpoint honoured and the one every probed reseller
         # accepted; `json_schema` + require_parameters was never verified on
-        # Inceptron, and a 404 on a merge-critical call is worse than a
-        # prompt contract. With a single-host allowlist, blaming that host
-        # drops the pin (`_pin_blocks_reroute` → unpinned, data-policy still
-        # applied). In-list reroutes return if a second catalog host is added.
+        # these hosts, and a 404 on a merge-critical call is worse than a
+        # prompt contract. Blaming one host retries on the other; the pin is
+        # dropped (`_pin_blocks_reroute` → unpinned, data policy still
+        # applied) only once every listed host is blamed.
         #
         # `deepseek/deepseek-v4.1-flash` is the succession candidate for this
         # slot pending session volume (bandit arm / eval runs) — it is NOT in
