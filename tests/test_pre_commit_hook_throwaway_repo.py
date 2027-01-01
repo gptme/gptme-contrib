@@ -40,13 +40,13 @@ def _repo(path: Path, *, email: str = "fixture@example.com") -> Path:
     return path
 
 
-def _run_hook(repo: Path, temp: Path) -> subprocess.CompletedProcess[str]:
+def _run_hook(repo: Path, temp: Path, **extra: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(HOOK)],
         cwd=repo,
         capture_output=True,
         text=True,
-        env={**_env(), "TMPDIR": str(temp)},
+        env={**_env(), "TMPDIR": str(temp), **extra},
         check=False,
     )
 
@@ -84,7 +84,18 @@ def test_any_real_remote_keeps_both_checks(temp: Path, key: str) -> None:
     assert MASTER in _run_hook(repo, temp).stdout
 
 
-# These two need a folder that is not in any temp folder; /dev/shm is one on Linux.
+def test_a_clone_of_a_temp_clone_of_a_real_repo_is_checked(temp: Path) -> None:
+    # What is committed here can be pushed to the clone and published from there.
+    repo, middle = _repo(temp / "repo"), _repo(temp / "middle")
+    _git(repo, "remote", "add", "origin", str(middle))
+    assert _run_hook(repo, temp).returncode == 0
+    _git(middle, "remote", "add", "origin", "https://github.com/test/repo")
+    assert IDENTITY in _run_hook(repo, temp).stdout
+    # git itself runs hooks with GIT_DIR set.
+    assert IDENTITY in _run_hook(repo, temp, GIT_DIR=str(repo / ".git")).stdout
+
+
+# The rest need a folder that is not in any temp folder; /dev/shm is one on Linux.
 @pytest.fixture
 def outside():
     shm = Path("/dev/shm")

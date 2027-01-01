@@ -206,8 +206,8 @@ forked agent's every commit aborts with `NOT an allowed identity`.
 Bypass a single commit with `ALLOW_GIT_IDENTITY=1 git commit ...`.
 
 Throwaway repos skip this check and the one against commits on `master`: a repo
-in the temp folder (`/tmp` or `$TMPDIR`) with no remote, or only remotes in the
-temp folder. A clone of a real repo in `/tmp` has a real remote, and a linked
+in the temp folder (`/tmp` or `$TMPDIR`) with no remote, or whose remotes are
+repos in the temp folder without remotes of their own. A clone of a real repo in `/tmp` has a real remote, and a linked
 worktree in `/tmp` belongs to its main repo, so both stay checked.
 
 ## Structure

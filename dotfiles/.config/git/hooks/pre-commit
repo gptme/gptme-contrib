@@ -90,10 +90,11 @@ else
     fi
 fi
 
-# A throwaway repo: it lives in the temp folder, and so does every remote it has.
-# Nothing committed there can be published, so the identity and master checks
-# below have nothing to protect; they only refused test fixtures and repros.
-# A linked worktree counts as the repo it belongs to, not as its own folder.
+# A throwaway repo: it lives in the temp folder, and every remote it has is a
+# repo in the temp folder without remotes of its own. Nothing can be published
+# from there, so the identity and master checks below have nothing to protect;
+# they only refused test fixtures and repros. A linked worktree counts as the repo
+# it belongs to, not as its own folder.
 _in_temp_folder() {
     local dir root
     dir="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
@@ -104,14 +105,23 @@ _in_temp_folder() {
     done
     return 1
 }
+_remote_urls() {
+    # Exit 1 from git means no remote; anything else is a config we can't read.
+    git config --get-regexp '^remote\..*\.(push)?url$' || [ $? -eq 1 ]
+}
 _is_throwaway_repo() {
     local git_dir url urls
     git_dir="$(git rev-parse --git-common-dir 2>/dev/null)" || return 1
     _in_temp_folder "$git_dir" || return 1
-    # Exit 1 means no remote; anything else is a config we can't read.
-    urls="$(git config --get-regexp '^remote\..*\.(push)?url$')" || [ $? -eq 1 ] || return 1
+    urls="$(_remote_urls)" || return 1
     while read -r _ url; do
-        [ -z "$url" ] || _in_temp_folder "${url#file://}" || return 1
+        [ -n "$url" ] || continue
+        url="${url#file://}"
+        _in_temp_folder "$url" || return 1
+        # git runs hooks with GIT_DIR set, which would answer for this repo.
+        # shellcheck disable=SC2046 # a list of variable names
+        urls="$(unset $(git rev-parse --local-env-vars) && cd "$url" && _remote_urls)" || return 1
+        [ -z "$urls" ] || return 1
     done <<< "$urls"
 }
 THROWAWAY_REPO=false
