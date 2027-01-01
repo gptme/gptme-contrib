@@ -108,8 +108,8 @@ proxy allows only the configured model. Those refusals do no harm.
 
 ## Verification
 
-- `pytest scripts/github_isolated_resolver`: 166 passed, 1 skipped. No network,
-  no model, temp Git repos and a local bare remote only. Most tests need `bwrap`
+- `pytest scripts/github_isolated_resolver` passes. It uses no network, no
+  model, temp Git repos and a local bare remote only. Most tests need `bwrap`
   and are skipped without it.
 - Live smoke (2026-12-14, private disposable repository, GitHub-hosted
   ubuntu-24.04): real gptme 0.39.0 in the sandbox reached
