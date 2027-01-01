@@ -167,7 +167,7 @@ def index_command(
         f"({stats.seconds:.1f}s)"
     )
     if stats.launches or stats.launches_skipped:
-        click.echo(f"{stats.launches} launches ({stats.launches_skipped} ledger rows skipped)")
+        click.echo(f"{stats.launches} launches ({stats.launches_skipped} ledger entries skipped)")
     if stats.unverified:
         click.echo(
             f"{stats.unverified} sessions left the disk but their bundle could not be verified; "

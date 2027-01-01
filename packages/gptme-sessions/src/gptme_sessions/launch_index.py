@@ -14,8 +14,10 @@ transcript can arrive in either order.
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
+import stat
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -26,6 +28,8 @@ from typing import Any
 from . import discovery, lineage
 from .config import configured_hosts, configured_launch_ledgers
 from .launch import LAUNCH_SCHEMA_VERSION, default_ledger_path, read_launch_events
+
+logger = logging.getLogger(__name__)
 
 
 LAUNCHES_SCHEMA = """
@@ -94,6 +98,7 @@ class LaunchLoad:
     launches: dict[tuple[str, str], Launch]
     skipped_rows: int = 0  # not a valid event of this schema
     rejected: int = 0  # launches whose rows contradict each other
+    missing: int = 0  # configured ledgers that do not exist
 
 
 def _text(value: object, pattern: re.Pattern[str]) -> str | None | bool:
@@ -181,25 +186,36 @@ def _event(
     return raw["event"], host, launch_id, identity, ts, end
 
 
-def ledger_paths(ledgers: Sequence[Path] | None) -> list[Path]:
-    """Validate named inputs before a build can change the index.
-
-    Only the implicit local ledger is optional: a host may never have launched
-    anything. Configured ledgers add to it; explicit paths replace both for this run.
-    """
-    paths = [
-        path.expanduser() for path in (configured_launch_ledgers() if ledgers is None else ledgers)
-    ]
-    for path in paths:
-        if not path.is_file():
-            raise OSError(f"launch ledger is not a file: {path}")
-    return [default_ledger_path(), *paths] if ledgers is None else paths
-
-
 def prepare(ledgers: Sequence[Path] | None) -> LaunchLoad:
-    """Read all ledger inputs before the build can modify the index."""
-    paths = ledger_paths(ledgers)
-    return load_launches(paths, optional=default_ledger_path() if ledgers is None else None)
+    """Read all ledger inputs before the build can modify the index.
+
+    Configured ledgers add to the local one; explicit paths replace both for this run.
+    An explicit path must exist. The local ledger may be absent, because a host may never
+    have launched anything, and so may a configured one, because its host may not have
+    synced yet: that is logged and counted. Any other problem stops the build.
+    """
+    configured = ledgers is None
+    paths: list[Path] = []
+    missing = 0
+    for path in configured_launch_ledgers() if ledgers is None else ledgers:
+        path = path.expanduser()
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError as exc:
+            if not configured:
+                raise OSError(f"launch ledger does not exist: {path}") from exc
+            logger.warning("Configured launch ledger does not exist, skipped: %s", path)
+            missing += 1
+            continue
+        except OSError as exc:
+            raise OSError(f"cannot read launch ledger {path}: {exc}") from exc
+        if not stat.S_ISREG(mode):
+            raise OSError(f"launch ledger is not a file: {path}")
+        paths.append(path)
+    local = default_ledger_path() if configured else None
+    loaded = load_launches([local, *paths] if local else paths, optional=local)
+    loaded.missing = missing
+    return loaded
 
 
 def load_launches(ledgers: Iterable[Path], *, optional: Path | None = None) -> LaunchLoad:
@@ -298,7 +314,7 @@ def sync(conn: sqlite3.Connection, loaded: LaunchLoad, stats: Any) -> None:
         ],
     )
     stats.launches = len(loaded.launches)
-    stats.launches_skipped = loaded.skipped_rows + loaded.rejected
+    stats.launches_skipped = loaded.skipped_rows + loaded.rejected + loaded.missing
 
 
 _DIGEST_QUERY = (

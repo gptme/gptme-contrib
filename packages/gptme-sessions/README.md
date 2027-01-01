@@ -653,9 +653,11 @@ the wrapper writes a row.
 copied from other hosts that should be read on every incremental run and rebuild.
 `--launch-ledger PATH` (repeatable) replaces both the local and configured ledgers **for that run
 only**, like `--root`; it does not save the paths or retain launches absent from those inputs.
-Ledger inputs are read before any index changes. A missing explicitly named or configured
-ledger, an unreadable file, or invalid UTF-8 stops the build without clearing the index. Only
-the implicit local ledger may be absent quietly, on a host that has not used the launcher.
+Ledger inputs are read before any index changes. A missing `--launch-ledger` path, an unreadable
+file, or invalid UTF-8 stops the build without clearing the index. A configured ledger that does not
+exist, for example because its host has not synced yet, is skipped with a warning and counted in
+`launches_skipped`; its launches are absent from the index until a later run finds the file. The local
+ledger may be absent quietly, on a host that has not used the launcher.
 
 A launch is never a session. The table holds only what the ledgers say; the state and the
 transcript are worked out from the indexed sessions each time `launches` runs. A transcript and

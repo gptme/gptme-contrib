@@ -16,5 +16,5 @@ class BuildStats:
     unverified: int = 0  # gone and sealed, but the bundle did not verify; rows kept
     reparsed: int = 0
     launches: int = 0  # launch rows loaded from the ledgers
-    launches_skipped: int = 0  # ledger rows and launches dropped as invalid or contradictory
+    launches_skipped: int = 0  # invalid rows, contradictory launches, missing ledgers
     seconds: float = 0.0

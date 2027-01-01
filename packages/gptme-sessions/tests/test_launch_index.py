@@ -608,11 +608,13 @@ def test_configured_ledgers_survive_plain_index_and_rebuild(
     _index(home)
     assert _digest() == before
     for options in ((), ("--rebuild",)):
+        # A ledger that is gone costs its own launches, until a later run finds it again.
         remote.rename(home / "unmounted.jsonl")
-        result = _cli(home, "index", *options)
-        assert result.exit_code != 0 and "launch ledger" in result.output
-        assert _digest() == before
+        assert _index(home, *options)["launches_skipped"] == 1
+        assert [r["child_session_id"] for r in _launches(home)] == [CHILD]
         (home / "unmounted.jsonl").rename(remote)
+        _index(home)
+        assert _digest() == before
 
 
 @pytest.mark.parametrize(
@@ -694,23 +696,47 @@ def test_index_counts_malformed_json_and_non_object_rows(home: Path, extra: str 
         assert {r["child_session_id"] for r in _launches(home)} == {CHILD, OTHER}
 
 
-def test_configured_ledger_parse_does_not_require_the_file_yet(
-    home: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("options", [(), ("--rebuild",)])
+def test_configured_ledger_that_has_not_synced_is_skipped_with_a_warning(
+    home: Path, caplog: pytest.LogCaptureFixture, options: tuple[str, ...]
 ) -> None:
-    """A ledger names a file, so parsing must not demand that the file exists yet.
-
-    The ledger may live on a host that has not synced; reachability is reported when the
-    index reads it, not rejected as a config mistake.
-    """
+    """One host that has not synced must not stop the index for all the others."""
     from gptme_sessions import config as config_module
 
     early = home / "not-synced-yet" / "far.jsonl"
-    config = home / "no-config.toml"
-    config.write_text(f'launch_ledgers = ["{early}"]\n')
-    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    (home / "no-config.toml").write_text(f'launch_ledgers = ["{early}"]\n')
     assert config_module.load_config().launch_ledgers == [early]
-    result = _cli(home, "index")
-    assert result.exit_code != 0 and "launch ledger" in result.output
+    _claude(home / "claude" / "projects", CHILD)
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    stats = _index(home, *options)
+    assert (stats["indexed"], stats["launches"], stats["launches_skipped"]) == (1, 1, 1)
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+        f"Configured launch ledger does not exist, skipped: {early}"
+    ]
+    assert [row["state"] for row in _launches(home)] == ["linked"]
+
+
+@pytest.mark.parametrize("options", [(), ("--rebuild",)])
+@pytest.mark.parametrize("kind", ["directory", "symlink-loop", "below-a-file"])
+def test_configured_ledger_that_is_not_a_file_still_stops_the_build(
+    home: Path, kind: str, options: tuple[str, ...]
+) -> None:
+    """Only absence is skipped; a wrong path is a mistake to report."""
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _index(home)
+    before = _digest()
+    ledger = home / "far.jsonl"
+    if kind == "directory":
+        ledger.mkdir()
+    elif kind == "symlink-loop":
+        ledger.symlink_to(ledger)
+    else:
+        ledger = home / "launches.jsonl" / "far.jsonl"
+    (home / "no-config.toml").write_text(f'launch_ledgers = ["{ledger}"]\n')
+    result = _cli(home, "index", *options)
+    assert result.exit_code == 1, result.output
+    assert "launch ledger" in result.output and str(ledger) in result.output
+    assert _digest() == before
 
 
 def test_linking_work_scales_with_sessions_plus_launches(home: Path) -> None:
