@@ -2,13 +2,14 @@
 
 A ledger (see :mod:`.launch`) holds what the launching process saw: who started
 which harness, on which host, and how it ended. This module loads those rows into
-the ``launches`` table and ties each launch to the transcript it started, when the
-evidence names one. A launch never becomes a session: with no transcript it stays a
-launch row whose ``state`` says why.
+the ``launches`` table, which holds only what the ledgers say. A launch never becomes
+a session.
 
-Everything here is recomputed on every build from the ledgers and the ``sessions``
-rows, so a ledger and a transcript can arrive in either order and a rebuild gives
-the same answer as an incremental run.
+The transcript a launch started, and the ``state`` that says why there is none, are
+worked out from the ``sessions`` rows when launches are listed and are never stored. A
+build commits in batches and SQLite reuses the key of a deleted session, so a stored
+link could name another child's transcript. It also means that a ledger and a
+transcript can arrive in either order.
 """
 
 from __future__ import annotations
@@ -41,15 +42,9 @@ CREATE TABLE IF NOT EXISTS launches (
     exit_code INTEGER,
     status TEXT,
     error TEXT,
-    -- Why there is or is not a transcript: see STATES.
-    state TEXT NOT NULL,
-    -- The session this launch started, only when exactly one transcript matches.
-    child_key INTEGER,
     PRIMARY KEY (host, launch_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS launches_by_child ON launches(child_key);
+) WITHOUT ROWID
 """
-_STATEMENTS = tuple(part.strip() for part in LAUNCHES_SCHEMA.split(";\n") if part.strip())
 
 STATES = (
     "failed",  # the command could not be started
@@ -168,7 +163,10 @@ def _event(
             or (status == "failed") != (code is None)
             or (status == "ok" and code != 0)
             or (status == "nonzero" and code == 0)
-            or not (error is None or (isinstance(error, str) and len(error) <= 64))
+            or not (
+                error is None
+                or (isinstance(error, str) and len(error) <= 64 and error.isprintable())
+            )
         ):
             return None
         end = {"exit_code": code, "status": status, "error": error}
@@ -257,8 +255,7 @@ def load_launches(ledgers: Iterable[Path], *, optional: Path | None = None) -> L
 
 def ensure_table(conn: sqlite3.Connection) -> None:
     """Create ``launches`` where an older index lacks it. Caller commits."""
-    for statement in _STATEMENTS:  # no executescript: it would end the caller's transaction
-        conn.execute(statement)
+    conn.execute(LAUNCHES_SCHEMA)
 
 
 def has_table(conn: sqlite3.Connection) -> bool:
@@ -270,14 +267,17 @@ def has_table(conn: sqlite3.Connection) -> bool:
     )
 
 
-def reload(conn: sqlite3.Connection, loaded: LaunchLoad) -> None:
-    """Replace the ``launches`` rows with the prepared inputs. Caller commits."""
+def sync(conn: sqlite3.Connection, loaded: LaunchLoad, stats: Any) -> None:
+    """Replace the ``launches`` rows with the prepared inputs.
+
+    Fills ``stats.launches`` and ``stats.launches_skipped``. Caller commits.
+    """
     ensure_table(conn)  # derived data: a missing table can be recreated from the ledgers
     conn.execute("DELETE FROM launches")
     conn.executemany(
         "INSERT INTO launches (host, launch_id, caller_harness, caller_session_id,"
         " child_harness, child_session_id, persistence_off, started_at, ended_at, exit_code,"
-        " status, error, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unresolved')",
+        " status, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             (
                 lc.host,
@@ -296,73 +296,14 @@ def reload(conn: sqlite3.Connection, loaded: LaunchLoad) -> None:
             for lc in loaded.launches.values()
         ],
     )
-
-
-def link(conn: sqlite3.Connection) -> None:
-    """Set each launch's transcript and state without changing session ancestry.
-
-    Run after :func:`lineage.label_sessions`, which gives sessions their host. A
-    transcript is matched on host, harness and the verified child id only; time and
-    directory are never used, so two launches in parallel cannot be swapped. A match
-    that is not unique stays unlinked. Caller IDs remain recorded observations in
-    ``launches``; they are not normalized or used to assign session parents.
-    """
-    by_identity: dict[tuple[str, str | None, str], set[int]] = defaultdict(set)
-    for key, sid, harness, host in conn.execute(
-        "SELECT key, session_id, harness, host FROM sessions"
-    ):
-        aliases = {sid}
-        if harness == "gptme":  # gptme prefixes a day to a name
-            aliases.add(discovery._strip_date_prefix(sid))
-        elif harness == "codex" and len(sid) >= 36:
-            aliases.add(sid[-36:])
-        for alias in aliases:
-            by_identity[harness, host, alias].add(key)
-    # Hosts whose transcripts arrive from a configured root rather than from this
-    # machine's own log directories. A launch recorded for one of them stays ``pending``
-    # until its transcript is indexed: the host name in the ledger is the only identity a
-    # remote root carries, and guessing at aliases would link the wrong session.
-    remote = set(configured_hosts().values()) - {lineage.host_name()}
-
-    rows = conn.execute(
-        "SELECT host, launch_id, child_harness,"
-        " child_session_id, persistence_off, ended_at, status FROM launches"
-    ).fetchall()
-    states: list[tuple[str, int | None, str, str]] = []
-    for host, lid, harness, child_sid, persistence_off, ended, status in rows:
-        found: set[int] = set()
-        if status != "failed" and not persistence_off and harness and child_sid:
-            found = by_identity.get((harness, host, child_sid), set())
-        child_key = next(iter(found)) if len(found) == 1 else None
-        ambiguous = len(found) > 1
-
-        if status == "failed":
-            state = "failed"
-        elif ended is None:
-            state = "running"
-        elif child_key is not None:
-            state = "linked"
-        elif ambiguous:
-            state = "ambiguous"
-        elif persistence_off:
-            state = "no-transcript"
-        elif not child_sid:
-            state = "unresolved"
-        elif host in remote:
-            state = "pending"
-        else:
-            state = "unmatched"
-        states.append((state, child_key, host, lid))
-    conn.executemany(
-        "UPDATE launches SET state = ?, child_key = ? WHERE host = ? AND launch_id = ?", states
-    )
+    stats.launches = len(loaded.launches)
+    stats.launches_skipped = loaded.skipped_rows + loaded.rejected
 
 
 _DIGEST_QUERY = (
     "SELECT l.host, l.launch_id, l.caller_harness, l.caller_session_id, l.child_harness,"
     " l.child_session_id, l.persistence_off, l.started_at, l.ended_at, l.exit_code,"
-    " l.status, l.error, l.state, s.path FROM launches l"
-    " LEFT JOIN sessions s ON s.key = l.child_key ORDER BY l.host, l.launch_id"
+    " l.status, l.error FROM launches l ORDER BY l.host, l.launch_id"
 )
 
 
@@ -371,15 +312,65 @@ def digest_queries(conn: sqlite3.Connection) -> tuple[str, ...]:
     return (_DIGEST_QUERY,) if has_table(conn) else ()
 
 
-def sync(conn: sqlite3.Connection, loaded: LaunchLoad, stats: Any) -> None:
-    """Store the prepared launches and link them after sessions have their host.
+def _names(session_id: str) -> set[str]:
+    """The names a launcher may know a session by, whatever its harness."""
+    # gptme prefixes a day to a name; a Codex rollout name ends in the thread id.
+    return {session_id, discovery._strip_date_prefix(session_id), session_id[-36:]}
 
-    Fills ``stats.launches`` and ``stats.launches_skipped``. Caller commits.
+
+def _is_child(session_id: str, harness: str, name: str) -> bool:
+    if session_id == name:
+        return True
+    if harness == "gptme":
+        return discovery._strip_date_prefix(session_id) == name
+    return harness == "codex" and len(session_id) >= 36 and session_id[-36:] == name
+
+
+def _transcripts(
+    conn: sqlite3.Connection, children: set[tuple[str, str, str]]
+) -> dict[tuple[str, str, str], list[tuple[str, str]]]:
+    """``(session_id, path)`` of every session that is one of *children*.
+
+    A child is ``(host, harness, session id)``. Time and directory are never used, so
+    two launches in parallel cannot be swapped.
     """
-    reload(conn, loaded)
-    link(conn)
-    stats.launches = len(loaded.launches)
-    stats.launches_skipped = loaded.skipped_rows + loaded.rejected
+    found: dict[tuple[str, str, str], list[tuple[str, str]]] = defaultdict(list)
+    wanted = {name for _, _, name in children}
+    if not wanted:
+        return found
+    # Ids alone come from an index; the rows of all sessions would take seconds to read.
+    ids = [sid for (sid,) in conn.execute("SELECT DISTINCT session_id FROM sessions")]
+    for candidate in ids:
+        for name in _names(candidate) & wanted:
+            for harness, host, path in conn.execute(
+                "SELECT harness, host, path FROM sessions WHERE session_id = ?", (candidate,)
+            ):
+                if (host, harness, name) in children and _is_child(candidate, harness, name):
+                    found[host, harness, name].append((candidate, path))
+    return found
+
+
+def _child(launch: Mapping[str, Any]) -> tuple[str, str, str] | None:
+    """The transcript to look for; None if the launch cannot have one or did not name it."""
+    if launch["status"] == "failed" or launch["persistence_off"]:
+        return None
+    if not (launch["child_harness"] and launch["child_session_id"]):
+        return None
+    return launch["host"], launch["child_harness"], launch["child_session_id"]
+
+
+def _state(launch: Mapping[str, Any], matches: int, remote: set[str]) -> str:
+    if launch["status"] == "failed":
+        return "failed"
+    if launch["ended_at"] is None:
+        return "running"
+    if matches:
+        return "linked" if matches == 1 else "ambiguous"
+    if launch["persistence_off"]:
+        return "no-transcript"
+    if not launch["child_session_id"]:
+        return "unresolved"
+    return "pending" if launch["host"] in remote else "unmatched"
 
 
 def list_launches(
@@ -389,32 +380,37 @@ def list_launches(
     since: str | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """Launches, newest first, with the transcript each started when known."""
-    where, params = ["1"], []
-    if states:
-        where.append(f"l.state IN ({','.join('?' * len(states))})")
-        params += list(states)
-    if since:
-        where.append("julianday(l.started_at) >= julianday(?)")
-        params.append(since)
-    cur = conn.execute(
-        "SELECT l.host, l.launch_id, l.state, l.started_at, l.ended_at, l.exit_code,"  # noqa: S608
-        " l.status, l.error, l.persistence_off, l.caller_harness, l.caller_session_id,"
-        " l.child_harness, l.child_session_id, s.session_id, s.path"
-        " FROM launches l LEFT JOIN sessions s ON s.key = l.child_key"
-        f" WHERE {' AND '.join(where)}"
-        " ORDER BY l.started_at DESC, l.host, l.launch_id LIMIT ?",
-        (*params, limit),
-    )
+    """Launches, newest first, with the transcript each started when exactly one matches."""
     names = (
-        "host launch_id state started_at ended_at exit_code status error persistence_off"
+        "host launch_id started_at ended_at exit_code status error persistence_off"
         " caller_harness caller_session_id child_harness child_session_id"
-        " transcript_session_id transcript_path"
     ).split()
-    out = []
-    for row in cur:
-        item = dict(zip(names, row))
-        if item["persistence_off"] is not None:
-            item["persistence_off"] = bool(item["persistence_off"])
-        out.append(item)
+    rows = [
+        dict(zip(names, row))
+        for row in conn.execute(
+            f"SELECT {', '.join(names)} FROM launches"  # noqa: S608
+            " WHERE :since IS NULL OR julianday(started_at) >= julianday(:since)"
+            " ORDER BY started_at DESC, host, launch_id",
+            {"since": since},
+        )
+    ]
+    transcripts = _transcripts(conn, {child for row in rows if (child := _child(row))})
+    # Hosts whose transcripts arrive from a configured root rather than from this
+    # machine's own log directories. A launch recorded for one of them stays ``pending``
+    # until its transcript is indexed: the host name in the ledger is the only identity a
+    # remote root carries, and guessing at aliases would link the wrong session.
+    remote = set(configured_hosts().values()) - {lineage.host_name()}
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        child = _child(row)
+        matches = transcripts.get(child, []) if child else []
+        state = _state(row, len(matches), remote)
+        if states and state not in states:
+            continue
+        if row["persistence_off"] is not None:
+            row["persistence_off"] = bool(row["persistence_off"])
+        sid, path = matches[0] if len(matches) == 1 else (None, None)
+        out.append({**row, "state": state, "transcript_session_id": sid, "transcript_path": path})
+        if len(out) == limit:
+            break
     return out

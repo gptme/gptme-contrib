@@ -657,9 +657,10 @@ Ledger inputs are read before any index changes. A missing explicitly named or c
 ledger, an unreadable file, or invalid UTF-8 stops the build without clearing the index. Only
 the implicit local ledger may be absent quietly, on a host that has not used the launcher.
 
-A launch is never a session. Each build works the rest out again from the ledgers and the
-sessions it holds, so a transcript and its launch can arrive in either order and a rebuild
-with the same inputs gives the same rows:
+A launch is never a session. The table holds only what the ledgers say; the state and the
+transcript are worked out from the indexed sessions each time `launches` runs. A transcript and
+its launch can arrive in either order, and an interrupted build cannot leave a launch pointing
+at another session:
 
 - A transcript is linked only when exactly one session on the launch's host has the harness and
   the child id that the launcher recorded. Time and directory are never used, so two launches in

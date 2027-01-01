@@ -366,8 +366,8 @@ def schema_command(as_json: bool) -> None:
     click.echo("turns_fts.rowid = turns.id; a citation is <session_id>:<seq>.")
     click.echo(
         "sessions also holds evals (kind) and subagents (parent_reason); filter them in counts.\n"
-        "A launch (table launches) is not a session; its caller IDs and transcript link "
-        "do not change session ancestry or counts."
+        "A launch (table launches) is not a session and does not change ancestry or counts.\n"
+        "Its state and transcript are not columns; 'gptme-sessions launches' works them out."
     )
     click.echo("For an id prefix use GLOB 'abc*' (indexed), not LIKE 'abc%'.")
 

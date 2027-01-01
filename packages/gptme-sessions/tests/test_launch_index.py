@@ -728,8 +728,9 @@ def test_linking_work_scales_with_sessions_plus_launches(home: Path) -> None:
     profiler = cProfile.Profile()
     with profiler:
         stats = _index(home)
+        states = {r["state"] for r in _launches(home, "--limit", str(count))}
     assert stats["indexed"] == 0 and stats["launches"] == count
-    assert {r["state"] for r in _launches(home)} == {"linked"}
+    assert states == {"linked"}
     # Include comprehensions as well as helpers: each launch must not visit every session.
     calls = sum(
         values[1]
@@ -894,9 +895,8 @@ def test_wrapper_persistence_identity_is_explicit_and_contradictions_are_rejecte
         assert _launches(home) == []
 
 
-@pytest.mark.parametrize("stage", ["after-reload", "after-link"])
 def test_failed_launch_sync_rolls_back_derived_rows(
-    home: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+    home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
     _claude(home / "claude" / "projects", CHILD)
@@ -905,18 +905,17 @@ def test_failed_launch_sync_rolls_back_derived_rows(
     ledger = home / "launches.jsonl"
     start, end = read_launch_events(ledger)
     _write(ledger, start, {**end, "exit_code": 3, "status": "nonzero"})
-    function = "reload" if stage == "after-reload" else "link"
-    original = getattr(launch_index, function)
+    original = launch_index.sync
 
     def fail_after(*args):
         original(*args)
         raise sqlite3.OperationalError("injected sync interruption")
 
     with monkeypatch.context() as patch:
-        patch.setattr(launch_index, function, fail_after)
+        patch.setattr(launch_index, "sync", fail_after)
         result = _cli(home, "index")
         assert result.exit_code != 0
-    # Reopen through the actual reader: neither DELETE nor partial state updates committed.
+    # Reopen through the actual reader: the DELETE was not committed.
     assert _digest() == before
     [row] = _launches(home)
     assert (row["status"], row["exit_code"], row["transcript_session_id"]) == ("ok", 0, CHILD)
@@ -936,12 +935,12 @@ def test_interrupted_launch_table_creation_rolls_back_upgrade(home: Path) -> Non
         conn.execute("UPDATE meta SET value = '21' WHERE key = 'version'")
         conn.commit()
 
-        def deny_index(action, name, *_):
-            if action == sqlite3.SQLITE_CREATE_INDEX and name == "launches_by_child":
+        def deny_table(action, name, *_):
+            if action == sqlite3.SQLITE_CREATE_TABLE and name == "launches":
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
 
-        conn.set_authorizer(deny_index)
+        conn.set_authorizer(deny_table)
         with pytest.raises(sqlite3.DatabaseError):
             index_upgrade.begin(conn)
     with closing(sqlite3.connect(path)) as conn:
@@ -977,12 +976,12 @@ def test_fresh_launch_ddl_failure_does_not_commit_partial_schema(
     def connect_with_failure(*args, **kwargs):
         conn = original_connect(*args, **kwargs)
 
-        def deny_index(action, name, *_):
-            if action == sqlite3.SQLITE_CREATE_INDEX and name == "launches_by_child":
+        def deny_table(action, name, *_):
+            if action == sqlite3.SQLITE_CREATE_TABLE and name == "launches":
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
 
-        conn.set_authorizer(deny_index)
+        conn.set_authorizer(deny_table)
         return conn
 
     with monkeypatch.context() as patch:
@@ -1060,3 +1059,68 @@ def test_explicit_transcript_outside_known_roots_needs_host_evidence(home: Path)
     )
     session_index.build_index(paths=[transcript])
     assert _launches(home)[0]["transcript_session_id"] == CHILD
+
+
+def test_interrupted_build_never_names_another_transcript(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A build commits in batches, and SQLite reuses the key of a deleted session."""
+    projects = home / "claude" / "projects"
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    linked = _claude(projects, CHILD)
+    _index(home)
+    assert _launches(home)[0]["transcript_session_id"] == CHILD
+    linked.unlink()
+    _claude(projects, OTHER)
+    _claude(projects, PARENT)
+
+    def interrupted(conn: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("injected interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session_index, "COMMIT_EVERY", 1)
+        patch.setattr(session_index.index_stage, "commit_every", lambda conn: 1)
+        patch.setattr(lineage, "label_sessions", interrupted)
+        assert _cli(home, "index").exit_code != 0
+    # The batches are published: the old child is gone and other sessions are there.
+    assert set(_rows("SELECT session_id FROM sessions")) == {(OTHER,), (PARENT,)}
+    [row] = _launches(home)
+    assert (row["state"], row["transcript_session_id"]) == ("unmatched", None)
+    _index(home)
+    assert _launches(home) == [row]
+    after = _digest()
+    _index(home, "--rebuild")
+    assert _launches(home) == [row] and _digest() == after
+
+
+@pytest.mark.parametrize("error", ["\ud800", "Error\x1b[31m"])
+def test_unprintable_error_text_is_skipped_without_aborting_index(home: Path, error: str) -> None:
+    claude = _stub(home / "bin", "claude")
+    _launch(home, claude, "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    _write(ledger, start, {**end, "error": error})
+    _launch(home, claude, "-p", "x", "--session-id", OTHER)
+    stats = _index(home)
+    assert (stats["launches"], stats["launches_skipped"]) == (2, 1)
+    assert {r["child_session_id"]: r["status"] for r in _launches(home)} == {
+        CHILD: None,
+        OTHER: "ok",
+    }
+
+
+def test_codex_thread_id_matches_only_its_own_harness(home: Path) -> None:
+    _launch(
+        home,
+        _stub(home / "bin", "codex"),
+        "exec",
+        child_harness="codex",
+        child_session_id=OTHER,
+    )
+    _claude(home / "claude" / "projects", OTHER)
+    _index(home)
+    assert [r["state"] for r in _launches(home)] == ["unmatched"]
+    transcript = _codex(home / "codex", OTHER)
+    _index(home)
+    [row] = _launches(home)
+    assert (row["state"], row["transcript_path"]) == ("linked", str(transcript))
