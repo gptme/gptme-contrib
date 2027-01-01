@@ -94,7 +94,10 @@ def test_a_failed_web_search_is_an_error(tmp_path):
 
 def test_session_records_count_web_searches(tmp_path):
     """The records count the same calls as the transcript, under the same name."""
-    path = rollout(tmp_path, SEARCH, OPEN_PAGE, BARE_OPEN_PAGE, SEARCH)  # one repeated
+    path = rollout(tmp_path, SEARCH, OPEN_PAGE, BARE_OPEN_PAGE)
+    with path.open("a") as f:  # a later turn that only repeats a record
+        f.write(json.dumps({"type": "turn_context", "payload": {}}) + "\n")
+        f.write(json.dumps({"type": "response_item", "payload": SEARCH}) + "\n")
     signals = extract_from_path(path)
     assert signals["tool_calls"] == {"web_search": 3}
     assert signals["steps"] == 1
