@@ -6123,22 +6123,25 @@ MAX_CONSENSUS_FAILURES = 6
 MAX_CONSENSUS_FAILURE_CHARS = 200
 
 
-def _merge_evidence(keep: dict, other: dict, *, prefer_richer: bool = False) -> None:
-    """Fold ``other``'s evidence into ``keep`` — they describe one defect.
+def _merge_evidence(keep: dict, other: dict) -> None:
+    """Fold ``other``'s evidence into ``keep``.
 
-    ``prefer_richer`` upgrades a thin ``verification``/``suggestion`` to a
-    fuller one from another instance instead of only filling blanks. Consensus
-    wants that (the point is to keep the *best* instance of a recurring
-    finding); plain fan-out dedup keeps its historical first-wins behaviour.
+    ``verification`` and ``suggestion`` explain the body they were written for,
+    and ``_same_defect`` is loose enough to group two different defects. So
+    ``keep`` never trades its own text for another finding's, and a blank is
+    filled only from a near-identical claim. Taking the longest text published
+    a check of another function under a P1 (gptme/gptme-contrib#4475).
     """
     if other.get("security"):
         keep["security"] = True
     for attr in ("verification", "suggestion"):
         mine = str(keep.get(attr) or "").strip()
         theirs = str(other.get(attr) or "").strip()
-        if not theirs:
-            continue
-        if not mine or (prefer_richer and len(theirs) > len(mine)):
+        if (
+            theirs
+            and not mine
+            and _same_defect(keep, other, min_similarity=MARKER_DEDUP_SIMILARITY)
+        ):
             keep[attr] = theirs
     merged = keep.setdefault("merged_aspects", [])
     for name in (keep.get("aspect"), other.get("aspect")):
@@ -7038,8 +7041,8 @@ def deduplicate_findings(findings: list[dict]) -> list[dict]:
     ``DEDUP_SIMILARITY`` (overlap coefficient, measured against the real
     #1387 duplicates rather than assumed). The survivor keeps the richest available evidence:
     the caller sorts by severity first, so the higher severity wins, and the
-    ``security`` flag, ``verification`` and ``suggestion`` are carried across
-    from the copies being dropped rather than lost with them.
+    ``security`` flag is carried across from the copies being dropped rather
+    than lost with them; ``_merge_evidence`` says when text is.
     """
     kept: list[dict] = []
     for f in findings:
@@ -7233,9 +7236,8 @@ def consensus_findings(
     all by themselves.
 
     The survivor is the best instance, not the first: the input is severity
-    ordered so the highest severity heads each cluster, and ``prefer_richer``
-    pulls the fullest ``verification``/``suggestion`` across from the copies
-    being dropped. ``agreement``/``passes`` are stamped on it so the count is
+    ordered so the highest severity heads each cluster. It keeps its own
+    ``verification``/``suggestion`` (see ``_merge_evidence``). ``agreement``/``passes`` are stamped on it so the count is
     reportable ("2/3 passes agreed") rather than silently applied.
 
     ``pass_aspects`` — the aspect names that *answered* in each pass, aligned
@@ -7271,7 +7273,7 @@ def consensus_findings(
     for idx, f in tagged:
         for head, seen in clusters:
             if _same_defect(head, f):
-                _merge_evidence(head, f, prefer_richer=True)
+                _merge_evidence(head, f)
                 seen.add(idx)
                 break
         else:
@@ -7454,7 +7456,7 @@ def union_finding_groups(
 
     Returns ``(pool, n_new)`` where ``n_new`` is how many incoming findings
     started a group that was not already in ``existing``. Duplicate evidence
-    is merged onto the surviving group (richer verification/suggestion wins)
+    is merged onto the surviving group (see ``_merge_evidence``)
     rather than dropped, matching consensus.
 
     This is the marginal-yield signal until-dry stopping keys on: a wave that
@@ -7469,7 +7471,7 @@ def union_finding_groups(
             pool.append(incoming_f)
             n_new += 1
         else:
-            _merge_evidence(match, incoming_f, prefer_richer=True)
+            _merge_evidence(match, incoming_f)
     return pool, n_new
 
 
