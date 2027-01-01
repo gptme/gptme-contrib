@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import cast
 
-from gptme_review import lifecycle, marker_store
+from gptme_review import lifecycle, marker_store, non_coverage
 from gptme_review.shard import Shard
 from gptme_review.suppressions import merge_suppressions
 from gptme_review.sweep_outcome import (
@@ -1425,6 +1425,11 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
             for k, v in state.items()
             if k not in ("sha", "score", "submodule_only")
         }
+        # This run answered any review request made before it started. Left
+        # unserved, such a request bypasses the sweep's retry limit every pass.
+        marker_state_without_verdict["served_through"] = started.isoformat().replace(
+            "+00:00", "Z"
+        )
         if args.dry_run:
             print(
                 f"would record {args.repo}#{args.number} as unreviewable at "
@@ -1438,7 +1443,7 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
                 existing,
                 marker_state_without_verdict,
                 detail,
-                reason="summary_non_coverage",
+                reason=non_coverage.NON_COVERAGE_REASON,
             )
         print(f"error: {detail}", file=sys.stderr)
         return 2
