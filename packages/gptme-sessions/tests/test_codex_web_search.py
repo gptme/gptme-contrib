@@ -122,6 +122,21 @@ def test_session_records_count_failed_web_search_once(tmp_path, action):
     assert signals["error_count"] == 1
 
 
+def test_session_records_count_later_web_search_failure_once(tmp_path):
+    pending = {**SEARCH, "status": "in_progress"}
+    failed = {**SEARCH, "status": "failed"}
+    path = rollout(tmp_path, pending)
+    with path.open("a") as f:
+        f.write(json.dumps({"type": "turn_context", "payload": {}}) + "\n")
+        for payload in (failed, failed):
+            f.write(json.dumps({"type": "response_item", "payload": payload}) + "\n")
+
+    signals = extract_from_path(path)
+    assert signals["tool_calls"] == {"web_search": 1}
+    assert signals["steps"] == 1
+    assert signals["error_count"] == 1
+
+
 def test_tool_breakdown_counts_each_web_search_once():
     records = [{"type": "response_item", "payload": p} for p in (SEARCH, OPEN_PAGE, SEARCH)]
     assert extract_tool_breakdown(records, "codex")["tool_calls"] == {"web_search": 2}

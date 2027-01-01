@@ -2395,6 +2395,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
     # Track function_call ids for matching with their outputs
     call_id_to_name: dict[str, str] = {}
     web_search_ids: set[object] = set()  # a record can be repeated
+    failed_web_search_ids: set[object] = set()
     pr_tracker = CodexPRTracker()
     prs_submitted: list[str] = []
     pr_urls: list[str] = []
@@ -2459,9 +2460,12 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                 if not search_id or search_id not in web_search_ids:
                     web_search_ids.add(search_id)
                     tool_calls["web_search"] = tool_calls.get("web_search", 0) + 1
-                    if payload.get("status") == "failed":
-                        error_count += 1
                     current_turn_has_tool = True
+                if payload.get("status") == "failed" and (
+                    not search_id or search_id not in failed_web_search_ids
+                ):
+                    failed_web_search_ids.add(search_id)
+                    error_count += 1
 
             elif payload_type == "function_call":
                 tool = payload.get("name", "")
