@@ -681,10 +681,11 @@ def test_search_non_json_shows_warning_once_and_hides_info(tmp_path):
     assert handler.level == logging.NOTSET
 
 
-def test_search_non_json_surfaces_warning_before_failure(tmp_path):
+def test_search_non_json_surfaces_warning_before_failure(tmp_path, caplog):
     """A captured warning must remain visible when search later fails."""
     from unittest.mock import patch as mock_patch
 
+    caplog.set_level(logging.WARNING)  # at DEBUG the traceback is kept instead
     warning = "Embedding model mismatch; continuing with stored model"
 
     class FailingIndexer:

@@ -55,14 +55,32 @@ def test_search_with_broken_weights_fails(run, extra):
     assert result.exit_code == 1
 
 
-def test_a_failing_search_is_one_line(run, monkeypatch):
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (RuntimeError("model is missing"), "Error: model is missing\n"),
+        (RuntimeError(), "Error: RuntimeError()\n"),
+        (KeyError("documents"), "Error: KeyError('documents')\n"),
+    ],
+)
+def test_a_failing_search_is_one_line(run, monkeypatch, caplog, error, shown):
     def broken(*args, **kwargs):
-        raise RuntimeError("model is missing")
+        raise error
 
+    caplog.set_level(logging.WARNING)
     monkeypatch.setattr(cli_module, "Indexer", broken)
     result = run("search", "anything")
     assert result.exit_code == 1
-    assert "Error: model is missing" in result.output
+    assert result.output.endswith(shown)
+
+
+def test_a_failing_search_keeps_its_traceback_when_debugging(run, monkeypatch, caplog):
+    def broken(*args, **kwargs):
+        raise RuntimeError("model is missing")
+
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(cli_module, "Indexer", broken)
+    assert isinstance(run("search", "anything").exception, RuntimeError)
 
 
 def test_index_without_a_path_is_a_usage_error(run):
