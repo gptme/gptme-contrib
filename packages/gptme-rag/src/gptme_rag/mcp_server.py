@@ -13,6 +13,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from ._install import install_hint
+
 logger = logging.getLogger(__name__)
 
 
@@ -48,7 +50,7 @@ def build_server(persist_dir: Path | None = None) -> Any:
         from mcp.server.fastmcp import FastMCP
     except ImportError as e:  # pragma: no cover - exercised only when extra missing
         raise ImportError(
-            "MCP server requires the optional `mcp` extra. Install with: pip install gptme-rag[mcp]"
+            f"The MCP server needs the optional 'mcp' extra. Install it with: {install_hint('mcp')}"
         ) from e
 
     from gptme_rag.indexing.indexer import Indexer
