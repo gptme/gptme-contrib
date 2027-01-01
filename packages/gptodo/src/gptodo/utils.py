@@ -47,6 +47,14 @@ if TYPE_CHECKING:
 from gptodo.fences import unfenced_lines
 from gptodo.gate import checkable_waiting_for, parse_gate, validate_gate, validate_value
 
+# Re-exported: these lived here before they got a module of their own.
+from gptodo.recurrence import RECUR_HELP
+from gptodo.recurrence import advance_wait as advance_wait
+from gptodo.recurrence import is_cron_recur_expression as is_cron_recur_expression
+from gptodo.recurrence import is_valid_recur_value as is_valid_recur_value
+from gptodo.recurrence import parse_recur_interval as parse_recur_interval
+from gptodo.recurrence import resets_on_done as resets_on_done
+
 logger = logging.getLogger(__name__)
 
 # Lazy import compatibility wrapper to avoid broken frontmatter package conflicts
@@ -648,7 +656,7 @@ class TaskInfo:
     wait: Optional[date | datetime] = (
         None  # Hide from queue until this date (inclusive: task appears on this date)
     )
-    recur: Optional[str] = None  # Recurrence interval: 7d, 24h, weekly, monthly, or cron expression
+    recur: Optional[str] = None  # 7d, 24h, weekly, monthly 5, yearly 12-27, or cron expression
     # Multi-agent coordination fields (Phase 2)
     parallelizable: bool = False  # Can run concurrently with other work
     isolation: str | None = None  # none, worktree, container
@@ -972,109 +980,6 @@ def parse_wait_date(value: Any) -> date | None:
     if isinstance(result, datetime):
         return result.date()
     return result
-
-
-def parse_recur_interval(recur: str) -> timedelta | None:
-    """Parse a recur: field value into a timedelta (or None for unsupported formats).
-
-    Supported formats:
-    - "Nd"  / "Nh" — N days / N hours
-    - "weekly" — 7 days
-    - "monthly" — 30 days (calendar-approximate)
-    - cron expressions are accepted as a string but return None (not yet computed here)
-    """
-    if not recur:
-        return None
-    recur = recur.strip().lower()
-    if recur == "weekly":
-        return timedelta(days=7)
-    if recur == "monthly":
-        return timedelta(days=30)
-    m = re.fullmatch(r"(\d+)d", recur)
-    if m:
-        return timedelta(days=int(m.group(1)))
-    m = re.fullmatch(r"(\d+)h", recur)
-    if m:
-        return timedelta(hours=int(m.group(1)))
-    return None  # cron or unrecognised — caller decides
-
-
-def resets_on_done(recur: object) -> bool:
-    """Whether marking a task with this ``recur`` done resets it to waiting.
-
-    The one predicate for both the reset in ``mutate_task`` and the done gates
-    that exempt a resetting task. A cron or malformed recur parses to None, so
-    the task stays in done and is gated like any other.
-    """
-    return bool(recur) and parse_recur_interval(str(recur)) is not None
-
-
-def is_cron_recur_expression(recur: str) -> bool:
-    """Return True for cron-like recur: strings we accept but do not yet compute.
-
-    We intentionally keep this permissive: any 5- or 6-field whitespace-separated
-    spec counts as cron-like so validation matches the documented contract.
-    """
-    if not recur:
-        return False
-    parts = recur.strip().split()
-    return len(parts) in (5, 6) and all(parts)
-
-
-def is_valid_recur_value(recur: str) -> bool:
-    """Return True when recur: is either directly supported or cron-like."""
-    if not recur:
-        return False
-    return parse_recur_interval(recur) is not None or is_cron_recur_expression(recur)
-
-
-def advance_wait(
-    current_wait: date | datetime | None, recur: str, *, now: datetime | None = None
-) -> date | datetime:
-    """Compute the next wait: value after completing a recurring task.
-
-    Behaviour depends on the wait type and recur interval:
-    - Sub-day intervals (e.g. "12h", "6h"): always return a datetime with exact
-      precision, regardless of current_wait type. date-only can't represent sub-day.
-    - Day+ intervals with a datetime current_wait: return datetime, preserving precision.
-    - Day+ intervals with a date or None current_wait: return date (simpler, no TZ issues).
-    - Lapsed tasks (current_wait in the past) re-schedule from now, not the stale date.
-    """
-    interval = parse_recur_interval(recur)
-
-    if isinstance(current_wait, datetime):
-        # Match tz-awareness to avoid TypeError when current_wait is tz-aware
-        if now is None:
-            now = datetime.now(tz=current_wait.tzinfo)
-        elif current_wait.tzinfo is None:
-            # Naive wait datetimes use local wall-clock time throughout gptodo.
-            # Convert an injected aware instant before dropping tzinfo so a UTC
-            # clock does not shift sub-day recurrence gates on non-UTC hosts.
-            now = now.astimezone().replace(tzinfo=None)
-        elif now.tzinfo is None:
-            now = now.replace(tzinfo=current_wait.tzinfo)
-        else:
-            now = now.astimezone(current_wait.tzinfo)
-        base = now if current_wait < now else current_wait
-        return (now + timedelta(days=7)) if interval is None else (base + interval)
-
-    # Date-only or None path
-    if now is None:
-        now = datetime.now()
-        today = date.today()
-    else:
-        # Legacy date-only recurrence uses local naive datetime for sub-day
-        # waits. Preserve that encoding while sharing the supplied instant.
-        if now.tzinfo is not None:
-            now = now.astimezone().replace(tzinfo=None)
-        today = now.date()
-    if interval is None:
-        return today + timedelta(days=7)
-    # Sub-day interval: date arithmetic silently drops hours; return datetime instead
-    if interval.days == 0:
-        return now + interval
-    date_base = max(current_wait or today, today)
-    return date_base + timedelta(days=interval.days)
 
 
 def task_is_waiting_for_date(task: "TaskInfo") -> bool:
@@ -1448,10 +1353,7 @@ def validate_task_file(file: Path, post: fmPost, *, type_name: str = "tasks") ->
     if "recur" in metadata:
         recur_val = metadata.get("recur")
         if recur_val and not is_valid_recur_value(str(recur_val)):
-            issues.append(
-                "recur must be a valid interval (e.g. 7d, 24h, weekly, monthly) "
-                f"or a cron expression, got: {recur_val!r}"
-            )
+            issues.append(f"invalid recur: {recur_val!r}. {RECUR_HELP}")
 
     return issues
 

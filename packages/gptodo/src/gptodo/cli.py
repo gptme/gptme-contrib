@@ -3,13 +3,14 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "click>=8.0.0",
+#     "cronsim>=2.7",
 #     "rich>=13.0.0",
 #     "python-frontmatter>=1.1.0",
 #     "tabulate>=0.9.0",
 #     "tomli>=2.0.1; python_version < '3.11'",
 # ]
 # [tool.uv]
-# exclude-newer = "2024-04-01T00:00:00Z"
+# exclude-newer = "2026-01-01T00:00:00Z"
 # ///
 
 """Task verification and status CLI for gptme agents.
@@ -144,6 +145,7 @@ from gptodo.stores import (
     use_named_store,
     use_owning_store,
 )
+from gptodo.recurrence import RECUR_HELP, advance_wait
 from gptodo.utils import (
     # Constants
     CONFIGS,
@@ -258,7 +260,7 @@ def cli(verbose, tasks_dir):
     Features:
     - Status views (list, show, status, next, ready)
     - Task metadata editing (edit): state, priority, tags, dependencies, and more
-    - Recurring tasks (recur: 7d, weekly, monthly, or cron expressions)
+    - Recurring tasks (recur: 7d, weekly mon, yearly 12-27, or cron)
     - Dependency validation and blocking analysis (effective, check-waiting, dep)
     - Sub-agent spawning and management (spawn, sessions, run)
     - GitHub/Linear issue import and syncing (import, fetch, sync)
@@ -272,7 +274,7 @@ def cli(verbose, tasks_dir):
         task_type: project|action
         assigned_to: any name
         created: ISO 8601 date/datetime
-        recur: 7d|14d|24h|weekly|monthly|cron-expression (recurring tasks)
+        recur: 7d|24h|weekly mon|monthly 5|yearly 12-27|cron-expression
         wait: ISO 8601 date/datetime (hide from queue until this date)
         next_action: string (GTD)
         waiting_for: string (GTD)
@@ -2671,22 +2673,23 @@ def edit(
 
     Recurring tasks:
         Set `recur` on any task to make it repeating. When you mark a recurring
-        task as `done`, it auto-resets to `todo` with an updated `wait` date
-        computed from the current time + the recur interval. The task stays
-        hidden from `ready`/`next` until `wait` expires.
+        task as `done`, it auto-resets to `waiting` with the next `wait` date
+        and stays hidden from `ready`/`next` until then.
 
-        Supported recur values:
-            Nd      N days (e.g. 7d, 14d, 1d)
-            Nh      N hours (e.g. 24h, 6h)
-            weekly  7 days
-            monthly 30 days (calendar-approximate)
-            cron    Any 5/6-field cron expression (parsed but not evaluated
-                    by gptodo — accepted for compatibility with external tools)
+        \b
+        Counted from the day you finish:
+            7d, 24h         N days or N hours
+            weekly, monthly 7 or 30 days
+        On fixed days, however late you finish or snooze:
+            weekly mon      every Monday
+            monthly 5       the 5th (1 to 28), or `monthly last`
+            yearly 12-27    every 27 December
+            0 0 1 */3 *     any cron expression, in local time
 
         Examples:
             gptodo edit weekly-review --set recur 7d
             gptodo edit daily-standup --set recur 24h
-            gptodo edit monthly-report --set recur monthly
+            gptodo edit yearly-review --set recur "yearly 12-27"
 
     Examples:
         gptodo edit task-123 --set state active
@@ -2778,7 +2781,7 @@ def edit(
         # strips them automatically (TASKS.md schema).
         "first_waiting_since": {"type": "date"},
         "waiting_spell_count": {"type": "string"},
-        "recur": {"type": "string"},  # Recurrence interval (7d, 24h, weekly, monthly)
+        "recur": {"type": "string"},  # See gptodo.recurrence
         "parent": {"type": "string"},  # Parent task ID (for subtasks)
         "success_criterion": {"type": "string"},  # Verifiable "done" gate
         "verified": {"type": "string"},  # Measured evidence for success_criterion
@@ -2982,10 +2985,11 @@ def edit(
         elif field_spec["type"] == "string":
             if field == "recur":
                 if not is_valid_recur_value(value):
-                    refuse(
-                        "Invalid recur format. Use 7d, 24h, weekly, monthly, "
-                        "or a cron expression like '0 9 * * 1'"
-                    )
+                    refuse(f"Invalid recur format. {RECUR_HELP}")
+                try:
+                    advance_wait(None, value)
+                except ImportError as exc:
+                    refuse(f"Cannot compute the next date of recur {value!r}: {exc}")
             # Arbitrary string value - no validation needed
         elif field_spec["type"] == "extension":
             # Workspace-registered extension fields (e.g. premise_check) may hold
@@ -3121,7 +3125,7 @@ def edit(
         """Whether marking done resets the task to waiting instead of closing it.
 
         Judged on the post-edit recur value, with the same parse that gates the
-        reset in mutate_task: a cron or malformed recur, or one cleared in this
+        reset in mutate_task: a malformed recur, or one cleared in this
         edit, leaves the task in done, so the done gates apply to it.
         """
         recur = meta.get("recur")

@@ -677,12 +677,12 @@ class TestFanInDoneGate:
         # Not held by the gate: the transition runs and the reset leaves the parent waiting.
         assert post.metadata["state"] == "waiting"
 
-    def test_cron_recur_parent_is_gated(self, tmp_path):
-        """A cron `recur` is not reset by gptodo, so it would stay done: the gate applies."""
+    def test_malformed_recur_parent_is_gated(self, tmp_path):
+        """A malformed `recur` does not reset, so it would stay done: the gate applies."""
         with pytest.warns(UserWarning, match="success_criterion has no `verified` evidence"):
             result, post = self._fan_in(
                 tmp_path,
-                {"success_criterion": "p99 below 200ms", "recur": "0 9 * * 1"},
+                {"success_criterion": "p99 below 200ms", "recur": "sometimes"},
                 "- [x] done\n",
             )
         assert result is None
@@ -695,7 +695,9 @@ class TestFanInDoneGate:
         ("7d", True),
         ("12h", True),
         ("weekly", True),
-        ("0 9 * * 1", False),
+        ("monthly 5", True),
+        ("0 9 * * 1", True),
+        ("0 9 * * 8", False),
         ("soon", False),
         (None, False),
         ("", False),

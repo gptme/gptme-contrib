@@ -44,12 +44,11 @@ returns `False`.
   Parent fan-in gets the same hooks. Effects are not a cross-file transaction:
   a concurrent reopen after a check can still race an external hook. Hooks should
   therefore be idempotent; no exactly-once external delivery is promised.
-- Interval recurrence lands atomically in waiting, with generated machine blocker,
+- Recurrence lands atomically in waiting, with generated machine blocker,
   missing completion stamp and stale probe cleared. Its reset preserves the legacy
   cumulative-history behavior (does not add a new waiting spell). The optional
   injected clock also drives `advance_wait`; date-only/sub-day scheduling retains
-  the existing local-naive encoding. Uncomputed valid cron stays done and stamped
-  but keeps scheduler fields. Malformed recurrence gets normal terminal cleanup;
+  the existing local-naive encoding. Malformed recurrence gets normal terminal cleanup;
   cancellation always remains terminal. Tracking IDs and unrelated probes survive
   ordinary cleanup unless explicitly patched.
 

@@ -132,10 +132,10 @@ def test_last_verified_assignment_wins(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
 
 
-def test_cron_recur_is_not_exempt(tmp_path, monkeypatch):
-    # A cron recur is valid but never resets the task to waiting, so done is
+def test_malformed_recur_is_not_exempt(tmp_path, monkeypatch):
+    # A malformed recur never resets the task to waiting, so done is
     # terminal and the criterion must be verified (gptme-contrib#3072).
-    path = make_task(tmp_path, monkeypatch, CRITERION + "recur: '0 9 * * 1'\n")
+    path = make_task(tmp_path, monkeypatch, CRITERION + "recur: sometimes\n")
     before = path.read_bytes()
     result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
     assert result.exit_code != 0, result.output

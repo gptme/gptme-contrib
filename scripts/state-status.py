@@ -3,11 +3,12 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "click>=8.0.0",
+#     "cronsim>=2.7",
 #     "rich>=13.0.0",
 #     "python-frontmatter>=1.1.0",
 # ]
 # [tool.uv]
-# exclude-newer = "2024-04-01T00:00:00Z"
+# exclude-newer = "2026-01-01T00:00:00Z"
 # ///
 """Show git status-like view of state directories.
 

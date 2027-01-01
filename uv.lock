@@ -1091,6 +1091,14 @@ requires-dist = [
 provides-extras = ["test"]
 
 [[package]]
+name = "cronsim"
+version = "2.9"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/84/8e/954a8bfd82ce74157bbcf9f5510152f0f3d3927eed7923e016b97eee6099/cronsim-2.9-py3-none-any.whl", hash = "sha256:fcee664c9a206ac06913d8fc4b41b5fc1bd9c38b8242b0d5cb14d21f142b8bda", size = 14605, upload-time = "2026-11-23T08:30:36.143Z" },
+]
+
+[[package]]
 name = "cryptography"
 version = "50.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2197,6 +2205,7 @@ dependencies = [
 
 [package.optional-dependencies]
 test = [
+    { name = "cronsim" },
     { name = "pytest" },
     { name = "python-frontmatter" },
     { name = "tabulate" },
@@ -2204,6 +2213,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cronsim", marker = "extra == 'test'", specifier = ">=2.7" },
     { name = "gptme", git = "https://github.com/gptme/gptme.git?branch=master" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0.0" },
     { name = "python-frontmatter", marker = "extra == 'test'", specifier = ">=1.1.0" },
@@ -3169,6 +3179,7 @@ version = "0.3.0"
 source = { editable = "packages/gptodo" }
 dependencies = [
     { name = "click" },
+    { name = "cronsim" },
     { name = "python-frontmatter" },
     { name = "rich" },
     { name = "tabulate" },
@@ -3188,6 +3199,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.0.0" },
+    { name = "cronsim", specifier = ">=2.7" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },

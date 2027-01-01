@@ -8,7 +8,7 @@ set it manually.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -221,64 +221,28 @@ def test_reopening_preserves_explicitly_set_completed(tmp_path: Path, monkeypatc
     assert load_tasks(tasks_dir)[0].metadata["completed"] == "2026-01-01T00:00:00+00:00"
 
 
-@pytest.mark.parametrize(
-    ("recur_value", "wait_survives"),
-    [
-        # Malformed — not a recurrence at all, so the task is terminal in every
-        # sense and its stale scheduling fields are cleaned.
-        ("sometimes", False),
-        # Cron — documented-valid (is_valid_recur_value accepts it) but
-        # parse_recur_interval() returns None, so gptodo cannot compute the next
-        # fire date. wait: is owned by the external scheduler and must survive.
-        ("0 9 * * 1", True),
-    ],
-)
-def test_uncomputable_recur_is_terminal_and_gets_completed(
-    tmp_path: Path, monkeypatch, recur_value: str, wait_survives: bool
-) -> None:
-    """recur: values the parser cannot compute are terminal, so they get stamped.
+def test_malformed_recur_is_terminal_and_gets_completed(tmp_path: Path, monkeypatch) -> None:
+    """A recur: that is not a rule never resets the task, so done is final.
 
-    The recurrence handler resets a task to todo only when
-    ``parse_recur_interval()`` returns an interval; everything else (malformed
-    strings *and* cron expressions, which are documented-valid but not yet
-    computed) is left sitting in done. The stamp predicate must agree, or such
+    The stamp, the cleanup of scheduling fields and the reset must agree, or such
     tasks end up permanently done with no completed stamp.
-
-    Stale-field cleanup, however, must *not* agree: a cron recur: is a real
-    recurrence whose next-fire date lives in wait:, maintained by whatever
-    external scheduler owns the cron. Deleting it on `--set state done` destroys
-    that scheduler's state irrecoverably.
     """
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
-    (tasks_dir / "my-task.md").write_text(
-        RECURRING_TASK.replace("recur: 7d", f"recur: {recur_value!r}")
-        + "next_action: run the export\n"
-    )
+    (tasks_dir / "my-task.md").write_text(RECURRING_TASK.replace("recur: 7d", "recur: sometimes"))
 
     monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(cli, ["edit", "my-task", "--set", "state", "done"])
 
     assert result.exit_code == 0, result.output
     task = load_tasks(tasks_dir)[0]
-    assert task.metadata["state"] == "done", "uncomputable recur must not reset to waiting"
+    assert task.metadata["state"] == "done", "a malformed recur must not reset to waiting"
     assert "completed" in task.metadata
-    if wait_survives:
-        assert task.metadata.get("wait"), (
-            "a cron recur: is a valid recurrence whose next-fire date lives in "
-            "wait:; marking it done must not delete the external scheduler's state"
-        )
-    else:
-        assert "wait" not in task.metadata, "terminal tasks must not keep a stale wait:"
+    assert "wait" not in task.metadata, "terminal tasks must not keep a stale wait:"
 
 
-def test_cron_recur_done_preserves_scheduling_fields(tmp_path: Path, monkeypatch) -> None:
-    """All four stale-cleanup fields survive `done` on a cron-recurring task.
-
-    Regression guard: the terminal predicate was once gated on
-    ``parse_recur_interval()``, which returns None for cron, so marking a
-    cron task done silently stripped next_action/waiting_for/waiting_since/wait.
-    """
+def test_cron_recur_resets_and_keeps_next_action(tmp_path: Path, monkeypatch) -> None:
+    """A cron task comes back like an interval task, on the day the rule names."""
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
     (tasks_dir / "my-task.md").write_text(
@@ -286,11 +250,9 @@ def test_cron_recur_done_preserves_scheduling_fields(tmp_path: Path, monkeypatch
 ---
 state: active
 created: 2026-06-16T00:00:00+00:00
-recur: "0 9 * * 1"
-wait: 2026-09-01
+recur: "0 0 * * 1"
+wait: 2026-09-02
 next_action: run the weekly export
-waiting_for: external scheduler
-waiting_since: 2026-08-01
 ---
 # Cron Task
 """
@@ -300,11 +262,13 @@ waiting_since: 2026-08-01
     result = CliRunner().invoke(cli, ["edit", "my-task", "--set", "state", "done"])
 
     assert result.exit_code == 0, result.output
-    task = load_tasks(tasks_dir)[0]
-    assert task.metadata["state"] == "done"
-    assert "completed" in task.metadata
-    for field in ("wait", "next_action", "waiting_for", "waiting_since"):
-        assert field in task.metadata, f"cron-recurring task lost {field} on done"
+    metadata = load_tasks(tasks_dir)[0].metadata
+    assert metadata["state"] == "waiting"
+    assert "completed" not in metadata
+    assert metadata["next_action"] == "run the weekly export"
+    returns = date.fromisoformat(str(metadata["wait"]))
+    assert returns > date.today()
+    assert returns.strftime("%a") == "Mon", "the Wednesday in wait must not move the rule"
 
 
 def test_recurring_reset_preserves_explicitly_set_completed(tmp_path: Path, monkeypatch) -> None:
