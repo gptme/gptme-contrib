@@ -1087,9 +1087,9 @@ def test_ssh_destination_that_is_not_a_plain_name_still_counts_as_an_agent(argv:
 
 def test_outer_wrapper_honors_an_inner_only_agents(tmp_path: Path) -> None:
     ledger = tmp_path / "launches.jsonl"
-    exe = Path(sys.executable).parent / "gptme-sessions"
-    if not exe.exists():
-        pytest.skip("gptme-sessions entry point is not installed")
+    exe = _make_stub_bin(
+        tmp_path, "gptme-sessions", f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n'
+    )
     proc = subprocess.run(
         [
             sys.executable,
@@ -1113,3 +1113,102 @@ def test_outer_wrapper_honors_an_inner_only_agents(tmp_path: Path) -> None:
     )
     assert proc.returncode == 6, proc.stderr
     assert not ledger.exists()
+
+
+@pytest.mark.parametrize("only_agents", [False, True])
+@pytest.mark.parametrize("ssh_options", [["-P", "work"], ["-Pwork"], ["-vP", "work"]])
+def test_ssh_tag_option_records_the_agent(
+    tmp_path: Path, only_agents: bool, ssh_options: list[str]
+) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    ssh = _make_stub_bin(tmp_path, "ssh")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "gptme_sessions",
+            "launch",
+            "--ledger",
+            str(ledger),
+            *(["--only-agents"] if only_agents else []),
+            "--",
+            str(ssh),
+            *ssh_options,
+            "gordon",
+            "claude",
+            "-p",
+            "hi",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    events = read_launch_events(ledger)
+    assert [event["event"] for event in events] == ["start", "end"]
+    assert events[0]["host"] == "gordon"
+    assert events[0]["child_harness"] == "claude-code"
+
+
+@pytest.mark.parametrize("only_agents", [False, True])
+def test_nested_cli_sigterm_halves_grace_and_reaps_ignoring_child(
+    tmp_path: Path, only_agents: bool
+) -> None:
+    ledger = tmp_path / "launches.jsonl"
+    ready = tmp_path / "ready.json"
+    shim = _make_stub_bin(
+        tmp_path, "gptme-sessions", f'#!/bin/sh\nexec {sys.executable!r} -m gptme_sessions "$@"\n'
+    )
+    child_code = (
+        "import json, os, pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"pathlib.Path({str(ready)!r}).write_text(json.dumps([os.getpid(), "
+        "os.environ['GPTME_SESSIONS_LAUNCH_GRACE_S']]))\n"
+        "time.sleep(120)\n"
+    )
+    wrapper = subprocess.Popen(
+        [
+            str(shim),
+            "launch",
+            "--",
+            str(shim),
+            "launch",
+            *(["--only-agents"] if only_agents else []),
+            "--",
+            sys.executable,
+            "-c",
+            child_code,
+        ],
+        env={
+            **os.environ,
+            LAUNCH_LEDGER_ENV: str(ledger),
+            "GPTME_SESSIONS_LAUNCH_GRACE_S": "2",
+        },
+    )
+    child = None
+    try:
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+        child, grace = json.loads(ready.read_text())
+        # Both wrappers must halve the inherited grace, with or without a ledger.
+        assert float(grace) == 0.5
+        wrapper.send_signal(signal.SIGTERM)
+        assert wrapper.wait(timeout=20) == 143
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+        if only_agents:
+            assert not ledger.exists()
+        else:
+            assert [event["event"] for event in read_launch_events(ledger)] == ["start", "end"]
+    finally:
+        # Also clean up on the pre-fix failure, which can orphan the ignoring child.
+        if wrapper.poll() is None:
+            wrapper.terminate()
+            wrapper.wait(timeout=20)
+        if child is not None:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

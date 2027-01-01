@@ -287,7 +287,7 @@ def _extract_flag_value(
 
 
 # ssh options that take a value as the next token (or attached: ``-p2222``).
-_SSH_VALUE_OPTIONS = frozenset("BbcDEeFIiJLlmOopQRSWw")
+_SSH_VALUE_OPTIONS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -592,7 +592,10 @@ def run_launch(
         child_session_id, nested.get("child_session_id"), meta.child_session_id
     )
     if (only_agents or nested.get("only_agents")) and not resolved_child_harness:
-        exit_code, _, _ = _exec_child_recording(cmd, base_env, _grace_for(base_env))
+        grace = _grace_for(base_env)
+        passthrough_env = dict(base_env)
+        passthrough_env[LAUNCH_GRACE_ENV] = str(max(grace / 2, _MIN_TERMINATE_GRACE_S))
+        exit_code, _, _ = _exec_child_recording(cmd, passthrough_env, grace)
         return exit_code
     resolved_persistence_off = _first_set(
         persistence_off, nested.get("persistence_off"), meta.persistence_off
