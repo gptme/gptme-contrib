@@ -628,6 +628,25 @@ def test_invalid_configured_ledger_is_an_error(home: Path, value: str, message: 
     assert message in result.output
 
 
+def test_configured_ledger_parse_does_not_require_the_file_yet(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ledger names a file, so parsing must not demand that the file exists yet.
+
+    The ledger may live on a host that has not synced; reachability is reported when the
+    index reads it, not rejected as a config mistake.
+    """
+    from gptme_sessions import config as config_module
+
+    early = home / "not-synced-yet" / "far.jsonl"
+    config = home / "no-config.toml"
+    config.write_text(f'launch_ledgers = ["{early}"]\n')
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    assert config_module.load_config().launch_ledgers == [early]
+    result = _cli(home, "index")
+    assert result.exit_code != 0 and "launch ledger" in result.output
+
+
 def test_linking_work_scales_with_sessions_plus_launches(home: Path) -> None:
     """Count Python calls, not elapsed time, through a real incremental index run."""
     import cProfile

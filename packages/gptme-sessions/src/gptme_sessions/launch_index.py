@@ -310,6 +310,10 @@ def link(conn: sqlite3.Connection) -> None:
             aliases.add(sid[-36:])
         for alias in aliases:
             by_identity[harness, host, alias].add(key)
+    # Hosts whose transcripts arrive from a configured root rather than from this
+    # machine's own log directories. A launch recorded for one of them stays ``pending``
+    # until its transcript is indexed: the host name in the ledger is the only identity a
+    # remote root carries, and guessing at aliases would link the wrong session.
     remote = set(configured_hosts().values()) - {lineage.host_name()}
 
     rows = conn.execute(

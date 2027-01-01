@@ -125,7 +125,7 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
     ledgers = data.get("launch_ledgers", [])
     if not isinstance(ledgers, list) or not all(isinstance(p, str) and p.strip() for p in ledgers):
         raise ConfigError(f"{path}: launch_ledgers must be a list of file paths")
-    config.launch_ledgers.extend(_directory(value, path) for value in ledgers)
+    config.launch_ledgers.extend(_file(value, path) for value in ledgers)
     return config
 
 
@@ -169,13 +169,26 @@ def _has_entries(directory: Path) -> bool:
         return False
 
 
-def _directory(value: object, path: Path) -> Path:
+def _absolute_path(value: object, path: Path, what: str) -> Path:
+    """A configured path of *what*. Existence is the caller's business, not this check's.
+
+    Neither a directory nor a file is required to exist here: an unmounted disk is a
+    normal state for a roots entry, and a server's launch ledger may not have synced.
+    """
     if not isinstance(value, str) or not value.strip():
-        raise ConfigError(f"{path}: expected a directory path, got {value!r}")
-    directory = Path(os.path.expanduser(value.strip()))
-    if not directory.is_absolute():
+        raise ConfigError(f"{path}: expected an absolute {what} path, got {value!r}")
+    configured = Path(os.path.expanduser(value.strip()))
+    if not configured.is_absolute():
         raise ConfigError(f"{path}: {value!r} must be an absolute path or start with ~")
-    return directory
+    return configured
+
+
+def _directory(value: object, path: Path) -> Path:
+    return _absolute_path(value, path, "directory")
+
+
+def _file(value: object, path: Path) -> Path:
+    return _absolute_path(value, path, "file")
 
 
 def _load_or_warn() -> Config:
