@@ -530,19 +530,20 @@ def _is_gptmail_mailbox(msg_root: Path) -> bool:
     return any((msg_root / name).is_dir() for name in ("inbox", "outbox"))
 
 
-def _msg_dir(forum: Forum) -> Path:
-    """Direct messages live adjacent to forum/, in messages/ or direct/."""
-    # Prefer existing messages/ directory at repo root
+def _msg_dirs(forum: Forum) -> list[Path]:
+    """Where direct messages are: messages/ next to forum/, and forum/direct/.
+
+    New messages go to the first one. ``msg list`` reads both, so none disappear
+    when the first one changes, as when gptmail starts to use messages/.
+    """
     messages, direct = forum.root.parent / "messages", forum.root / "direct"
-    msg_root = messages if messages.exists() or not direct.exists() else direct
-    # Stay out of gptmail's mailbox, unless our own day folders are there already.
-    if _is_gptmail_mailbox(messages) and not any(
-        _DAY_RE.fullmatch(d.name) for d in messages.iterdir()
-    ):
-        msg_root = direct
+    dirs = [messages, direct]
+    if _is_gptmail_mailbox(messages) or (direct.exists() and not messages.exists()):
+        dirs.reverse()
     require_no_link(forum.root)
-    require_no_link(msg_root)
-    return msg_root
+    for msg_root in dirs:
+        require_no_link(msg_root)
+    return dirs
 
 
 @msg.command("send")
@@ -569,7 +570,7 @@ def msg_send(
     _name(to_agent, "recipient")
     agent = _name(author or get_agent_name(), "author")
     forum = _find_forum(ctx.obj)
-    msg_root = _msg_dir(forum)
+    msg_root = _msg_dirs(forum)[0]
     if not body:
         body = _edit_body(f"# {subject}\n\n")
     body = body.strip()
@@ -622,8 +623,8 @@ def msg_list(
 ) -> None:
     """List direct messages."""
     forum = _find_forum(ctx.obj)
-    msg_root = _msg_dir(forum)
-    if not msg_root.exists():
+    msg_roots = [d for d in _msg_dirs(forum) if d.exists()]
+    if not msg_roots:
         click.echo("No messages directory found.")
         return
 
@@ -636,10 +637,8 @@ def msg_list(
         # a nested file's parent is a thread folder, and any letter sorts above
         # a digit under the reverse sort, which would lift it above every dated
         # day and push real recent messages past the default cut-off.
-        try:
-            parts = path.relative_to(msg_root).parts
-        except ValueError:
-            parts = (path.name,)
+        root = next((d for d in msg_roots if path.is_relative_to(d)), path.parent)
+        parts = path.relative_to(root).parts
         if len(parts) > 1 and _DAY_RE.fullmatch(parts[0]):
             return parts[0]
         # A file written outside a day folder still carries its date in the
@@ -718,11 +717,11 @@ def msg_list(
         return wanted.casefold() in (n.casefold() for n in names(value))
 
     messages: list[tuple[Path, dict]] = []
-    shared_with_gptmail = _is_gptmail_mailbox(msg_root)
-    for f in msg_root.rglob("*.md"):
+    for msg_root, f in ((d, f) for d in msg_roots for f in d.rglob("*.md")):
         folders = f.relative_to(msg_root).parts[:-1]
-        if shared_with_gptmail and folders and not _DAY_RE.fullmatch(folders[0]):
-            continue
+        if folders and not _DAY_RE.fullmatch(folders[0]):
+            if _is_gptmail_mailbox(msg_root):
+                continue
         if not stays_inside(f, msg_root):
             click.echo(f"skipping message outside the message folder: {f}", err=True)
             continue

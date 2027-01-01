@@ -46,6 +46,16 @@ def test_earlier_messages_stay_visible_when_gptmail_moves_in(tmp_path: Path) -> 
     listed = _run(tmp_path, "list")
     assert "before" in listed and "after" in listed
     assert "gptmail-mail" not in listed
+    assert len(list((tmp_path / "forum" / "direct").rglob("*.md"))) == 1
+
+
+def test_a_new_messages_directory_does_not_hide_direct(tmp_path: Path) -> None:
+    (tmp_path / "forum" / "direct").mkdir(parents=True)
+    _send(tmp_path, "first")
+    (tmp_path / "messages").mkdir()
+    _send(tmp_path, "second")
+    listed = _run(tmp_path, "list")
+    assert "first" in listed and "second" in listed
 
 
 def test_other_folders_still_listed_without_gptmail(tmp_path: Path) -> None:
