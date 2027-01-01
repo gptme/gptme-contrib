@@ -81,6 +81,10 @@ if _AGENT_UTILS_SRC.is_dir() and str(_AGENT_UTILS_SRC) not in sys.path:
 from gptme_agent_utils.jsonl import iter_jsonl  # noqa: E402
 from gptme_block_registry import BlockRegistry  # noqa: E402
 
+from gptme_review.endpoint_faults import (  # noqa: E402
+    dead_pin_hosts,
+    is_stray_json_object,
+)
 from gptme_review.files_api import diff_from_listing  # noqa: E402
 from gptme_review.lockfile_diff import is_lockfile  # noqa: E402
 from gptme_review.policy import blocking_shortfall  # noqa: E402
@@ -4131,6 +4135,24 @@ def openrouter_review(
                     file=sys.stderr,
                 )
                 continue
+            # The retry above skipped the host that failed, and the rest of the
+            # pin is gone from the catalog: drop the pin, as a blamed sole pin does.
+            if not (no_train or failover_no_train) and (
+                dead := dead_pin_hosts(
+                    str(exc),
+                    (provider_policy(model) or {}).get("only") or (),
+                    ignored,
+                    _fold_provider,
+                )
+            ):
+                failover_no_train = True
+                ignored.extend(dead)
+                print(
+                    f"  no allowlisted provider left ({', '.join(dead)} not "
+                    "available); dropping the pin (data_collection=deny)",
+                    file=sys.stderr,
+                )
+                continue
             # A NAMED upstream endpoint failed. That is not the model failing:
             # `deepseek/deepseek-v4-flash-0731` is served by several providers,
             # and on 2026-08-19 the DeepSeek endpoint 402'd `Insufficient
@@ -4230,7 +4252,10 @@ def openrouter_review(
         # recovers it.
         phantom = bool(content.strip()) and _is_unparseable_phantom_no_diff(content)
         empty_object = is_empty_json_object(content)
-        if content.strip() and not phantom and not empty_object:
+        stray_object = empty_object or (
+            is_stray_json_object(content) and parse_review(content) is None
+        )
+        if content.strip() and not phantom and not stray_object:
             break
         # `length` is our own budget, not the provider's fault — retrying spends
         # the same allowance on the same wall and comes back just as empty.
@@ -4253,6 +4278,8 @@ def openrouter_review(
                     if phantom
                     else "empty JSON object"
                     if empty_object
+                    else "stray JSON object"
+                    if stray_object
                     else f"empty content (finish_reason={choice.get('finish_reason')!r})"
                 ),
             )
@@ -4262,7 +4289,7 @@ def openrouter_review(
             ignored.append(served_by)
         print(
             f"  provider {served_by!r} returned "
-            f"{'a phantom no-diff claim' if phantom else 'an empty JSON object' if empty_object else 'empty content'}; retrying "
+            f"{'a phantom no-diff claim' if phantom else 'a JSON object that is not a review' if stray_object else 'empty content'}; retrying "
             f"({empty_retries}/{EMPTY_CONTENT_RETRIES})",
             file=sys.stderr,
         )

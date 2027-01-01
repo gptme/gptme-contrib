@@ -1,0 +1,153 @@
+"""A JSON object that is not a review is retried on a host that can answer."""
+
+import json
+
+import pytest
+from gptme_review import core
+from gptme_review.endpoint_faults import is_stray_json_object
+
+MODEL = "deepseek/deepseek-v4-flash-0731"
+REVIEW = json.dumps({"findings": [], "summary": "ok", "files": []})
+ALL_IGNORED = (
+    'OpenRouter HTTP 404: {"error":{"message":"All providers have been ignored."'
+)
+
+
+def _answer(content, provider, finish_reason="stop"):
+    return {
+        "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        "provider": provider,
+    }
+
+
+@pytest.fixture
+def logged():
+    """The usage-ledger rows written during the test."""
+    return []
+
+
+@pytest.fixture
+def review(monkeypatch, logged):
+    """Run one review against scripted answers; return the provider blocks sent."""
+
+    def run(answers, *, no_train=False):
+        sent: list[dict] = []
+        script = iter(answers)
+
+        def responder(payload, *, api_key, timeout):
+            sent.append(json.loads(json.dumps(payload))["provider"])
+            answer = next(script)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setattr(core, "_post_openrouter", responder)
+        core.openrouter_review(
+            "review this diff",
+            model=MODEL,
+            api_key="test-key",
+            timeout=5,
+            max_tokens=4096,
+            structured=True,
+            no_train=no_train,
+            _usage_ctx={"consumer": "sweep"},
+        )
+        return sent
+
+    monkeypatch.setattr(core, "quarantined_provider_names", lambda model=None: [])
+    monkeypatch.setattr(core, "_log_usage_record", lambda *a, **k: logged.append(k))
+    monkeypatch.setattr(core, "_log_failed_attempt", lambda *a, **k: None)
+    monkeypatch.setattr(core, "dump_parse_failure", lambda *a, **k: None)
+    return run
+
+
+def _folded(names):
+    return [name.casefold() for name in names]
+
+
+@pytest.mark.parametrize(
+    "stray",
+    [
+        ' { "2": "..." }',
+        '{ "grant_type": "refresh_token" }',
+        '{"role": "assistant", "content": "Let me check."}',
+    ],
+)
+def test_stray_object_is_retried_on_another_host(review, logged, stray):
+    sent = review([_answer(stray, "Wafer"), _answer(REVIEW, "Inceptron")])
+    assert len(sent) == 2
+    assert "ignore" not in sent[0]
+    assert _folded(sent[1]["ignore"]) == ["wafer"]
+    assert "stray JSON object" in [row.get("error") for row in logged]
+
+
+def test_second_stray_object_is_a_parse_failure(review):
+    stray = _answer('{"a": 1}', "Wafer")
+    with pytest.raises(core.ReviewError, match="no parseable findings block"):
+        review([stray, stray])
+
+
+def test_retry_leaves_a_pin_whose_other_host_is_gone(review):
+    sent = review(
+        [
+            _answer('{"a": 1}', "Wafer"),
+            core.ReviewError(ALL_IGNORED),
+            _answer(REVIEW, "DeepInfra"),
+        ]
+    )
+    assert len(sent) == 3
+    assert sent[1]["only"] == list(core.DEEPSEEK_V4_FLASH_0731_PROVIDERS)
+    last = sent[2]
+    assert "only" not in last
+    assert "order" not in last
+    assert last["data_collection"] == "deny"
+    assert _folded(last["ignore"]) == ["wafer", "inceptron"]
+
+
+def test_quarantined_host_and_a_gone_host_leave_the_pin(review, monkeypatch):
+    monkeypatch.setattr(
+        core, "quarantined_provider_names", lambda model=None: ["wafer"]
+    )
+    sent = review([core.ReviewError(ALL_IGNORED), _answer(REVIEW, "DeepInfra")])
+    assert len(sent) == 2
+    assert _folded(sent[1]["ignore"]) == ["wafer", "inceptron"]
+
+
+def test_pin_is_left_only_once(review):
+    gone = core.ReviewError(ALL_IGNORED)
+    with pytest.raises(core.ReviewError, match="have been ignored"):
+        review([_answer("{}", "Wafer"), gone, gone])
+
+
+def test_no_train_review_does_not_repeat_the_404(review):
+    """Already without a pin, so there is no wider route to fall back to."""
+    with pytest.raises(core.ReviewError, match="have been ignored"):
+        review([_answer("{}", "Wafer"), core.ReviewError(ALL_IGNORED)], no_train=True)
+
+
+def test_first_request_404_is_not_a_dead_pin(review):
+    """Nothing was skipped, so the 404 is about the account, not our retry."""
+    with pytest.raises(core.ReviewError, match="have been ignored"):
+        review([core.ReviewError(ALL_IGNORED)])
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        REVIEW,
+        '{"findings": "none"}',
+        "not json",
+        '["a"]',
+        "",
+        f"```json\n{REVIEW}\n```",
+    ],
+)
+def test_reviews_and_non_objects_are_not_stray(answer):
+    assert is_stray_json_object(answer) is False
+
+
+def test_truncated_stray_object_is_not_retried(review):
+    """A spent token budget is ours; the same request would end the same way."""
+    with pytest.raises(core.ReviewError, match="TRUNCATED"):
+        review([_answer('{"a": 1}', "Wafer", finish_reason="length")])
