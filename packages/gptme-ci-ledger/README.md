@@ -100,9 +100,11 @@ workflow:
   "x (1/4)" missing, and the same jobs on the same runner labels as most runs of the last
   3 days. `left_out` counts the others by reason. `unknown` are runs whose jobs were not
   read; each pass reads some until every day of the 28 has 20.
-- `growth` holds the smallest of the last 3 days' differences to the same 3 days a week
-  before. One slow day is not growth, and a step that stays is over after two weeks. With
-  under 5 comparable runs on a side it is `null`. The guard uses `peak`, the largest
+- `growth` holds the smallest of the last 3 days' differences to each corresponding day
+  a week before. Each entry in `days` includes its own `before` median and `before_runs`
+  count; the top-level baseline describes all 3 days together, not the growth calculation.
+  One slow day is not growth, and a step that stays is over after two weeks. With
+  under 5 comparable runs in any of the 6 daily windows it is `null`. The guard uses `peak`, the largest
   growth seen in the last 2 days, so that a value near the limit, or a quiet day without
   enough runs, gives one alert and not several. It has no value when `peak` is `null`.
 - `changes` splits the change in test time by file: `added`, `removed`, `slower`, `faster`
@@ -115,7 +117,8 @@ workflow:
 
 The limit comes from 408 full runs of gptme/gptme from 12 December 2026 to 1 January 2027.
 Weeks without growth, drawn from their scatter, stay below 2.7 minutes in 999 of 1,000
-cases with 8 runs a day. Growth of 0.7 minutes a day is over the limit in 98 of 100.
+cases with 8 runs a day. Replaying the same noise model through the paired-day
+calculation detects growth of 0.7 minutes a day in 281 of 300 trials (94%).
 
 ## How far to trust the numbers
 

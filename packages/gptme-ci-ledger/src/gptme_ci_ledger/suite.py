@@ -181,23 +181,36 @@ def _growth(
             run["minutes"] for run in alike if iso(start) <= run["created"] < iso(end)
         ]
 
-    before = minutes(now - BACK - timedelta(days=RECENT_DAYS), now - BACK)
+    before = [
+        minutes(now - BACK - timedelta(days=n), now - BACK - timedelta(days=n - 1))
+        for n in range(RECENT_DAYS, 0, -1)
+    ]
     days = [
         minutes(now - timedelta(days=n), now - timedelta(days=n - 1))
         for n in range(RECENT_DAYS, 0, -1)
     ]
-    known = min(map(len, [before, *days])) >= MIN_RUNS
-    base = _median(before)
+    known = min(map(len, [*before, *days])) >= MIN_RUNS
     return {
-        # Too few comparable runs: the growth is unknown, not zero.
+        # Too few comparable runs on either side of any day: unknown, not zero.
         "minutes": (
-            min(statistics.median(day) for day in days) - base
-            if known and base is not None
+            min(
+                statistics.median(day) - statistics.median(previous)
+                for day, previous in zip(days, before)
+            )
+            if known
             else None
         ),
-        "before": base,
-        "before_runs": len(before),
-        "days": [{"minutes": _median(day), "runs": len(day)} for day in days],
+        "before": _median([value for day in before for value in day]),
+        "before_runs": sum(map(len, before)),
+        "days": [
+            {
+                "minutes": _median(day),
+                "runs": len(day),
+                "before": _median(previous),
+                "before_runs": len(previous),
+            }
+            for day, previous in zip(days, before)
+        ],
     }
 
 

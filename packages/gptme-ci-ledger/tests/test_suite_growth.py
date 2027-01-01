@@ -134,6 +134,37 @@ def test_noise_without_growth(db, seed) -> None:
     assert "added" not in found["changes"]["by_change"]
 
 
+@pytest.mark.parametrize("increase", [5, 0, -5])
+def test_growth_compares_each_day_with_the_same_day_a_week_before(db, increase) -> None:
+    for day, baseline in enumerate((10, 50, 90)):
+        for n in range(5):
+            when = day + (n + 0.5) / 5
+            add(db, when + 7, baseline)
+            add(db, when, baseline + increase)
+    found = report(db)
+    assert found["growth"]["minutes"] == pytest.approx(increase)
+    assert found["growth"]["before"] == 50
+    assert found["growth"]["before_runs"] == 15
+    assert [day["before"] for day in found["growth"]["days"]] == [90, 50, 10]
+    assert [day["before_runs"] for day in found["growth"]["days"]] == [5, 5, 5]
+    assert found["growth"]["peak"] == pytest.approx(increase)
+    assert found["guard"]["broken"] == (increase > 3)
+
+
+@pytest.mark.parametrize("days_ago", range(3))
+@pytest.mark.parametrize("week", [0, 7])
+@pytest.mark.parametrize("count", [0, 4])
+def test_each_day_of_both_weeks_needs_enough_comparable_runs(
+    db, days_ago, week, count
+) -> None:
+    for offset in (0, 7):
+        for day in range(3):
+            size = count if (day, offset) == (days_ago, week) else 10
+            for n in range(size):
+                add(db, offset + day + (n + 0.5) / 10, 50 if offset else 55)
+    assert report(db)["growth"]["minutes"] is None
+
+
 def test_one_slow_day_is_no_growth(db) -> None:
     for when in history():
         add(db, when, 70 if 1 < when < 2 else 50)
