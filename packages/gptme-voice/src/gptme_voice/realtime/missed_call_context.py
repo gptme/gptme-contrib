@@ -72,7 +72,8 @@ _HISTORY_INDEX_GUIDANCE = (
 # pull request numbers out of the notes.
 SPOKEN_BRIEF_GUIDANCE = (
     "HOW TO SPEAK A PREPARED BRIEF:\n"
-    "- Its 'text' is what you deliver when the caller wants the update. Keep its "
+    "- Its 'text' (or all of it, if the brief is plain prose) is what you deliver "
+    "when the caller wants the update. Keep its "
     "order and its level of detail. Every other field is background for "
     "follow-up questions: do not add details from it to the opening.\n"
     "- Say what changed, who notices it and why it matters to the caller. Never say "

@@ -1653,12 +1653,17 @@ def test_every_prepared_brief_path_says_how_to_speak_it():
         SPOKEN_BRIEF_GUIDANCE,
     )
     from gptme_voice.realtime.planned_calls import planned_call_guidance
-    from gptme_voice.realtime.server import _build_standup_instructions_guidance
+    from gptme_voice.realtime.server import (
+        _build_standup_call_instructions,
+        _build_standup_instructions_guidance,
+    )
 
     assert "Never say pull request, issue or task numbers" in SPOKEN_BRIEF_GUIDANCE
     for guidance in (
         CALLBACK_GUIDANCE,
         _build_standup_instructions_guidance(),
+        # The opening turn has its own prompt, which can replace the session's.
+        _build_standup_call_instructions("{}"),
         planned_call_guidance([]),
     ):
         assert SPOKEN_BRIEF_GUIDANCE in guidance

@@ -677,7 +677,8 @@ def _build_standup_call_instructions(brief_text: str) -> str:
         "1. **Greet first** — say 'Good morning Erik' or 'Hi Erik' in one short sentence. "
         "Do NOT start with filler like 'Hey...' or 'So...'. "
         "Do NOT say 'thanks for taking my call' or 'thanks for picking up'.\n\n"
-        "2. **Deliver the brief** — read the brief below naturally. Do NOT announce "
+        "2. **Deliver the brief** — speak the brief below naturally, by the rules "
+        "above the brief. Do NOT announce "
         "'Here is the standup brief' or 'Let me read you the brief'. "
         "Just lead into it conversationally. "
         "Pause briefly between items. Do not rush.\n\n"
@@ -706,6 +707,7 @@ def _build_standup_call_instructions(brief_text: str) -> str:
         "7. **Hand off** — after the brief, say something like "
         "'That's what I've got — what do you think?' or 'Over to you — any questions?' "
         "Then stop and wait for Erik to respond.\n\n"
+        f"{SPOKEN_BRIEF_GUIDANCE}\n\n"
         f"--- Standup brief ---\n\n{brief_text}"
     )
 
