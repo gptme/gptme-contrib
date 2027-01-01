@@ -27,6 +27,9 @@ from .github import iso, parse_time
 #: The growth is that of these last days over the same days one week before.
 RECENT_DAYS = 3
 BACK = timedelta(days=7)
+#: Growth near the limit goes over and under it within hours, so an alert looks at all
+#: of these hours before now.
+HOLD_HOURS = range(0, 49, 6)
 #: Comparable runs a day or period needs before its median says anything.
 MIN_RUNS = 5
 #: Modules listed as the largest contributors.
@@ -194,6 +197,18 @@ def _growth(
         "before_runs": len(before),
         "days": [{"minutes": _median(day), "runs": len(day)} for day in days],
     }
+
+
+def _peak(
+    runs: list[dict[str, Any]], matrix: tuple | None, now: datetime
+) -> float | None:
+    """The largest growth seen in the last two days, so an alert ends only once."""
+    seen = [
+        _growth(runs, matrix, now - timedelta(hours=hours))["minutes"]
+        for hours in HOLD_HOURS
+    ]
+    # Unknown today is unknown, whatever was seen before.
+    return None if seen[0] is None else max(m for m in seen if m is not None)
 
 
 def _example(run: dict[str, Any]) -> dict[str, Any]:
@@ -406,7 +421,7 @@ def suite_growth(
                 .date()
                 .isoformat()
             ),
-            "growth": _growth(runs, matrix, now),
+            "growth": _growth(runs, matrix, now) | {"peak": _peak(runs, matrix, now)},
             "changes": _changes(db, repo, runs, now),
             "doubts": _doubts(runs, matrix, now),
         }

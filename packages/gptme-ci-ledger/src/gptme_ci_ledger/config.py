@@ -51,7 +51,7 @@ DEFAULT_LIMITS = {
     "cost_over_budget": 0.25,
     "slower_seconds": 60.0,
     # Measured on 408 full runs of gptme/gptme, 12 December 2026 to 1 January 2027: with
-    # no growth, 1 week in 1,000 shows up to 2.5 minutes at five runs a day.
+    # no growth, 999 of 1,000 weeks stay below 2.7 minutes at eight runs a day.
     "suite_growth_minutes": 3.0,
     "repeat_share": 0.02,
     "missed_per_merge": 0.01,

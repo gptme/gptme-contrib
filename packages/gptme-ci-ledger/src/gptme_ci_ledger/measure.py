@@ -663,16 +663,16 @@ def _breaches(repo: Repo, numbers: dict[str, Any], limits: dict[str, float]) -> 
     grown = {
         name: suite["growth"]
         for name, suite in (numbers["suite"] or {}).items()
-        if suite["growth"]["minutes"] is not None
+        if suite["growth"]["peak"] is not None
     }
     if grown:
-        name = max(grown, key=lambda name: grown[name]["minutes"])
+        name = max(grown, key=lambda name: grown[name]["peak"])
         g = grown[name]
         found["suite_growth"] = (
-            max(0.0, g["minutes"]) / limits["suite_growth_minutes"],
-            f"{name}: on each of the last days a full run took at least "
-            f"{g['minutes']:.1f} runner minutes more than a week before "
-            f"({g['before']:.1f})",
+            max(0.0, g["peak"]) / limits["suite_growth_minutes"],
+            f"{name}: on each of 3 days a full run took at least {g['peak']:.1f} "
+            f"runner minutes more than a week before; now {g['minutes']:+.1f} "
+            f"on {g['before']:.1f}",
         )
     return {
         name: {

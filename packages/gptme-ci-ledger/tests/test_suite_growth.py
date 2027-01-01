@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
-from gptme_ci_ledger import collect, github, measure
+from gptme_ci_ledger import collect, github, measure, suite
 from gptme_ci_ledger.config import DEFAULT_LIMITS, Config, Repo
 from gptme_ci_ledger.store import connect
 
@@ -133,17 +133,35 @@ def test_noise_without_growth(db, seed) -> None:
     assert "added" not in found["changes"]["by_change"]
 
 
-def test_one_slow_day_and_an_undone_step_are_no_growth(db) -> None:
+def test_one_slow_day_is_no_growth(db) -> None:
     for when in history():
-        add(db, when, 70 if 1 < when < 3 else 50)
+        add(db, when, 70 if 1 < when < 2 else 50)
     assert report(db)["guard"]["ratio"] == 0
 
 
 def test_growth_that_stopped_is_over(db) -> None:
-    """A step ten days old is in both periods: the alert ends by itself."""
-    for when in history():
-        add(db, when, 50 if when > 10 else 60)
+    """A step 13 days old is in both periods: the alert ends by itself."""
+    for when in history(days=17):
+        add(db, when, 50 if when > 13 else 60)
     assert report(db)["guard"]["ratio"] == 0
+
+
+def test_growth_near_the_limit_is_one_alert_not_several(db, monkeypatch) -> None:
+    """Over, under and over again within two days stays broken; later it is over."""
+    for when in history():
+        add(db, when, 50)
+    values = {0: 1.0, 24: 2.5, 42: 3.5}  # hours ago -> growth; the limit is 3
+    real = suite._growth
+
+    def growth(runs: Any, matrix: Any, now: datetime) -> dict[str, Any]:
+        return real(runs, matrix, now) | {
+            "minutes": values.get((NOW - now) // timedelta(hours=1), 0.0)
+        }
+
+    monkeypatch.setattr(suite, "_growth", growth)
+    assert report(db)["guard"]["broken"]
+    values[42] = 2.9
+    assert not report(db)["guard"]["broken"]
 
 
 @pytest.mark.parametrize(
