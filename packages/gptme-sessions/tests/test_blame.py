@@ -1185,9 +1185,33 @@ def test_blame_dangling_tracked_symlink(brain: Path, monkeypatch):
 
 
 def test_blame_untracked_symlink_follows_an_in_repo_file(brain: Path, monkeypatch):
-    """A link with no commit of its own still blames the file it points at."""
+    """A link with no commit of its own still blames the file it points at.
+
+    ``gptme-sessions blame run.link --line 1`` is the command. The link is not
+    in HEAD, so line mode has to follow it instead of stopping on git's error.
+    """
     (brain / "run.link").symlink_to("scripts/run.py")
     monkeypatch.chdir(brain)
-    result = blame("run.link")
+    for line in (None, 1):
+        result = blame("run.link", line=line)
+        assert [a.session_id for a in result.attributions] == ["sess-run"]
+        assert result.path == "scripts/run.py"
+    cli_result = CliRunner().invoke(cli, ["blame", "run.link", "--line", "1"])
+    assert cli_result.exit_code == 0, cli_result.output
+    assert "sess-run" in cli_result.output
+
+
+def test_blame_reads_archived_records_from_a_subfolder(brain: Path, monkeypatch):
+    """Archives next to a missing primary are still found when cwd is a subfolder.
+
+    ``gptme-sessions blame run.py`` from ``scripts/``. The primary is gone;
+    the only record is ``session-records-archive-2026-05.jsonl`` at the repo root.
+    """
+    primary = brain / "state/sessions/session-records.jsonl"
+    archive = primary.with_name("session-records-archive-2026-05.jsonl")
+    archive.write_text(primary.read_text())
+    primary.unlink()
+    monkeypatch.chdir(brain / "scripts")
+    result = blame("run.py")
     assert [a.session_id for a in result.attributions] == ["sess-run"]
-    assert result.path == "scripts/run.py"
+    assert result.attributions[0].category == "code"

@@ -134,6 +134,19 @@ def _path_forms(reading: Path) -> list[Path]:
     return [kept] if kept == resolved else [kept, resolved]
 
 
+def _in_head(rel_path: str, cwd: Path) -> bool:
+    """True when ``rel_path`` is in ``HEAD``.
+
+    ``git blame`` on a path that is not there exits with ``no such path``.
+    That text is translated, so the lookup is the check instead of the message.
+    """
+    try:
+        _run(["git", "cat-file", "-e", f"HEAD:{rel_path}"], cwd=cwd)
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
 def _repo_root(path: Path) -> Path | None:
     """Root of the git repo that holds ``path``, which may be a deleted file.
 
@@ -859,13 +872,24 @@ DEFAULT_RECORDS = Path("state/sessions/session-records.jsonl")
 
 
 def _default_records(*roots: Path | None) -> Path:
-    """First session-records file found in ``roots`` or the repos they are submodules of."""
+    """First session-records file found in ``roots`` or the repos they are submodules of.
+
+    When none of those files exist, still anchor on the first root. Rotated
+    sessions live beside the primary (``session-records-archive-*.jsonl``), and
+    ``load_windows`` only sees them if the path points at that directory. A
+    relative fallback would look under the caller's cwd instead.
+    """
+    first: Path | None = None
     for root in roots:
         while root is not None:
+            if first is None:
+                first = root
             if (root / DEFAULT_RECORDS).exists():
                 return root / DEFAULT_RECORDS
             parent = _run(["git", "rev-parse", "--show-superproject-working-tree"], cwd=root)
             root = Path(parent) if parent else None
+    if first is not None:
+        return first / DEFAULT_RECORDS
     return DEFAULT_RECORDS
 
 
@@ -905,7 +929,10 @@ def _commits_for_file(
     for abs_path, root in in_repo:
         rel_path = str(abs_path.relative_to(root))
         try:
-            if line is not None and abs_path.exists():
+            # An untracked symlink exists on disk but not in HEAD. Skip it and
+            # try the file it points at; a tracked file still gets git's own
+            # line-count error.
+            if line is not None and abs_path.exists() and _in_head(rel_path, root):
                 return abs_path, root, commit_for_line(rel_path, line, cwd=root)
             commits = commits_for_path(rel_path, limit, cwd=root)
         except subprocess.CalledProcessError as exc:
