@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner, Result
+from rich.console import Console
 
 from gptodo.cli import cli
 
@@ -55,7 +56,7 @@ def test_an_empty_workspace_is_an_error(workspace: Path) -> None:
 def test_a_long_file_path_stays_on_one_line(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("COLUMNS", "40")
+    monkeypatch.setattr("gptodo.cli.console", Console(width=40))
 
     result = _effective("login")
 
