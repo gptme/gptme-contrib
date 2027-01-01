@@ -20,7 +20,10 @@ MODEL = "allowed-model"
 @pytest.fixture
 def upstream(request):
     seen = []
-    response_status = getattr(request, "param", 200)
+    param = getattr(request, "param", 200)
+    response_status, out = (
+        param if isinstance(param, tuple) else (param, b'{"ok": true}')
+    )
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -36,7 +39,6 @@ def upstream(request):
                     "body": self.rfile.read(n),
                 }
             )
-            out = b'{"ok": true}'
             self.send_response(response_status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(out)))
@@ -290,9 +292,24 @@ def test_budget_exhaustion_returns_429(proxy):
     assert policy.outcomes() == {"upstream_success": 3, "proxy_budget_exhausted": 1}
 
 
+# What Anthropic sends, with a 400, when the account has no credit left.
+NO_CREDIT = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Your credit balance is too low to access the Anthropic API. "
+            "Please go to Plans & Billing to upgrade or purchase credits.",
+        },
+    }
+).encode()
+
+
 @pytest.mark.parametrize(
     "upstream,category",
     [
+        ((400, NO_CREDIT), "upstream_payment_required"),
+        ((200, NO_CREDIT), "upstream_success"),  # a model may quote the phrase
         (200, "upstream_success"),
         (302, "upstream_redirect"),
         (400, "upstream_bad_request"),
