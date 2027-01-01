@@ -1,4 +1,4 @@
-"""Launch ledgers in the index: ``launches`` table, ``parent_reason = 'launch'``, ``launches`` command.
+"""Launch ledgers in the index: ``launches`` table, transcript links, ``launches`` command.
 
 The ledgers come from the real ``run_launch`` wrapper around a stub program, and the
 index is built and read through the real CLI, so a field the wrapper writes and the
@@ -125,14 +125,14 @@ def _digest() -> str:
         return session_index.content_digest(conn)
 
 
-def test_launch_links_transcript_and_gives_it_a_launch_parent(home: Path) -> None:
+def test_launch_links_transcript_without_changing_session_ancestry(home: Path) -> None:
     claude = _stub(home / "bin", "claude")
     assert _launch(home, claude, "-p", "hello", "--session-id", CHILD) == 0
     _claude(home / "claude" / "projects", CHILD)
     _claude(home / "claude" / "projects", PARENT)
     _index(home)
     got = _rows("SELECT session_id, parent_session_id, parent_reason FROM sessions")
-    assert set(got) == {(CHILD, PARENT, "launch"), (PARENT, None, None)}
+    assert set(got) == {(CHILD, None, None), (PARENT, None, None)}
     [row] = _launches(home)
     assert (row["state"], row["transcript_session_id"], row["host"]) == ("linked", CHILD, HOST)
     assert (row["caller_harness"], row["caller_session_id"]) == ("claude-code", PARENT)
@@ -165,7 +165,7 @@ def test_both_arrival_orders_and_repeated_imports_agree(home: Path) -> None:
     _index(home, "--rebuild")
     assert _digest() == first
     assert _rows("SELECT count(*) FROM launches") == [(1,)]
-    # A ledger that goes away takes the launch parent with it.
+    # A ledger that goes away removes only the launch, not session evidence.
     (home / "launches.jsonl").unlink()
     _index(home)
     assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
@@ -179,7 +179,8 @@ def test_transcript_first_then_ledger(home: Path) -> None:
     _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
     stats = _index(home)
     assert stats["unchanged"] == 1  # the transcript was not read again
-    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(PARENT, "launch")]
+    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
+    assert _launches(home)[0]["transcript_session_id"] == CHILD
 
 
 def test_states_of_launches_without_a_session(home: Path) -> None:
@@ -247,8 +248,8 @@ def test_native_parent_wins_over_a_launch(home: Path) -> None:
     ]
 
 
-def test_codex_caller_resolves_to_the_indexed_thread(home: Path) -> None:
-    parent = _codex(home / "codex", PARENT)
+def test_codex_caller_is_recorded_without_normalizing_session_parent(home: Path) -> None:
+    _codex(home / "codex", PARENT)
     _claude(home / "claude" / "projects", CHILD)
     env = {"PATH": os.environ["PATH"], "CODEX_THREAD_ID": PARENT}
     run_launch(
@@ -260,7 +261,10 @@ def test_codex_caller_resolves_to_the_indexed_thread(home: Path) -> None:
     _index(home)
     assert _rows(
         "SELECT parent_session_id, parent_reason FROM sessions WHERE session_id = '%s'" % CHILD
-    ) == [(parent.stem, "launch")]
+    ) == [(None, None)]
+    [row] = _launches(home)
+    assert (row["caller_harness"], row["caller_session_id"]) == ("codex", PARENT)
+    assert row["transcript_session_id"] == CHILD
 
 
 def test_same_child_id_on_two_hosts_links_only_its_own_host(home: Path) -> None:
@@ -496,7 +500,7 @@ def test_index_of_the_previous_version_gains_the_table(home: Path) -> None:
     stats = _index(home)
     assert stats["indexed"] == 0 and stats["launches"] == 1  # upgraded in place, not rebuilt
     assert [r["state"] for r in _launches(home)] == ["linked"]
-    assert _rows("SELECT parent_reason FROM sessions") == [("launch",)]
+    assert _rows("SELECT parent_reason FROM sessions") == [(None,)]
     assert "launches" in [t["table"] for t in session_index.describe()]
 
 
@@ -538,7 +542,7 @@ def test_remote_launch_is_pending_until_its_root_delivers_the_transcript(
     query = (
         f"SELECT host, parent_session_id, parent_reason FROM sessions WHERE session_id = '{CHILD}'"
     )
-    assert _rows(query) == [("far", PARENT, "launch")]
+    assert _rows(query) == [("far", None, None)]
 
 
 @pytest.mark.parametrize("options", [(), ("--rebuild",)])
@@ -559,7 +563,7 @@ def test_missing_explicit_ledger_does_not_change_index(
         with pytest.raises(session_index.SessionIndexError, match="launch ledger"):
             session_index.build_index(launch_ledgers=[missing], rebuild=bool(options))
     assert _digest() == before
-    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(PARENT, "launch")]
+    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
 
 
 def test_configured_ledgers_survive_plain_index_and_rebuild(
@@ -592,8 +596,8 @@ def test_configured_ledgers_survive_plain_index_and_rebuild(
         _index(home, *options)
         assert _digest() == before
         assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [
-            (PARENT, "launch"),
-            (PARENT, "launch"),
+            (None, None),
+            (None, None),
         ]
         assert len(_launches(home)) == 2
     # The existing explicit override remains scoped to this run, like --root.
@@ -668,9 +672,7 @@ def test_gptme_lookup_keeps_exact_and_date_stripped_matches(
         [launch] = _launches(home)
         if len(names) == 1:
             assert (launch["state"], launch["transcript_session_id"]) == ("linked", names[0])
-            assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [
-                (PARENT, "launch")
-            ]
+            assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
         else:
             assert (launch["state"], launch["transcript_session_id"]) == ("ambiguous", None)
             assert _rows("SELECT count(*) FROM sessions WHERE parent_reason = 'launch'") == [(0,)]
@@ -686,9 +688,7 @@ def test_running_launch_keeps_its_state_when_transcript_arrives(home: Path) -> N
         [row] = _launches(home, "--state", "running")
         assert row["transcript_session_id"] == CHILD
         assert row["ended_at"] is None
-        assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [
-            (PARENT, "launch")
-        ]
+        assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
 
 
 @pytest.mark.parametrize("options", [(), ("--rebuild",)])
@@ -709,7 +709,7 @@ def test_unreadable_ledger_leaves_the_index_unchanged(
     assert result.exit_code != 0, result.output
     assert "cannot read launch ledger" in result.output
     assert _digest() == before
-    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(PARENT, "launch")]
+    assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(None, None)]
 
 
 def test_interrupted_upgrade_does_not_report_no_launches(home: Path) -> None:
@@ -729,3 +729,135 @@ def test_interrupted_upgrade_does_not_report_no_launches(home: Path) -> None:
     assert result.exit_code != 0 and "run 'gptme-sessions index'" in result.output
     _index(home)
     assert [row["state"] for row in _launches(home)] == ["linked"]
+
+
+@pytest.mark.parametrize("caller_harness", ["claude-code", "codex"])
+def test_ledger_lifecycle_does_not_write_or_clear_session_parents(
+    home: Path, caller_harness: str
+) -> None:
+    """Launch evidence stays separate even when existing ancestry uses the same reason."""
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    with closing(sqlite3.connect(session_index.default_index_path())) as conn:
+        conn.execute(
+            "UPDATE sessions SET parent_session_id = ?, parent_reason = 'launch'",
+            (OTHER,),
+        )
+        conn.commit()
+    _launch(
+        home,
+        _stub(home / "bin", "claude"),
+        "-p",
+        "x",
+        "--session-id",
+        CHILD,
+        caller_harness=caller_harness,
+    )
+    for present in (True, False):
+        if not present:
+            (home / "launches.jsonl").unlink()
+        _index(home)
+        assert _rows("SELECT parent_session_id, parent_reason FROM sessions") == [(OTHER, "launch")]
+        if present:
+            [row] = _launches(home)
+            assert (row["caller_harness"], row["caller_session_id"]) == (caller_harness, PARENT)
+            assert row["transcript_session_id"] == CHILD
+        else:
+            assert _launches(home) == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_end_rows_keep_latest_timestamp_independent_of_order(
+    home: Path, reverse: bool
+) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    earlier = {**end, "ts": "2026-03-01T10:01:00Z"}
+    later = {**end, "ts": "2026-03-01T10:02:00Z"}
+    ends = [later, earlier] if reverse else [earlier, later]
+    _write(ledger, {**start, "ts": STAMP}, *ends)
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    before = _digest()
+    for options in ((), ("--rebuild",)):
+        stats = _index(home, *options)
+        assert (stats["launches"], stats["launches_skipped"]) == (1, 0)
+        [row] = _launches(home)
+        assert row["ended_at"] == "2026-03-01T10:02:00+00:00"
+        assert (row["exit_code"], row["status"], row["error"]) == (0, "ok", None)
+        assert row["transcript_session_id"] == CHILD
+        assert _digest() == before
+
+
+def test_wrapper_persistence_identity_is_explicit_and_contradictions_are_rejected(
+    home: Path,
+) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    assert start["persistence_off"] is False and end["persistence_off"] is False
+    del start["persistence_off"]
+    _write(ledger, start, end)
+    for options in ((), ("--rebuild",)):
+        stats = _index(home, *options)
+        assert (stats["launches"], stats["launches_skipped"]) == (0, 1)
+        assert _launches(home) == []
+
+
+@pytest.mark.parametrize("stage", ["after-reload", "after-link"])
+def test_failed_launch_sync_rolls_back_derived_rows(
+    home: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _claude(home / "claude" / "projects", CHILD)
+    _index(home)
+    before = _digest()
+    ledger = home / "launches.jsonl"
+    start, end = read_launch_events(ledger)
+    _write(ledger, start, {**end, "exit_code": 3, "status": "nonzero"})
+    function = "reload" if stage == "after-reload" else "link"
+    original = getattr(launch_index, function)
+
+    def fail_after(*args):
+        original(*args)
+        raise sqlite3.OperationalError("injected sync interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launch_index, function, fail_after)
+        result = _cli(home, "index")
+        assert result.exit_code != 0
+    # Reopen through the actual reader: neither DELETE nor partial state updates committed.
+    assert _digest() == before
+    [row] = _launches(home)
+    assert (row["status"], row["exit_code"], row["transcript_session_id"]) == ("ok", 0, CHILD)
+    _index(home)
+    assert _launches(home)[0]["exit_code"] == 3
+
+
+def test_interrupted_launch_table_creation_rolls_back_upgrade(home: Path) -> None:
+    from gptme_sessions import index_upgrade
+
+    _claude(home / "claude" / "projects", CHILD)
+    _launch(home, _stub(home / "bin", "claude"), "-p", "x", "--session-id", CHILD)
+    _index(home)
+    path = session_index.default_index_path()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("DROP TABLE launches")
+        conn.execute("UPDATE meta SET value = '21' WHERE key = 'version'")
+        conn.commit()
+
+        def deny_index(action, name, *_):
+            if action == sqlite3.SQLITE_CREATE_INDEX and name == "launches_by_child":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(deny_index)
+        with pytest.raises(sqlite3.DatabaseError):
+            index_upgrade.begin(conn)
+    with closing(sqlite3.connect(path)) as conn:
+        assert not launch_index.has_table(conn)
+        assert session_index._stored_version(conn) == 21
+    stats = _index(home)
+    assert stats["indexed"] == 0 and stats["launches"] == 1
+    assert _launches(home)[0]["transcript_session_id"] == CHILD

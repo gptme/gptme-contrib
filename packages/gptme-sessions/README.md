@@ -421,8 +421,8 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
   When copies share a session id, indexed search, `read` and SQL use `<transcript_path>:<seq>`.
-- **Which sessions count**: `sessions` has `parent_session_id` and `parent_reason` (`subagent`,
-  `fork`, or `launch` for a caller named by a [launch ledger](#direct-launches-launch-launches)), `kind` (`work`, `eval`, `test` or `unknown`) and `host`. Every subagent is a session of its
+- **Which sessions count**: `sessions` has `parent_session_id` and `parent_reason` (`subagent` or
+  `fork`), `kind` (`work`, `eval`, `test` or `unknown`) and `host`. Every subagent is a session of its
   own. If gptme saved the kind when the conversation started (`GPTME_RUN_KIND`), `kind_source` is
   `recorded`. Otherwise it is `inferred`: a `gptme-evals-` name means `eval`, a pytest
   temp directory as workspace means `test`, and a name that only starts with `test` stays `unknown`. A
@@ -664,9 +664,11 @@ with the same inputs gives the same rows:
 - A transcript is linked only when exactly one session on the launch's host has the harness and
   the child id that the launcher recorded. Time and directory are never used, so two launches in
   parallel cannot be swapped. A launch that could not start is never linked.
-- A linked session gets `parent_session_id` = the caller and `parent_reason = 'launch'`, unless it
-  has a native parent (`subagent`, `fork`), which wins, or two launches name different callers. It
-  stays a session of its own: counts, `--no-subagents` and `coverage` do not change.
+- Caller harness and session IDs remain observations in `launches`. Indexing a launch does not
+  write or clear `sessions.parent_session_id` or `parent_reason`, or normalize Codex caller IDs.
+  Native ancestry, session counts, `--no-subagents` and `coverage` are unchanged. Integrating launch
+  evidence into session ancestry remains open in [gptme/gptme-contrib#4263](https://github.com/gptme/gptme-contrib/issues/4263);
+  launch browsing and transcript linkage alone do not complete that requirement.
 - `gptme-sessions launches [--state S] [--since 7d] [--json]` lists launches by state:
   `linked`; `failed` (could not start; a command that ran and exited nonzero is not failed);
   `running` (a start row and no end row: still running, or the wrapper died); `no-transcript`

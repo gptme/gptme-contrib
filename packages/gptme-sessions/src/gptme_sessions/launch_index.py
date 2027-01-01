@@ -26,7 +26,6 @@ from . import discovery, lineage
 from .config import configured_hosts, configured_launch_ledgers
 from .launch import LAUNCH_SCHEMA_VERSION, default_ledger_path, read_launch_events
 
-LAUNCH_REASON = "launch"  # ``sessions.parent_reason`` of a session whose parent is a launch caller
 
 LAUNCHES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS launches (
@@ -264,19 +263,6 @@ def has_table(conn: sqlite3.Connection) -> bool:
     )
 
 
-def clear_links(conn: sqlite3.Connection) -> None:
-    """Forget the parents that launches gave: run before :func:`lineage.label_sessions`.
-
-    A native parent (``subagent``, ``fork``) always comes from the transcript, so a row
-    marked ``launch`` holds nothing that is not rederived by :func:`link`.
-    """
-    conn.execute(
-        "UPDATE sessions SET parent_session_id = NULL, parent_reason = NULL"
-        " WHERE parent_reason = ?",
-        (LAUNCH_REASON,),
-    )
-
-
 def reload(conn: sqlite3.Connection, loaded: LaunchLoad) -> None:
     """Replace the ``launches`` rows with the prepared inputs. Caller commits."""
     conn.execute("DELETE FROM launches")
@@ -305,43 +291,39 @@ def reload(conn: sqlite3.Connection, loaded: LaunchLoad) -> None:
 
 
 def link(conn: sqlite3.Connection) -> None:
-    """Set each launch's transcript and state, and the launch parent of that session.
+    """Set each launch's transcript and state without changing session ancestry.
 
     Run after :func:`lineage.label_sessions`, which gives sessions their host. A
-    session that already has a native parent keeps it. A transcript is matched on host,
-    harness and the verified child id only; time and directory are never used, so two
-    launches in parallel cannot be swapped. A match that is not unique stays unlinked.
+    transcript is matched on host, harness and the verified child id only; time and
+    directory are never used, so two launches in parallel cannot be swapped. A match
+    that is not unique stays unlinked. Caller IDs remain recorded observations in
+    ``launches``; they are not normalized or used to assign session parents.
     """
     by_identity: dict[tuple[str, str | None, str], set[int]] = defaultdict(set)
-    codex_threads: dict[str, set[str]] = defaultdict(set)
     for key, sid, harness, host in conn.execute(
         "SELECT key, session_id, harness, host FROM sessions"
     ):
         aliases = {sid}
         if harness == "gptme":  # gptme prefixes a day to a name
             aliases.add(discovery._strip_date_prefix(sid))
-        elif harness == "codex":
-            codex_threads[sid[-36:]].add(sid)
-            if len(sid) >= 36:
-                aliases.add(sid[-36:])
+        elif harness == "codex" and len(sid) >= 36:
+            aliases.add(sid[-36:])
         for alias in aliases:
             by_identity[harness, host, alias].add(key)
     remote = set(configured_hosts().values()) - {lineage.host_name()}
 
     rows = conn.execute(
-        "SELECT host, launch_id, caller_harness, caller_session_id, child_harness,"
+        "SELECT host, launch_id, child_harness,"
         " child_session_id, persistence_off, ended_at, status FROM launches"
     ).fetchall()
     states: list[tuple[str, int | None, str, str]] = []
-    children: dict[int, set[tuple[str | None, str | None]]] = defaultdict(set)
-    for host, lid, c_harness, c_sid, harness, child_sid, persistence_off, ended, status in rows:
+    for host, lid, harness, child_sid, persistence_off, ended, status in rows:
         found: set[int] = set()
         if status != "failed" and not persistence_off and harness and child_sid:
             found = by_identity.get((harness, host, child_sid), set())
         child_key = next(iter(found)) if len(found) == 1 else None
         ambiguous = len(found) > 1
-        if child_key is not None:
-            children[child_key].add((c_harness, c_sid))
+
         if status == "failed":
             state = "failed"
         elif ended is None:
@@ -361,24 +343,6 @@ def link(conn: sqlite3.Connection) -> None:
         states.append((state, child_key, host, lid))
     conn.executemany(
         "UPDATE launches SET state = ?, child_key = ? WHERE host = ? AND launch_id = ?", states
-    )
-
-    updates = []
-    for child_key, callers in children.items():
-        # Two launches that name this session with different callers: no parent.
-        if len(callers) != 1:
-            continue
-        c_harness, c_sid = next(iter(callers))
-        if not c_sid:
-            continue
-        if c_harness == "codex" and len(codex_threads.get(c_sid[-36:], ())) == 1:
-            c_sid = next(iter(codex_threads[c_sid[-36:]]))
-        updates.append((c_sid, LAUNCH_REASON, child_key))
-    # A caller id equal to the session's own would make a loop.
-    conn.executemany(
-        "UPDATE sessions SET parent_session_id = ?, parent_reason = ?"
-        " WHERE key = ? AND parent_reason IS NULL AND session_id IS NOT ?",
-        [(c_sid, reason, key, c_sid) for c_sid, reason, key in updates],
     )
 
 
