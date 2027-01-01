@@ -123,6 +123,27 @@ def test_investigate_arm_matches_bash_golden(type_name: str) -> None:
     )
 
 
+@pytest.mark.parametrize("identity", [BOB_IDENTITY, ALICE_IDENTITY])
+@pytest.mark.parametrize("repo", ["gptme/gptme-contrib", "example/other-project"])
+def test_merge_conflict_checks_follow_target_repo_setup(
+    identity: dict, repo: str
+) -> None:
+    params = ItemPromptParams(repo=repo, number=1234, **identity)
+    rendered = build_investigate(["merge_conflict"], params)
+
+    assert f"gh pr view 1234 --repo {repo}" in rendered
+    assert "baseRefName" in rendered
+    assert "rebase onto its base branch (BASE)" in rendered
+    assert "For repos with `.pre-commit-config.yaml` and `prek` installed" in rendered
+    assert "prek run --from-ref origin/BASE --to-ref HEAD" in rendered
+    assert "If only `pre-commit` is installed, use it in place of `prek`." in rendered
+    assert (
+        "Without that config or either runner, follow the repo's documented" in rendered
+    )
+    assert "Do not install a hook runner just for this instruction" in rendered
+    assert "Fix actual check failures before pushing" in rendered
+
+
 def test_master_ci_failure_grouped_runs_match_bash_golden() -> None:
     params = ItemPromptParams(
         repo="gptme/gptme-contrib",
