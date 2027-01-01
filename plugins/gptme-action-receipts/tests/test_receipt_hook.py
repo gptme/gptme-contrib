@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 from gptme.hooks import HookType, clear_hooks, get_hooks
+from gptme.llm.models import set_default_model
+from gptme.logmanager import LogManager
 from gptme.plugins.plugin import GptmePlugin
 from gptme_action_receipts import plugin
 from gptme_action_receipts.hooks import register
@@ -70,6 +73,31 @@ class TestMakeReceipt:
         r = _make_receipt("shell", "ls", None, "s1")
 
         assert r["model"] == "gptme-model"
+
+    def test_terminal_session_is_named(self, tmp_path, monkeypatch):
+        # As in the terminal: no session ID from a server, nothing in the env.
+        # CC_MODEL names the Claude Code session that started gptme, if any.
+        for name in ("GPTME_SESSION_ID", "GPTME_MODEL"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("CC_MODEL", "claude-code-model")
+
+        def in_conversation() -> dict:
+            LogManager(logdir=tmp_path / "2027-01-01-my-chat", lock=False)
+            set_default_model("openai/gpt-4o")
+            return _make_receipt("shell", "ls", None, None)
+
+        # A copied context keeps the log and the model out of other tests.
+        r = copy_context().run(in_conversation)
+        assert r["session_id"] == "2027-01-01-my-chat"
+        assert r["model"] == "openai/gpt-4o"
+
+    def test_a_failed_lookup_still_gives_a_receipt(self, monkeypatch):
+        for name in ("GPTME_SESSION_ID", "GPTME_MODEL", "CC_MODEL"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.delattr(LogManager, "get_current_log")
+        monkeypatch.delattr("gptme.llm.models.get_default_model")
+        r = _make_receipt("shell", "ls", None, None)
+        assert (r["session_id"], r["model"]) == ("unknown", "unknown")
 
 
 def test_plugin_manifest_defers_hook_registration():

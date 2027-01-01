@@ -48,12 +48,16 @@ from ..lsp_client import (
     TextEdit,
     WorkspaceEdit,
 )
+from ..workspace_files import changed_files
 
 if TYPE_CHECKING:
     from gptme.commands import CommandContext
     from gptme.tools.base import ConfirmFunc  # noqa: F811
 
 logger = logging.getLogger(__name__)
+
+# `lsp check` runs the server once per file, so it stops after this many.
+MAX_CHECK_FILES = 10
 
 # Extension to language mapping for LSP server selection
 EXTENSION_TO_LANGUAGE: dict[str, str] = {
@@ -124,6 +128,17 @@ def _get_or_start_server(language: str, workspace: Path) -> LSPServer | None:
         _servers[key] = server
         return server
     return None
+
+
+def _server_installed(suffix: str) -> bool:
+    """Whether a known language server binary exists for this file suffix.
+
+    Only looks at the path; it starts nothing, so it is cheap for files that
+    ``check`` is not going to diagnose anyway.
+    """
+    language = EXTENSION_TO_LANGUAGE.get(suffix)
+    command = KNOWN_SERVERS.get(language) if language else None
+    return bool(command and shutil.which(command[0]))
 
 
 def _get_lsp_diagnostics(file: Path, workspace: Path | None = None) -> str | None:
@@ -1262,36 +1277,6 @@ def execute(
             return Message("system", "Error: Could not determine workspace")
 
         try:
-            # Get changed files from git
-            diff_result = subprocess.run(
-                ["git", "diff", "--name-only", "HEAD"],
-                capture_output=True,
-                text=True,
-                cwd=workspace,
-                timeout=10,
-            )
-            changed_files = (
-                diff_result.stdout.strip().split("\n")
-                if diff_result.stdout.strip()
-                else []
-            )
-
-            # Also check staged files
-            staged_result = subprocess.run(
-                ["git", "diff", "--name-only", "--cached"],
-                capture_output=True,
-                text=True,
-                cwd=workspace,
-                timeout=10,
-            )
-            staged_files = (
-                staged_result.stdout.strip().split("\n")
-                if staged_result.stdout.strip()
-                else []
-            )
-
-            all_files = set(changed_files + staged_files)
-
             # Filter to supported file types
             supported_extensions = {
                 ".py",
@@ -1303,24 +1288,46 @@ def execute(
                 ".go",  # Go
                 ".rs",  # Rust
             }
+            listed, incomplete = changed_files(workspace)
             lsp_files = [
                 f
-                for f in all_files
+                for f in listed
                 if Path(f).suffix.lower() in supported_extensions
                 and (workspace / f).exists()
             ]
+            partial = (
+                "\n\nListing the changed files failed or timed out, so some may be missing."
+                if incomplete
+                else ""
+            )
 
             if not lsp_files:
-                return Message("system", "No changed files with LSP support to check.")
+                return Message(
+                    "system", "No changed files with LSP support to check." + partial
+                )
 
             all_results = []
             files_checked = 0
-            for lsp_file in lsp_files[:10]:  # Limit to 10 files
-                full_path = workspace / lsp_file
-                diag_result = _get_lsp_diagnostics(full_path, workspace)
+            unserved: set[str] = set()  # suffixes no language server answers for
+            served: set[str] = set()  # suffixes a server has diagnosed
+            unchecked = 0
+            for lsp_file in lsp_files:
+                suffix = Path(lsp_file).suffix.lower()
+                if suffix in unserved:
+                    continue
+                if files_checked >= MAX_CHECK_FILES:
+                    # Past the cap, only count files a server could have checked.
+                    if suffix not in served and not _server_installed(suffix):
+                        unserved.add(suffix)
+                    else:
+                        unchecked += 1
+                    continue
+                diag_result = _get_lsp_diagnostics(workspace / lsp_file, workspace)
                 if diag_result is None:
                     # No LSP server available for this file type, skip
+                    unserved.add(suffix)
                     continue
+                served.add(suffix)
                 files_checked += 1
                 if (
                     "No errors" not in diag_result
@@ -1333,19 +1340,27 @@ def execute(
                 return Message(
                     "system",
                     f"No LSP servers available for the {len(lsp_files)} changed file(s).\n\n"
-                    "Install appropriate LSP servers (pyright, typescript-language-server, gopls, rust-analyzer).",
+                    "Install appropriate LSP servers (pyright, typescript-language-server, gopls, rust-analyzer)."
+                    + partial,
                 )
+
+            skipped = (
+                f"\n\n{unchecked} more changed file(s) not checked."
+                if unchecked
+                else ""
+            ) + partial
 
             if not all_results:
                 return Message(
                     "system",
-                    f"✅ All {files_checked} checked file(s) pass diagnostics.",
+                    f"✅ All {files_checked} checked file(s) pass diagnostics.{skipped}",
                 )
 
             return Message(
                 "system",
                 f"**Diagnostics for {files_checked} changed file(s):**\n\n"
-                + "\n\n---\n\n".join(all_results),
+                + "\n\n---\n\n".join(all_results)
+                + skipped,
             )
 
         except Exception as e:
