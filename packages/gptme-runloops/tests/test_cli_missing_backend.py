@@ -22,6 +22,7 @@ def test_missing_backend_is_named(
 ) -> None:
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AGENT_BACKEND", raising=False)
     result = CliRunner().invoke(main, [*args, "--workspace", str(tmp_path)])
     assert isinstance(result.exception, SystemExit), repr(result.exception)
     assert result.exit_code == 1
