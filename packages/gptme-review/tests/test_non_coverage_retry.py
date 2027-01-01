@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import CodeType, FunctionType
@@ -99,6 +100,40 @@ def test_a_discarded_review_still_serves_the_request_it_answered(monkeypatch, tm
     assert state["unreviewable"]["attempts"] == 1
     assert "sha" not in state and "score" not in state
     assert state["served_through"] > served
+
+
+@pytest.mark.parametrize("gate", ["github_refuses", "size_gate"])
+def test_a_too_large_diff_still_serves_the_request(monkeypatch, tmp_path, gate):
+    """A standing request on an earlier reviewed PR must not loop every sweep."""
+    monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(tmp_path))
+    io = _peer_io([])
+    io.review_key = lambda: "k"
+    requested = "2026-01-02T00:00:00Z"
+    old = {"sha": "b" * 12, "score": 5, "served_through": "2026-01-01T00:00:00Z"}
+    io.find_marker_comment = lambda *a, **kw: {
+        "id": 1,
+        "body": f"old\n\n<!-- alice-ai-review {json.dumps(old)} -->",
+    }
+    bodies: list[str] = []
+    inner = io.run
+
+    def run(cmd, **kw):
+        bodies.extend(a for a in cmd if "alice-ai-review {" in a)
+        if gate == "github_refuses" and cmd[:3] == ["gh", "pr", "diff"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 406: too_large")
+        return inner(cmd, **kw)
+
+    io.run = run
+    io.fetch_pr_diff_via_files_api = lambda *a, **kw: ""
+    if gate == "size_gate":
+        io._MAX_REVIEWABLE_DIFF_BYTES = 1
+    bound = writer.bind_io(io)
+    argv = ["alice/repo", "7", "--engine", "llm", "--no-preload", "--passes", "1"]
+    assert bound.review_main(argv) == 2
+    state = bound.marker_state(bodies[-1].removeprefix("body="))
+    assert state["unreviewable"]["reason"] == "diff_too_large"
+    assert state["sha"] == old["sha"]  # the earlier verdict keeps its own head
+    assert state["served_through"] > requested
 
 
 def _names(code: CodeType) -> set[str]:
