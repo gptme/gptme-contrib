@@ -752,6 +752,7 @@ def sync_maildir(folder: str) -> None:
     email = _open_mailbox()
 
     folders = ["inbox", "sent"] if folder == "all" else [folder]
+    failed = False
 
     for f in folders:
         click.echo(f"Syncing {f}...")
@@ -760,7 +761,10 @@ def sync_maildir(folder: str) -> None:
             click.echo(f"Synced {f} from maildir to markdown")
         except ValueError as e:
             click.echo(f"Error syncing {f}: {e}", err=True)
+            failed = True
 
+    if failed:
+        sys.exit(1)
     click.echo("Sync complete")
 
 
@@ -813,11 +817,15 @@ def check_unreplied(folders: tuple[str, ...] | None) -> None:
     help="Folders to scan (default: inbox). Use -f inbox -f archive to include archive.",
 )
 def process_unreplied(dry_run: bool, folders: tuple[str, ...] | None) -> None:
-    """Process unreplied emails with gptme (same as watcher but on-demand)."""
+    """Process unreplied emails with gptme (same as watcher but on-demand).
+
+    Exit codes: 0 = all processed, 1 = some failed, 2 = the check could not run.
+    """
     email = _open_mailbox()
 
     # Convert tuple to list, or None if empty (uses library default)
     folders_list = list(folders) if folders else None
+    failed: list[str] = []
 
     def process_email(
         message_id: str, subject: str, sender: str, *, email_item: UnrepliedEmail
@@ -829,6 +837,7 @@ def process_unreplied(dry_run: bool, folders: tuple[str, ...] | None) -> None:
         email_file = email_item.path
         if not email_file.is_file():
             click.echo(f"Could not find email file for {message_id}", err=True)
+            failed.append(message_id)
             return
 
         # Use gptme to process the email
@@ -855,11 +864,14 @@ def process_unreplied(dry_run: bool, folders: tuple[str, ...] | None) -> None:
                 click.echo(f"Successfully processed email from {sender}")
             else:
                 click.echo(f"Failed to process email from {sender}: {result.stderr}", err=True)
+                failed.append(message_id)
 
         except subprocess.TimeoutExpired:
             click.echo(f"Timeout processing email from {sender}", err=True)
+            failed.append(message_id)
         except Exception as e:
             click.echo(f"Error processing email from {sender}: {e}", err=True)
+            failed.append(message_id)
 
     with _exit_2_on_unreadable_reply_state():
         processed = email.process_unreplied_emails(process_email, folders=folders_list)
@@ -867,7 +879,10 @@ def process_unreplied(dry_run: bool, folders: tuple[str, ...] | None) -> None:
     if dry_run:
         click.echo(f"Dry run complete. Would have processed {processed} emails.")
     else:
-        click.echo(f"Processed {processed} unreplied emails.")
+        click.echo(f"Processed {processed - len(failed)} unreplied emails.")
+    if failed:
+        click.echo(f"Failed to process {len(failed)} emails.", err=True)
+        sys.exit(1)
 
 
 @cli.command()
@@ -920,6 +935,7 @@ def export_maildir(folder: str, dest_maildir: str) -> None:
 
     dest_path = Path(dest_maildir)
     folders = ["inbox", "sent", "drafts", "archive"] if folder == "all" else [folder]
+    failed = False
 
     for f in folders:
         click.echo(f"Exporting {f} to {dest_path}...")
@@ -927,12 +943,18 @@ def export_maildir(folder: str, dest_maildir: str) -> None:
             result = email.export_to_maildir(f, dest_path)
             if "error" in result:
                 click.echo(f"  Error: {result['error']}", err=True)
+                failed = True
             else:
                 click.echo(
                     f"  Success: {result['success']}, Failed: {result['failed']}, Skipped: {result['skipped']}"
                 )
+                failed = failed or bool(result["failed"])
         except Exception as e:
             click.echo(f"  Error exporting {f}: {e}", err=True)
+            failed = True
+
+    if failed:
+        sys.exit(1)
 
 
 @cli.command()
@@ -952,10 +974,15 @@ def import_maildir(source_maildir: str, folder: str) -> None:
 
     source_path = Path(source_maildir)
     if not source_path.exists():
-        click.echo(f"Error: Source directory does not exist: {source_path}", err=True)
-        return
+        raise click.ClickException(f"Source directory does not exist: {source_path}")
+    if not any((source_path / name).is_dir() for name in ("cur", "new")):
+        raise click.ClickException(
+            f"{source_path} is not a maildir: it has no cur/ or new/ folder. "
+            "Give the folder that holds them."
+        )
 
     folders = ["inbox", "sent", "drafts", "archive"] if folder == "all" else [folder]
+    failed = False
 
     for f in folders:
         click.echo(f"Importing to {f} from {source_path}...")
@@ -963,12 +990,18 @@ def import_maildir(source_maildir: str, folder: str) -> None:
             result = email.import_from_maildir(source_path, f)
             if "error" in result:
                 click.echo(f"  Error: {result['error']}", err=True)
+                failed = True
             else:
                 click.echo(
                     f"  Success: {result['success']}, Failed: {result['failed']}, Skipped: {result['skipped']}"
                 )
+                failed = failed or bool(result["failed"])
         except Exception as e:
             click.echo(f"  Error importing to {f}: {e}", err=True)
+            failed = True
+
+    if failed:
+        sys.exit(1)
 
 
 @cli.command()
