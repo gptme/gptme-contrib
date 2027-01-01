@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import time
 import uuid
@@ -114,13 +115,22 @@ def list_sessions(workspace: Path | None = None, status: str | None = None) -> l
     return sessions
 
 
+#: The protocol for workspaces that don't bring their own.
+_COORDINATION_PROMPT = Path(__file__).parent / "coordination-prompt.md"
+
+
+class CoordinationUnavailable(FileNotFoundError):
+    """Coordination was asked for, but its command isn't installed."""
+
+
 def _setup_coordination(
     workspace: Path,
     coordination_db: str | None = None,
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, str]:
     """Set up coordination for a spawned agent.
 
-    Auto-discovers the coordination system prompt and DB in the workspace.
+    Uses the workspace's own protocol (``packages/coordination``) if it has one,
+    else the one in this package, which needs the gptme-coordination command.
     Generates a unique agent ID and announces presence.
 
     Args:
@@ -128,11 +138,23 @@ def _setup_coordination(
         coordination_db: Explicit DB path, or None to auto-detect
 
     Returns:
-        Tuple of (agent_id, db_path, system_prompt_path)
+        Tuple of (agent_id, db_path, system_prompt_path, coordination command)
 
     Raises:
-        FileNotFoundError: If coordination system prompt not found
+        CoordinationUnavailable: If the coordination command isn't installed
     """
+    system_prompt = workspace / "packages" / "coordination" / "agent-system-prompt.md"
+    command = "coordination"
+    if not system_prompt.exists():
+        system_prompt = _COORDINATION_PROMPT
+        command = "gptme-coordination"
+        if shutil.which(command) is None:
+            raise CoordinationUnavailable(
+                f"--coordination needs the {command} command. Install it with: "
+                'uv tool install "git+https://github.com/gptme/gptme-contrib'
+                '#subdirectory=packages/gptme-coordination"'
+            )
+
     # Auto-detect DB path
     if coordination_db:
         db_path = coordination_db
@@ -142,14 +164,6 @@ def _setup_coordination(
     # Ensure DB directory exists
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
 
-    # Find system prompt file
-    system_prompt = workspace / "packages" / "coordination" / "agent-system-prompt.md"
-    if not system_prompt.exists():
-        raise FileNotFoundError(
-            f"Coordination system prompt not found at {system_prompt}. "
-            "Install the coordination package first."
-        )
-
     # Generate agent ID
     agent_id = f"agent_{uuid.uuid4().hex[:8]}"
 
@@ -158,7 +172,7 @@ def _setup_coordination(
         env = os.environ.copy()
         env["COORDINATION_DB"] = db_path
         subprocess.run(
-            ["coordination", "announce", agent_id],
+            [command, "announce", agent_id],
             capture_output=True,
             text=True,
             timeout=5,
@@ -168,7 +182,7 @@ def _setup_coordination(
     except Exception:
         logger.warning("Could not announce agent on coordination bus")
 
-    return agent_id, db_path, str(system_prompt)
+    return agent_id, db_path, str(system_prompt), command
 
 
 AGENT_TYPE_INSTRUCTIONS: dict[str, str] = {
@@ -192,26 +206,26 @@ AGENT_TYPE_INSTRUCTIONS: dict[str, str] = {
 #: plan mode makes the agent decline state-changing Bash commands, which would
 #: silently drop it off the coordination bus.
 _COORDINATION_READONLY_NOTE = (
-    "Read-only mode note: the `coordination` CLI is the agent bus, not a file "
-    "edit — it writes only to the coordination database. Running `coordination` "
+    "Read-only mode note: the `{command}` CLI is the agent bus, not a file "
+    "edit — it writes only to the coordination database. Running `{command}` "
     "commands is allowed, including announce, claim, complete, inbox, and status; "
     "all other work stays read-only."
 )
 
 
-def _claude_permission_args(agent_type: str, coordination: bool = False) -> list[str]:
+def _claude_permission_args(agent_type: str, coordination: str | None = None) -> list[str]:
     """Return Claude CLI permission flags appropriate for agent_type.
 
     Read-only modes run under plan mode instead of --dangerously-skip-permissions.
-    With coordination enabled they also need the coordination CLI allowed
-    explicitly: plan mode makes the agent decline write-looking Bash commands,
-    and `coordination announce/claim/complete` are how a spawned agent appears
-    on the bus at all.
+    With coordination enabled they also need its CLI (the command's name in
+    *coordination*) allowed explicitly: plan mode makes the agent decline
+    write-looking Bash commands, and announce/claim/complete are how a spawned
+    agent appears on the bus at all.
     """
     if agent_type in ("plan", "explore"):
         args = ["--permission-mode", "plan"]
         if coordination:
-            args += ["--allowedTools", "Bash(coordination *)"]
+            args += ["--allowedTools", f"Bash({coordination} *)"]
         return args
     return ["--dangerously-skip-permissions"]
 
@@ -265,23 +279,32 @@ def spawn_agent(
 
     # Handle coordination setup
     coord_db_path: str | None = None
+    coord_command: str | None = None
     if coordination or coordination_db:
-        # Raises FileNotFoundError if coordination package not installed — let it propagate
+        # Raises CoordinationUnavailable if its command isn't installed — let it propagate
         # so the user knows coordination is NOT active (fail loudly, not silently).
-        agent_id, coord_db_path, coord_prompt = _setup_coordination(workspace, coordination_db)
-        # Use coordination system prompt if none specified
-        if not system_prompt_file:
+        agent_id, coord_db_path, coord_prompt, coord_command = _setup_coordination(
+            workspace, coordination_db
+        )
+        where = "in your system prompt"
+        if backend == "gptme" or system_prompt_file:
+            # gptme takes no extra system prompt, and the caller's own file keeps its place.
+            protocol = Path(coord_prompt).read_text(encoding="utf-8").strip()
+            prompt = f"{protocol}\n\n---\n\n{prompt}"
+            where = "below"
+        else:
             system_prompt_file = coord_prompt
         # Prepend agent ID to prompt
         prompt = (
             f"Your agent ID is: {agent_id}. "
-            "Follow the coordination protocol in your system prompt. "
+            f"Follow the coordination protocol {where}. "
             f"Start by checking your inbox and status.\n\n{prompt}"
         )
         if agent_type in ("plan", "explore"):
             # Plan mode makes the agent decline write-looking Bash commands, so
             # state it plainly or the coordination protocol dies silently.
-            prompt = f"{_COORDINATION_READONLY_NOTE}\n\n{prompt}"
+            note = _COORDINATION_READONLY_NOTE.format(command=coord_command)
+            prompt = f"{note}\n\n{prompt}"
         logger.info(f"Coordination enabled: agent={agent_id}, db={coord_db_path}")
 
     # Dispatch lineage: read the caller's session ID from the environment so
@@ -336,7 +359,7 @@ def spawn_agent(
             )
             perm_arg = " ".join(
                 shlex.quote(a)
-                for a in _claude_permission_args(agent_type, coordination=bool(coord_db_path))
+                for a in _claude_permission_args(agent_type, coordination=coord_command)
             )
             shell_cmd = f'touch {safe_output}; tail -f {safe_output} & TAIL_PID=$!; {timeout_prefix}claude -p {model_arg} {sysprompt_arg} {perm_arg} --tools default -- "$(cat {safe_prompt_file})" > {safe_output} 2>&1; echo "EXIT_CODE=$?" >> {safe_output}; kill $TAIL_PID 2>/dev/null'
 
@@ -478,7 +501,7 @@ def spawn_agent(
             cmd.extend(["--append-system-prompt-file", system_prompt_file])
         cmd.extend(
             [
-                *_claude_permission_args(agent_type, coordination=bool(coord_db_path)),
+                *_claude_permission_args(agent_type, coordination=coord_command),
                 "--tools",
                 "default",
                 "--",

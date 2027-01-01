@@ -97,6 +97,7 @@ from gptodo.lib import (
 # Import subagent functionality (Issue #255: Multi-Agent Collaboration)
 from gptodo.subagent import (
     SESSION_STATUSES,
+    CoordinationUnavailable,
     check_session,
     cleanup_sessions,
     get_session_output,
@@ -6571,19 +6572,23 @@ Focus on making progress on this task. When done, summarize what you accomplishe
 
     from typing import Literal, cast
 
-    session = spawn_agent(
-        task_id=f"{store}:{task.name}" if store else task.name,
-        prompt=prompt,
-        agent_type=cast(Literal["general", "explore", "plan", "execute"], agent_type),
-        backend=cast(Literal["gptme", "claude"], backend),
-        background=background,
-        workspace=repo_root,
-        timeout=timeout,
-        model=model,
-        system_prompt_file=system_prompt_file,
-        coordination=coordination or bool(coordination_db),
-        coordination_db=coordination_db,
-    )
+    try:
+        session = spawn_agent(
+            task_id=f"{store}:{task.name}" if store else task.name,
+            prompt=prompt,
+            agent_type=cast(Literal["general", "explore", "plan", "execute"], agent_type),
+            backend=cast(Literal["gptme", "claude"], backend),
+            background=background,
+            workspace=repo_root,
+            timeout=timeout,
+            model=model,
+            system_prompt_file=system_prompt_file,
+            coordination=coordination or bool(coordination_db),
+            coordination_db=coordination_db,
+        )
+    except CoordinationUnavailable as e:
+        console.print(f"[red]✗[/] {markup_escape(str(e))}", soft_wrap=True)
+        return False
 
     if session.status in ("failed", "auth_failed"):
         console.print(f"[red]✗ Failed to {action.lower()} agent:[/] {session.error}")

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
+import gptodo.subagent as subagent_module
 from gptodo._auth import DEFAULT_MAX_BYTES
 from gptodo.cli import cli
 from gptodo.subagent import (
@@ -121,7 +122,7 @@ def coord_workspace(tmp_path):
 def test_setup_coordination_auto_detect_db(coord_workspace):
     """Test coordination setup auto-detects DB path."""
     with patch("gptodo.subagent.subprocess.run"):
-        agent_id, db_path, prompt_path = _setup_coordination(coord_workspace)
+        agent_id, db_path, prompt_path, _ = _setup_coordination(coord_workspace)
 
     assert agent_id.startswith("agent_")
     assert "state/coordination/coord.db" in db_path
@@ -134,7 +135,7 @@ def test_setup_coordination_explicit_db(coord_workspace):
     """Test coordination with explicit DB path."""
     custom_db = str(coord_workspace / "custom" / "my.db")
     with patch("gptodo.subagent.subprocess.run"):
-        agent_id, db_path, prompt_path = _setup_coordination(
+        agent_id, db_path, prompt_path, _ = _setup_coordination(
             coord_workspace, coordination_db=custom_db
         )
 
@@ -142,10 +143,71 @@ def test_setup_coordination_explicit_db(coord_workspace):
     assert (coord_workspace / "custom").exists()
 
 
-def test_setup_coordination_missing_prompt(tmp_path):
-    """Test coordination fails gracefully without system prompt."""
-    with pytest.raises(FileNotFoundError, match="Coordination system prompt"):
-        _setup_coordination(tmp_path)
+def test_setup_coordination_brings_its_own_prompt(tmp_path):
+    """A workspace without a protocol of its own gets the one in this package."""
+    with (
+        patch("gptodo.subagent.shutil.which", return_value="/bin/gptme-coordination"),
+        patch("gptodo.subagent.subprocess.run") as run,
+    ):
+        agent_id, _, prompt_path, command = _setup_coordination(tmp_path)
+
+    assert command == "gptme-coordination"
+    assert run.call_args.args[0] == [command, "announce", agent_id]
+    assert f"{command} work-claim" in Path(prompt_path).read_text(encoding="utf-8")
+
+
+def test_bundled_coordination_prompt_names_real_commands():
+    """Every command in the protocol must parse in the gptme-coordination CLI."""
+    cli_module = pytest.importorskip("gptme_coordination.cli")
+    prompt = (Path(subagent_module.__file__).parent / "coordination-prompt.md").read_text()
+    commands = re.findall(r"^gptme-coordination (.*)$", prompt, re.MULTILINE)
+    assert len(commands) >= 6
+    for command in commands:
+        cli_module.build_parser().parse_args(shlex.split(command, comments=True))
+
+
+@pytest.mark.parametrize("action", ["run", "spawn"])
+def test_coordination_without_its_command_is_a_short_error(tmp_path, monkeypatch, action):
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / "tasks" / "a.md").write_text("---\nstate: todo\ncreated: 2026-12-31\n---\n# a\n")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.subagent.shutil.which", lambda _: None)
+    result = CliRunner().invoke(cli, [action, "a", "--coordination", "--backend", "claude"])
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # no traceback
+    assert "needs the gptme-coordination command" in " ".join(result.output.split())
+    assert not (tmp_path / "state" / "coordination").exists()
+
+
+@pytest.mark.parametrize(
+    ("backend", "own_file"), [("gptme", False), ("claude", True), ("claude", False)]
+)
+def test_the_coordination_protocol_reaches_the_agent(coord_workspace, backend, own_file):
+    """In the prompt where the backend or the caller leaves no system prompt for it."""
+    own = coord_workspace / "own.md"
+    own.write_text("mine")
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return _make_proc(returncode=0, stdout="done")
+
+    with patch("gptodo.subagent.subprocess.run", side_effect=_fake_run):
+        spawn_agent(
+            task_id="t",
+            prompt="do it",
+            backend=backend,
+            workspace=coord_workspace,
+            system_prompt_file=str(own) if own_file else None,
+            coordination=True,
+        )
+    cmd = next(c for c in calls if c and c[0] == backend)
+    in_prompt = backend == "gptme" or own_file
+    assert ("Follow this protocol." in cmd[-1]) is in_prompt
+    if backend == "claude":
+        file = Path(cmd[cmd.index("--append-system-prompt-file") + 1])
+        assert file.name == ("own.md" if own_file else "agent-system-prompt.md")
 
 
 def test_setup_coordination_announce_failure(coord_workspace):
@@ -154,7 +216,7 @@ def test_setup_coordination_announce_failure(coord_workspace):
         "gptodo.subagent.subprocess.run",
         side_effect=FileNotFoundError("coordination not found"),
     ):
-        agent_id, db_path, prompt_path = _setup_coordination(coord_workspace)
+        agent_id, db_path, prompt_path, _ = _setup_coordination(coord_workspace)
 
     # Should still return valid results despite announce failure
     assert agent_id.startswith("agent_")
