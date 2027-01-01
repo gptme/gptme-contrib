@@ -227,8 +227,8 @@ def _renames(
 ) -> dict[str, str]:
     """Modules that look moved: new name -> old name.
 
-    Only slow tests are kept by name, so a rename of a fast file is found only when
-    the file name stayed the same.
+    The slow tests decide, because only those are kept by name. Where one of the two
+    files has none, the same file name in another folder has to do.
     """
 
     def tests(name: str, run: dict[str, Any]) -> set[str]:
@@ -247,9 +247,13 @@ def _renames(
     for name, run in new.items():
         mine = tests(name, run)
         for other, theirs in old.items():
-            same_file = name.rsplit(".", 1)[-1] == other.rsplit(".", 1)[-1]
-            if same_file or 2 * len(mine & theirs) > max(len(mine), len(theirs)):
+            if mine and theirs:
+                moved = 2 * len(mine & theirs) > max(len(mine), len(theirs))
+            else:
+                moved = name.rsplit(".", 1)[-1] == other.rsplit(".", 1)[-1]
+            if moved:
                 found[name] = other
+                del old[other]
                 break
     return found
 

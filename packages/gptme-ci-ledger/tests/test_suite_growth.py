@@ -258,12 +258,13 @@ def test_the_parts_add_up_and_a_slow_machine_is_not_every_files_fault(db) -> Non
         ("tests.test_a", "tests.sub.test_a", True),
         ("tests.test_a", "tests.test_b", True),  # the same slow tests in it
         ("tests.test_a", "tests.test_c", False),
+        ("tests.api.test_c", "tests.cli.test_c", False),  # the same name, other tests
     ],
 )
 def test_renames_are_flagged(db, old, new, renamed) -> None:
     for when in history():
         name = old if when > 5 else new
-        slow = "test_other" if name == "tests.test_c" else "test_slow"
+        slow = "test_slow" if name == old or "test_c" not in new else "test_other"
         add(db, when, 50, {name: 1.0}, tests={f"{name}::{slow}": 9.0})
     changes = report(db)["changes"]
     assert changes["renamed"] == ({new: old} if renamed else {})
