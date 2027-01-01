@@ -94,7 +94,7 @@ def test_a_failed_web_search_is_an_error(tmp_path):
 
 def test_session_records_count_web_searches(tmp_path):
     """The records count the same calls as the transcript, under the same name."""
-    path = rollout(tmp_path, SEARCH, OPEN_PAGE, BARE_OPEN_PAGE)
+    path = rollout(tmp_path, SEARCH, OPEN_PAGE, BARE_OPEN_PAGE, SEARCH)  # one repeated
     signals = extract_from_path(path)
     assert signals["tool_calls"] == {"web_search": 3}
     assert signals["steps"] == 1
