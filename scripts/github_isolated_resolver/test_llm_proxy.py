@@ -18,8 +18,9 @@ MODEL = "allowed-model"
 
 
 @pytest.fixture
-def upstream():
+def upstream(request):
     seen = []
+    response_status = getattr(request, "param", 200)
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -36,7 +37,7 @@ def upstream():
                 }
             )
             out = b'{"ok": true}'
-            self.send_response(200)
+            self.send_response(response_status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(out)))
             self.end_headers()
@@ -283,9 +284,43 @@ def test_oversize_body_refused_before_read(proxy):
 
 
 def test_budget_exhaustion_returns_429(proxy):
-    sock, seen, _ = proxy
+    sock, seen, policy = proxy
     assert [post(sock, ok_body())[0] for _ in range(4)] == [200, 200, 200, 429]
     assert len(seen) == 3
+    assert policy.outcomes() == {"upstream_success": 3, "proxy_budget_exhausted": 1}
+
+
+@pytest.mark.parametrize(
+    "upstream,category",
+    [
+        (200, "upstream_success"),
+        (302, "upstream_redirect"),
+        (400, "upstream_bad_request"),
+        (401, "upstream_auth_error"),
+        (402, "upstream_payment_required"),
+        (403, "upstream_auth_error"),
+        (404, "upstream_not_found"),
+        (422, "upstream_http_error"),
+        (429, "upstream_rate_limited"),
+        (500, "upstream_server_error"),
+        (503, "upstream_server_error"),
+    ],
+    indirect=["upstream"],
+)
+def test_records_only_bounded_upstream_outcome_categories(proxy, category):
+    sock, _, policy = proxy
+    post(sock, ok_body())
+    assert policy.outcomes() == {category: 1}
+    # Callers receive a snapshot, not mutable proxy-owned state.
+    policy.outcomes().clear()
+    assert policy.outcomes() == {category: 1}
+
+
+def test_policy_refusal_is_distinct_from_upstream_failure(proxy):
+    sock, seen, policy = proxy
+    assert post(sock, ok_body(model="untrusted-model-secret"))[0] == 400
+    assert seen == []
+    assert policy.outcomes() == {"proxy_request_rejected": 1}
 
 
 def test_key_never_reaches_client(proxy):
@@ -401,6 +436,7 @@ def test_malformed_upstream_response_returns_502(tmp_path):
     srv = serve(sock, policy)
     try:
         assert post(sock, ok_body())[0] == 502
+        assert policy.outcomes() == {"upstream_transport_error": 1}
     finally:
         srv.shutdown()
         up.close()

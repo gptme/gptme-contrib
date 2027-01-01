@@ -80,6 +80,22 @@ This selects the initial workspace, not a patch allowlist; the publication
 rules above still apply. Pin the reusable workflow to a commit containing
 this input before using it.
 
+## Generation diagnostics
+
+After generation, the trusted launcher writes one `proxy_outcomes` JSON line to
+stderr (the Actions step log). It contains counts of fixed categories, never
+agent output, provider error bodies, headers, keys, model names or prompts.
+The two-file artifact and the publisher's status validation are unchanged.
+
+Categories distinguish proxy policy rejection and local request-budget exhaustion
+from upstream success, redirects, bad requests (400), authentication/authorization
+errors (401/403), payment required (402), missing endpoint (404), rate limiting
+(429), server errors, other HTTP errors, transport errors, and oversized replies.
+These are observations, not a diagnosis of the agent's exit: HTTP 200 does not
+prove that an edit succeeded, and HTTP 402 does not identify which spending limit
+was reached. Empty counts mean no classified proxy outcome was observed; they do
+not establish why the agent failed. Agent stdout/stderr remain discarded.
+
 ## Verification
 
 - `pytest scripts/github_isolated_resolver`: 166 passed, 1 skipped. No network,

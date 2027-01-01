@@ -175,6 +175,9 @@ def generate(
         finally:
             server.shutdown()
             server.server_close()
+            # Trusted metadata only; keep agent/provider text out of runner logs
+            # and leave the publisher's strict two-file artifact schema unchanged.
+            print(json.dumps({"proxy_outcomes": policy.outcomes()}), file=sys.stderr)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "patch.diff").write_text(res.patch, encoding="utf-8")
     status = {
