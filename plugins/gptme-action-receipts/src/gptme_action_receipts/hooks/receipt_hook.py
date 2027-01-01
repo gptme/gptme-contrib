@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from gptme.hooks import StopPropagation
     from gptme.hooks.types import ToolExecutePreData
     from gptme.message import Message
+    from gptme.tools.base import ToolUse
 
 from .scope_gate import check_scope_decision
 
@@ -121,7 +122,7 @@ def _make_receipt(
     return payload
 
 
-def _target_descriptor(tool_use: object) -> str:
+def _target_descriptor(tool_use: ToolUse) -> str:
     """Return the action target without logging file-write bodies.
 
     Tool-format (function-calling) calls carry their arguments in ``kwargs``
@@ -161,7 +162,7 @@ def _target_descriptor(tool_use: object) -> str:
     return raw_content.strip()
 
 
-def _patch_many_paths(tool_use: object) -> str:
+def _patch_many_paths(tool_use: ToolUse) -> str:
     """The files a ``patch_many`` call names; it has three input shapes."""
     try:
         from gptme.tools.patch_many import get_patch_many_targets  # noqa: PLC0415
