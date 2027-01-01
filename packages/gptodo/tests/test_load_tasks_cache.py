@@ -290,6 +290,68 @@ def test_load_tasks_reparse_when_parser_fingerprint_changes(tmp_path: Path, monk
     assert again[0].state == "todo"
 
 
+def test_load_tasks_racy_stat_is_not_trusted_when_the_cache_is_written_later(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A directory load can write the cache seconds after the first stat.
+
+    ``alpha`` is read at the start of a coarse tick and rewritten to ``done``
+    before the cache file is created. The cache file's own mtime is then past
+    the 2s window, but the entry was observed inside the tick and must not stick.
+    """
+    assert len("todo") == len("done")
+    _enable_cache(monkeypatch, tmp_path)
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    alpha = tasks_dir / "alpha.md"
+    _write_task(alpha, state="todo")
+    observed = time.time_ns() - 3_000_000_000
+    st = alpha.stat()
+    os.utime(alpha, ns=(st.st_atime_ns, observed))
+    cached_stat = alpha.stat()
+
+    import gptodo.load_cache as load_cache
+
+    monkeypatch.setattr(load_cache.time, "time_ns", lambda: observed)
+    assert load_tasks(tasks_dir)[0].state == "todo"
+
+    _write_task(alpha, state="done")
+    assert alpha.stat().st_size == cached_stat.st_size
+    _freeze_stat(monkeypatch, alpha, cached_stat)
+    assert load_tasks(tasks_dir)[0].state == "done"
+
+
+def test_load_tasks_reparse_when_timezone_offset_changes(tmp_path: Path, monkeypatch) -> None:
+    _enable_cache(monkeypatch, tmp_path)
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    alpha = tasks_dir / "alpha.md"
+    _write_task(alpha, state="todo")
+    _settle(alpha)
+
+    import gptodo.load_cache as load_cache
+
+    monkeypatch.setattr(load_cache, "tz_offset_min", lambda: 0)
+    assert load_tasks(tasks_dir)[0].state == "todo"
+    monkeypatch.setattr(load_cache, "tz_offset_min", lambda: -300)
+
+    import gptodo.utils as utils_mod
+
+    calls = {"n": 0}
+    real_get = utils_mod._get_frontmatter
+
+    class _Counting:
+        @staticmethod
+        def load(path: Path):
+            calls["n"] += 1
+            return real_get().load(path)
+
+    monkeypatch.setattr(utils_mod, "_get_frontmatter", lambda: _Counting)
+    again = load_tasks(tasks_dir)
+    assert calls["n"] == 1
+    assert again[0].state == "todo"
+
+
 def test_load_tasks_cache_write_failure_still_returns_tasks(tmp_path: Path, monkeypatch) -> None:
     """``pickle.dump`` failing must not abort ``load_tasks`` or leave a temp file."""
     _enable_cache(monkeypatch, tmp_path)

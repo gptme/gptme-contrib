@@ -1558,10 +1558,7 @@ def load_tasks(
 
     use_cache = single_file is None and not os.environ.get("GPTODO_NO_CACHE")
     cache_path = cache_path_for(tasks_dir, recursive) if use_cache else None
-    cache_entries: CacheMap = {}
-    cache_mtime_ns: int | None = None
-    if cache_path is not None:
-        cache_entries, cache_mtime_ns = read_cache(cache_path)
+    cache_entries = read_cache(cache_path) if cache_path is not None else {}
     new_cache_entries: CacheMap = {}
     cache_dirty = False
 
@@ -1577,7 +1574,6 @@ def load_tasks(
                 hit = fresh_hit(
                     cache_entries.get(cache_key),
                     stats,
-                    cache_mtime_ns,
                     include_subtasks=include_subtasks,
                 )
                 if hit is not None:

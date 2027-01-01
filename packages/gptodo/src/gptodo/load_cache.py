@@ -1,11 +1,13 @@
 """On-disk metadata cache for ``load_tasks``.
 
 An entry is fresh when ``(st_dev, st_ino, st_mtime_ns, st_size, st_ctime_ns)``
-matches and the file's mtime is older than the cache file by
-``RACY_WINDOW_NS``. That window is the coarse tick of FAT and SMB: a
-same-length rewrite (``state: todo`` → ``state: done``) can leave mtime, size
-and ctime unchanged, and an in-place write keeps the inode. Device and inode
-catch an atomic replace whose timestamps were copied.
+matches and the file's mtime is older than the moment that file was stat'd by
+``RACY_WINDOW_NS``. The clock is the per-entry observation, not the cache
+file's mtime: the cache is written after the whole directory is parsed, which
+can be seconds later. The window is the coarse tick of FAT and SMB, where a
+same-length rewrite (``state: todo`` → ``state: done``) leaves mtime, size and
+ctime unchanged and an in-place write keeps the inode. Device and inode catch
+an atomic replace whose timestamps were copied.
 
 The payload stores a fingerprint of the gptodo version, ``TaskInfo`` fields
 and the parser functions. ``~/.cache`` outlives a package upgrade; without the
@@ -19,6 +21,7 @@ import hashlib
 import os
 import pickle
 import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -26,13 +29,12 @@ if TYPE_CHECKING:
     from gptodo.utils import TaskInfo
 
 CACHE_VERSION = 2
-# FAT and SMB advance timestamps in 1–2s steps, and the cache file often lives
-# on a finer filesystem than the task tree. A strict ``mtime >= cache_mtime``
-# check misses a rewrite later in the same coarse tick.
+# FAT and SMB advance timestamps in 1–2s steps. A file touched inside that
+# tick can be rewritten without mtime, size, ctime or inode moving.
 RACY_WINDOW_NS = 2_000_000_000
-# (dev, ino, mtime_ns, size, ctime_ns, task, include_subtasks, multi_dep)
-_ENTRY_LEN = 8
-CacheEntry = tuple[int, int, int, int, int, "TaskInfo", bool, list[str]]
+# (dev, ino, mtime_ns, size, ctime_ns, observed_at_ns, task, include_subtasks, multi_dep)
+_ENTRY_LEN = 9
+CacheEntry = tuple[int, int, int, int, int, int, "TaskInfo", bool, list[str]]
 CacheMap = dict[str, CacheEntry]
 
 
@@ -89,23 +91,34 @@ def parser_fingerprint() -> str:
     return hasher.hexdigest()[:32]
 
 
-def read_cache(cache_path: Path) -> tuple[CacheMap, int | None]:
-    """Return entries and the cache file's mtime, or ``({}, None)`` when unusable."""
+def tz_offset_min() -> int:
+    """Local UTC offset. ``fromtimestamp`` bakes this into cached datetimes."""
+    from datetime import datetime
+
+    offset = datetime.now().astimezone().utcoffset()
+    if offset is None:
+        return 0
+    return int(offset.total_seconds() // 60)
+
+
+def read_cache(cache_path: Path) -> CacheMap:
+    """Return entries, or ``{}`` when missing, stale, or not ours."""
     try:
         st = cache_path.stat()
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            return {}, None
+            return {}
         payload = pickle.loads(cache_path.read_bytes())
         if (
             isinstance(payload, dict)
             and payload.get("version") == CACHE_VERSION
             and payload.get("fingerprint") == parser_fingerprint()
+            and payload.get("tz_offset_min") == tz_offset_min()
             and isinstance(payload.get("entries"), dict)
         ):
-            return cast(CacheMap, payload["entries"]), st.st_mtime_ns
+            return cast(CacheMap, payload["entries"])
     except Exception:
-        return {}, None
-    return {}, None
+        return {}
+    return {}
 
 
 def _identity(stats: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -121,11 +134,14 @@ def _identity(stats: os.stat_result) -> tuple[int, int, int, int, int]:
 def fresh_hit(
     cached: object,
     stats: os.stat_result,
-    cache_mtime_ns: int | None,
     *,
     include_subtasks: bool,
 ) -> tuple[CacheEntry, TaskInfo, bool, list[str]] | None:
     """Return the stored entry when its file identity is current and not racy.
+
+    Raciness uses the timestamp stored when this file was stat'd. Comparing
+    against the cache file's mtime treats an entry as settled just because
+    later files took a long time to parse.
 
     A request for subtask counts misses when the entry was stored without them.
     A malformed entry misses too, so ``load_tasks`` reparses instead of dropping
@@ -134,10 +150,20 @@ def fresh_hit(
     try:
         if not isinstance(cached, tuple) or len(cached) != _ENTRY_LEN:
             return None
-        c_dev, c_ino, c_mtime, c_size, c_ctime, c_task, c_has_subtasks, c_multi_dep = cached
+        (
+            c_dev,
+            c_ino,
+            c_mtime,
+            c_size,
+            c_ctime,
+            c_observed,
+            c_task,
+            c_has_subtasks,
+            c_multi_dep,
+        ) = cached
         if (c_dev, c_ino, c_mtime, c_size, c_ctime) != _identity(stats):
             return None
-        if cache_mtime_ns is None or stats.st_mtime_ns >= cache_mtime_ns - RACY_WINDOW_NS:
+        if stats.st_mtime_ns >= c_observed - RACY_WINDOW_NS:
             return None
         if include_subtasks and not c_has_subtasks:
             return None
@@ -155,7 +181,17 @@ def make_entry(
     multi_dep: list[str],
 ) -> CacheEntry:
     dev, ino, mtime_ns, size, ctime_ns = _identity(stats)
-    return (dev, ino, mtime_ns, size, ctime_ns, task, include_subtasks, multi_dep)
+    return (
+        dev,
+        ino,
+        mtime_ns,
+        size,
+        ctime_ns,
+        time.time_ns(),
+        task,
+        include_subtasks,
+        multi_dep,
+    )
 
 
 def write_cache(cache_path: Path, entries: CacheMap) -> None:
@@ -166,6 +202,7 @@ def write_cache(cache_path: Path, entries: CacheMap) -> None:
         payload = {
             "version": CACHE_VERSION,
             "fingerprint": parser_fingerprint(),
+            "tz_offset_min": tz_offset_min(),
             "entries": entries,
         }
         with tempfile.NamedTemporaryFile(
