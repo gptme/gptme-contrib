@@ -122,11 +122,20 @@ def begin_scan(sessions_dir: Path) -> list[Path]:
     first: tuple[float, str] = (started, "")
     try:
         state = json.loads(record.read_text(encoding="utf-8"))
-        since, unfinished = float(state["since"]), {str(p) for p in state["unfinished"]}
-        first = (float(state["first"][0]), str(state["first"][1]))
+        pending, recorded = state["unfinished"], state["first"]
+        # A string is iterable, so it would become one "path" per character and
+        # the real retries would be gone with no error. A short ``first`` raises
+        # IndexError, which main() does not treat as non-fatal.
+        if not isinstance(pending, list):
+            raise TypeError(f"unfinished is {type(pending).__name__}, not a list")
+        if not isinstance(recorded, list) or len(recorded) < 2:
+            raise TypeError(f"first is {recorded!r}, not [time, path]")
+        since = float(state["since"])
+        unfinished = {str(p) for p in pending}
+        first = (float(recorded[0]), str(recorded[1]))
     except FileNotFoundError:
         pass
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, LookupError, TypeError) as exc:
         # Starting over would drop the rollouts it still has to retry without a word.
         raise ValueError(f"cannot read {record} ({exc!r}); delete it to start over") from exc
 

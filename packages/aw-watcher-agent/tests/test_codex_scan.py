@@ -153,15 +153,30 @@ def test_failed_rollout_is_retried_without_stopping_the_others(server, capsys):
     assert server.calls == [("good", "a"), ("bad", "x")]
 
 
-@pytest.mark.parametrize("content", ["{", "[]", '{"since": 1}'])
-def test_unreadable_scan_record_is_kept_and_named(server, capsys, content):
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{",
+        "[]",
+        '{"since": 1}',
+        # ``first`` shorter than [time, path] used to raise IndexError out of main().
+        '{"since": 1, "unfinished": [], "first": []}',
+        '{"since": 1, "unfinished": [], "first": [0]}',
+        # A string ``unfinished`` is one character per pending path, so retries vanish.
+        '{"since": 1, "unfinished": "left.jsonl", "first": [1, "kept"]}',
+    ],
+)
+@pytest.mark.parametrize("strict", [False, True])
+def test_unreadable_scan_record_is_kept_and_named(server, capsys, content, strict):
     """Taking it for a first scan would forget the rollouts still to be retried."""
     rollout("one", ["a"])
     record = tailer._scan_path(tailer.default_sessions_dir(), ".json")
     record.parent.mkdir(parents=True)
     record.write_text(content)
-    assert scan("--strict") == 1
-    assert str(record) in capsys.readouterr().err
+    assert scan(*(("--strict",) if strict else ())) == int(strict)
+    err = capsys.readouterr().err
+    assert str(record) in err
+    assert "delete it to start over" in err
     assert record.read_text() == content
     assert server.calls == []
 
