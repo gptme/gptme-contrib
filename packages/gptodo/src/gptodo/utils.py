@@ -26,7 +26,7 @@ try:
 except ImportError:
     _HAVE_FLOCK = False
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import (
@@ -41,6 +41,8 @@ from typing import (
     Set,
     Tuple,
 )
+
+from .load_cache import CacheMap, cache_path_for, read_cache, write_cache
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
@@ -1554,12 +1556,45 @@ def load_tasks(
             and (not recursive or not any(d in f.parts for d in excluded_dirs))
         ]
 
+    use_cache = single_file is None and not os.environ.get("GPTODO_NO_CACHE")
+    cache_path = cache_path_for(tasks_dir, recursive) if use_cache else None
+    cache_entries = read_cache(cache_path) if cache_path is not None else {}
+    new_cache_entries: CacheMap = {}
+    cache_dirty = False
+
     # Directory order changes when a file is rewritten on some filesystems.
     # Callers sort by date and number the rows, so ties need a fixed order.
     # A directory's own files come before its subdirectories (what `**` yields),
     # so a live task still beats an archived copy of the same stem.
     for file in sorted(files, key=_task_path_order):
         try:
+            stats = file.stat()
+            cache_key = str(file) if use_cache else ""
+            if use_cache:
+                cached = cache_entries.get(cache_key)
+                if cached is not None:
+                    c_mtime, c_size, c_ctime, c_task, c_has_subtasks, c_multi_dep = cached
+                    if (c_mtime, c_size, c_ctime) == (
+                        stats.st_mtime_ns,
+                        stats.st_size,
+                        stats.st_ctime_ns,
+                    ) and (not include_subtasks or c_has_subtasks):
+                        if c_multi_dep:
+                            warnings.warn(
+                                f"Task '{file.stem}' has multiple dependency fields: {c_multi_dep}. "
+                                f"Using 'requires' (canonical). Note: 'blocks' has different semantics and is ignored.",
+                                DeprecationWarning,
+                                stacklevel=2,
+                            )
+                        task_out = (
+                            replace(c_task, subtasks=SubtaskCount(0, 0, 0))
+                            if (not include_subtasks and c_has_subtasks)
+                            else c_task
+                        )
+                        tasks.append(task_out)
+                        new_cache_entries[cache_key] = cached
+                        continue
+
             # Read frontmatter and content
             post = frontmatter.load(file)
             metadata = post.metadata
@@ -1601,7 +1636,6 @@ def load_tasks(
 
             # Parse created and modified independently to avoid git fallback
             # when only one field is missing (common: modified is rarely in frontmatter)
-            stats = file.stat()
 
             # Parse created timestamp
             try:
@@ -1695,11 +1729,24 @@ def load_tasks(
                 pool=metadata.get("pool"),
             )
             tasks.append(task)
+            if use_cache:
+                new_cache_entries[cache_key] = (
+                    stats.st_mtime_ns,
+                    stats.st_size,
+                    stats.st_ctime_ns,
+                    task,
+                    include_subtasks,
+                    fields_present if len(fields_present) > 1 else [],
+                )
+                cache_dirty = True
 
         except Exception as e:
             logging.error(f"Error reading {file}: {e}")
             if errors_out is not None:
                 errors_out.append((file, str(e)))
+
+    if cache_path is not None and (cache_dirty or len(new_cache_entries) != len(cache_entries)):
+        write_cache(cache_path, new_cache_entries)
 
     return tasks
 
