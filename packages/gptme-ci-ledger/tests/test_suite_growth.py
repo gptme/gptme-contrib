@@ -229,6 +229,33 @@ def test_runs_that_are_not_alike_are_left_out_and_counted(db, bad, reason) -> No
     assert found["guard"]["ratio"] == 0
 
 
+def test_test_time_medians_exclude_the_same_runs_as_runner_time(db) -> None:
+    for n in range(10):
+        add(db, 0.1 + n / 100, 50, {"tests.test_a": 100.0})
+    for n in range(5):
+        add(db, 8.1 + n / 100, 50, {"tests.test_a": 100.0})
+    for n in range(6):
+        add(
+            db,
+            8.1 + n / 100,
+            100,
+            {"tests.test_a": 200.0},
+            jobs=[*SHARDS, "Test on Windows"],
+        )
+    day = report(db)["days"][(NOW - timedelta(days=8)).date().isoformat()]
+    assert day["compared"] == 5
+    assert day["left_out"]["other_jobs"] == 6
+    assert day["minutes"] == 50
+    assert day["test_seconds"] == 100
+
+
+def test_existing_positional_repo_construction_preserves_enabled_guards() -> None:
+    repo = Repo("o/r", None, (), (), ("junit-*",), ("slower_tests",))
+    assert repo.guards == ("slower_tests",)
+    assert repo.junit_jobs == ()
+    assert not collect.has_suite(repo)
+
+
 def test_a_changed_matrix_makes_the_growth_unknown_not_zero(db) -> None:
     for when in history():
         new = when < 5

@@ -143,7 +143,7 @@ def _period(runs: list[dict[str, Any]], matrix: tuple | None) -> dict[str, Any]:
     ]
     states = Counter(run["state"] for run in runs)
     reports = Counter(run["reports"] for run in runs if run["reports"])
-    tests = [run["test_seconds"] for run in runs if run["test_seconds"] is not None]
+    tests = [run["test_seconds"] for run in alike if run["test_seconds"] is not None]
     return {
         "runs": len(runs),
         "compared": len(alike),

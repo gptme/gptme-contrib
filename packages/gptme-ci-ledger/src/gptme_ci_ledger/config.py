@@ -34,11 +34,11 @@ class Repo:
     #: Artifacts with junit files, as name patterns. Needed for slower_tests and
     #: missed_faults.
     junit_artifacts: tuple[str, ...] = ()
+    #: Guards that may raise an alert. The others are measured and shown only.
+    guards: tuple[str, ...] = ()
     #: The jobs that write those artifacts, one each, as name patterns. Needed for
     #: suite_growth: without them nobody can tell a deleted test from a lost report.
     junit_jobs: tuple[str, ...] = ()
-    #: Guards that may raise an alert. The others are measured and shown only.
-    guards: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
