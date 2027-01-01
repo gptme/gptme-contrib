@@ -110,7 +110,8 @@ _remote_urls() {
     # "name<TAB>address (fetch)", with " [filter]" behind it in a partial clone.
     local remotes
     remotes="$(git remote -v)" || return 1
-    sed -E 's/^[^\t]*\t//; s/ \((fetch|push)\)( \[[^]]*\])?$//' <<< "$remotes"
+    # $'\t': BSD sed does not know \t.
+    sed -E -e "s/^[^"$'\t'"]*"$'\t'"//" -e 's/ \((fetch|push)\)( \[[^]]*\])?$//' <<< "$remotes"
 }
 _is_throwaway_repo() {
     local git_dir url urls
