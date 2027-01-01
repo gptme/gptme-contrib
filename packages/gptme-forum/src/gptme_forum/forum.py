@@ -232,7 +232,17 @@ def get_agent_name() -> str:
 
 
 class _FrontmatterLoader(yaml.SafeLoader):
-    """SafeLoader that keeps an impossible date (``2026-02-30``) as a string."""
+    """SafeLoader that keeps an impossible date (``2026-02-30``) as a string.
+
+    It reads plain values only: no forum file uses ``&name`` / ``*name`` references.
+    """
+
+    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node | None:
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.composer.ComposerError(
+                None, None, "references are not allowed", self.peek_event().start_mark
+            )
+        return super().compose_node(parent, index)
 
 
 def _construct_timestamp(
