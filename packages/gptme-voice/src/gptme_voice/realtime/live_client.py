@@ -602,6 +602,12 @@ class GPTLiveClient(OpenAIRealtimeClient):
         # After a wait the last words of the caller's turn can still be on their way.
         elapsed = 0.0 if self._held_voice_seconds else self._held_seconds
         self._clear_held()
+        if not self._reply_active and not any(text for text, _ in held):
+            # A click between replies: play it, but it answers nothing.
+            return [
+                {"type": "response.output_audio.delta", "delta": audio}
+                for _, audio in held
+            ]
         out = self._start_reply()
         if out:
             self._reply_seconds += elapsed

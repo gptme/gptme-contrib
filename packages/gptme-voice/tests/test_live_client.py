@@ -865,6 +865,28 @@ def test_trailing_words_do_not_cancel_a_held_goodbye() -> None:
     _call_test(_script)
 
 
+def test_a_click_between_replies_is_not_a_reply() -> None:
+    async def _script(call: _Call) -> None:
+        users: list[tuple[str, str]] = []
+        started: list[float] = []
+        call.client.on_user_transcript = lambda text, item: users.append((text, item))
+        call.client.on_response_start = lambda: started.append(call.played)
+        call.ws.push(_heard("What is the capital of"))
+        await call.run(0.1, bob=True)
+        await call.run(0.9)
+        assert (call.played, started) == (pytest.approx(0.1), [])
+        # The real reply still answers the turn, late words included.
+        call.ws.push(_said("Paris."))
+        await call.run(0.6, bob=True)
+        call.ws.push(_heard(" France"))
+        await call.run(1.0)
+        assert len(started) == 1
+        assert users[-1] == ("What is the capital of France", "live_user_1")
+        assert call.said == ["Paris."]
+
+    _call_test(_script)
+
+
 def test_output_arriving_in_a_burst_is_not_silence_from_the_caller() -> None:
     async def _script(call: _Call) -> None:
         call.ws.push(_said("Got it."))
