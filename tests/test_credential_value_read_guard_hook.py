@@ -883,6 +883,9 @@ def test_substitution_traversal_is_independent_of_outer_command(
         '[[ -z "`cat ordinary.txt`" ]]',
         'command test -n "$(cat ordinary.txt)"',
         'builtin command [ -z "$(cat ordinary.txt)" ]',
+        'if test -n "$(cat ordinary.txt)"; then echo configured; fi',
+        'if [ -z "$(cat ordinary.txt)" ]; then echo missing; fi',
+        'while [[ -n "$(cat ordinary.txt)" ]]; do break; done',
     ],
 )
 def test_substitution_traversal_preserves_existing_exemptions(

@@ -1653,13 +1653,14 @@ def _printed_substitution_values(
     # Keep this narrow: unquoted/malformed tests can print argument diagnostics,
     # and explicit output destinations inside a substitution still need checking.
     presence_arg = r'-[nz]\s+"[^"\\]*"'
-    plain = r"(?:(?:builtin|command)\s+)*"
+    keyword = r"(?:(?:if|elif|while|until|then|do|else|!)\s+)*"
+    plain = keyword + r"(?:(?:builtin|command)\s+)*"
     if not re.search(r">|/dev/", stage) and any(
         re.fullmatch(pattern, stage.strip(), re.DOTALL)
         for pattern in (
             rf"{plain}test\s+{presence_arg}",
             rf"{plain}\[\s+{presence_arg}\s+\]",
-            rf"\[\[\s+{presence_arg}\s+\]\]",
+            rf"{keyword}\[\[\s+{presence_arg}\s+\]\]",
         )
     ):
         return False
