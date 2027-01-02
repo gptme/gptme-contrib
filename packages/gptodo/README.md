@@ -349,6 +349,8 @@ delete. Whenever it caches a directory for the first time, gptodo also removes c
 not used for 30 days and all but the 64 most recently used. It ignores a cache file that
 another user owns or can write to, but believes any file your own user wrote there, so keep
 the directory private to you. Windows has no ownership check, so nothing is cached there.
+If a timezone file changes while gptodo is running, that process stops using the parse
+cache for that timezone configuration. Restart gptodo to cache with the new rules.
 
 ## How it fits with gptme
 

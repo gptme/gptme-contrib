@@ -20,15 +20,13 @@ from .test_load_tasks_cache import _enable_cache, _write_task, needs_cache
 
 
 @pytest.fixture(autouse=True)
-def _fresh_zone_rules():
-    load_cache._zone_rules.cache_clear()
-    yield
-    load_cache._zone_rules.cache_clear()
+def _fresh_zone_rules(monkeypatch):
+    monkeypatch.setattr(load_cache, "_zone_snapshots", {})
 
 
 def _new_process() -> None:
     """Forget the zone rules, as the next gptodo command would."""
-    load_cache._zone_rules.cache_clear()
+    load_cache._zone_snapshots.clear()
 
 
 def _tasks_dir(tmp_path: Path) -> Path:
@@ -89,35 +87,65 @@ def test_no_cache_file_without_uid_ownership_checks(tmp_path: Path, monkeypatch)
     assert list((tmp_path / "cache").rglob("*")) == []
 
 
+@needs_cache
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="cannot switch zones in-process")
-def test_zone_file_change_refreshes_local_dates(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("reload_rules", [False, True])
+@pytest.mark.parametrize("zone_source", ["absolute", "named"])
+def test_zone_file_change_refreshes_local_dates(
+    tmp_path: Path, monkeypatch, reload_rules: bool, zone_source: str
+) -> None:
     """Abidjan and London are both GMT in January and an hour apart in July.
 
-    ``TZ=:FILE`` makes the C library read a file of our own, which stands in for
-    /etc/localtime: the setting stays the same while the zone behind it changes.
+    ``TZ=:FILE`` and ``TZ=localtime`` with ``TZDIR`` make the C library read a
+    file of our own. The setting stays the same while the zone behind it changes.
     """
     _enable_cache(monkeypatch, tmp_path)
     tasks = _tasks_dir(tmp_path)
     alpha = tasks / "alpha.md"
-    alpha.write_text("---\nstate: todo\ncreated: 2026-07-01T12:00:00+00:00\n---\n# A\n")
+    alpha.write_text(
+        "---\nstate: todo\ncreated: 2026-07-01T12:00:00+00:00\n"
+        "assigned_at: 2026-07-01T12:00:00+00:00\n---\n# A\n"
+    )
     os.utime(alpha, (1782907200, 1782907200))  # 2026-07-01 12:00 UTC
     localtime = tmp_path / "localtime"
     hours = []
     try:
         with monkeypatch.context() as patch:
-            for zone in ("Africa/Abidjan", "Europe/London"):
+            patch.setattr(load_cache, "ZONE_DIR", tmp_path)
+            patch.setenv("TZDIR", str(tmp_path))
+            configured = f":{localtime}" if zone_source == "absolute" else "localtime"
+            for index, zone in enumerate(("Africa/Abidjan", "Europe/London")):
                 shutil.copyfile(_zone_file(zone), localtime)
-                _new_process()
-                # The C library only reads the file again when TZ has changed.
-                for value in ("UTC", f":{localtime}"):
-                    patch.setenv("TZ", value)
-                    time.tzset()
+                if index == 0 or reload_rules:
+                    # glibc needs a changed TZ string to reload the same file.
+                    for value in ("UTC", configured):
+                        patch.setenv("TZ", value)
+                        time.tzset()
                 expected = _uncached(tasks, monkeypatch)
                 assert [asdict(t) for t in load_tasks(tasks)] == expected
+                assert expected[0]["assigned_at"].hour == expected[0]["created"].hour
                 hours.append((expected[0]["created"].hour, expected[0]["modified"].hour))
+                cache = cache_path_for(tasks, False)
+                assert cache is not None
+                if index == 0:
+                    assert set(read_cache(cache)) == {"alpha.md"}  # Really warmed the cache.
+                    original_cache = cache.read_bytes()
+                else:
+                    # Don't label libc's possibly old dates with the new file's rules.
+                    assert tz_identity() is None
+                    assert cache.read_bytes() == original_cache
+                    alpha.write_text(alpha.read_text().replace("todo", "done"))
+                    assert load_tasks(tasks)[0].state == "done"
+                    assert cache.read_bytes() == original_cache  # No mixed-zone writes.
+            # Even restoring the old file must not re-enable this process's cache:
+            # libc may still be using the new rules.
+            shutil.copyfile(_zone_file("Africa/Abidjan"), localtime)
+            assert tz_identity() is None
     finally:
         time.tzset()
-    assert hours == [(12, 12), (13, 13)]  # The zones really did disagree.
+    assert hours[0] == (12, 12)
+    if reload_rules:
+        assert hours[1] == (13, 13)  # The zones really did disagree.
 
 
 def test_tz_identity_reads_the_system_zone_without_tz(tmp_path: Path, monkeypatch) -> None:
@@ -127,6 +155,7 @@ def test_tz_identity_reads_the_system_zone_without_tz(tmp_path: Path, monkeypatc
     seen = {tz_identity()}  # No file: UTC.
     for rules in (b"rules A", b"rules B"):
         zone.write_bytes(rules)
+        assert tz_identity() is None
         _new_process()
         seen.add(tz_identity())
     assert len(seen) == 3 and None not in seen
@@ -139,8 +168,9 @@ def test_tz_identity_reads_the_file_that_tz_names(tmp_path: Path, monkeypatch) -
     zone.write_bytes(b"rules A")
     before = tz_identity()
     zone.write_bytes(b"rules B")
-    # This process still converts dates with the rules it started with.
-    assert tz_identity() == before
+    # libc may still use the old rules, or the caller may have reloaded them.
+    assert before is not None
+    assert tz_identity() is None
     _new_process()
     assert tz_identity() != before
 
@@ -154,6 +184,7 @@ def test_tz_identity_follows_a_tzdata_upgrade(tmp_path: Path, monkeypatch) -> No
     zone.write_bytes(b"2026 rules")
     before = tz_identity()
     zone.write_bytes(b"2027 rules")
+    assert tz_identity() is None
     _new_process()
     assert before != tz_identity()
     # These name no file: the text is the rule. Empty means UTC.
@@ -162,6 +193,21 @@ def test_tz_identity_follows_a_tzdata_upgrade(tmp_path: Path, monkeypatch) -> No
         monkeypatch.setenv("TZ", value)
         seen.add(tz_identity())
     assert len(seen) == 3 and None not in seen
+
+
+def test_zone_snapshots_are_bounded_without_eviction(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(load_cache, "ZONE_DIR", tmp_path)
+    identities = []
+    for offset in range(8):
+        monkeypatch.setenv("TZ", f"UTC{offset}")
+        identities.append(tz_identity())
+    assert None not in identities
+    monkeypatch.setenv("TZ", "UTC8")
+    assert tz_identity() is None
+    assert len(load_cache._zone_snapshots) == 8
+    # Overflow must not evict snapshots for the previously used configurations.
+    monkeypatch.setenv("TZ", "UTC0")
+    assert tz_identity() == identities[0]
 
 
 @needs_cache

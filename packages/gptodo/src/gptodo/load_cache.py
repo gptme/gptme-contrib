@@ -47,6 +47,7 @@ MAX_TMP_AGE = 24 * 3600
 
 SYSTEM_ZONE_FILE = Path("/etc/localtime")
 ZONE_DIR = Path(os.environ.get("TZDIR") or "/usr/share/zoneinfo")
+_zone_snapshots: dict[tuple[str | None, Path, Path], str | None] = {}
 
 
 def cache_path_for(tasks_dir: Path, recursive: bool) -> Path | None:
@@ -102,18 +103,26 @@ def tz_identity() -> str | None:
     cache built in one must not be read in the other. CPython cannot name the
     system zone (London in January is just ``GMT``), so the zone file itself is
     hashed. A named zone is hashed too: a tzdata upgrade can change its rules.
-    ``None`` means the rules are unknown: don't cache.
+    ``None`` means the rules are unknown: don't cache. If a zone file changes
+    during this process, stop caching that configuration until restart. libc
+    may keep its old rules or a caller may reload them with ``tzset``; neither
+    the old nor the new file hash can safely label both cases.
     """
-    return _zone_rules(os.environ.get("TZ"), SYSTEM_ZONE_FILE, ZONE_DIR)
+    key = (os.environ.get("TZ"), SYSTEM_ZONE_FILE, ZONE_DIR)
+    rules = _zone_rules(*key)
+    if key not in _zone_snapshots:
+        # Never evict a snapshot: revisiting an evicted configuration after a
+        # file change could label libc's old dates with the new file's rules.
+        if len(_zone_snapshots) >= 8:
+            return None
+        _zone_snapshots[key] = rules
+    elif _zone_snapshots[key] != rules:
+        # Sticky even if the old file comes back: libc may have been reloaded.
+        _zone_snapshots[key] = None
+    return _zone_snapshots[key]
 
 
-@functools.lru_cache(maxsize=8)
 def _zone_rules(configured: str | None, system_zone_file: Path, zone_dir: Path) -> str | None:
-    """Read once per process, like the C library, which keeps the zone it loaded.
-
-    A long-running process would otherwise label dates in its old zone with the
-    rules of the new one.
-    """
     if configured is None:
         zone_file = system_zone_file
     else:
