@@ -517,6 +517,17 @@ def test_absolute_stdlib_import_is_not_a_nested_module(
         ),
         pytest.param(
             {
+                "a/json.py": "def other(): return 1\n",
+                "scripts/tool/json.py": "def loads(s): return s\n",
+                "scripts/tool/main.py": "import json\ndef f(s): return json.loads(s)\n",
+            },
+            "scripts/tool/json.py",
+            "scripts.tool.json::loads",
+            "scripts.tool.main::f",
+            id="shallower-unrelated-module",
+        ),
+        pytest.param(
+            {
                 "src/email/__init__.py": "",
                 "src/email/utils.py": "def formatdate(): return 1\n",
                 "src/app/main.py": "from email.utils import formatdate\n"

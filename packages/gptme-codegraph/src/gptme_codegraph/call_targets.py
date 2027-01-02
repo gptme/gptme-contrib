@@ -101,6 +101,8 @@ class ImportedDefinitions:
                 else:
                     python_files[path.stem].append(file)
 
+        self._python_files = python_files
+
         @functools.cache
         def files_for(module: str, importer: Path) -> list[Symbol]:
             tail = module.rpartition(".")[2]
@@ -177,7 +179,11 @@ class ImportedDefinitions:
             and not any(
                 _shadows(file, m, importer)
                 for m in modules
-                for file in self._files_for(m, importer)
+                # Not ``_files_for``: it keeps the shallowest matches only, and
+                # an unrelated shallower file must not hide the shadowing one.
+                for file in self._matches(
+                    self._python_files.get(m.rpartition(".")[2], []), m, importer
+                )
             )
         )
 
