@@ -101,7 +101,7 @@ for the 7 days before under `previous_week`:
 
 | Key | From | To |
 |---|---|---|
-| `push_to_green` | the push | the last of the `required` workflows passed on that commit |
+| `push_to_green` | the push | every `required` workflow was passing at once on that commit (one that failed on a rerun is failing until it passes again) |
 | `ready_to_green` | the same, or when it was marked ready if that was later | the same |
 | `push_to_failure` | the push | the first failed job of a `required` workflow; the end of its run if the jobs were not read |
 | `merge.approval_to_merge` | the last approval of the merged commit | the merge |
