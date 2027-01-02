@@ -226,8 +226,12 @@ portable_hash() {
 # shellcheck source=activity-gate-assigned-state.sh
 . "$(dirname "${BASH_SOURCE[0]}")/activity-gate-assigned-state.sh"
 
+# Args: repo number [expected_updated_at] [expected_count]
+# With expected_count, a list of another length is returned but not cached: the
+# comments call can lag the issue list, and the old comments would then be
+# served under the new activity key until the TTL.
 fetch_issue_comments_json() {
-    local repo=$1 number=$2 expected_updated_at=${3:-} raw memo=""
+    local repo=$1 number=$2 expected_updated_at=${3:-} expected_count=${4:-} raw memo=""
     [ "$expected_updated_at" = "null" ] && expected_updated_at=""
     if [ -n "${PARALLEL_TMPDIR:-}" ]; then
         # Dot-prefixed: the result collector globs $PARALLEL_TMPDIR/*. "__" keeps
@@ -252,7 +256,8 @@ fetch_issue_comments_json() {
     raw=$(gh api "repos/${repo}/issues/${number}/comments?per_page=100" --paginate 2>/dev/null) \
         || return 1
     raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
-    if declare -F _activity_gate_cache_write >/dev/null 2>&1; then
+    if declare -F _activity_gate_cache_write >/dev/null 2>&1 \
+            && { [ -z "$expected_count" ] || [ "$(printf '%s' "$raw" | jq 'length')" = "$expected_count" ]; }; then
         _activity_gate_cache_write comments "$repo" "$number" "${GH_CACHE_TTL_COMMENTS:-0}" "$raw" "$expected_updated_at"
     fi
     if [ -n "$memo" ]; then
@@ -1249,7 +1254,7 @@ check_assigned_issues() {
     # split the state file. The count is part of the key because updatedAt
     # has one-second precision.
     while IFS= read -r -d '' issue_number && IFS= read -r -d '' updated_at && IFS= read -r -d '' comment_count && IFS= read -r -d '' issue_title; do
-        local state_file last_actor activity_key
+        local state_file last_actor activity_key comments_json read_count
         state_file="$STATE_DIR/${repo//\//-}-issue-${issue_number}.state"
         case "$comment_count" in
             ""|*[!0-9]*) comment_count=0 ;;
@@ -1265,15 +1270,25 @@ check_assigned_issues() {
         # surfacing until it's actually answered, instead of going permanently
         # silent the moment the gate first emits (or silently seeding on first
         # sight when someone else already holds the ball). See alice#55.
-        # Validate persistent comments cache by updatedAt when available; fall
-        # back to live bypass only when updatedAt is missing.
-        if [ -n "$updated_at" ] && [ "$updated_at" != "null" ]; then
-            last_actor=$(fetch_issue_comments_json "$repo" "$issue_number" "$activity_key" \
-                | jq -r 'last.user.login // empty' 2>/dev/null || true)
+        # Validate the persistent comments cache by updatedAt plus count. Read
+        # live when either is unknown: gh issue list returns at most 100
+        # comments, so from there on the count no longer moves.
+        if [ -n "$activity_key" ] && [ "$comment_count" -lt 100 ]; then
+            comments_json=$(fetch_issue_comments_json "$repo" "$issue_number" "$activity_key" "$comment_count") \
+                || continue
         else
-            last_actor=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$issue_number" \
-                | jq -r 'last.user.login // empty' 2>/dev/null || true)
+            comments_json=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$issue_number") \
+                || continue
         fi
+        # A failed read (above) says nothing about who spoke last: leave the
+        # state alone and retry next run. Record the number of comments read,
+        # not the number listed: after a lagging read the next run then sees new
+        # activity instead of waiting out the cooldown.
+        if [ -n "$activity_key" ]; then
+            read_count=$(printf '%s' "$comments_json" | jq 'length' 2>/dev/null) || continue
+            activity_key="${updated_at}#${read_count}"
+        fi
+        last_actor=$(printf '%s' "$comments_json" | jq -r 'last.user.login // empty' 2>/dev/null || true)
         [ -z "$last_actor" ] && last_actor=$(gh api "repos/$repo/issues/$issue_number" \
             --jq '.user.login' 2>/dev/null || true)
 
@@ -1529,21 +1544,13 @@ check_merge_conflicts() {
 # "pending" (current head not reviewed yet — the sweep will get to it), or
 # "none" (never reviewed).
 ai_review_verdict() {
-    local repo=$1 pr_number=$2 head_sha=$3 expected_updated_at=${4:-}
+    local repo=$1 pr_number=$2 head_sha=$3
     local marker
-    if [ -n "$expected_updated_at" ] && [ "$expected_updated_at" != "null" ]; then
-        marker=$(fetch_issue_comments_json "$repo" "$pr_number" "$expected_updated_at" \
-            | jq -r --arg me "$(ai_review_login)" '[.[]
-                | select((.user.login // "" | ascii_downcase) == $me)
-                | .body // "" | capture("<!-- bob-ai-review (?<j>\\{.*?\\}) -->"; "gs").j] | last // empty' \
-            2>/dev/null || true)
-    else
-        marker=$(fetch_issue_comments_json "$repo" "$pr_number" \
-            | jq -r --arg me "$(ai_review_login)" '[.[]
-                | select((.user.login // "" | ascii_downcase) == $me)
-                | .body // "" | capture("<!-- bob-ai-review (?<j>\\{.*?\\}) -->"; "gs").j] | last // empty' \
-            2>/dev/null || true)
-    fi
+    marker=$(fetch_issue_comments_json "$repo" "$pr_number" \
+        | jq -r --arg me "$(ai_review_login)" '[.[]
+            | select((.user.login // "" | ascii_downcase) == $me)
+            | .body // "" | capture("<!-- bob-ai-review (?<j>\\{.*?\\}) -->"; "gs").j] | last // empty' \
+        2>/dev/null || true)
     [ -z "$marker" ] && { echo "none"; return 0; }
 
     local reviewed_sha score findings

@@ -190,7 +190,7 @@ def test_orgless_output_is_well_formed_jsonl_when_work_found() -> None:
         fake = fake.replace(
             '    print("[]")\n    sys.exit(0)\n\nsys.exit(0)',
             '    if "comments" in (argv[1] if len(argv) > 1 else ""):\n'
-            '        print("someone-else")\n'
+            '        print(\'[{"id": 1, "user": {"login": "someone-else"}}]\')\n'
             "        sys.exit(0)\n"
             '    print("[]")\n'
             "    sys.exit(0)\n\nsys.exit(0)",
