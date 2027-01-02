@@ -792,11 +792,23 @@ def _linked_cred_files(stage: str, cwd: str) -> list[str]:
             if not os.path.islink(path):
                 continue
             real = os.path.realpath(path)
+            chain = _link_chain(path)
         except OSError:
             continue
-        if os.path.isfile(real) and _is_cred_path(real):
+        # Any link of the chain may carry the credential name: ``.env`` can
+        # itself point at a file with an ordinary name.
+        if os.path.isfile(real) and any(map(_is_cred_path, [*chain, real])):
             found.append(real)
     return found
+
+
+def _link_chain(path: str) -> list[str]:
+    """The symlinks met on the way from ``path`` to its target, at most 16."""
+    chain: list[str] = []
+    while len(chain) < 16 and os.path.islink(path):
+        chain.append(path)
+        path = os.path.join(os.path.dirname(path), os.readlink(path))
+    return chain
 
 
 def _stage_reads_cred_file(stage: str) -> bool:

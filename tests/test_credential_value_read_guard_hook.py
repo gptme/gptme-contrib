@@ -833,6 +833,11 @@ def test_a_symlink_to_a_credential_file_is_a_read(tmp_path: Path) -> None:
     assert decision("cat notes", tmp_path) is None
     assert decision("cat settings*", tmp_path)
     assert decision("cat set*gs", tmp_path)
+    (tmp_path / "backing").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / ".env").unlink()
+    (tmp_path / ".env").symlink_to("backing")
+    assert decision("cat settings", tmp_path)
+    assert decision("cat backing", tmp_path) is None
     assert decision("cat not*", tmp_path) is None
 
 
