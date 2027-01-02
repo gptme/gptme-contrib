@@ -104,13 +104,22 @@ def tz_identity() -> str | None:
     hashed. A named zone is hashed too: a tzdata upgrade can change its rules.
     ``None`` means the rules are unknown: don't cache.
     """
-    configured = os.environ.get("TZ")
+    return _zone_rules(os.environ.get("TZ"), SYSTEM_ZONE_FILE, ZONE_DIR)
+
+
+@functools.lru_cache(maxsize=8)
+def _zone_rules(configured: str | None, system_zone_file: Path, zone_dir: Path) -> str | None:
+    """Read once per process, like the C library, which keeps the zone it loaded.
+
+    A long-running process would otherwise label dates in its old zone with the
+    rules of the new one.
+    """
     if configured is None:
-        zone_file = SYSTEM_ZONE_FILE
+        zone_file = system_zone_file
     else:
         # TZ=:/etc/localtime is common, and names a file whose content can change.
         # A relative name is looked up in the zone database.
-        zone_file = ZONE_DIR / configured.removeprefix(":")
+        zone_file = zone_dir / configured.removeprefix(":")
     try:
         rules = hashlib.sha256(zone_file.read_bytes()).hexdigest()
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError):

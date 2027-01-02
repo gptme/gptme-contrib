@@ -19,6 +19,18 @@ from gptodo.utils import load_tasks
 from .test_load_tasks_cache import _enable_cache, _write_task, needs_cache
 
 
+@pytest.fixture(autouse=True)
+def _fresh_zone_rules():
+    load_cache._zone_rules.cache_clear()
+    yield
+    load_cache._zone_rules.cache_clear()
+
+
+def _new_process() -> None:
+    """Forget the zone rules, as the next gptodo command would."""
+    load_cache._zone_rules.cache_clear()
+
+
 def _tasks_dir(tmp_path: Path) -> Path:
     tasks = tmp_path / "tasks"
     tasks.mkdir()
@@ -95,6 +107,7 @@ def test_zone_file_change_refreshes_local_dates(tmp_path: Path, monkeypatch) -> 
         with monkeypatch.context() as patch:
             for zone in ("Africa/Abidjan", "Europe/London"):
                 shutil.copyfile(_zone_file(zone), localtime)
+                _new_process()
                 # The C library only reads the file again when TZ has changed.
                 for value in ("UTC", f":{localtime}"):
                     patch.setenv("TZ", value)
@@ -114,6 +127,7 @@ def test_tz_identity_reads_the_system_zone_without_tz(tmp_path: Path, monkeypatc
     seen = {tz_identity()}  # No file: UTC.
     for rules in (b"rules A", b"rules B"):
         zone.write_bytes(rules)
+        _new_process()
         seen.add(tz_identity())
     assert len(seen) == 3 and None not in seen
 
@@ -125,6 +139,9 @@ def test_tz_identity_reads_the_file_that_tz_names(tmp_path: Path, monkeypatch) -
     zone.write_bytes(b"rules A")
     before = tz_identity()
     zone.write_bytes(b"rules B")
+    # This process still converts dates with the rules it started with.
+    assert tz_identity() == before
+    _new_process()
     assert tz_identity() != before
 
 
@@ -137,6 +154,7 @@ def test_tz_identity_follows_a_tzdata_upgrade(tmp_path: Path, monkeypatch) -> No
     zone.write_bytes(b"2026 rules")
     before = tz_identity()
     zone.write_bytes(b"2027 rules")
+    _new_process()
     assert before != tz_identity()
     # These name no file: the text is the rule. Empty means UTC.
     seen = set()
