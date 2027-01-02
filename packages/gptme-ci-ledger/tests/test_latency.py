@@ -543,9 +543,10 @@ def test_same_named_jobs_of_one_attempt_each_waited(repo) -> None:
     wait = repo.report()["runner_wait"]
     assert wait["count"] == 3
     assert wait["mean"] == pytest.approx(14 / 3)
-    # A partial rerun lists all three again; they still waited once each.
+    # Listed again under a later attempt with the same times, they waited once each.
+    # (GitHub's copies have a later creation time; `started >= created` drops those.)
     again = [
-        execution | {"id": 10 + i, "run_attempt": 2, "created_at": at(30)}
+        execution | {"id": 10 + i, "run_attempt": 2}
         for i, execution in enumerate(first)
     ]
     collect.store_jobs(repo.db, "o/r", run, first + again)
