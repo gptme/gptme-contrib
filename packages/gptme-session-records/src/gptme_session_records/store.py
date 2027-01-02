@@ -5,20 +5,26 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
-import sys
+import statistics
 import uuid
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import BinaryIO, TextIO
+from typing import BinaryIO
 
 from .behavior_history import BehaviorHistory
 from .grade_history import GradeHistory
 from .record import ATTEMPT_KINDS, SessionRecord
+from .stats_report import (
+    format_run_analytics as format_run_analytics,  # moved; still imported from here
+    format_stats as format_stats,
+    project_label,
+)
 
 try:
     import fcntl as _fcntl
@@ -1117,28 +1123,33 @@ class SessionStore:
             proj = r.project
             if not proj:
                 continue
-            # Use last path component for display
-            proj_short = proj.rstrip("/").rsplit("/", 1)[-1] if "/" in proj else proj
-            if proj_short not in project_stats:
-                project_stats[proj_short] = {"total": 0, "productive": 0}
-            project_stats[proj_short]["total"] += 1
+            label = project_label(proj)
+            if label not in project_stats:
+                project_stats[label] = {"total": 0, "productive": 0}
+            project_stats[label]["total"] += 1
             if r.outcome == "productive":
-                project_stats[proj_short]["productive"] += 1
+                project_stats[label]["productive"] += 1
 
         # Duration stats
-        durations = [r.duration_seconds for r in records if r.duration_seconds > 0]
+        durations = sorted(r.duration_seconds for r in records if r.duration_seconds > 0)
         duration_stats: dict[str, float | int] = {}
         if durations:
             duration_stats = {
                 "count": len(durations),
                 "avg": sum(durations) / len(durations),
+                "median": statistics.median(durations),
+                "p90": durations[math.ceil(0.9 * len(durations)) - 1],
                 "min": min(durations),
                 "max": max(durations),
                 "total_hours": sum(durations) / 3600,
             }
 
-        def _rate(s: dict[str, int]) -> dict:
-            return {**s, "rate": s["productive"] / s["total"] if s["total"] > 0 else 0}
+        def _ranked(groups: dict[str, dict[str, int]]) -> dict[str, dict]:
+            """Largest group first, with its productive share."""
+            return {
+                k: {**g, "rate": g["productive"] / g["total"] if g["total"] > 0 else 0}
+                for k, g in sorted(groups.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
+            }
 
         result: dict = {
             "total": total,
@@ -1147,104 +1158,15 @@ class SessionStore:
             "violated_policy": violated_policy,
             "success_rate": productive / total if total > 0 else 0,
             "duration": duration_stats,
-            "by_model": {m: _rate(s) for m, s in sorted(model_stats.items())},
-            "by_run_type": {rt: _rate(s) for rt, s in sorted(run_type_stats.items())},
-            "by_model_run_type": {k: _rate(s) for k, s in sorted(cross_tab.items())},
-            "by_harness": {h: _rate(s) for h, s in sorted(harness_stats.items())},
-            "by_harness_model": {k: _rate(s) for k, s in sorted(harness_model_tab.items())},
+            "by_model": _ranked(model_stats),
+            "by_run_type": _ranked(run_type_stats),
+            "by_model_run_type": _ranked(cross_tab),
+            "by_harness": _ranked(harness_stats),
+            "by_harness_model": _ranked(harness_model_tab),
         }
         if project_stats:
-            result["by_project"] = {p: _rate(s) for p, s in sorted(project_stats.items())}
+            result["by_project"] = _ranked(project_stats)
         return result
-
-
-def format_stats(stats: dict, out: TextIO = sys.stdout) -> None:
-    """Pretty-print session statistics."""
-    total = stats.get("total", 0)
-    if total == 0:
-        out.write("No session records found.\n")
-        return
-
-    rate = stats.get("success_rate", 0)
-    violated = stats.get("violated_policy", 0)
-    out.write(f"Sessions: {total} total, {stats['productive']} productive ")
-    out.write(f"({rate:.0%} success rate)\n")
-    if violated:
-        out.write(f"  Policy violations: {violated} session(s)\n")
-
-    dur = stats.get("duration", {})
-    if dur:
-        avg_min = dur["avg"] / 60
-        total_hrs = dur["total_hours"]
-        out.write(
-            f"Duration: {dur['count']} with data, avg {avg_min:.0f}m, total {total_hrs:.1f}h\n"
-        )
-    out.write("\n")
-
-    # Dynamically compute column width for model names
-    model_width = 12
-    if stats.get("by_model"):
-        model_width = max(model_width, max(len(m) for m in stats["by_model"]))
-
-    if stats.get("by_model"):
-        out.write("By model:\n")
-        for model, ms in stats["by_model"].items():
-            out.write(
-                f"  {model:<{model_width}}  "
-                f"{ms['productive']:3d}/{ms['total']:3d}  ({ms['rate']:.0%})\n"
-            )
-        out.write("\n")
-
-    if stats.get("by_run_type"):
-        out.write("By run type:\n")
-        for rt, rs in stats["by_run_type"].items():
-            out.write(f"  {rt:12s}  {rs['productive']:3d}/{rs['total']:3d}  ({rs['rate']:.0%})\n")
-        out.write("\n")
-
-    if stats.get("by_harness"):
-        out.write("By harness:\n")
-        for harness, hs in stats["by_harness"].items():
-            out.write(
-                f"  {harness:12s}  {hs['productive']:3d}/{hs['total']:3d}  ({hs['rate']:.0%})\n"
-            )
-        out.write("\n")
-
-    if stats.get("by_project"):
-        out.write("By project:\n")
-        proj_width = max(12, max(len(p) for p in stats["by_project"]))
-        for proj, ps in stats["by_project"].items():
-            out.write(
-                f"  {proj:<{proj_width}}  "
-                f"{ps['productive']:3d}/{ps['total']:3d}  ({ps['rate']:.0%})\n"
-            )
-        out.write("\n")
-
-    # Only show cross-tabs when both dimensions have 2+ distinct values
-    if stats.get("by_model_run_type"):
-        models = {k.split("×")[0] for k in stats["by_model_run_type"]}
-        run_types = {k.split("×")[1] for k in stats["by_model_run_type"]}
-        if len(models) >= 2 and len(run_types) >= 2:
-            cross_width = max(25, max(len(k) for k in stats["by_model_run_type"]))
-            out.write("By model × run type:\n")
-            for key, cs in stats["by_model_run_type"].items():
-                out.write(
-                    f"  {key:<{cross_width}}  "
-                    f"{cs['productive']:3d}/{cs['total']:3d}  ({cs['rate']:.0%})\n"
-                )
-            out.write("\n")
-
-    if stats.get("by_harness_model"):
-        harnesses = {k.split("×")[0] for k in stats["by_harness_model"]}
-        models_hm = {k.split("×")[1] for k in stats["by_harness_model"]}
-        if len(harnesses) >= 2 and len(models_hm) >= 2:
-            hm_width = max(30, max(len(k) for k in stats["by_harness_model"]))
-            out.write("By harness × model:\n")
-            for key, cs in stats["by_harness_model"].items():
-                out.write(
-                    f"  {key:<{hm_width}}  "
-                    f"{cs['productive']:3d}/{cs['total']:3d}  ({cs['rate']:.0%})\n"
-                )
-            out.write("\n")
 
 
 def compute_run_analytics(records: list[SessionRecord]) -> dict:
@@ -1368,86 +1290,3 @@ def compute_run_analytics(records: list[SessionRecord]) -> dict:
             for m, v in sorted(model_outcome.items())
         },
     }
-
-
-def format_run_analytics(analytics: dict, out: TextIO = sys.stdout) -> None:
-    """Pretty-print run analytics."""
-    total = analytics.get("total", 0)
-    if total == 0:
-        out.write("No session records found.\n")
-        return
-
-    out.write(f"Run Analytics ({total} sessions)\n")
-    out.write("=" * 50 + "\n\n")
-
-    # Duration distribution
-    dist = analytics.get("duration_distribution", {})
-    if dist:
-        out.write("Duration distribution:\n")
-        for bucket, count in dist.items():
-            bar = "#" * min(count, 40)
-            pct = count / total * 100
-            out.write(f"  {bucket:>7s}  {count:3d}  ({pct:4.1f}%)  {bar}\n")
-        out.write("\n")
-
-    if "noop_share" in analytics:
-        noops = sum(v["noop"] for v in analytics.get("noop_by_dispatch_source", {}).values())
-        out.write(f"NOOP share: {noops}/{total} ({analytics['noop_share']:.0%})\n\n")
-
-    cs = analytics.get("class_share")
-    if cs:
-        share = "n/a" if cs["share"] is None else f"{cs['share']:.0%}"
-        out.write(
-            f"Non-worthwhile share ({', '.join(cs['classes'])}): "
-            f"{cs['non_worthwhile']}/{cs['classified']} ({share}), "
-            f"coverage {cs['classified']}/{cs['total']} ({cs['coverage']:.0%})\n\n"
-        )
-
-    # NOOP rate by run type
-    noop = analytics.get("noop_by_run_type", {})
-    if noop:
-        out.write("NOOP rate by run type:\n")
-        for rt, v in noop.items():
-            out.write(f"  {rt:15s}  {v['noop']:3d}/{v['total']:3d}  ({v['rate']:.0%})\n")
-        out.write("\n")
-
-    by_source = analytics.get("noop_by_dispatch_source", {})
-    if by_source:
-        out.write("NOOP rate by dispatch source:\n")
-        for src, v in by_source.items():
-            out.write(f"  {src:15s}  {v['noop']:3d}/{v['total']:3d}  ({v['rate']:.0%})\n")
-        out.write("\n")
-
-    by_bound = analytics.get("noop_by_bound", {})
-    if by_bound:
-        out.write("NOOP rate by launch binding:\n")
-        for bound, v in by_bound.items():
-            out.write(f"  {bound:15s}  {v['noop']:3d}/{v['total']:3d}  ({v['rate']:.0%})\n")
-        out.write("\n")
-
-    # Short runs
-    short = analytics.get("short_runs", {})
-    if short:
-        out.write("Short runs (<2min) by type:\n")
-        for rt, count in sorted(short.items(), key=lambda x: -x[1]):
-            out.write(f"  {rt:15s}  {count:3d}\n")
-        out.write("\n")
-
-    # Daily counts
-    daily = analytics.get("daily_counts", {})
-    if daily:
-        out.write("Daily run counts:\n")
-        for day, count in daily.items():
-            bar = "#" * min(count, 40)
-            out.write(f"  {day}  {count:3d}  {bar}\n")
-        out.write("\n")
-
-    # Model × outcome
-    model = analytics.get("model_outcome", {})
-    if model:
-        out.write("Model × outcome:\n")
-        for m, v in model.items():
-            out.write(
-                f"  {m:12s}  {v['productive']:3d} productive, "
-                f"{v['noop']:3d} noop  ({v['rate']:.0%} success)\n"
-            )
