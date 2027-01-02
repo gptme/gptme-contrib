@@ -10,7 +10,6 @@ same scope as the writer's.
 from __future__ import annotations
 
 import argparse
-import os
 import subprocess
 import sys
 import time
@@ -94,10 +93,12 @@ def review_main(
         help="mark bounded single-pass subscription outage coverage",
     )
     ap.add_argument("--timeout", type=float, default=900)
+    from gptme_review.panel import _positive_float_env
+
     ap.add_argument(
         "--run-timeout",
         type=float,
-        default=float(os.environ.get("AI_REVIEW_RUN_TIMEOUT_S", "1800")),
+        default=_positive_float_env("AI_REVIEW_RUN_TIMEOUT_S", 1800.0),
         help=(
             "whole review-execution deadline shared by retries, shards, waves, "
             "panel transports, and verifier calls (default: 1800s)"
