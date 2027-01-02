@@ -121,8 +121,16 @@ def test_retry_leaves_a_pin_whose_other_host_is_gone(review):
     assert "only" not in last
     assert "order" not in last
     assert last["data_collection"] == "deny"
-    # The pin's own hosts are what the retry had skipped, whatever they are.
-    assert _folded(last["ignore"]) == _folded(core.DEEPSEEK_V4_FLASH_0731_PROVIDERS)
+    # The pin's own hosts are what the retry had skipped, whatever they are:
+    # the blamed host first, then the gone one.
+    assert _folded(last["ignore"]) == [
+        "wafer",
+        *[
+            host
+            for host in _folded(core.DEEPSEEK_V4_FLASH_0731_PROVIDERS)
+            if host != "wafer"
+        ],
+    ]
 
 
 def test_hard_deadline_then_dead_pin_does_not_send_a_third_request(review):

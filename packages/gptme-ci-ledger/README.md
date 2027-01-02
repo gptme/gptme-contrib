@@ -10,7 +10,12 @@ gptme-ci-ledger --config ci-ledger.toml --db ci.sqlite report             # JSON
 gptme-ci-ledger --config ci-ledger.toml --db ci.sqlite note-prs [--post]  # comment on PRs that slow the tests
 ```
 
-`collect` doesn't start on a repository when under 1,500 API calls are left in the hour.
+`collect` doesn't start on a repository when under 1,500 API calls are left in the hour,
+and stops there: every call of the pass counts, pages of a large job matrix, logs and
+artifacts too, and the quota is asked again before the parts that can wait. It reads in
+this order: the runs and the budget file, the jobs and logs of the failures the guards
+need, the test reports (artifacts can expire within a day), the sample, and last the jobs
+of full runs of days long past. What is cut off is read in a later pass.
 To start with history, run `collect` once with `--hours 336 --jobs 250`.
 
 ## Configuration
@@ -162,7 +167,12 @@ workflow:
   and `general` (all files alike, as on a slower machine). The parts add up to `seconds`.
   Files only, because their single tests are in their sums. Each has a run as an example.
   `maybe_added` and `maybe_removed`: not every report of that period is known to have been
-  there, so the file may only be missing from the data. `renamed` maps new names to old.
+  there, so the file may only be missing from the data. `renamed` maps new names to old
+  where the two files share most of their slow tests. `maybe_renamed` does so where one
+  of them has no slow test to compare and only the file name, in another folder, is the
+  same: `tests/api/test_utils.py` and `tests/cli/test_utils.py` can be unrelated. Their
+  rows say `maybe_renamed_from` and `maybe_renamed`. Either is a note only: the files
+  still count as added and removed.
 - `doubts` lists what else changed: versions of the workflow file, other jobs or runners,
   runs that were started again or not complete.
 
@@ -195,6 +205,10 @@ calculation detects growth of 0.7 minutes a day in 281 of 300 trials (94%).
 - **Failed tests come from the log**: pytest, vitest and playwright are understood.
 - **The test guards need junit artifacts** and read them within a day, before they expire.
   `missed_faults` works for pytest only and reports the pull requests it could not check as
-  `unknown`.
+  `unknown`. A test the PR's run didn't have yet, because it reached master or a PR ahead
+  in the queue later, is `unknown` too: the test file at the run's head, or for a
+  `pull_request` run at master as it was then, must define the test's function. Master's
+  head then is taken from the ledger's last master run before it. So an inherited or
+  generated test is `unknown` as well.
   `slower_tests` skips runs that were started again: their artifacts mix the reports of all
   attempts.

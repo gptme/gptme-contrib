@@ -7,17 +7,20 @@ import io
 import json
 import re
 import subprocess
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 #: GitHub returns at most this many runs for one ``created`` range.
 MAX_RESULTS = 1000
 #: A pull request's artifact is written by its code, so don't unpack just anything.
-#: The limit is for one report and for all reports of one artifact together.
+#: The limit is for all reports of one run together: it can have many artifacts.
 MAX_JUNIT_BYTES = 50_000_000
 
 _RUN_FIELDS = (
@@ -66,6 +69,52 @@ class QuotaError(ApiError):
     """The account's calls for this hour are used up."""
 
 
+class Allowance:
+    """The calls a pass may still make. Past them a call raises QuotaError, unmade.
+
+    Every ``gh api`` call counts, so pages, logs, artifacts and retries are all in it.
+    """
+
+    def __init__(self, calls: int) -> None:
+        self.left = max(0, calls)
+        self.made = 0
+        self._lock = threading.Lock()
+
+    def take(self, what: str) -> None:
+        with self._lock:
+            if self.left <= 0:
+                raise QuotaError(
+                    f"gh api {what}: this pass has made the {self.made} calls it may "
+                    "make; the rest is left for others this hour"
+                )
+            self.left -= 1
+            self.made += 1
+
+    def limit(self, calls: int) -> None:
+        """Never more than ``calls`` from now on: others may have used some meanwhile."""
+        with self._lock:
+            self.left = max(0, min(self.left, calls))
+
+
+_allowance: Allowance | None = None
+
+
+@contextmanager
+def allowance(calls: int) -> Iterator[Allowance]:
+    """Bound every call made inside, in any thread, to ``calls`` together.
+
+    For one pass at a time in a process, as the CLI runs them. It is a module global
+    so that the reader threads of the pass are counted too; a ``ContextVar`` would not
+    reach them.
+    """
+    global _allowance
+    previous, _allowance = _allowance, Allowance(calls)
+    try:
+        yield _allowance
+    finally:
+        _allowance = previous
+
+
 def iso(when: datetime) -> str:
     return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -75,6 +124,8 @@ def parse_time(value: str) -> datetime:
 
 
 def _gh(*args: str) -> bytes:
+    if _allowance is not None:
+        _allowance.take(args[0])
     try:
         result = subprocess.run(["gh", "api", *args], capture_output=True, timeout=90)
     except subprocess.TimeoutExpired as exc:
@@ -166,13 +217,39 @@ def workflow_blob(repo: str, workflow: str, commit: str) -> str | None:
 
     GitHub's own workflows have no file, a commit of the merge queue can be gone, and the
     token may not read contents. It only explains the other numbers, so it must never
-    cost a run its test times, which can't be read a day later.
+    cost a run its test times, which can't be read a day later. A QuotaError does drop
+    the run's read, so ask for this before downloading anything that can expire.
     """
     path = f"repos/{repo}/contents/.github/workflows/{workflow}?ref={commit}"
     try:
         return _gh(path, "--jq", ".sha").decode().strip()
+    except QuotaError:
+        # A call the pass could not make is not an answer. Swallowing it would let the
+        # caller store the run as read, with the blob unknown for good.
+        raise
     except ApiError:
         return None
+
+
+def file_text(repo: str, path: str, commit: str) -> str | None:
+    """The file as that commit has it; None when the commit has no such file.
+
+    A commit that can't be read raises ApiError: that says nothing about the file.
+    """
+    try:
+        raw = _gh(
+            f"repos/{repo}/contents/{quote(path)}?ref={commit}",
+            "-H",
+            "Accept: application/vnd.github.raw",
+        )
+    except QuotaError:
+        raise
+    except ApiError as exc:
+        # A missing commit is a 404 too, but says "No commit found for the ref".
+        if str(exc).endswith(": gh: Not Found (HTTP 404)"):
+            return None
+        raise
+    return raw.decode("utf-8", "replace")
 
 
 def pull_requests(repo: str, since: datetime) -> Iterator[dict[str, Any]]:
@@ -201,6 +278,11 @@ def pull_requests(repo: str, since: datetime) -> Iterator[dict[str, Any]]:
         after = ["-f", f"after={data['pageInfo']['endCursor']}"]
 
 
+#: A file the repository has not got, as ``gh`` words it. Not the bare number: the
+#: quota error says how many calls the pass made, and 404 of them is not a 404 file.
+_NOT_FOUND = re.compile(r"HTTP ?404\b")
+
+
 def budget(repo: str) -> float | None:
     """``runner_minutes_per_merged_pr`` from the repository's own budget file."""
     try:
@@ -209,8 +291,12 @@ def budget(repo: str) -> float | None:
             "-H",
             "Accept: application/vnd.github.raw+json",
         )
+    except QuotaError:
+        # A call the pass could not make is not a missing file. Read as one, it would
+        # drop the stored budget and let the reads after it fail one by one.
+        raise
     except ApiError as exc:
-        if "404" in str(exc):
+        if _NOT_FOUND.search(str(exc)):
             return None
         raise
     try:
@@ -269,8 +355,11 @@ def junit_times(xml: bytes) -> dict[str, float]:
     return times
 
 
-def _junit_reports(blob: bytes) -> Iterator[bytes]:
-    """The XML files in an artifact. Its name was matched already; any may be a report."""
+def _junit_reports(blob: bytes, limit: int) -> Iterator[bytes]:
+    """The XML files in an artifact. Its name was matched already; any may be a report.
+
+    ``limit`` is how many bytes the run may still unpack.
+    """
     unpacked = 0
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         for entry in archive.infolist():
@@ -281,9 +370,9 @@ def _junit_reports(blob: bytes) -> Iterator[bytes]:
                 and entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
             ):
                 unpacked += entry.file_size
-                if unpacked > MAX_JUNIT_BYTES:
+                if unpacked > limit:
                     raise zipfile.BadZipFile(
-                        f"its reports unpack to more than {MAX_JUNIT_BYTES} bytes"
+                        f"the run's reports unpack to more than {MAX_JUNIT_BYTES} bytes"
                     )
                 with archive.open(entry) as file:
                     yield file.read(MAX_JUNIT_BYTES)
@@ -308,6 +397,7 @@ def junit_artifacts(
             break
         page += 1
     found: dict[str, dict[str, float] | None] = {}
+    left = MAX_JUNIT_BYTES
     for artifact in listed:
         if not any(fnmatch.fnmatch(artifact["name"], pattern) for pattern in patterns):
             continue
@@ -318,7 +408,8 @@ def junit_artifacts(
         times = found.get(artifact["name"]) or {}
         blob = _gh(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip")
         try:
-            for report in _junit_reports(blob):
+            for report in _junit_reports(blob, left):
+                left -= len(report)
                 for test, seconds in junit_times(report).items():
                     times[test] = times.get(test, 0.0) + seconds
         except (

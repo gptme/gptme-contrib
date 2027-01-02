@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from click.testing import CliRunner
 
 from gptme_sessions.blame import (
     GITHUB_REF_RE,
@@ -18,6 +19,7 @@ from gptme_sessions.blame import (
     _traj_path_matches,
     attribute,
     attribute_all,
+    blame,
     commit_for_line,
     commits_for_github_ref,
     commits_for_path,
@@ -28,6 +30,7 @@ from gptme_sessions.blame import (
     render_text,
     scan_trajectories,
 )
+from gptme_sessions.cli import cli
 
 
 # ---------------------------------------------------------------------------
@@ -997,3 +1000,391 @@ def test_load_windows_ignores_cc_uuid_of_rejected_transcript(tmp_path: Path):
     )
     [window] = load_windows(records)
     assert window.harness_session_id is None
+
+
+# ---------------------------------------------------------------------------
+# blame() against real repositories
+# ---------------------------------------------------------------------------
+
+
+def _git(cwd: Path, *args: str) -> None:
+    config = ["user.name=t", "user.email=t@example.com", "protocol.file.allow=always"]
+    config += ["core.hooksPath=/dev/null", "commit.gpgsign=false"]
+    flags = [part for item in config for part in ("-c", item)]
+    subprocess.run(["git", *flags, *args], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture
+def brain(tmp_path: Path, monkeypatch) -> Path:
+    """A repo with session records, a submodule ``shared`` and a symlink into it."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setenv("LC_ALL", "C")  # git's messages are translated
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    upstream, root = tmp_path / "upstream", tmp_path / "brain"
+    for repo, file, subject in (
+        (upstream, "src/lib.py", "feat: lib\n\nGit-Session-Id: sess-lib"),
+        (root, "scripts/run.py", "feat: run\n\nGit-Session-Id: sess-run"),
+    ):
+        (repo / file).parent.mkdir(parents=True)
+        (repo / file).write_text("one\ntwo\n")
+        _git(repo, "init", "-q")
+        _git(repo, "add", file)
+        _git(repo, "commit", "-qm", subject)
+    _git(root, "submodule", "add", "-q", str(upstream), "shared")
+    (root / "packages").symlink_to("shared/src")
+    _git(root, "commit", "-qm", "chore: add shared")
+    records = root / "state/sessions/session-records.jsonl"
+    records.parent.mkdir(parents=True)
+    record = {"timestamp": "2026-06-01T10:30:00+00:00", "duration_seconds": 60}
+    records.write_text(
+        "".join(
+            json.dumps({**record, "session_id": sid, "category": "code"}) + "\n"
+            for sid in ("sess-lib", "sess-run")
+        )
+    )
+    return root
+
+
+@pytest.mark.parametrize("line", [None, 2])
+@pytest.mark.parametrize(
+    "cwd,path,session,shown",
+    [
+        (".", "scripts/run.py", "sess-run", "scripts/run.py"),
+        ("scripts", "run.py", "sess-run", "scripts/run.py"),
+        ("scripts", "scripts/run.py", "sess-run", "scripts/run.py"),
+        (".", "shared/src/lib.py", "sess-lib", "shared/src/lib.py"),
+        (".", "packages/lib.py", "sess-lib", "shared/src/lib.py"),
+        ("shared", "src/lib.py", "sess-lib", "src/lib.py"),
+        ("..", "brain/scripts/run.py", "sess-run", "{root}/scripts/run.py"),
+    ],
+)
+def test_blame_asks_the_repo_that_holds_the_file(
+    brain: Path, monkeypatch, cwd: str, path: str, session: str, shown: str, line: int | None
+):
+    monkeypatch.chdir(brain / cwd)
+    result = blame(path, line=line)
+    assert [a.session_id for a in result.attributions] == [session]
+    # The category comes from the session records, so those were found as well.
+    assert result.attributions[0].category == "code"
+    assert result.path == shown.format(root=brain.resolve())
+
+
+def test_blame_github_ref_with_records_needs_no_git(tmp_path: Path, monkeypatch):
+    def _no_git(args, **kwargs):
+        raise FileNotFoundError(args[0])
+
+    monkeypatch.setattr(subprocess, "run", _no_git)
+    assert blame("owner/repo#1", records=tmp_path / "none.jsonl").attributions == []
+
+
+@pytest.mark.parametrize("cwd", [".", "scripts"])
+def test_blame_deleted_file_still_has_its_history(brain: Path, monkeypatch, cwd: str):
+    _git(brain, "rm", "-q", "scripts/run.py")
+    (brain / "scripts").mkdir(exist_ok=True)
+    _git(brain, "commit", "-qm", "chore: drop run")
+    monkeypatch.chdir(brain / cwd)
+    result = blame("scripts/run.py")
+    assert [a.subject for a in result.attributions] == ["chore: drop run", "feat: run"]
+    with pytest.raises(ValueError, match="was deleted"):
+        blame("scripts/run.py", line=1)
+
+
+def test_blame_a_recreated_untracked_file_says_it_is_not_tracked(brain: Path, monkeypatch):
+    """A path that exists but is untracked is not "deleted", even with history.
+
+    ``gptme-sessions blame scripts/run.py --line 1`` after the file was removed
+    and written again. The history is there, so the line cannot be blamed; the
+    reason is that the file on disk is not tracked.
+    """
+    _git(brain, "rm", "-q", "scripts/run.py")
+    _git(brain, "commit", "-qm", "chore: drop run")
+    (brain / "scripts").mkdir(exist_ok=True)  # git rm drops the empty folder
+    (brain / "scripts" / "run.py").write_text("one\ntwo\n")
+    monkeypatch.chdir(brain)
+    with pytest.raises(ValueError, match="is not tracked"):
+        blame("scripts/run.py", line=1)
+
+
+def test_blame_trajectory_does_not_match_another_checkouts_submodule_path(
+    brain: Path, monkeypatch, tmp_path: Path
+):
+    """A submodule file is matched by its caller-relative path, not ``src/plain.py``.
+
+    ``gptme-sessions blame shared/src/plain.py``. A trajectory from an unrelated
+    project that wrote ``…/otherproject/src/plain.py`` must not be blamed for it:
+    the file's own repo sees ``src/plain.py``, the caller sees
+    ``shared/src/plain.py``.
+    """
+    (brain / "shared/src/plain.py").write_text("x\n")
+    _git(brain / "shared", "add", "src/plain.py")
+    _git(brain / "shared", "commit", "-qm", "chore: plain")
+    decoy = _make_traj_record("sess-other", "Write", "/home/u/otherproject/src/plain.py")
+    trajs = _traj_dir(tmp_path, [decoy])
+    monkeypatch.chdir(brain)
+    result = blame("shared/src/plain.py", trajectories_dirs=[trajs])
+    assert [(a.session_id, a.method) for a in result.attributions] == [(None, "unattributable")]
+
+
+def test_blame_cli_says_why_there_is_nothing_to_show(brain: Path, monkeypatch):
+    monkeypatch.chdir(brain)
+    (brain / "new.py").write_text("x\n")
+    for args, reason in (
+        (["scripts/rnu.py"], "does not exist and no commit ever touched it"),
+        (["new.py"], "has no commits yet"),
+        (["scripts/run.py", "--line", "99"], "has only 2 lines"),
+        ([str(brain.parent / "elsewhere.py")], "is not inside a git repository"),
+    ):
+        result = CliRunner().invoke(cli, ["blame", *args])
+        assert result.exit_code == 2, args
+        assert reason in result.output
+
+
+def _track_symlink(brain: Path, link_rel: str, target: Path, message: str) -> Path:
+    link = brain / link_rel
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    _git(brain, "add", link_rel)
+    _git(brain, "commit", "-qm", message)
+    return link
+
+
+def test_blame_tracked_symlink_outside_any_repo(brain: Path, monkeypatch):
+    """A tracked symlink to a file outside every repo keeps the link's own history.
+
+    ``gptme-sessions blame config/app.conf`` is the command. Resolving the link
+    first used to leave git outside a work tree and exit 2.
+    """
+    target = brain.parent / "app.conf"
+    target.write_text("value\n")
+    link = _track_symlink(
+        brain,
+        "config/app.conf",
+        target,
+        "chore: link app config\n\nGit-Session-Id: sess-link",
+    )
+    monkeypatch.chdir(brain)
+    cli_result = CliRunner().invoke(cli, ["blame", "config/app.conf"])
+    assert cli_result.exit_code == 0, cli_result.output
+    assert "chore: link app config" in cli_result.output
+    assert "sess-link" in cli_result.output
+
+    for cwd, path in (
+        (brain, "config/app.conf"),
+        (brain / "scripts", "config/app.conf"),
+        (brain, str(link)),
+    ):
+        monkeypatch.chdir(cwd)
+        result = blame(path)
+        assert [a.subject for a in result.attributions] == ["chore: link app config"]
+        assert result.attributions[0].session_id == "sess-link"
+        assert result.path == "config/app.conf"
+        lined = blame(path, line=1)
+        assert [a.subject for a in lined.attributions] == ["chore: link app config"]
+
+
+def test_blame_tracked_symlink_into_another_repo_uses_the_link(brain: Path, monkeypatch):
+    """The link's commit wins when the target file has a history of its own."""
+    other = brain.parent / "other"
+    other.mkdir()
+    target = other / "app.conf"
+    target.write_text("x\n")
+    _git(other, "init", "-q")
+    _git(other, "add", "app.conf")
+    _git(other, "commit", "-qm", "feat: outside\n\nGit-Session-Id: sess-out")
+    _track_symlink(
+        brain,
+        "config/app.conf",
+        target,
+        "chore: link app config\n\nGit-Session-Id: sess-link",
+    )
+    monkeypatch.chdir(brain)
+    result = blame("config/app.conf")
+    assert [a.subject for a in result.attributions] == ["chore: link app config"]
+    assert result.attributions[0].session_id == "sess-link"
+    assert result.path == "config/app.conf"
+
+
+def test_blame_dangling_tracked_symlink(brain: Path, monkeypatch):
+    """A tracked symlink whose target is gone still has the commit that added it."""
+    _track_symlink(
+        brain,
+        "config/missing.conf",
+        brain.parent / "no-such-file",
+        "chore: dangling config link\n\nGit-Session-Id: sess-link",
+    )
+    monkeypatch.chdir(brain)
+    for line in (None, 1):
+        result = blame("config/missing.conf", line=line)
+        assert [a.subject for a in result.attributions] == ["chore: dangling config link"]
+        assert result.attributions[0].session_id == "sess-link"
+        assert result.path == "config/missing.conf"
+
+
+def test_blame_untracked_symlink_follows_an_in_repo_file(brain: Path, monkeypatch):
+    """A link with no commit of its own still blames the file it points at.
+
+    ``gptme-sessions blame run.link --line 1`` is the command. The link is not
+    in HEAD, so line mode has to follow it instead of stopping on git's error.
+    """
+    (brain / "run.link").symlink_to("scripts/run.py")
+    monkeypatch.chdir(brain)
+    for line in (None, 1):
+        result = blame("run.link", line=line)
+        assert [a.session_id for a in result.attributions] == ["sess-run"]
+        assert result.path == "scripts/run.py"
+    cli_result = CliRunner().invoke(cli, ["blame", "run.link", "--line", "1"])
+    assert cli_result.exit_code == 0, cli_result.output
+    assert "sess-run" in cli_result.output
+
+
+def _rotate_records_to_archive(brain: Path) -> None:
+    primary = brain / "state/sessions/session-records.jsonl"
+    archive = primary.with_name("session-records-archive-2026-05.jsonl")
+    archive.write_text(primary.read_text())
+    primary.unlink()
+
+
+def test_blame_reads_archived_records_from_a_subfolder(brain: Path, monkeypatch):
+    """Archives next to a missing primary are still found when cwd is a subfolder.
+
+    ``gptme-sessions blame run.py`` from ``scripts/``. The primary is gone;
+    the only record is ``session-records-archive-2026-05.jsonl`` at the repo root.
+    """
+    _rotate_records_to_archive(brain)
+    monkeypatch.chdir(brain / "scripts")
+    result = blame("run.py")
+    assert [a.session_id for a in result.attributions] == ["sess-run"]
+    assert result.attributions[0].category == "code"
+
+
+def test_blame_reads_superproject_archive_from_a_submodule(brain: Path, monkeypatch):
+    """A submodule with no records of its own still sees the containing repo's archive.
+
+    ``gptme-sessions blame src/lib.py`` from inside ``shared/``. The only record
+    file is the superproject's ``session-records-archive-2026-05.jsonl``.
+    """
+    _rotate_records_to_archive(brain)
+    monkeypatch.chdir(brain / "shared")
+    result = blame("src/lib.py")
+    assert [a.session_id for a in result.attributions] == ["sess-lib"]
+    assert result.attributions[0].category == "code"
+
+
+def test_blame_records_of_the_callers_repo_win_over_the_files_repo(brain: Path, monkeypatch):
+    """Rotated records in the caller's repo beat a primary file in the file's repo.
+
+    The category is the marker: the caller's archive says ``code`` and the
+    submodule's own primary says ``other`` for the same session.
+    """
+    _rotate_records_to_archive(brain)
+    own = brain / "shared/state/sessions/session-records.jsonl"
+    own.parent.mkdir(parents=True)
+    record = {"timestamp": "2026-06-01T10:30:00+00:00", "duration_seconds": 60}
+    own.write_text(json.dumps({**record, "session_id": "sess-lib", "category": "other"}) + "\n")
+    monkeypatch.chdir(brain)
+    result = blame("shared/src/lib.py")
+    assert [a.session_id for a in result.attributions] == ["sess-lib"]
+    assert result.attributions[0].category == "code"
+
+
+@pytest.mark.parametrize(
+    "cwd,path", [(".", "shared"), ("scripts", "../shared"), ("..", "brain/shared")]
+)
+def test_blame_a_submodule_as_a_whole_lists_the_commits_that_moved_it(
+    brain: Path, monkeypatch, cwd: str, path: str
+):
+    """``blame shared`` asks the containing repo, which recorded the pointer, not the upstream."""
+    monkeypatch.chdir(brain / cwd)
+    result = blame(path)
+    assert [a.subject for a in result.attributions] == ["chore: add shared"]
+
+
+def test_blame_line_of_a_staged_new_file_is_uncommitted(brain: Path, monkeypatch):
+    """A file in the index but not in HEAD has a line git blames as not committed yet."""
+    (brain / "new.py").write_text("x\n")
+    _git(brain, "add", "new.py")
+    monkeypatch.chdir(brain)
+    result = blame("new.py", line=1)
+    assert [a.subject for a in result.attributions] == ["(uncommitted change in working tree)"]
+
+
+def test_blame_limit_zero_asks_for_no_commits(brain: Path, monkeypatch):
+    monkeypatch.chdir(brain)
+    assert blame("scripts/run.py", limit=0).attributions == []
+
+
+def test_blame_limit_zero_of_a_deleted_file_asks_for_no_commits(brain: Path, monkeypatch):
+    _git(brain, "rm", "-q", "scripts/run.py")
+    _git(brain, "commit", "-qm", "chore: drop run")
+    monkeypatch.chdir(brain)
+    assert blame("scripts/run.py", limit=0).attributions == []
+
+
+def test_blame_tracked_symlink_loop_names_its_own_history(brain: Path, monkeypatch):
+    (brain / "loop").symlink_to("loop")
+    _git(brain, "add", "loop")
+    _git(brain, "commit", "-qm", "chore: add loop\n\nGit-Session-Id: sess-run")
+    monkeypatch.chdir(brain)
+    result = blame("loop")
+    assert [a.subject for a in result.attributions] == ["chore: add loop"]
+
+
+@pytest.mark.parametrize("failure", ["git-error", "missing-root", "unreadable-root"])
+def test_blame_survives_a_failed_superproject_query(brain: Path, monkeypatch, failure: str):
+    """A rejected or inaccessible root still allows reading its rotated records."""
+    real_run = subprocess.run
+
+    def _failed_probe(args, **kwargs):
+        if "--show-superproject-working-tree" in args:
+            if failure == "missing-root":
+                raise FileNotFoundError("root removed before probe")
+            if failure == "unreadable-root":
+                raise PermissionError("root inaccessible during probe")
+            raise subprocess.CalledProcessError(128, args, stderr="fatal: cannot inspect root")
+        return real_run(args, **kwargs)
+
+    _rotate_records_to_archive(brain)
+    monkeypatch.setattr(subprocess, "run", _failed_probe)
+    monkeypatch.chdir(brain)
+    result = blame("scripts/run.py")
+    assert [a.session_id for a in result.attributions] == ["sess-run"]
+    assert result.attributions[0].category == "code"
+
+
+def test_blame_survives_an_unsupported_superproject_query(brain: Path, monkeypatch):
+    """Use real git's unknown-option echo, not a fabricated nonzero exit."""
+    real_run = subprocess.run
+    probes = []
+
+    def _unsupported_probe(args, **kwargs):
+        if "--show-superproject-working-tree" in args:
+            args = [
+                "--unsupported-superproject-query-for-test"
+                if arg == "--show-superproject-working-tree"
+                else arg
+                for arg in args
+            ]
+            result = real_run(args, **kwargs)
+            assert result.returncode == 0
+            assert result.stdout.strip() == "--unsupported-superproject-query-for-test"
+            probes.append(result.stdout)
+            return result
+        return real_run(args, **kwargs)
+
+    _rotate_records_to_archive(brain)
+    monkeypatch.setattr(subprocess, "run", _unsupported_probe)
+    monkeypatch.chdir(brain)
+    result = blame("scripts/run.py")
+    assert len(probes) == 1
+    assert [a.session_id for a in result.attributions] == ["sess-run"]
+    assert result.attributions[0].category == "code"
+
+
+@pytest.mark.parametrize("target", ["nowhere", "link"], ids=["dangling", "loop"])
+def test_blame_untracked_symlink_has_no_commits_yet(brain: Path, monkeypatch, target: str):
+    """An untracked symlink exists on disk even when ``exists()`` can't follow it."""
+    (brain / "link").symlink_to(target)
+    monkeypatch.chdir(brain)
+    with pytest.raises(ValueError, match="link has no commits yet"):
+        blame("link")

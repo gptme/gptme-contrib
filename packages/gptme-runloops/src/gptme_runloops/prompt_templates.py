@@ -1123,17 +1123,19 @@ gh pr view {number} --repo {repo} --json mergeable,mergeStateStatus,headRefName,
 # (will need to clone/worktree and attempt rebase to see actual conflicts)
 ```
 
-To resolve: create a worktree, rebase onto its base branch (BASE), resolve
-conflicts, run the checks below, force-push.
+To resolve: create a worktree, fetch and rebase onto its base branch (BASE) in the
+repo the PR targets, resolve conflicts, run the checks below, force-push.
 
 Git runs no pre-commit hook during a rebase; do not assume the repo's pre-push
 hook runs the checks either. A rebased branch can fail Lint without a conflict
 in sight (two sides that together push a file over its size limit).
 For repos with `.pre-commit-config.yaml` and `prek` installed, run in the worktree
-before pushing (replace BASE with the PR's base branch):
+before pushing. Replace REMOTE/BASE with the exact ref you rebased onto. In a clone
+of a fork, the remote is usually not `origin`. With an older ref, the command also
+checks files that the PR does not change.
 
 ```bash
-prek run --from-ref origin/BASE --to-ref HEAD
+prek run --from-ref REMOTE/BASE --to-ref HEAD
 ```
 
 If only `pre-commit` is installed, use it in place of `prek`.

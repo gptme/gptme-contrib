@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS failures (
     run INTEGER NOT NULL,
     attempt INTEGER NOT NULL,
     test TEXT NOT NULL,
-    -- 1: the test was not in the PR's own green run; 0: it was; NULL: unknown
+    -- 1: the test was not in the PR's own green run; 0: it was; NULL: unknown;
+    -- -1: the code that run tested didn't have the test yet
     left_out INTEGER,
     PRIMARY KEY (repo, run, attempt, test)
 );

@@ -110,8 +110,66 @@ class BlameResult:
 # ---------------------------------------------------------------------------
 
 
-def _run(args: list[str]) -> str:
-    return subprocess.run(args, capture_output=True, text=True, check=True).stdout.strip()
+def _run(args: list[str], cwd: Path | None = None) -> str:
+    return subprocess.run(args, capture_output=True, text=True, check=True, cwd=cwd).stdout.strip()
+
+
+def _path_keeping_symlink(path: Path) -> Path:
+    """Absolute ``path`` with parents resolved and a final symlink left in place.
+
+    Parents are resolved so ``packages/lib.py`` follows the ``packages`` directory
+    symlink into the submodule. The last component is not: ``config/app.conf``
+    stays the symlink the repo tracks when it points outside, including at a
+    file that is not in any work tree.
+    """
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return path.parent.resolve() / path.name
+
+
+def _path_forms(reading: Path) -> list[Path]:
+    """The symlink path first, then the file it points at, without duplicates."""
+    kept = _path_keeping_symlink(reading)
+    try:
+        resolved = reading.resolve()
+    except (OSError, RuntimeError):  # a symlink loop: git can still name the link
+        return [kept]
+    return [kept] if kept == resolved else [kept, resolved]
+
+
+def _tracked(rel_path: str, cwd: Path) -> bool:
+    """True when ``rel_path`` is in the index, which includes a file staged but not committed.
+
+    ``git blame`` on an untracked path exits with ``no such path``. That text is
+    translated, so the lookup is the check instead of the message.
+    """
+    try:
+        _run(["git", "ls-files", "--error-unmatch", "--", rel_path], cwd=cwd)
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
+def _repo_root(path: Path) -> Path | None:
+    """Root of the git repo that holds ``path``, which may be a deleted file.
+
+    A symlink is not entered. Git would run in the target and miss the repo
+    that records the link.
+    """
+    if path.is_symlink():
+        path = path.parent
+    while not path.is_dir() and path != path.parent:
+        path = path.parent
+    try:
+        return Path(_run(["git", "rev-parse", "--show-toplevel"], cwd=path))
+    except subprocess.CalledProcessError:
+        return None
+
+
+def _git_error(exc: subprocess.CalledProcessError) -> str:
+    """Git's own reason for failing, without the ``fatal:`` prefix."""
+    lines = (exc.stderr or "").strip().splitlines()
+    return lines[-1].removeprefix("fatal: ") if lines else str(exc)
 
 
 def _parse_iso(value: str) -> datetime:
@@ -129,8 +187,11 @@ def _parse_iso(value: str) -> datetime:
 # ---------------------------------------------------------------------------
 
 
-def commits_for_path(path: str, limit: int = 10) -> list[Attribution]:
-    """Return the most recent commits touching ``path``, up to ``limit``."""
+def commits_for_path(path: str, limit: int = 10, cwd: Path | None = None) -> list[Attribution]:
+    """Return the most recent commits touching ``path``, up to ``limit``.
+
+    ``path`` is relative to ``cwd`` (default: the current directory).
+    """
     out = _run(
         [
             "git",
@@ -140,7 +201,8 @@ def commits_for_path(path: str, limit: int = 10) -> list[Attribution]:
             "--format=%H%x1f%aI%x1f%an%x1f%s%x1f%(trailers:key=Git-Session-Id,valueonly,separator=%x1e)",
             "--",
             path,
-        ]
+        ],
+        cwd=cwd,
     )
     result: list[Attribution] = []
     # Use split('\n') not splitlines(): Python's splitlines() treats \x1e (ASCII
@@ -193,14 +255,14 @@ def _uncommitted_attribution(porcelain: str, sha: str) -> Attribution:
     )
 
 
-def commit_for_line(path: str, line: int) -> list[Attribution]:
+def commit_for_line(path: str, line: int, cwd: Path | None = None) -> list[Attribution]:
     """Return the single commit that last touched ``path`` line ``line``.
 
     A line that is only in the working tree has no commit; it is returned as an
     uncommitted Attribution timestamped from the blame porcelain so window
     attribution still works.
     """
-    out = _run(["git", "blame", "-L", f"{line},{line}", "--porcelain", "--", path])
+    out = _run(["git", "blame", "-L", f"{line},{line}", "--porcelain", "--", path], cwd=cwd)
     sha = out.split("\n", 1)[0].split(" ", 1)[0]
     if sha and set(sha) == {"0"}:
         return [_uncommitted_attribution(out, sha)]
@@ -211,7 +273,8 @@ def commit_for_line(path: str, line: int) -> list[Attribution]:
             "-s",
             "--format=%aI%x1f%an%x1f%s%x1f%(trailers:key=Git-Session-Id,valueonly,separator=%x1e)",
             sha,
-        ]
+        ],
+        cwd=cwd,
     )
     parts = meta.split("\x1f", 3)
     when, author, subject = parts[:3]
@@ -811,6 +874,126 @@ def render_json(result: BlameResult) -> str:
 DEFAULT_RECORDS = Path("state/sessions/session-records.jsonl")
 
 
+def _record_archive(primary: Path) -> Path | None:
+    """``primary`` when its directory holds rotated session records but not the primary."""
+    parent = primary.parent
+    if parent.is_dir() and any(parent.glob("session-records*.jsonl*")):
+        return primary
+    return None
+
+
+def _default_records(*roots: Path | None) -> Path:
+    """First session-records file found in ``roots`` or the repos they are submodules of.
+
+    Roots are tried in order, so the caller's repo wins over the file's repo. In
+    one root and the repos that contain it, a primary file beats a directory that
+    holds only rotated records (``session-records-archive-*.jsonl``). For such a
+    directory the primary path is returned as the anchor: ``load_windows`` only
+    sees those siblings if the path points at their directory. A relative
+    fallback would look under the caller's cwd, and anchoring on a submodule
+    would miss an archive that lives in the repo that contains it.
+    """
+    first: Path | None = None
+    for start in roots:
+        with_archives: Path | None = None
+        root = start
+        while root is not None:
+            if first is None:
+                first = root
+            primary = root / DEFAULT_RECORDS
+            if primary.exists():
+                return primary
+            if with_archives is None and _record_archive(primary) is not None:
+                with_archives = primary
+            try:
+                parent = _run(["git", "rev-parse", "--show-superproject-working-tree"], cwd=root)
+            except (subprocess.CalledProcessError, OSError):
+                # A failed optional probe must not hide this root's archives.
+                parent = ""
+            # Older git echoes unsupported options and exits successfully.
+            # A real superproject result is an absolute working-tree path.
+            root = Path(parent) if parent and Path(parent).is_absolute() else None
+        if with_archives is not None:
+            return with_archives
+    if first is not None:
+        return first / DEFAULT_RECORDS
+    return DEFAULT_RECORDS
+
+
+def _commits_for_file(
+    path: str, here: Path | None, line: int | None, limit: int
+) -> tuple[Path, Path, list[Attribution]]:
+    """Resolve ``path`` and return ``(absolute path, its repo root, commits)``.
+
+    Git is asked in the repo that holds the file, which is not the caller's repo
+    for a submodule, another checkout, or a symlink into one of them. A relative
+    path is tried from the current directory first, then from the repo root.
+    A trailing symlink is asked about before the file it points at, so a tracked
+    link keeps its own history when the target is outside this repo. A link with
+    no commits of its own still falls through to that file.
+    """
+    readings = [Path(path)]
+    if here is not None:
+        readings.append(here / path)
+    candidates: list[Path] | None = None
+    for reading in readings:
+        forms = _path_forms(reading)
+        # A dangling symlink counts: exists() follows the link and would miss it.
+        if any(form.exists() or form.is_symlink() for form in forms):
+            candidates = forms
+            break
+    if candidates is None:
+        # A deleted file exists nowhere, so both readings of its path are tried.
+        candidates = []
+        for reading in readings:
+            for form in _path_forms(reading):
+                if form not in candidates:
+                    candidates.append(form)
+
+    in_repo: list[tuple[Path, Path]] = []
+    for c in candidates:
+        root = _repo_root(c)
+        if root is None:
+            continue
+        if c == root:
+            # A submodule (or nested repo) named as a whole: the repo that
+            # contains it records which commit it points at, so ask that first.
+            outer = _repo_root(c.parent)
+            if outer is not None:
+                in_repo.append((c, outer))
+        in_repo.append((c, root))
+    if not in_repo:
+        raise RuntimeError(f"{path} is not inside a git repository")
+    for abs_path, root in in_repo:
+        rel_path = str(abs_path.relative_to(root))
+        try:
+            # An untracked symlink exists on disk but not in the index. Skip it and
+            # try the file it points at; a tracked file still gets git's own
+            # line-count error. exists() follows links, so a dangling tracked
+            # symlink has to be recognized with is_symlink().
+            on_disk = abs_path.exists() or abs_path.is_symlink()
+            if line is not None and on_disk and _tracked(rel_path, root):
+                return abs_path, root, commit_for_line(rel_path, line, cwd=root)
+            commits = commits_for_path(rel_path, limit, cwd=root)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(_git_error(exc)) from exc
+        if not commits and limit <= 0 and commits_for_path(rel_path, 1, cwd=root):
+            return abs_path, root, []  # --limit 0 asked for no commits
+        if commits and line is not None:
+            if on_disk:
+                raise ValueError(
+                    f"{path} is not tracked, so it has no committed line {line}; drop --line"
+                )
+            raise ValueError(f"{path} was deleted, so it has no line {line}; drop --line")
+        if commits:
+            return abs_path, root, commits
+    # A dangling link or a link loop is on disk too, though exists() says no.
+    first = in_repo[0][0]
+    if first.exists() or first.is_symlink():
+        raise ValueError(f"{path} has no commits yet")
+    raise ValueError(f"{path} does not exist and no commit ever touched it")
+
+
 def blame(
     path_or_ref: str,
     *,
@@ -822,11 +1005,13 @@ def blame(
     """Attribute a file path or GitHub ref to its authoring session(s).
 
     Args:
-        path_or_ref: Repo-relative file path, absolute path, or ``owner/repo#N``.
+        path_or_ref: File path (absolute, or relative to the current directory or
+            the repo root) or ``owner/repo#N``.
         line: If given, blame only this line (file path mode only).
         limit: Max commits for whole-file mode.
         records: Path to session-records JSONL; defaults to ``DEFAULT_RECORDS``
-            resolved against the current git root when inside a repo.
+            in the current repo, else in the repo that holds the file. For a
+            submodule, the repo that contains it is searched too.
         trajectories_dirs: Directories containing CC trajectory JSONL files.
             When provided, trajectory-exact attribution is attempted for commits
             that remain ``unattributable`` or ``ambiguous`` after commit-window
@@ -836,41 +1021,28 @@ def blame(
     Returns:
         A :class:`BlameResult` with attributions populated.
     """
-    # Resolve the records path.
-    if records is None:
-        try:
-            repo_root = Path(_run(["git", "rev-parse", "--show-toplevel"]))
-            records = repo_root / DEFAULT_RECORDS
-        except subprocess.CalledProcessError:
-            records = DEFAULT_RECORDS
-
-    windows = load_windows(records)
-
     # GitHub ref path (owner/repo#N) — no local git history needed.
     if GITHUB_REF_RE.match(path_or_ref):
         if line is not None:
             raise ValueError("--line is not supported for GitHub refs")
         attributions = commits_for_github_ref(path_or_ref)
-        attribute_all(attributions, windows)
+        attribute_all(
+            attributions, load_windows(records or _default_records(_repo_root(Path.cwd())))
+        )
         return BlameResult(path=path_or_ref, line=None, attributions=attributions)
 
-    # File path — requires a local git repo.
-    try:
-        repo_root = Path(_run(["git", "rev-parse", "--show-toplevel"]))
-    except subprocess.CalledProcessError:
-        raise RuntimeError("not inside a git repository")
-
-    abs_path = Path(path_or_ref).resolve()
-    try:
-        rel_path = str(abs_path.relative_to(repo_root))
-    except ValueError:
-        rel_path = path_or_ref
-
-    if line is not None:
-        attributions = commit_for_line(rel_path, line)
-    else:
-        attributions = commits_for_path(rel_path, limit)
-
+    here = _repo_root(Path.cwd())
+    abs_path, root, attributions = _commits_for_file(path_or_ref, here, line, limit)
+    rel_path = str(abs_path.relative_to(root))
+    # Name the file as seen from the caller's repo, not from the submodule that holds it.
+    shown = abs_path
+    if here is not None and abs_path.is_relative_to(here):
+        shown = abs_path.relative_to(here)
+        # Trajectory paths are matched on a suffix of this value, so a
+        # submodule-relative ``src/lib.py`` would also match another project's
+        # ``src/lib.py``. The caller-relative ``shared/src/lib.py`` does not.
+        rel_path = str(shown)
+    windows = load_windows(records or _default_records(here, root))
     attribute_all(attributions, windows)
 
     if trajectories_dirs is not None:
@@ -881,4 +1053,4 @@ def blame(
             ):
                 enrich_with_trajectory(a, rel_path, abs_path_str, windows, trajectories_dirs)
 
-    return BlameResult(path=rel_path, line=line, attributions=attributions)
+    return BlameResult(path=str(shown), line=line, attributions=attributions)

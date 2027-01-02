@@ -157,3 +157,6 @@ non-member account.
   filtering. The agent gets the issue's raw title and body, including text
   GitHub does not show, such as HTML comments. Before you start a run on
   someone else's issue, read its source: `gh issue view N --json title,body`.
+  The run gets the text as it is when you start it, so an edit between your
+  reading and your comment or label reaches the agent. Review the pull request
+  in any case.

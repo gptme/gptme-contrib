@@ -39,7 +39,8 @@ def test_a_key_only_the_subagent_sees_keeps_the_preset(monkeypatch, tmp_path, wh
         monkeypatch.delenv(f"GPTME_VOICE_SUBAGENT_MODEL{name}", raising=False)
     monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
     monkeypatch.setattr(gptme.config, "get_config", lambda: _NoKey())
-    monkeypatch.delenv("GPTME_TRUST_PROJECT_SHELL", raising=False)
+    # gptme reads GPTME_TRUST_PROJECT_SHELL once, on import, so unsetting it is too late.
+    monkeypatch.setattr("gptme.config.trust._launcher_trusts_all", False, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     if where in ("workspace", "untrusted-workspace"):
         toml = '[env]\nOPENROUTER_API_KEY = "sk-or-test"\n'

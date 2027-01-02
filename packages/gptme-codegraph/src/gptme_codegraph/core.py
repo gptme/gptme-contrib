@@ -44,6 +44,12 @@ if __package__:
         record_calls,
         symbol_dict,
     )
+    from .call_targets import (
+        ImportedDefinitions,
+        iter_python_imports,
+        own_method_call,
+        visible_imports,
+    )
     from .gitprobe import (
         _contents_ignored,
         _git_source_files,
@@ -59,6 +65,12 @@ else:
         iter_python_module_statements,
         record_calls,
         symbol_dict,
+    )
+    from call_targets import (  # type: ignore[no-redef,import-not-found]
+        ImportedDefinitions,
+        iter_python_imports,
+        own_method_call,
+        visible_imports,
     )
     from gitprobe import (  # type: ignore[no-redef,import-not-found]
         _contents_ignored,
@@ -794,6 +806,10 @@ class Symbol:
     # Python only: the if/try/with/loop blocks it is defined under (byte spans,
     # outermost first). Internal; it is left out of the JSON output.
     branch: tuple[tuple[int, int], ...] = field(default=(), repr=False, compare=False)
+    # Python only: imports written inside the function body. Internal, like ``branch``.
+    local_imports: list[ImportInfo] = field(
+        default_factory=list, repr=False, compare=False
+    )
 
     def qualified_id(self) -> str:
         """Return a stable qualified ID for this symbol.
@@ -1176,7 +1192,12 @@ def _strip_include_delimiters(text: str) -> str:
 
 
 def _extract_imports(root) -> list[ImportInfo]:
-    """Extract all import statements from a parsed Python file.
+    """Extract the module-level import statements of a parsed Python file."""
+    return _python_imports(iter_python_module_statements(root))
+
+
+def _python_imports(statements) -> list[ImportInfo]:
+    """Read the imports among Python ``statements``.
 
     Handles:
     - import os
@@ -1187,7 +1208,7 @@ def _extract_imports(root) -> list[ImportInfo]:
     """
     imports: list[ImportInfo] = []
     try:
-        for node in iter_python_module_statements(root):
+        for node in statements:
             if node.type == "import_statement":
                 # import foo, foo.bar
                 # import numpy as np
@@ -1510,6 +1531,11 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
                         docstring=docstring,
                         calls=list(set(calls)),
                         branch=branch,
+                        local_imports=(
+                            _python_imports(iter_python_imports(body_node))
+                            if body_node
+                            else []
+                        ),
                     )
                 )
             return
@@ -3395,7 +3421,9 @@ def build_call_graph(
             known_names.add(qualified_key)
 
     callees: dict[str, set[str]] = {}
+    # A key for every symbol, so that one without callers is still found.
     callers: dict[str, set[str]] = defaultdict(set)
+    callers.update({s.qualified_id(): set() for s in symbols})
 
     # Detect bare-name collisions across types (e.g., two types both
     # defining a "log" method).  When a caller with a known parent_class
@@ -3408,7 +3436,7 @@ def build_call_graph(
     }
 
     def _resolve_call(call: str, sym: Symbol) -> str | None:
-        qid = name_to_qid.get(call)
+        qid = name_to_qid.get(own_method_call(call, sym) or call)
         if qid is None:
             return None
         if call in _collision_names and sym.parent_class:
@@ -3427,7 +3455,7 @@ def build_call_graph(
         filtered_calls = {
             resolved
             for c in sym.calls
-            if c in known_names and (resolved := _resolve_call(c, sym)) is not None
+            if (resolved := _resolve_call(c, sym)) is not None
         }
         record_calls(callees, callers, sym, filtered_calls, replace=True)
 
@@ -3589,6 +3617,12 @@ def _import_matches(
     if not wanted:
         return []
 
+    if lang == "python" and (directory / "__init__.py").is_file():
+        # The indexed directory is a package itself, and its files may import
+        # from it by its full name (``from pkg.util import f`` in ``pkg/``).
+        if wanted[0] == directory.resolve().name:
+            return [c for c in candidates if file_parts(c) == wanted[1:]]
+
     if lang != "go":
         matches = [c for c in candidates if file_parts(c)[-len(wanted) :] == wanted]
         if matches or lang != "kotlin":
@@ -3682,12 +3716,11 @@ def build_cross_file_call_graph(
         if own and _detect_language(Path(file_path)) in _IMPLICIT_THIS_LANGS:
             return own[0].qualified_id()
         for module in modules:
-            imported = _import_matches(candidates, module, Path(file_path), directory)
+            imported = imported_definitions.find(
+                name, module, Path(file_path), candidates
+            )
             if imported:
-                # An import names a top-level symbol, not a method.
-                return min(
-                    imported, key=lambda c: c.parent_class is not None
-                ).qualified_id()
+                return imported[0].qualified_id()
         if same_file:
             return min(
                 same_file,
@@ -3695,20 +3728,54 @@ def build_cross_file_call_graph(
             ).qualified_id()
         return candidates[0].qualified_id()
 
+    # (file, "Class.method") → qualified ID, for calls on the caller's own class.
+    methods_in_file = {
+        (sym.file, f"{sym.parent_class}.{sym.name}"): sym.qualified_id()
+        for sym in all_symbols
+        if sym.parent_class
+    }
+
+    imported_definitions = ImportedDefinitions(
+        [
+            Symbol("", "module", f, start_line=1, end_line=1)
+            for f in sorted(seen_files | set(index.imports))
+        ],
+        defs_by_name,
+        index.file_imports,
+        lambda found, module, path: _import_matches(found, module, path, directory),
+    )
+
     # All qualified IDs — used for precise Rust path-qualified resolution.
     known_qids = {sym.qualified_id() for sym in all_symbols}
 
     callees: dict[str, set[str]] = {}
+    # A key for every symbol, so that one without callers is still found.
     callers: dict[str, set[str]] = defaultdict(set)
+    callers.update({s.qualified_id(): set() for s in all_symbols})
 
     for file_path, symbols in file_symbols.items():
-        imports = index.file_imports(file_path)
+        module_imports = index.file_imports(file_path)
+        own_functions = {s.name for s in symbols if not s.parent_class}
         for sym in symbols:
             if sym.kind == "class":
                 continue
             qid_calls: set[str] = set()
+            imports = visible_imports(sym.local_imports, module_imports)
             for call in sym.calls:
-                if call in known_names:
+                own = methods_in_file.get(
+                    (sym.file, own_method_call(call, sym) or call)
+                )
+                if own:
+                    qid_calls.add(own)
+                elif not (
+                    # The file's own ``def loads`` replaces an imported one.
+                    call in own_functions
+                    and not _import_modules_for_call(call, sym.local_imports)
+                ) and imported_definitions.is_stdlib(
+                    _import_modules_for_call(call, imports), Path(file_path)
+                ):
+                    continue
+                elif call in known_names:
                     # Bare call: an imported name or a same-file definition.
                     modules = _import_modules_for_call(call, imports)
                     qid_calls.add(_qid_for(call, file_path, modules, sym.parent_class))
@@ -3721,6 +3788,15 @@ def build_cross_file_call_graph(
                     if resolved and resolved in known_names:
                         modules = _import_modules_for_call(call, imports)
                         qid_calls.add(_qid_for(resolved, file_path, modules))
+                    elif resolved and "::" not in call:
+                        # A package may pass a symbol on under another name.
+                        for module in _import_modules_for_call(call, imports):
+                            renamed = imported_definitions.find(
+                                resolved, module, Path(file_path)
+                            )
+                            if renamed:
+                                qid_calls.add(renamed[0].qualified_id())
+                                break
                     elif "::" in call:
                         # Rust path-qualified call: ``crate::module::fn()`` or
                         # ``super::util::parse()`` — no explicit ``use`` import.
@@ -3795,10 +3871,10 @@ def _filter_by_symbol_ref(items: list[_SymbolLike], name: str) -> list[_SymbolLi
     ID (``module::name`` / ``module::Class.method``). Bare names match on
     name alone, so a bare method name resolves to the method; ``module::name``
     is the qualified-ID form of a top-level symbol, so it does not match
-    methods.
+    methods. A module that matches exactly wins over longer paths ending in it.
     """
     module, parent, bare = _split_symbol_ref(name)
-    return [
+    found = [
         item
         for item in items
         if item.name == bare
@@ -3809,6 +3885,8 @@ def _filter_by_symbol_ref(items: list[_SymbolLike], name: str) -> list[_SymbolLi
         )
         and _module_matches(module, item.module_path)
     ]
+    exact = [item for item in found if module and item.module_path == module]
+    return exact or found
 
 
 def find_symbols(symbols: list[Symbol], name: str) -> list[Symbol]:
@@ -3846,42 +3924,36 @@ def lookup_index_entries(index: SymbolIndex, name: str) -> list[IndexEntry]:
     return _filter_by_symbol_ref(index.lookup(bare), name)
 
 
-def _resolve_graph_key(name: str, graph: dict[str, set[str]]) -> str | None:
-    """Resolve a user-provided symbol reference to a qualified graph key.
+def _resolve_graph_keys(name: str, graph: dict[str, set[str]]) -> list[str]:
+    """Return every graph key a user-provided symbol reference denotes, sorted.
 
-    Tries exact match first, then ``::name`` (common for symbols from
-    temp/single files with empty module_path), then scans all keys
-    for a ``::name`` suffix (handles ``Class.method`` too). A bare name that
-    matches no top-level symbol falls back to a method key ending in
-    ``.name`` (``start`` → ``app::Server.start``). A qualified ID whose module
-    is a dotted suffix of the key's module (``app::f`` → ``src.app::f``) also
-    resolves.
-    Returns the resolved key or None.
+    A key that equals ``name`` is the only answer. Otherwise the rules of
+    :func:`_filter_by_symbol_ref` apply, so the keys match the definitions shown
+    to the user: a bare name (``start``) denotes each function and method with
+    that name in any file, ``Server.start`` that method in any module, and a
+    qualified ID may leave out leading modules (``app::f`` → ``src.app::f``).
     """
     if name in graph:
-        return name
-    flat = "::" + name
-    if flat in graph:
-        return flat
-    # Scan for ::name suffix (handles module_path::name qualified IDs)
-    for key in graph:
-        if key.endswith("::" + name):
-            return key
+        return [name]
     module, parent, bare = _split_symbol_ref(name)
-    if module is None and parent is None:
-        # Bare method name: match the ``Class.method`` local part of a key.
-        for key in graph:
-            if key.rpartition("::")[2].endswith("." + bare):
-                return key
-    elif module is not None:
-        # Qualified ID relative to a different index root (or ``::name`` from
-        # a single-file graph looked up in a cross-file one).
-        local = f"{parent}.{bare}" if parent else bare
-        for key in graph:
-            key_module, _, key_local = key.rpartition("::")
-            if key_local == local and _module_matches(module, key_module):
-                return key
-    return None
+    local = f"{parent}.{bare}" if parent else bare
+    keys = []
+    for key in graph:
+        key_module, _, key_local = key.rpartition("::")
+        if module is None and parent is None:
+            matches = key_local.rpartition(".")[2] == bare
+        else:
+            matches = key_local == local and _module_matches(module, key_module)
+        if matches:
+            keys.append(key)
+    return sorted(keys)
+
+
+def graph_neighbors(name: str, graph: dict[str, set[str]]) -> list[str]:
+    """Return the direct callers (or callees) of every symbol ``name`` denotes."""
+    return sorted(
+        {n for key in _resolve_graph_keys(name, graph) for n in graph.get(key, ())}
+    )
 
 
 def dependency_closure(
@@ -3893,15 +3965,16 @@ def dependency_closure(
 
     Walks callees (downstream): what does this symbol depend on?
     Returns dict mapping depth level to set of symbols.
-    ``name`` can be a bare name or a qualified ID.
+    ``name`` can be a bare name or a qualified ID. Every definition a bare name
+    denotes is a start (``depth_0``).
     """
-    resolved = _resolve_graph_key(name, callees)
-    if resolved is None:
+    resolved = _resolve_graph_keys(name, callees)
+    if not resolved:
         return {"depth_0": {name}}
 
     visited: set[str] = set()
     radius: dict[str, set[str]] = {}
-    queue: list[tuple[str, int]] = [(resolved, 0)]
+    queue: list[tuple[str, int]] = [(key, 0) for key in resolved]
 
     while queue:
         current, depth = queue.pop(0)
@@ -3925,15 +3998,16 @@ def impact_radius(
 
     Walks callers (upstream): what breaks if I change this symbol?
     Returns dict mapping depth level to set of affected symbols.
-    ``name`` can be a bare name or a qualified ID.
+    ``name`` can be a bare name or a qualified ID. Every definition a bare name
+    denotes is a start (``depth_0``).
     """
-    resolved = _resolve_graph_key(name, callers)
-    if resolved is None:
+    resolved = _resolve_graph_keys(name, callers)
+    if not resolved:
         return {"depth_0": {name}}
 
     visited: set[str] = set()
     radius: dict[str, set[str]] = {}
-    queue: list[tuple[str, int]] = [(resolved, 0)]
+    queue: list[tuple[str, int]] = [(key, 0) for key in resolved]
 
     while queue:
         current, depth = queue.pop(0)
@@ -4553,8 +4627,7 @@ def main():
             )
         else:
             cross_file_info = ""
-        resolved_key = _resolve_graph_key(args.name, callers_graph)
-        callers = sorted(callers_graph.get(resolved_key, set())) if resolved_key else []
+        callers = graph_neighbors(args.name, callers_graph)
         if args.json:
             output: dict = {"symbol": args.name, "callers": callers}
             if def_entries:
@@ -4582,8 +4655,7 @@ def main():
         found = resolve(args.name)
         if not found:
             sys.exit(f"Symbol not found: {args.name}")
-        resolved_key = _resolve_graph_key(args.name, callees_graph)
-        callees = sorted(callees_graph.get(resolved_key, set())) if resolved_key else []
+        callees = graph_neighbors(args.name, callees_graph)
         if args.json:
             output = {"symbol": args.name, "callees": callees}
             if def_entries:
@@ -4732,8 +4804,7 @@ def main():
             )
         else:
             cross_file_info = ""
-        resolved_key = _resolve_graph_key(args.name, callers_graph)
-        callers = sorted(callers_graph.get(resolved_key, set())) if resolved_key else []
+        callers = graph_neighbors(args.name, callers_graph)
         if args.json:
             output = {
                 "symbol": args.name,
