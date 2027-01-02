@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -952,7 +953,9 @@ def test_edit_inside_a_submodule_is_reported(repo: Path, tmp_path: Path, check):
 
 @pytest.fixture
 def no_proc(check, monkeypatch):
-    """Make every /proc read come back empty, as on a Mac."""
+    """Make every /proc read come back empty, as on a Mac (needs a real `ps`)."""
+    if shutil.which("ps") is None:
+        pytest.skip("no ps on this host")
     monkeypatch.setattr(check, "_read", lambda path: "")
     monkeypatch.setattr(check, "_has_proc", lambda pid: False)
     return check
@@ -998,3 +1001,18 @@ def test_without_proc_a_process_without_a_terminal_reads_as_such(no_proc):
     finally:
         victim.kill()
         victim.wait()
+
+
+def test_without_proc_a_path_with_a_space_still_classifies(
+    check, monkeypatch, tmp_path: Path
+):
+    home = tmp_path / "Jane Doe" / ".local" / "bin"
+    home.mkdir(parents=True)
+    (home / "gptme").write_text("", encoding="utf-8")
+    monkeypatch.setattr(check, "_read", lambda path: "")
+    monkeypatch.setattr(
+        check, "_ps", lambda pid, field: f"/usr/bin/python3 {home}/gptme -n 'two words'"
+    )
+    argv = check._proc_cmdline(4242)
+    assert argv[:3] == ["/usr/bin/python3", f"{home}/gptme", "-n"]
+    assert check._classify_cmdline(argv) == "gptme"

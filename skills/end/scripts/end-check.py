@@ -110,9 +110,24 @@ def _proc_cmdline(pid: int) -> list[str]:
     raw = _read(f"/proc/{pid}/cmdline")
     if raw:
         return [a for a in raw.split("\0") if a]
-    # ps joins argv with spaces, so an argument containing a space splits;
-    # good enough to classify the harness and to show the command.
-    return _ps(pid, "args").split()
+    return _rejoin_split_paths(_ps(pid, "args").split())
+
+
+def _rejoin_split_paths(tokens: list[str], reach: int = 8) -> list[str]:
+    """`ps` joins argv with spaces: glue back the pieces of a path that had one."""
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        best, nxt = tokens[i], i + 1
+        if "/" in tokens[i]:
+            joined = tokens[i]
+            for j in range(i + 1, min(len(tokens), i + 1 + reach)):
+                joined = f"{joined} {tokens[j]}"
+                if os.path.exists(joined):
+                    best, nxt = joined, j + 1
+        out.append(best)
+        i = nxt
+    return out
 
 
 def _proc_tty(pid: int) -> bool | None:
