@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, time, timedelta
+from importlib.util import find_spec
 
 # Five fields, or six with seconds first. Only the last three, for the day, may have letters.
 _CRON_SHAPE = re.compile(r"([\d*/,-]+\s+){2,3}\S+\s+\S+\s+\S+")
@@ -80,6 +81,13 @@ def is_cron_recur_expression(recur: str) -> bool:
         return _next_cron_time(recur.strip(), datetime(2000, 1, 1)) is not None
     except ImportError:
         return True  # Loading tasks must work without cronsim; only closing this one fails.
+
+
+def recur_was_checked(recur: object) -> bool:
+    """False for a cron expression that counts as valid only because cronsim is missing."""
+    if not recur or not _CRON_SHAPE.fullmatch(str(recur).strip()):
+        return True
+    return find_spec("cronsim") is not None
 
 
 def is_valid_recur_value(recur: str) -> bool:

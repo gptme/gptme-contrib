@@ -3,6 +3,7 @@
 from datetime import datetime
 from pathlib import Path
 import pickle
+import sys
 
 import pytest
 
@@ -199,3 +200,23 @@ def test_group_writable_cache_is_not_deserialized(tmp_path: Path, monkeypatch) -
     assert deserialized == []
     assert load_tasks(tasks)[0].state == "todo"
     assert deserialized == []
+
+
+@needs_cache
+def test_rule_read_without_cronsim_is_checked_again_with_it(tmp_path: Path, monkeypatch) -> None:
+    _enable_cache(monkeypatch, tmp_path)
+    (tmp_path / "never.md").write_text(
+        "---\nstate: todo\ncreated: 2027-01-01\nrecur: 0 0 31 2 *\n---\n\n# never\n"
+    )
+    (tmp_path / "yearly.md").write_text(
+        "---\nstate: todo\ncreated: 2027-01-01\nrecur: yearly 12-27\n---\n\n# yearly\n"
+    )
+    with monkeypatch.context() as without:
+        without.setitem(sys.modules, "cronsim", None)
+        assert [t.issues for t in load_tasks(tmp_path)] == [[], []]
+    stored = pickle.loads(cache_path_for(tmp_path, False).read_bytes())["entries"]
+    assert list(stored) == ["yearly.md"]
+
+    never, yearly = load_tasks(tmp_path)
+    assert "invalid recur: '0 0 31 2 *'" in never.issues[0]
+    assert yearly.issues == []
