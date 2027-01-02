@@ -264,23 +264,26 @@ def _renames(
 
     old = {name: tests(name, run) for name, run in gone.items()}
     mine = {name: tests(name, run) for name, run in new.items()}
+    free = dict(old)
     moved = {}
     for name, found in mine.items():
-        for other, theirs in old.items():
+        for other, theirs in free.items():
             if (
                 found
                 and theirs
                 and 2 * len(found & theirs) > max(len(found), len(theirs))
             ):
                 moved[name] = other
-                del old[other]
+                del free[other]
                 break
     # Left over: those that share no slow tests with any file.
     left = [name for name in mine if name not in moved]
     maybe = {}
     for name in left:
+        # Every file of either side counts, also one already paired as a move: a name
+        # two files had stays ambiguous however one of them was matched.
         same = [other for other in old if base(other) == base(name)]
-        alike = [other for other in left if base(other) == base(name)]
+        alike = [other for other in mine if base(other) == base(name)]
         if len(same) == 1 == len(alike) and not (mine[name] and old[same[0]]):
             maybe[name] = same[0]
     return moved, maybe

@@ -391,6 +391,32 @@ def test_the_same_file_name_alone_is_only_a_maybe_rename(
     assert changes["by_change"]["removed"] == pytest.approx(-20 * len(gone) - 9 * slow)
 
 
+def test_a_move_does_not_make_the_other_file_of_that_name_certain(db) -> None:
+    """Two old files of one name stay two candidates after one of them is paired."""
+    for when in history():
+        modules = {"tests.test_keep": 100.0}
+        tests: dict[str, float] = {}
+        if when > 5:
+            modules["tests.api.test_utils"] = 20.0
+            modules["tests.db.test_utils"] = 20.0
+            tests["tests.api.test_utils::test_shared"] = 9.0
+            tests["tests.db.test_utils::test_only_db"] = 9.0
+        else:
+            modules["tests.web.test_utils"] = 20.0
+            modules["tests.cli.test_utils"] = 20.0
+            tests["tests.web.test_utils::test_shared"] = 9.0
+        add(db, when, 50, modules, tests=tests)
+        db.execute(
+            "DELETE FROM test_times WHERE name LIKE '%::test_fast' AND name NOT LIKE "
+            "'tests.test_keep::%'"
+        )
+    changes = report(db)["changes"]
+    assert changes["renamed"] == {"tests.web.test_utils": "tests.api.test_utils"}
+    # The slow tests paired api.test_utils, but db.test_utils still had that name, so
+    # cli.test_utils is no more surely a rename than it was before the pairing.
+    assert changes["maybe_renamed"] == {}
+
+
 def test_weeks_without_reports_say_which_days_are_compared(db) -> None:
     for when in history():
         add(db, when, 50, {"tests.test_a": 100.0} if when < 6 else None)
