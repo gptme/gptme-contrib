@@ -62,9 +62,18 @@ def _is_cred_path(path: str) -> bool:
 
 # Both looks at a command ask for the same folders, and /tmp can hold thousands, so
 # the answers are kept until the next command.
+def _negation(pattern: str) -> str:
+    """fnmatch only knows ``[!x]``; shells, rg and grep also take ``[^x]``."""
+    return pattern.replace("[^", "[!")
+
+
+def _fnmatch(name: str, pattern: str) -> bool:
+    return fnmatch.fnmatchcase(name, _negation(pattern))
+
+
 @functools.cache
 def _globbed(pattern: str) -> tuple[str, ...]:
-    return tuple(glob.glob(pattern))
+    return tuple(glob.glob(_negation(pattern)))
 
 
 @functools.cache
@@ -389,6 +398,7 @@ class _Grep:
         self.files: list[str] = []
         self.long_opts: list[str] = []
         self.pattern_file = False
+        self.ambiguous = False
         self.globs: list[tuple[str, bool]] = []  # rg overrides, ignoring case?
         self.types: list[str] = []
         self.types_not: list[str] = []
@@ -458,6 +468,31 @@ _GREP_LONG_FLAGS = {
 }
 
 
+# Every long option of GNU grep: getopt takes any unique beginning of one.
+_GNU_GREP_LONG = (
+    "--after-context --basic-regexp --before-context --binary --binary-files "
+    "--byte-offset --color --colour --context --count --dereference-recursive "
+    "--devices --directories --exclude --exclude-dir --exclude-from "
+    "--extended-regexp --file --files-with-matches --files-without-match "
+    "--fixed-strings --group-separator --help --ignore-case --include "
+    "--initial-tab --invert-match --label --line-buffered --line-number "
+    "--line-regexp --max-count --no-filename --no-group-separator "
+    "--no-ignore-case --no-messages --null --null-data --only-matching "
+    "--perl-regexp --quiet --recursive --regexp --silent --text "
+    "--unix-byte-offsets --version --with-filename --word-regexp"
+).split()
+
+
+def _resolve_long_option(name: str) -> str | None:
+    """The full name for a beginning of one; "" when it is not unique."""
+    if name in _GNU_GREP_LONG:
+        return name
+    found = [full for full in _GNU_GREP_LONG if full.startswith(name)]
+    if len(found) == 1:
+        return found[0]
+    return "" if found else None
+
+
 def _parse_grep(argv: list[str]) -> _Grep:
     """Parse a grep/rg argv into flags, patterns and file args."""
     g = _Grep()
@@ -472,6 +507,15 @@ def _parse_grep(argv: list[str]) -> _Grep:
             continue
         if options and tok.startswith("--"):
             name, eq, value = tok.partition("=")
+            if not is_rg:
+                full = _resolve_long_option(name)
+                if full == "":
+                    # Unknown what it is: search below "." for anything.
+                    g.letters += "r"
+                    g.pattern_file = True
+                    g.ambiguous = True
+                elif full:
+                    name = full
             if name in _GREP_LONG_VALUE_OPTS and not eq:
                 value = next(args, "")
             g.long_opts.append(f"{name}={value}" if eq or value else name)
@@ -499,6 +543,8 @@ def _parse_grep(argv: list[str]) -> _Grep:
             for idx, letter in enumerate(cluster):
                 if letter not in value_opts:
                     g.letters += letter
+                    if letter == "y" and not is_rg:
+                        g.letters += "i"  # GNU grep: obsolete -i
                     continue
                 g.letters += letter
                 value = cluster[idx + 1 :] or next(args, "")
@@ -521,6 +567,8 @@ def _parse_grep(argv: list[str]) -> _Grep:
             g.patterns.append(tok)
         else:
             g.files.append(tok)
+    if g.ambiguous:
+        g.files.append(".")
     return g
 
 
@@ -793,13 +841,61 @@ def _grep_filters(g: _Grep) -> tuple[list[str], list[str], list[str]]:
     return includes, excludes, exclude_dirs
 
 
+_GNU_ESCAPES = {"<": r"\b(?=\w)", ">": r"\b(?<=\w)", "`": r"\A", "'": r"\Z"}
+
+
+def _translate_escapes(pattern: str) -> str | None:
+    r"""Python spelling of the backslash escapes of a grep pattern.
+
+    None when one is left that Python would read differently (``\d`` is a plain
+    ``d`` for GNU grep, and a backslash inside brackets is a plain character).
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "[":
+            end = i + 1
+            if pattern[end : end + 1] == "^":
+                end += 1
+            if pattern[end : end + 1] == "]":
+                end += 1
+            while end < len(pattern) and pattern[end] != "]":
+                if pattern[end] == "[" and pattern[end + 1 : end + 2] in ":.=":
+                    inner = pattern.find(pattern[end + 1] + "]", end + 2)
+                    end = inner + 1 if inner != -1 else end
+                end += 1
+            bracket = pattern[i : end + 1]
+            if "\\" in bracket:
+                return None
+            out.append(bracket)
+            i = end + 1
+            continue
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        nxt = pattern[i + 1 : i + 2]
+        if nxt in _GNU_ESCAPES:
+            out.append(_GNU_ESCAPES[nxt])
+        elif nxt and (nxt in "wWsSbB123456789" or not nxt.isalnum()):
+            out.append(ch + nxt)
+        else:
+            return None
+        i += 2
+    return "".join(out)
+
+
 def _python_regexes(pattern: str, letters: str) -> list[re.Pattern[str]] | None:
     """Best-effort grep pattern → Python regex (both BRE and ERE readings)."""
     flags = re.IGNORECASE if "i" in letters else 0
     if "F" in letters:
         sources = [re.escape(pattern)]
     else:
-        ere = pattern
+        translated = _translate_escapes(pattern)
+        if translated is None:
+            return None
+        ere = translated
         for posix, py in _POSIX_CLASSES.items():
             ere = ere.replace(posix, py)
         bre = re.sub(r"\\([|(){}+?])", r"\1", ere)
@@ -914,7 +1010,7 @@ def _segments_match(pattern: list[str], parts: list[str]) -> bool:
         return any(_segments_match(pattern[1:], parts[i:]) for i in range(len(parts)))
     return (
         bool(parts)
-        and fnmatch.fnmatchcase(parts[0], pattern[0])
+        and _fnmatch(parts[0], pattern[0])
         and _segments_match(pattern[1:], parts[1:])
     )
 
@@ -1018,7 +1114,7 @@ def _glob_folders(path: str) -> list[str]:
             with os.scandir(folder) as entries:
                 for entry in entries:
                     if (
-                        fnmatch.fnmatchcase(entry.name, pattern)
+                        _fnmatch(entry.name, pattern)
                         and (pattern.startswith(".") or not entry.name.startswith("."))
                         and entry.is_dir()
                     ):
@@ -1089,13 +1185,11 @@ def _reached_cred_files(
                     rel_dirs = os.path.relpath(os.path.dirname(cand), directory).split(
                         os.sep
                     )
-                    if includes and not any(fnmatch.fnmatch(name, p) for p in includes):
+                    if includes and not any(_fnmatch(name, p) for p in includes):
                         continue
-                    if any(fnmatch.fnmatch(name, p) for p in excludes):
+                    if any(_fnmatch(name, p) for p in excludes):
                         continue
-                    if any(
-                        fnmatch.fnmatch(d, p) for d in rel_dirs for p in exclude_dirs
-                    ):
+                    if any(_fnmatch(d, p) for d in rel_dirs for p in exclude_dirs):
                         continue
                     reached.append(cand)
     if g is None:

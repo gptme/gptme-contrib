@@ -526,7 +526,9 @@ exempts only the assignment: in `X=$(pwd) cat .env` the read is still printed.
 
 For recursive `rg`, each path is judged by ripgrep's own order: a `-g`/`--iglob`
 glob first, then hidden, ignored and type rules. Git is asked whether a path is
-ignored; `.ignore`, `.rgignore` and ripgrep's config file are not modelled.
+ignored, so git's own excludes files count only as `git check-ignore` reports them;
+`.ignore`, `.rgignore` and ripgrep's config file are not modelled. This is a guard against mistakes, not against
+someone who wants to get around it.
 
 Globs are resolved against possible cwd contexts, retaining the starting
 directory and resolvable visited targets when shell transitions are uncertain. Recursive grep discovery checks

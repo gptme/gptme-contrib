@@ -1030,3 +1030,98 @@ def test_long_input_is_judged_in_time(
     start = time.monotonic()
     assert bool(decision(command, folder_tree)) is refused
     assert time.monotonic() - start < 3
+
+
+@pytest.mark.parametrize(
+    ("pattern", "refused"),
+    [
+        # Start and end of a word: Python reads \< and \> as plain characters.
+        (r"\<TOKEN", True),
+        (r"TOKEN\>", True),
+        (r"\<TOK\w*\>=", True),
+        (r"\bTOKEN\b", True),
+        (r"\wOKEN", True),
+        (r"TOKEN\s*=", True),
+        (r"TOKEN\W", True),
+        (r"\`TOKEN", True),
+        (r"\(TOKEN\)=", True),
+        # An escape that is not translated counts as a match.
+        (r"TOKEN\d", True),
+        (r"[\w]OKEN", True),
+        # The translation does not turn every pattern into a match.
+        (r"\<OKEN", False),
+        (r"TOKE\>", False),
+        (r"\<ZZZ", False),
+        (r"\bOKEN", False),
+    ],
+)
+def test_gnu_grep_escapes_are_read_as_grep_reads_them(
+    pattern: str, refused: bool, folder_tree: Path
+) -> None:
+    for command in (f"grep -rn '{pattern}' .", f"grep -rnE '{pattern}' ."):
+        assert bool(decision(command, folder_tree)) is refused, command
+
+
+def test_the_end_of_the_buffer_escape(folder_tree: Path) -> None:
+    assert decision(r'grep -rn "fixture-only\'" .', folder_tree)
+    assert decision(r'grep -rn "fixture\'" .', folder_tree) is None
+
+
+@pytest.mark.parametrize(
+    ("command", "refused"),
+    [
+        ("grep -rn TOKEN --include='.en[^x]' .", True),
+        ("grep -rn TOKEN --include='.en[^v]' .", False),
+        ("grep -rn TOKEN --exclude='.en[^v]' .", True),
+        ("grep -rn TOKEN --exclude='.en[^x]' .", False),
+        ("grep TOKEN .en[^x]", True),
+        ("grep TOKEN .en[^v]", False),
+        ("cat .en[^x]", True),
+        ("rg TOKEN -g '.en[^x]'", True),
+        ("rg -uu TOKEN -g '.en[^v]' -g '!.en[^x]'", False),
+    ],
+)
+def test_a_caret_negates_a_glob_bracket(
+    command: str, refused: bool, folder_tree: Path
+) -> None:
+    assert bool(decision(command, folder_tree)) is refused
+
+
+def test_a_caret_negates_in_exclude_dir(tmp_path: Path) -> None:
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj/.env").write_text("TOKEN=synthetic-fixture-only\n")
+    assert decision("grep -rn TOKEN --exclude-dir='pro[^x]' .", tmp_path) is None
+    assert decision("grep -rn TOKEN --exclude-dir='pro[^j]' .", tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("command", "refused"),
+    [
+        # A unique beginning of a long option is that option.
+        ("grep --recur TOKEN .", True),
+        ("grep --recursive token .", False),
+        ("grep -r --ignore-c token .", True),
+        ("grep -r --ignore token .", True),
+        ("grep -ry token .", True),
+        ("grep -r -y token .", True),
+        ("grep -r token .", False),
+        ("grep -r --inv ZZZ .", True),
+        ("grep -r --invert ZZZ .", True),
+        ("grep -r ZZZ .", False),
+        ("grep -r TOKEN --incl='*.md' .", False),
+        ("grep -r TOKEN --incl='.en*' .", True),
+        ("grep -r TOKEN --exclude-d=proj .", True),
+        ("grep -r TOKEN --exclude='.env' --exclude-d=proj .", False),
+        ("grep -r TOKEN --excl='.env' --exclude-d=proj .", True),
+        # A beginning that is not unique: a recursive search that matches.
+        ("grep --in ZZZ .", True),
+        ("grep --no ZZZ .", True),
+        ("grep --ex ZZZ", True),
+        # ripgrep does not take abbreviations; the name there is not grep's.
+        ("rg --recur TOKEN .", False),
+    ],
+)
+def test_a_long_option_may_be_shortened_to_a_unique_beginning(
+    command: str, refused: bool, folder_tree: Path
+) -> None:
+    assert bool(decision(command, folder_tree)) is refused
