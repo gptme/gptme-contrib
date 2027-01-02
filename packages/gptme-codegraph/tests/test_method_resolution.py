@@ -589,3 +589,40 @@ def test_definition_in_the_callers_own_file_beats_a_renamed_reexport(
     root = _write_files(tmp_path, files)
     found = _callers_everywhere(monkeypatch, capsys, root, "use.py", "use::read")
     assert found == dict.fromkeys(found, ["use::go"])
+
+
+@pytest.mark.parametrize("unrelated", [True, False])
+def test_a_same_file_method_is_not_a_bare_call(
+    monkeypatch, capsys, tmp_path: Path, unrelated: bool
+):
+    """A bare ``read()`` is the import, not the only method named ``read``.
+
+    ``use.py`` is::
+
+        from pkg import read
+        class X:
+            def read(self): return 3
+        def go(): return read()
+
+    and ``pkg`` re-exports ``core.load`` as ``read``. ``X.read`` is the file's
+    only ``read`` until ``aaa.py`` exists. Either way ``go`` calls
+    ``pkg.core::load``: a method is not the module binding, so an unrelated
+    ``aaa::read`` must not be what moves the caller.
+    """
+    use = (
+        "from pkg import read\n"
+        "class X:\n"
+        "    def read(self): return 3\n"
+        "def go(): return read()\n"
+    )
+    files = RENAMED_REEXPORT | {"use.py": use}
+    if not unrelated:
+        del files["aaa.py"]
+    root = _write_files(tmp_path, files)
+    found = _callers_everywhere(monkeypatch, capsys, root, "use.py", "pkg.core::load")
+    assert found == dict.fromkeys(found, ["use::go"])
+    found = _callers_everywhere(monkeypatch, capsys, root, "use.py", "use::X.read")
+    assert found == dict.fromkeys(found, [])
+    if unrelated:
+        found = _callers_everywhere(monkeypatch, capsys, root, "use.py", "aaa::read")
+        assert found == dict.fromkeys(found, [])
