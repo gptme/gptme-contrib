@@ -2843,6 +2843,42 @@ def test_gptme_core_new_cli_subcommand_file_routes() -> None:
     assert any("New CLI surface" in r and "cmd_replay.py" in r for r in reasons)
 
 
+def _moved_to_new_cli_file(*code: str) -> list[dict[str, Any]]:
+    def patch(sign: str, *lines: str) -> str:
+        return "\n".join(["@@ -1,9 +1,9 @@", *(sign + line for line in lines)])
+
+    header = ("import shlex", "")
+    return [
+        {
+            "path": "gptme/cli/logdir.py",
+            "status": "added",
+            "additions": len(header + code),
+            "patch": patch("+", *header, *code),
+        },
+        {
+            "path": "gptme/cli/main.py",
+            "status": "modified",
+            "additions": 0,
+            "patch": patch("-", *code),
+        },
+    ]
+
+
+def test_gptme_core_cli_file_of_moved_code_does_not_route() -> None:
+    """gptme#8336 moved helpers out of main.py and added no command."""
+    shapes = _moved_to_new_cli_file("def hint(name):", "    return shlex.quote(name)")
+    title = "refactor(cli): move the conversation folder helpers out of main.py"
+    assert not self_merge_check.gptme_core_route_to_erik_reasons(title, "", shapes)
+
+
+def test_gptme_core_cli_file_with_a_click_command_routes() -> None:
+    shapes = _moved_to_new_cli_file("@click.command()", "def hint():", "    pass")
+    reasons = self_merge_check.gptme_core_route_to_erik_reasons(
+        "refactor(cli): move hint out of main.py", "", shapes
+    )
+    assert any("New CLI surface" in r and "logdir.py" in r for r in reasons)
+
+
 def test_gptme_core_new_docs_page_routes() -> None:
     file_shapes = [
         {
