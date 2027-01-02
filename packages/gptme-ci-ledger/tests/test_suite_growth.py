@@ -497,7 +497,10 @@ def test_a_blob_call_the_quota_stopped_is_not_an_unknown_version(
     assert db.execute("SELECT count(*) FROM run_reports").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM run_jobs").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM run_workflow").fetchone()[0] == 0
-    assert run  # the run itself is still there to be read again
+    # The run itself is still there, unread, so the next pass can read it.
+    assert (
+        db.execute("SELECT count(*) FROM runs WHERE id = ?", (run,)).fetchone()[0] == 1
+    )
 
 
 def test_the_last_calls_of_a_pass_are_not_spent_on_reports_it_drops(
@@ -743,6 +746,42 @@ def test_a_pass_with_no_calls_left_stops_at_the_budget_read(db, monkeypatch) -> 
     assert not [path for path in gh.asked if "/jobs?" in path]
 
 
+def test_a_quota_error_at_the_budget_read_is_not_a_missing_budget_file(
+    db, monkeypatch
+) -> None:
+    """``gh`` words a missing file "HTTP 404"; the quota error names 404 calls made."""
+    db.execute("INSERT INTO budgets VALUES (?, ?)", (REPO.name, 12.5))
+
+    def gh(command: list[str], **_: Any) -> subprocess.CompletedProcess:
+        assert command[:2] == ["gh", "api"]
+        if command[2].endswith("/contents/.github/ci-budget.json"):
+            return subprocess.CompletedProcess(command, 1, b"", b"HTTP 404: Not Found")
+        return subprocess.CompletedProcess(command, 0, b"{}", b"")
+
+    def spent(*_: Any):
+        # The reads before the budget file use the whole allowance, so the budget read
+        # is the call the pass may no longer make, and its 404th call is what it says.
+        for call in range(404):
+            github._gh(f"repos/{REPO.name}/rate_limit?n={call}")
+        return iter(())
+
+    monkeypatch.setattr(github.subprocess, "run", gh)
+    monkeypatch.setattr(github, "calls_left", lambda *_: collect.CALLS_RESERVED + 404)
+    monkeypatch.setattr(github, "default_branch", lambda *_: "master")
+    monkeypatch.setattr(github, "pull_requests", spent)
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+
+    with pytest.raises(github.QuotaError, match="404 calls"):
+        collect.collect(db, REPO, NOW, timedelta(hours=1), 40)
+    # The repository's own budget is still there: an unasked call is not a gone file.
+    assert (
+        db.execute(
+            "SELECT minutes FROM budgets WHERE repo = ?", (REPO.name,)
+        ).fetchone()[0]
+        == 12.5
+    )
+
+
 def test_with_enough_quota_the_sample_and_the_backfill_are_read(
     db, monkeypatch
 ) -> None:
@@ -804,7 +843,12 @@ def test_a_run_read_earlier_is_evidence_even_when_it_is_not_picked_again(db) -> 
     # The day of two still has one reading next to its unread pair, so the lone day
     # comes first. Were the read run struck out entirely, the pair would win.
     assert picked == [alone]
-    assert set(pair) | {alone, read}
+    # The read run is a reading, never an unread candidate taking a slot from the pair.
+    again = collect.pick_sample(
+        db, "o/r", github.iso(NOW - timedelta(days=4)), 5, random.Random(1), set()
+    )
+    assert read not in again
+    assert set(pair) <= set(again)
 
 
 def test_a_day_with_few_read_runs_is_filled_first(db, monkeypatch) -> None:

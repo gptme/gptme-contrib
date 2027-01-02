@@ -240,6 +240,11 @@ def pull_requests(repo: str, since: datetime) -> Iterator[dict[str, Any]]:
         after = ["-f", f"after={data['pageInfo']['endCursor']}"]
 
 
+#: A file the repository has not got, as ``gh`` words it. Not the bare number: the
+#: quota error says how many calls the pass made, and 404 of them is not a 404 file.
+_NOT_FOUND = re.compile(r"HTTP ?404\b")
+
+
 def budget(repo: str) -> float | None:
     """``runner_minutes_per_merged_pr`` from the repository's own budget file."""
     try:
@@ -248,8 +253,12 @@ def budget(repo: str) -> float | None:
             "-H",
             "Accept: application/vnd.github.raw+json",
         )
+    except QuotaError:
+        # A call the pass could not make is not a missing file. Read as one, it would
+        # drop the stored budget and let the reads after it fail one by one.
+        raise
     except ApiError as exc:
-        if "404" in str(exc):
+        if _NOT_FOUND.search(str(exc)):
             return None
         raise
     try:
