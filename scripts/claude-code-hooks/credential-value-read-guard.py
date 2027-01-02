@@ -716,10 +716,17 @@ def _path_operands(tokens: list[str]) -> list[str]:
     """Paths a non-grep reader opens, including ``if=`` and ``--from-file``."""
     found: list[str] = []
     pending = False
-    for token in tokens[1:]:
+    args = iter(tokens[1:])
+    for token in args:
         if pending:
             found.append(token)
             pending = False
+            continue
+        if token == "--":
+            found.extend(args)
+            break
+        if tokens[0] == "diff" and token in {"--label", "-L"}:
+            next(args, None)
             continue
         name, eq, value = token.partition("=")
         if eq and name in _LINKED_VALUE_OPTS:
@@ -1622,6 +1629,19 @@ def _printed_substitution_values(
     if level >= 32:
         return False
     stage = _without_captures(stage)
+    # A quoted unary presence test consumes its argument without printing it.
+    # Keep this narrow: unquoted/malformed tests can print argument diagnostics,
+    # and explicit output destinations inside a substitution still need checking.
+    presence_arg = r'-[nz]\s+"[^"\\]*"'
+    if not re.search(r">|/dev/", stage) and any(
+        re.fullmatch(pattern, stage.strip(), re.DOTALL)
+        for pattern in (
+            rf"test\s+{presence_arg}",
+            rf"\[\s+{presence_arg}\s+\]",
+            rf"\[\[\s+{presence_arg}\s+\]\]",
+        )
+    ):
+        return False
     # Substitutions run before the outer command, regardless of its name.
     # Assignment captures have already been removed above.
     return any(

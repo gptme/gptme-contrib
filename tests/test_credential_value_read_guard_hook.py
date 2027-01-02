@@ -13,6 +13,7 @@ import io
 import itertools
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -844,6 +845,10 @@ def test_a_symlink_to_a_credential_file_is_a_read(tmp_path: Path) -> None:
         'basename "$(cat ordinary.txt)"',
         'basename "$(basename $(cat ordinary.txt))"',
         "bash -c \"$(cat <<'X'\ncat ordinary.txt\nX\n)\"",
+        "basename $(true; cat ordinary.txt)",
+        "expr $(cd .; cat ordinary.txt)",
+        "test -n $(cat ordinary.txt)",
+        'test -n "$(cat ordinary.txt)" extra',
     ],
 )
 def test_substitution_traversal_is_independent_of_outer_command(
@@ -868,6 +873,12 @@ def test_substitution_traversal_is_independent_of_outer_command(
         r"basename \$(cat ordinary.txt)",
         "basename $(cat ordinary.txt) | wc -l",
         "AGENT_ALLOW_CREDENTIAL_READ=1 basename $(cat ordinary.txt)",
+        'test -n "$(cat ordinary.txt)" && echo configured',
+        'test -z "$(cat ordinary.txt)"',
+        '[ -n "$(cat ordinary.txt)" ]',
+        '[ -z "`cat ordinary.txt`" ]',
+        '[[ -n "$(cat ordinary.txt)" ]]',
+        '[[ -z "`cat ordinary.txt`" ]]',
     ],
 )
 def test_substitution_traversal_preserves_existing_exemptions(
@@ -879,6 +890,40 @@ def test_substitution_traversal_preserves_existing_exemptions(
         lambda text: text.strip() == "cat ordinary.txt",
     )
     assert decision(command) is None
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("diff -- --label settings", ["--label", "settings"]),
+        ("diff --from-file --label after.txt", ["--label", "after.txt"]),
+        (
+            "diff --label before.txt --from-file settings after.txt",
+            ["settings", "after.txt"],
+        ),
+    ],
+)
+def test_diff_label_parsing_preserves_file_arguments(
+    command: str, expected: list[str]
+) -> None:
+    assert guard._path_operands(shlex.split(command)) == expected
+
+
+@pytest.mark.parametrize(
+    "label", ["--label settings", "--label=settings", "-L settings", "-Lsettings"]
+)
+def test_diff_label_is_not_an_input_file(label: str, tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "settings").symlink_to(".env")
+    (tmp_path / "before.txt").write_text("before\n")
+    (tmp_path / "after.txt").write_text("after\n")
+    command = f"diff {label} before.txt after.txt"
+    actual = subprocess.run(
+        shlex.split(command), cwd=tmp_path, capture_output=True, text=True
+    )
+    assert actual.returncode == 1
+    assert "synthetic-fixture-only" not in actual.stdout + actual.stderr
+    assert decision(command, tmp_path) is None
 
 
 def test_a_pipe_inside_an_unquoted_substitution_is_checked(tmp_path: Path) -> None:
