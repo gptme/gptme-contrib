@@ -372,3 +372,178 @@ def test_mcp_impact_names_every_definition_without_callers(mcp, tmp_path: Path):
     assert out["depth_breakdown"] == {"depth_0": ["app::load", "other::load"]}
     assert out["total_affected"] == 2
     assert "No cross-file callers" in out["note"]
+
+
+# ---------------------------------------------------------------------------
+# Import targets: absolute stdlib imports and renamed re-exports (#4518)
+# ---------------------------------------------------------------------------
+
+
+def _write_files(root: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return root
+
+
+def _ask(monkeypatch, capsys, root: Path, file: str, *argv: str) -> dict:
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(
+        sys, "argv", ["gptme-codegraph", file, "--directory", ".", *argv, "--json"]
+    )
+    main()
+    return json.loads(capsys.readouterr().out)
+
+
+def _callers_everywhere(monkeypatch, capsys, root: Path, file: str, name: str):
+    """The callers and impact depth 1 of ``name``, from the CLI and from MCP."""
+    cli_callers = _ask(monkeypatch, capsys, root, file, "callers", name)["callers"]
+    cli_impact = _ask(monkeypatch, capsys, root, file, "impact", name)
+    mcp = pytest.importorskip("gptme_codegraph.mcp_server")
+    monkeypatch.setattr(mcp, "_index_cache", {})
+    mcp_callers = json.loads(mcp.codegraph_callers(name, directory=str(root)))
+    mcp_impact = json.loads(mcp.codegraph_impact(name, directory=str(root)))
+    found = {
+        "cli callers": cli_callers,
+        "cli impact": cli_impact["impact_radius"].get("depth_1", []),
+        "mcp callers": mcp_callers["callers"],
+        "mcp impact": mcp_impact["depth_breakdown"].get("depth_1", []),
+    }
+    return found
+
+
+# A nested module named like the standard library, and a call through the
+# standard library's module from a file outside that module's directory.
+NESTED_STDLIB = {
+    "json": (
+        {
+            "formats/json.py": "def loads(s): return s\n",
+            "other.py": "import json\ndef f(s): return json.loads(s)\n",
+        },
+        "formats/json.py",
+        "formats.json::loads",
+    ),
+    "logging": (
+        {
+            "util/logging.py": "def getLogger(name): return name\n",
+            "other.py": "import logging\ndef f(): return logging.getLogger('x')\n",
+        },
+        "util/logging.py",
+        "util.logging::getLogger",
+    ),
+    "types": (
+        {
+            "mylib/types.py": "def SimpleNamespace(): return 1\n",
+            "other.py": "from types import SimpleNamespace\n"
+            "def f(): return SimpleNamespace()\n",
+        },
+        "mylib/types.py",
+        "mylib.types::SimpleNamespace",
+    ),
+    "queue": (
+        {
+            "jobs/queue.py": "def Queue(): return 1\n",
+            "other.py": "import queue\ndef f(): return queue.Queue()\n",
+        },
+        "jobs/queue.py",
+        "jobs.queue::Queue",
+    ),
+    "email": (
+        {
+            "mail/email/__init__.py": "",
+            "mail/email/utils.py": "def formatdate(): return 1\n",
+            "other.py": "from email.utils import formatdate\n"
+            "def f(): return formatdate()\n",
+        },
+        "mail/email/utils.py",
+        "mail.email.utils::formatdate",
+    ),
+}
+
+
+@pytest.mark.parametrize("module", NESTED_STDLIB)
+def test_absolute_stdlib_import_is_not_a_nested_module(
+    monkeypatch, capsys, tmp_path: Path, module: str
+):
+    files, file, name = NESTED_STDLIB[module]
+    root = _write_files(tmp_path, files)
+    found = _callers_everywhere(monkeypatch, capsys, root, file, name)
+    assert found == dict.fromkeys(found, [])
+
+
+@pytest.mark.parametrize(
+    ("files", "file", "name", "caller"),
+    [
+        pytest.param(
+            {
+                "json.py": "def loads(s): return s\n",
+                "other.py": "import json\ndef f(s): return json.loads(s)\n",
+            },
+            "json.py",
+            "json::loads",
+            "other::f",
+            id="root-module",
+        ),
+        pytest.param(
+            {
+                "formats/json.py": "def loads(s): return s\n",
+                "formats/other.py": "import json\ndef f(s): return json.loads(s)\n",
+            },
+            "formats/json.py",
+            "formats.json::loads",
+            "formats.other::f",
+            id="script-directory",
+        ),
+        pytest.param(
+            {
+                "src/email/__init__.py": "",
+                "src/email/utils.py": "def formatdate(): return 1\n",
+                "src/app/main.py": "from email.utils import formatdate\n"
+                "def f(): return formatdate()\n",
+            },
+            "src/email/utils.py",
+            "src.email.utils::formatdate",
+            "src.app.main::f",
+            id="source-root-package",
+        ),
+    ],
+)
+def test_local_module_at_an_import_root_still_shadows_the_stdlib(
+    monkeypatch, capsys, tmp_path: Path, files, file, name, caller
+):
+    root = _write_files(tmp_path, files)
+    found = _callers_everywhere(monkeypatch, capsys, root, file, name)
+    assert found == dict.fromkeys(found, [caller])
+
+
+RENAMED_REEXPORT = {
+    "aaa.py": "def read(): return 1\n",
+    "pkg/core.py": "def load(): return 2\n",
+    "pkg/__init__.py": "from .core import load as read\n",
+    "use.py": "from pkg import read\ndef go(): return read()\n",
+}
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        RENAMED_REEXPORT["use.py"],
+        "from pkg import read as r\ndef go(): return r()\n",
+        "def go():\n    from pkg import read\n    return read()\n",
+    ],
+)
+@pytest.mark.parametrize("unrelated", [True, False])
+def test_renamed_reexport_beats_a_unique_unrelated_definition(
+    monkeypatch, capsys, tmp_path: Path, use: str, unrelated: bool
+):
+    files = RENAMED_REEXPORT | {"use.py": use}
+    if not unrelated:
+        del files["aaa.py"]
+    root = _write_files(tmp_path, files)
+    found = _callers_everywhere(monkeypatch, capsys, root, "use.py", "pkg.core::load")
+    # Adding or removing ``aaa::read`` does not move the caller.
+    assert found == dict.fromkeys(found, ["use::go"])
+    if unrelated:
+        found = _callers_everywhere(monkeypatch, capsys, root, "use.py", "aaa::read")
+        assert found == dict.fromkeys(found, [])
