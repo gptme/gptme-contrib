@@ -59,6 +59,42 @@ def _read(path: str) -> str:
         return ""
 
 
+def _has_proc(pid: int) -> bool:
+    return os.path.isdir(f"/proc/{pid}")
+
+
+def _ps(pid: int, field: str) -> str:
+    """One `ps` column for pid: the fallback where there is no /proc (macOS, BSD)."""
+    try:
+        out = subprocess.run(
+            ["ps", "-o", f"{field}=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if _has_proc(pid):
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _proc_ppid(pid: int) -> int | None:
     for line in _read(f"/proc/{pid}/status").splitlines():
         if line.startswith("PPid:"):
@@ -66,19 +102,49 @@ def _proc_ppid(pid: int) -> int | None:
                 return int(line.split()[1])
             except (IndexError, ValueError):
                 return None
-    return None
+    value = _ps(pid, "ppid")
+    return int(value) if value.isdigit() else None
 
 
 def _proc_cmdline(pid: int) -> list[str]:
     raw = _read(f"/proc/{pid}/cmdline")
-    return [a for a in raw.split("\0") if a]
+    if raw:
+        return [a for a in raw.split("\0") if a]
+    # ps joins argv with spaces, so an argument containing a space splits;
+    # good enough to classify the harness and to show the command.
+    return _ps(pid, "args").split()
+
+
+def _proc_tty(pid: int) -> bool | None:
+    """Does pid have a controlling terminal? None when it cannot be told."""
+    stat = _read(f"/proc/{pid}/stat")
+    if stat and ")" in stat:
+        try:
+            return int(stat.rsplit(")", 1)[1].split()[4]) != 0
+        except (IndexError, ValueError):
+            return None
+    tty = _ps(pid, "tty")
+    if not tty:
+        return None
+    return tty not in ("?", "??", "-")
+
+
+def _ps_start_time(pid: int) -> datetime | None:
+    lstart = " ".join(_ps(pid, "lstart").split())
+    if not lstart:
+        return None
+    try:
+        local = datetime.strptime(lstart, "%a %b %d %H:%M:%S %Y")
+    except ValueError:
+        return None
+    return local.astimezone(timezone.utc)
 
 
 def _proc_start_time(pid: int) -> datetime | None:
-    """Process start time from /proc/<pid>/stat + /proc/stat btime."""
+    """Process start time from /proc/<pid>/stat + /proc/stat btime, else `ps`."""
     stat = _read(f"/proc/{pid}/stat")
     if not stat or ")" not in stat:
-        return None
+        return _ps_start_time(pid)
     # Field 22 (1-based) is starttime, counted after the ")" of comm.
     fields = stat.rsplit(")", 1)[1].split()
     try:
@@ -112,7 +178,7 @@ def _classify_cmdline(argv: list[str]) -> str | None:
 def find_harness() -> Harness:
     h = Harness()
     env_pid = os.environ.get("CLAUDE_PID")
-    if env_pid and env_pid.isdigit() and os.path.exists(f"/proc/{env_pid}"):
+    if env_pid and env_pid.isdigit() and _pid_alive(int(env_pid)):
         h.name = "claude-code"
         h.pid = int(env_pid)
     else:

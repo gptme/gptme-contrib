@@ -943,3 +943,58 @@ def test_edit_inside_a_submodule_is_reported(repo: Path, tmp_path: Path, check):
     rep = _report(check, repo, since=None)
     check.check_dirty(rep)
     assert any("lib" in str(c.items) for c in rep.checks if c.name == "submodules")
+
+
+# --------------------------------------------------------------------------- #
+# No /proc (macOS, BSD): process lookups fall back to `ps`
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def no_proc(check, monkeypatch):
+    """Make every /proc read come back empty, as on a Mac."""
+    monkeypatch.setattr(check, "_read", lambda path: "")
+    monkeypatch.setattr(check, "_has_proc", lambda pid: False)
+    return check
+
+
+def test_without_proc_ppid_and_cmdline_come_from_ps(no_proc):
+    me = os.getpid()
+    assert no_proc._proc_ppid(me) == os.getppid()
+    assert any("python" in os.path.basename(a) for a in no_proc._proc_cmdline(me))
+
+
+def test_without_proc_start_time_comes_from_ps(no_proc):
+    started = no_proc._proc_start_time(os.getpid())
+    assert started is not None
+    assert started.tzinfo is not None
+    assert datetime.now(timezone.utc) - started < timedelta(days=1)
+
+
+def test_without_proc_claude_pid_is_still_found(no_proc, monkeypatch):
+    victim = subprocess.Popen(["sleep", "30"])
+    try:
+        monkeypatch.setenv("CLAUDE_PID", str(victim.pid))
+        h = no_proc.find_harness()
+        assert (h.name, h.pid) == ("claude-code", victim.pid)
+        assert "sleep" in h.cmdline
+        assert h.started_at is not None
+    finally:
+        victim.kill()
+        victim.wait()
+
+
+def test_without_proc_a_dead_claude_pid_is_not_trusted(no_proc, monkeypatch):
+    victim = subprocess.Popen(["true"])
+    victim.wait()
+    monkeypatch.setenv("CLAUDE_PID", str(victim.pid))
+    assert no_proc.find_harness().pid != victim.pid
+
+
+def test_without_proc_a_process_without_a_terminal_reads_as_such(no_proc):
+    victim = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        assert no_proc._proc_tty(victim.pid) is False
+    finally:
+        victim.kill()
+        victim.wait()

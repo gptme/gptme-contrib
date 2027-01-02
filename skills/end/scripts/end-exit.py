@@ -2,7 +2,7 @@
 """Exit the harness that is running this session (the `/end` skill's last step).
 
 Finds the interactive harness process (Claude Code, gptme, Codex) that owns
-this shell — via CLAUDE_PID or the /proc parent chain — and schedules a
+this shell — via CLAUDE_PID or the parent chain (/proc, or `ps` on macOS) — and schedules a
 SIGTERM to it from a detached helper, so the tool call that launched us
 returns cleanly before the process goes away.
 
@@ -44,14 +44,12 @@ def _load_check_module():
     return mod
 
 
-def _is_interactive(pid: int) -> bool:
+def _is_interactive(check, pid: int) -> bool:
     """Best-effort: does the harness own a terminal?"""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        tty_nr = int(stat.rsplit(")", 1)[1].split()[4])
-        return tty_nr != 0
-    except (OSError, ValueError, IndexError):
-        return True  # unknown → assume interactive (safer: don't silently skip)
+    tty = check._proc_tty(pid)
+    return (
+        True if tty is None else tty
+    )  # unknown → assume interactive (don't silently skip)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -84,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"end-exit: refusing to signal pid {pid}", file=sys.stderr)
         return 1
     cmd = " ".join(check._proc_cmdline(pid))[:160]
-    interactive = _is_interactive(pid)
+    interactive = _is_interactive(check, pid)
     print(f"harness: {h.name} pid={pid} interactive={interactive}")
     print(f"cmdline: {cmd}")
     if not interactive and not args.even_if_noninteractive:
