@@ -186,16 +186,6 @@ def file_text(repo: str, path: str, commit: str) -> str | None:
     return raw.decode("utf-8", "replace")
 
 
-def commit_at(repo: str, branch: str, when: str) -> str | None:
-    """The newest commit of the branch at that time; None when it had none."""
-    found = _gh(
-        f"repos/{repo}/commits?sha={quote(branch)}&until={when}&per_page=1",
-        "--jq",
-        ".[0].sha // empty",
-    )
-    return found.decode().strip() or None
-
-
 def pull_requests(repo: str, since: datetime) -> Iterator[dict[str, Any]]:
     """Pull requests touched since then, with the times they were drafts."""
     owner, name = repo.split("/")

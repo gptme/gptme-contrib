@@ -481,7 +481,7 @@ def missed_faults(
     ):
         if (row["run"], row["test"]) in alarms:
             continue
-        if row["left_out"] is None:
+        if row["left_out"] is None or row["left_out"] < 0:
             unknown.add(row["pr"])
         elif row["left_out"] and first.setdefault(row["test"], row["pr"]) == row["pr"]:
             missed[row["pr"]].append(row["test"])

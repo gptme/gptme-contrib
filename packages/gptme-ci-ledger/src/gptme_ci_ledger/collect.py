@@ -437,25 +437,25 @@ def test_key(test: str) -> str:
 
 #: A test file path from a log, which the pull request's code wrote.
 _TEST_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.(?:/|$))[\w./-]+\.py$")
+#: ``left_out`` of a test that wasn't in the code the PR's run tested: it reached master,
+#: or a pull request ahead in the queue, later. The selection had no part in that.
+NOT_THERE_YET = -1
 
 
 def _defines(text: str, test: str) -> bool:
     """Whether the file has the test's function. Inherited or generated tests don't
-    show, and stay unknown."""
+    show, so they count as not there."""
     name = test.split("::")[-1].split("[")[0]
     return bool(
         re.search(rf"^\s*(?:async\s+)?def\s+{re.escape(name)}\s*\(", text, re.M)
     )
 
 
-def _read_left_out(
-    db: sqlite3.Connection, repo: Repo, since: str, default_branch: str = "master"
-) -> None:
+def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
     """For each test that failed in the queue: had the pull request run it?
 
     Only pytest names in a log can be matched with those in a junit file. Failures of
-    other test runners stay unknown. So does a test the run didn't have yet: it came
-    from master, or a pull request ahead in the queue, after the run started.
+    other test runners stay unknown.
     """
     if not (repo.partial_on_pr and repo.junit_artifacts):
         return
@@ -473,42 +473,32 @@ def _read_left_out(
     def text(path: str, commit: str) -> str | None:
         return github.file_text(repo.name, path, commit)
 
-    @functools.cache
-    def master_at(when: str) -> str | None:
-        return github.commit_at(repo.name, default_branch, when)
-
-    def existed(test: str, green: sqlite3.Row) -> bool:
-        """Whether the test was in the code that the green run tested."""
+    def left_out(test: str, executed: set[str], commits: list[str]) -> int | None:
+        if test_key(test) in executed:
+            return 0
         path = test.split("::")[0]
         if not _TEST_PATH.match(path):
-            return False
+            return None
+        for commit in commits:
+            found = text(path, commit)
+            if found is not None and _defines(found, test):
+                return 1
+        return NOT_THERE_YET
 
-        def has(commit: str | None) -> bool:
-            found = text(path, commit) if commit else None
-            return found is not None and _defines(found, test)
-
-        if has(green["head_sha"]):
-            return True
-        # GitHub tests the branch merged into master as master was then.
-        return green["event"] == "pull_request" and has(master_at(green["created"]))
-
-    def read(queue_run: sqlite3.Row) -> dict[str, bool | None] | None:
+    def read(queue_run: sqlite3.Row) -> dict[str, int | None] | None:
         green = green_runs.get(queue_run["id"])
         if green is None:
             return None
-        times = github.run_test_times(repo.name, green["id"], repo.junit_artifacts)
+        run_id, commits = green
+        times = github.run_test_times(repo.name, run_id, repo.junit_artifacts)
         executed = {test_key(name) for name in times}
         if not executed:
             return None
         return {
-            test: False
-            if test_key(test) in executed
-            # Not run, and not there yet either, says nothing about the selection.
-            else (True if existed(test, green) else None)
-            for test in tests[queue_run["id"]]
+            test: left_out(test, executed, commits) for test in tests[queue_run["id"]]
         }
 
-    green_runs = {}
+    green_runs: dict[int, tuple[int, list[str]]] = {}
     tests = {}
     for row in failed:
         green = db.execute(
@@ -519,7 +509,19 @@ def _read_left_out(
             (repo.name, row["pr"], row["workflow"], row["created"]),
         ).fetchone()
         if green:
-            green_runs[row["id"]] = green
+            commits = [green["head_sha"]]
+            if green["event"] == "pull_request":
+                # GitHub tested the branch merged into master as master was then. A
+                # commit's date can't tell: the merge queue dates a commit when the PR
+                # enters it, not when master gets it.
+                master = db.execute(
+                    "SELECT head_sha FROM runs WHERE repo = ? AND stage = 'master' "
+                    "AND created <= ? ORDER BY created DESC LIMIT 1",
+                    (repo.name, green["created"]),
+                ).fetchone()
+                if master:
+                    commits.append(master["head_sha"])
+            green_runs[row["id"]] = (green["id"], commits)
         tests[row["id"]] = [
             failure["test"]
             for failure in db.execute(
@@ -531,10 +533,10 @@ def _read_left_out(
     for row, found in _each(failed, read):
         if found is None:
             continue
-        for test, left_out in found.items():
+        for test, value in found.items():
             db.execute(
                 "UPDATE failures SET left_out = ? WHERE repo = ? AND run = ? AND test = ?",
-                (left_out, repo.name, row["id"], test),
+                (value, repo.name, row["id"], test),
             )
 
 
@@ -656,7 +658,7 @@ def collect(
     db.commit()
     # Artifacts live a day in some repositories.
     recent = github.iso(now - timedelta(days=1))
-    _read_left_out(db, repo, recent, default_branch)
+    _read_left_out(db, repo, recent)
     db.commit()  # don't hold the write lock while reading the next part
     _read_test_times(db, repo, recent, most=20)
     db.commit()

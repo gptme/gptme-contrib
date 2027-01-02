@@ -703,39 +703,37 @@ def test_other_test_runners_stay_unknown(db, monkeypatch) -> None:
 
 
 def _newer_test(db, monkeypatch, event: str = "pull_request") -> None:
-    # The PR's green run tested sha1, which has test_old only.
+    # Master was at m1 when the PR's green run tested sha1; m2 came later.
+    add_run(db, 10, ago(hours=6), stage="master", event="push", head_sha="m1")
     add_run(db, 1, ago(hours=5), stage="pr", pr=4, event=event)
+    add_run(db, 11, ago(hours=4.5), stage="master", event="push", head_sha="m2")
     add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
     add_failure(db, 2, "tests/test_jobs.py::test_new")
     monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_jobs::x": 1})
-    monkeypatch.setattr(
-        github,
-        "commit_at",
-        lambda repo, branch, when: "m1"
-        if (branch, when) == ("main", ago(hours=5))
-        else None,
-    )
+
+
+NEW = collect.NOT_THERE_YET
 
 
 @pytest.mark.parametrize(
     ("event", "tree", "expected"),
     [
         # gptme/gptme#7754: the test reached master after the green run started.
-        ("pull_request", {}, None),
+        ("pull_request", {("tests/test_jobs.py", "m2"): "def test_new(): ..."}, NEW),
         # The test file itself is new since then.
-        ("pull_request", {("tests/test_jobs.py", "sha1"): "def x(): ..."}, None),
+        ("pull_request", {("tests/test_jobs.py", "sha1"): "def x(): ..."}, NEW),
         # The branch has it: the selection left it out.
         ("pull_request", {("tests/test_jobs.py", "sha1"): "def test_new(): ..."}, 1),
         ("push", {("tests/test_jobs.py", "sha1"): "async def test_new(x): ..."}, 1),
         # Master had it when the run started, and GitHub tested the merge with it.
         ("pull_request", {("tests/test_jobs.py", "m1"): "def test_new(): ..."}, 1),
         # A push run tested the branch alone: master's test wasn't in it.
-        ("push", {("tests/test_jobs.py", "m1"): "def test_new(): ..."}, None),
+        ("push", {("tests/test_jobs.py", "m1"): "def test_new(): ..."}, NEW),
         # Named in a comment or a longer name only.
         (
             "pull_request",
             {("tests/test_jobs.py", "m1"): "# test_new\ndef test_newer(): ..."},
-            None,
+            NEW,
         ),
     ],
 )
@@ -744,9 +742,10 @@ def test_a_test_newer_than_the_green_run_is_no_missed_fault(
 ) -> None:
     _newer_test(db, monkeypatch, event)
     reads = files(monkeypatch, tree)
-    collect._read_left_out(db, REPO, ago(days=1), "main")
+    collect._read_left_out(db, REPO, ago(days=1))
     assert db.execute("SELECT left_out FROM failures").fetchone()[0] == expected
     assert reads[0] == ("tests/test_jobs.py", "sha1")
+    assert ("tests/test_jobs.py", "m2") not in reads
     # Master is read only when the branch lacks the test and GitHub merged it in.
     branch_has_it = "def test_new(" in tree.get(("tests/test_jobs.py", "sha1"), "")
     looked_at_master = ("tests/test_jobs.py", "m1") in reads
@@ -754,8 +753,11 @@ def test_a_test_newer_than_the_green_run_is_no_missed_fault(
     measured = measure.missed_faults(db, REPO, set(), 100, ago(days=7))
     assert measured is not None
     assert (measured["prs"], measured["unknown"]) == (
-        ({4: ["tests/test_jobs.py::test_new"]}, 0) if expected else ({}, 1)
+        ({4: ["tests/test_jobs.py::test_new"]}, 0) if expected == 1 else ({}, 1)
     )
+    # Settled: the next pass neither downloads the artifacts nor reads files again.
+    monkeypatch.setattr(github, "run_test_times", lambda *_: pytest.fail("read again"))
+    collect._read_left_out(db, REPO, ago(days=1))
 
 
 def test_each_file_is_read_once_per_commit(db, monkeypatch) -> None:
@@ -772,9 +774,9 @@ def test_each_file_is_read_once_per_commit(db, monkeypatch) -> None:
     rows = db.execute("SELECT run, test, left_out FROM failures ORDER BY run, test")
     assert [tuple(row) for row in rows] == [
         (2, "tests/test_a.py::TestA::test_x[1]", 1),
-        (2, "tests/test_a.py::test_y", None),
+        (2, "tests/test_a.py::test_y", NEW),
         (3, "tests/test_a.py::TestA::test_x[1]", 1),
-        (3, "tests/test_a.py::test_y", None),
+        (3, "tests/test_a.py::test_y", NEW),
     ]
     assert reads == [("tests/test_a.py", "sha1")]
 
@@ -831,7 +833,8 @@ def test_a_failed_read_of_the_commit_leaves_the_failure_for_the_next_pass(
         )
 
     monkeypatch.setattr(github, "file_text", gone)
-    collect._read_left_out(db, REPO, ago(days=1), "main")
+    collect._read_left_out(db, REPO, ago(days=1))
+    # Not NOT_THERE_YET: the next pass tries again.
     assert db.execute("SELECT left_out FROM failures").fetchone()[0] is None
 
 
