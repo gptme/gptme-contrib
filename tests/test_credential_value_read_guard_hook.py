@@ -991,6 +991,40 @@ def test_a_pipe_inside_an_unquoted_substitution_is_checked(tmp_path: Path) -> No
     assert decision("echo $(cat README)", tmp_path) is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo $(true | bash -c 'cat .env')",
+        "$(true | bash -c 'cat .env')",
+        "echo `true | bash -c 'cat .env'`",
+        'echo $(true; sh -c "cat .env")',
+        "echo $(true | bash -c 'grep TOKEN .env')",
+        "echo $(true; F=.env; cat $F)",
+        "echo $(true; export F=.env; cat $F)",
+        "echo $(true; for f in .e*; do cat $f; done)",
+        "echo $(true | printenv)",
+        "echo $(true; declare -x)",
+        "echo $(true | export -p)",
+        "echo $(echo $(true | bash -c 'cat .env'))",
+    ],
+)
+def test_a_separator_inside_a_substitution_still_gets_the_full_checks(
+    command: str, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    assert decision(command, tmp_path)
+
+
+def test_a_substitution_body_judged_alone_keeps_the_outer_exemptions(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "README").write_text("hello\n")
+    assert decision("echo $(true | bash -c 'cat README')", tmp_path) is None
+    assert decision("echo $(true; F=README; cat $F)", tmp_path) is None
+    assert decision("echo $(true | bash -c 'cat .env') | cut -d= -f1", tmp_path) is None
+
+
 def test_a_later_name_cut_does_not_hide_a_value_cut_inside_a_substitution(
     tmp_path: Path,
 ) -> None:

@@ -1666,26 +1666,30 @@ def _substitution_extracts_values(stage: str, heredocs: tuple[str, ...] = ()) ->
     return any(_extracts_values(body) for body in bodies)
 
 
-def _printed_substitution_values(
-    stage: str, cwd: str, level: int = 0, heredocs: tuple[str, ...] = ()
-) -> bool:
-    if level >= 32:
-        return False
-    stage = _without_captures(stage)
+def _is_presence_test(stage: str) -> bool:
     # A quoted unary presence test consumes its argument without printing it.
     # Keep this narrow: unquoted/malformed tests can print argument diagnostics,
     # and explicit output destinations inside a substitution still need checking.
     presence_arg = r'-[nz]\s+"[^"\\]*"'
     keyword = r"(?:(?:if|elif|while|until|then|do|else|!)\s+)*"
     plain = keyword + r"(?:(?:builtin|command)\s+)*"
-    if not re.search(r">|/dev/", stage) and any(
+    return not re.search(r">|/dev/", stage) and any(
         re.fullmatch(pattern, stage.strip(), re.DOTALL)
         for pattern in (
             rf"{plain}test\s+{presence_arg}",
             rf"{plain}\[\s+{presence_arg}\s+\]",
             rf"{keyword}\[\[\s+{presence_arg}\s+\]\]",
         )
-    ):
+    )
+
+
+def _printed_substitution_values(
+    stage: str, cwd: str, level: int = 0, heredocs: tuple[str, ...] = ()
+) -> bool:
+    if level >= 32:
+        return False
+    stage = _without_captures(stage)
+    if _is_presence_test(stage):
         return False
     # Substitutions run before the outer command, regardless of its name.
     # Assignment captures have already been removed above.
@@ -1813,6 +1817,30 @@ def _shell_refusal(
     return None
 
 
+_MAX_SUBSTITUTION_LEVELS = 16
+
+
+def _substitution_refusal(
+    stage: str, heredocs: tuple[str, ...], cwds: Iterable[str], level: int
+) -> str | None:
+    """Judge each substitution body as a command of its own.
+
+    The body's output becomes the outer command's arguments, so a shell, an
+    environment dump or a variable-held path inside it counts as much as one
+    written at the top level.
+    """
+    if level >= _MAX_SUBSTITUTION_LEVELS or _is_presence_test(stage):
+        return None
+    for body in [
+        *_substitution_bodies(stage),
+        *(b for text in heredocs for b in _substitution_bodies(text, True)),
+    ]:
+        for cwd in cwds:
+            if reason := evaluate(body, cwd, _level=level + 1):
+                return reason
+    return None
+
+
 def evaluate(command: str, cwd: str | None = None, *, _level: int = 0) -> str | None:
     """Return a refusal reason, without executing the inspected command."""
     if not _level:
@@ -1868,6 +1896,15 @@ def evaluate(command: str, cwd: str | None = None, *, _level: int = 0) -> str | 
             for i, stage in enumerate(stages)
         ):
             return READ_REASON
+        for i, stage in enumerate(stages):
+            if (
+                reason := _substitution_refusal(
+                    stage, heredocs[i], possible_cwds, _level
+                )
+            ) and not _names_only_after(
+                stages, i, _substitution_extracts_values(stage, heredocs[i])
+            ):
+                return reason
         if any(
             _prints_credential_values(segment, possible) for possible in possible_cwds
         ):
