@@ -1901,8 +1901,13 @@ def evaluate(command: str, cwd: str | None = None, *, _level: int = 0) -> str | 
                 reason := _substitution_refusal(
                     stage, heredocs[i], possible_cwds, _level
                 )
-            ) and not _names_only_after(
-                stages, i, _substitution_extracts_values(stage, heredocs[i])
+            ) and (
+                # Only stdout reaches the outer pipe: a body that copies to
+                # stderr (`>&2`, `&>`) shows its text whatever follows.
+                re.search(r">&|&>", stage)
+                or not _names_only_after(
+                    stages, i, _substitution_extracts_values(stage, heredocs[i])
+                )
             ):
                 return reason
         if any(

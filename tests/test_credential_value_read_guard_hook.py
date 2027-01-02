@@ -1015,6 +1015,14 @@ def test_a_separator_inside_a_substitution_still_gets_the_full_checks(
     assert decision(command, tmp_path)
 
 
+def test_stderr_from_a_substitution_body_is_not_reduced_by_the_outer_pipe(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    assert decision("echo $(true; cat .env >&2) | wc -l", tmp_path)
+    assert decision("echo $(true; cat .env) | cut -d= -f1", tmp_path) is None
+
+
 def test_a_substitution_body_judged_alone_keeps_the_outer_exemptions(
     tmp_path: Path,
 ) -> None:
