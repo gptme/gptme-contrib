@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import sqlite3
+import sys
 import threading
 import time
 import urllib.error
@@ -50,9 +51,9 @@ def _effective_cpu_count(max_threads: int = 4) -> int:
                 quota_cpus = max(1, math.ceil(quota_us / period_us))
         except OSError:
             pass
-    try:
+    if sys.platform == "linux":
         avail = len(os.sched_getaffinity(0))
-    except AttributeError:
+    else:
         avail = os.cpu_count() or 1
     effective = min(avail, quota_cpus) if quota_cpus is not None else avail
     return max(1, min(max_threads, effective))

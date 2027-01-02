@@ -36,7 +36,6 @@ from gptodo.utils import (
     advance_wait,
     count_subtasks,
     find_repo_root,
-    is_valid_recur_value,
     load_tasks,
     normalize_state,
     parse_wait,
@@ -369,8 +368,7 @@ def transform_post(
     """Pure edit lifecycle, including body changes and effective recurrence state.
 
     Same-state terminal reassertions do not invent completion timestamps. Explicit
-    completed overrides win. Cron remains terminal with scheduler fields intact.
-    Recurrence uses the legacy advance_wait algorithm and a single atomic write.
+    completed overrides win. Recurrence uses advance_wait and a single atomic write.
     """
     now = now or datetime.now(timezone.utc)
     post = copy.deepcopy(prior)
@@ -576,31 +574,15 @@ def transform_post(
     # permanent traceability.
     # cancelled is terminal regardless of recur. A done task only escapes the
     # terminal path when the recurrence reset below actually fires, and that
-    # reset is gated on resets_on_done() — so gate the *completed stamp*
-    # on the same parse rather than on the truthiness of recur:. Values the
-    # parser rejects (malformed strings, and cron expressions, which are
-    # documented-valid but not yet computed) leave the task sitting in done, so
-    # they are terminal in practice and must be stamped like any other.
-    #
-    # Stale-field cleanup is deliberately gated *differently*, on
-    # is_valid_recur_value() rather than parse_recur_interval(). A cron recur:
-    # is a documented-valid recurrence that gptodo simply cannot compute yet —
-    # the next-fire date lives in wait: and is maintained by whatever external
-    # scheduler owns the cron. Stripping wait:/next_action: there destroys that
-    # external state irrecoverably, so cron tasks keep their scheduling fields
-    # even though they are stamped and left in done. Genuinely malformed recur:
-    # values are not a recurrence at all, so they are cleaned like any terminal
-    # task.
+    # reset is gated on resets_on_done(), so gate this on the same predicate. A
+    # malformed recur: leaves the task sitting in done: it is not a recurrence, so
+    # the task is stamped and cleaned like any other.
     recur = post.metadata.get("recur")
     _will_recur = post.metadata.get("state") == "done" and resets_on_done(recur)
-    _recur_is_valid = recur is not None and is_valid_recur_value(str(recur))
     _is_terminal_nonrecurring = post.metadata.get("state") == "cancelled" or (
         post.metadata.get("state") == "done" and not _will_recur
     )
-    _should_strip_stale_fields = post.metadata.get("state") == "cancelled" or (
-        post.metadata.get("state") == "done" and not _recur_is_valid
-    )
-    if _should_strip_stale_fields:
+    if _is_terminal_nonrecurring:
         _stale_fields = (
             "next_action",
             "waiting_for",
@@ -691,7 +673,10 @@ def transform_post(
     if any(op == "set" and field == "state" and value == "done" for op, field, value in changes):
         recur = post.metadata.get("recur")
         if post.metadata.get("state") == "done" and resets_on_done(recur):
-            next_wait = advance_wait(parse_wait(post.metadata.get("wait")), str(recur), now=now)
+            try:
+                next_wait = advance_wait(parse_wait(post.metadata.get("wait")), str(recur), now=now)
+            except (ImportError, ValueError, OverflowError) as exc:  # no cronsim or no such date
+                raise TransitionError(f"cannot compute the next date of recur {recur!r}: {exc}")
             wait_iso = next_wait.isoformat()
             post.metadata.update(
                 state="waiting",

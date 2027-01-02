@@ -1,6 +1,10 @@
 """Tests for wait: and recur: scheduling fields."""
 
 import json
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -81,7 +85,7 @@ def test_parse_recur_monthly() -> None:
 
 
 def test_parse_recur_cron_returns_none() -> None:
-    # cron expressions are accepted but not yet computed to a timedelta
+    # a schedule has no fixed length
     assert parse_recur_interval("0 9 * * 1") is None
 
 
@@ -114,6 +118,183 @@ def test_advance_wait_from_past_date() -> None:
 def test_advance_wait_from_none() -> None:
     result = advance_wait(None, "7d")
     assert result == date.today() + timedelta(days=7)
+
+
+@pytest.mark.parametrize(
+    ("recur", "wait", "closed", "expected"),
+    [
+        # Closed late: the day stays put.
+        ("yearly 12-27", date(2026, 12, 27), date(2027, 1, 9), date(2027, 12, 27)),
+        ("monthly 5", date(2026, 12, 5), date(2026, 12, 20), date(2027, 1, 5)),
+        ("weekly mon", date(2027, 1, 4), date(2027, 1, 7), date(2027, 1, 11)),
+        # Snoozed by moving wait: the next cycle is back on the rule's day.
+        ("yearly 12-27", date(2027, 1, 3), date(2027, 1, 9), date(2027, 12, 27)),
+        ("weekly mon", date(2027, 1, 6), date(2027, 1, 6), date(2027, 1, 11)),
+        # Closed on the day, and closed early: never the same cycle again.
+        ("yearly 12-27", date(2026, 12, 27), date(2026, 12, 27), date(2027, 12, 27)),
+        ("monthly 5", date(2027, 1, 5), date(2027, 1, 2), date(2027, 2, 5)),
+        # Missed cycles are skipped, including one that falls on the closing day.
+        ("weekly mon", date(2027, 1, 4), date(2027, 1, 25), date(2027, 2, 1)),
+        ("monthly last", date(2027, 1, 31), date(2027, 1, 31), date(2027, 2, 28)),
+        ("monthly last", date(2027, 2, 28), date(2027, 3, 2), date(2027, 3, 31)),
+        ("yearly 12-27", None, date(2027, 1, 9), date(2027, 12, 27)),
+        # Cron: quarterly, weekdays, twice a month.
+        ("0 0 1 */3 *", date(2027, 1, 1), date(2027, 1, 20), date(2027, 4, 1)),
+        ("0 0 * * 1-5", date(2027, 1, 8), date(2027, 1, 8), date(2027, 1, 11)),
+        ("0 0 1,15 * *", date(2027, 1, 1), date(2027, 1, 3), date(2027, 1, 15)),
+        ("00 00 * * 1", date(2027, 1, 4), date(2027, 1, 7), date(2027, 1, 11)),
+        # Without a day, a word still counts from completion.
+        ("weekly", date(2027, 1, 4), date(2027, 1, 7), date(2027, 1, 14)),
+        ("monthly", date(2026, 12, 5), date(2026, 12, 20), date(2027, 1, 19)),
+    ],
+)
+def test_advance_wait_fixed_days(
+    recur: str, wait: date | None, closed: date, expected: date
+) -> None:
+    now = datetime(closed.year, closed.month, closed.day, 12)
+    assert advance_wait(wait, recur, now=now) == expected
+
+
+@pytest.fixture
+def stockholm(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    if not hasattr(time, "tzset"):
+        pytest.skip("requires time.tzset")
+    with monkeypatch.context() as m:
+        m.setenv("TZ", "Europe/Stockholm")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+@pytest.mark.parametrize(
+    ("recur", "wait", "now", "expected"),
+    [
+        # The rule is in local time, whatever offset wait and now carry.
+        (
+            "0 9 * * 1",
+            "2027-01-04T08:00:00+00:00",
+            "2027-01-04T10:00:00+00:00",
+            "2027-01-11T09:00:00+01:00",
+        ),
+        # Across the change to summer time, 09:00 stays 09:00.
+        (
+            "0 9 1 * *",
+            "2027-03-01T09:00:00+01:00",
+            "2027-03-02T09:00:00+00:00",
+            "2027-04-01T09:00:00+02:00",
+        ),
+        # A plain date in wait is that whole day, so 09:00 on it is the same cycle.
+        ("0 9 * * 1", "2027-01-04", "2027-01-03T12:00:00+01:00", "2027-01-11T09:00:00+01:00"),
+        ("0 9 * * 1", "2027-01-04", "2027-01-04T08:00:00+01:00", "2027-01-11T09:00:00+01:00"),
+        # A rule with more times that day keeps them after its midnight cycle.
+        (
+            "0 */6 * * *",
+            "2027-01-04T18:00:00+01:00",
+            "2027-01-04T20:00:00+01:00",
+            "2027-01-05T00:00:00+01:00",
+        ),
+        (
+            "0 */6 * * *",
+            "2027-01-05T00:00:00+01:00",
+            "2027-01-05T01:00:00+01:00",
+            "2027-01-05T06:00:00+01:00",
+        ),
+        # Later the same day counts as the next time the rule fires.
+        (
+            "0 9,17 * * *",
+            "2027-01-04T09:00:00+01:00",
+            "2027-01-04T10:00:00+01:00",
+            "2027-01-04T17:00:00+01:00",
+        ),
+        # 23:30 UTC on Sunday is already Monday in Stockholm.
+        ("weekly mon", "2026-12-28T00:00:00+01:00", "2027-01-03T23:30:00+00:00", "2027-01-11"),
+    ],
+)
+def test_advance_wait_schedule_uses_local_time(
+    stockholm: None, recur: str, wait: str, now: str, expected: str
+) -> None:
+    parse = datetime.fromisoformat if "T" in wait else date.fromisoformat
+    result = advance_wait(parse(wait), recur, now=datetime.fromisoformat(now))
+    assert result.isoformat() == expected
+
+
+@pytest.mark.parametrize(
+    "recur",
+    ["weekly mon", "Weekly MON", "monthly 1", "monthly 28", "monthly last", "yearly 2-28"]
+    + ["0 0 27 12 *", "0 0 L * *", "0 0 * * MON#1", "*/30 * * * *", "0 0 9 * * 1"],
+)
+def test_valid_schedules(recur: str) -> None:
+    assert is_valid_recur_value(recur)
+
+
+@pytest.mark.parametrize(
+    "recur",
+    ["yearly", "weekly monday", "monthly 0", "monthly 29", "monthly 31", "yearly 02-29"]
+    + ["yearly 13-01", "yearly 27/12", "weekly 1", "0 0 31 2 *", "61 * * * *"]
+    + ["a b c d e", "0 0 27 12 * 2027", "0 0 27 12", "", "999999d", "9999999999h"],
+)
+def test_rules_gptodo_cannot_compute_are_refused(recur: str) -> None:
+    assert not is_valid_recur_value(recur)
+
+
+def test_cronsim_is_only_needed_to_close_a_task_with_a_schedule(tmp_path: Path) -> None:
+    """Hooks run gptodo from source with their own package lists (validate_task_frontmatter.py)."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    rules = {"a": "7d", "b": "yearly 12-27", "c": "'0 9 * * 1'", "d": "every monday at nine am"}
+    for name, recur in rules.items():
+        write_task(tasks_dir, name, state="active", created="2026-01-01", recur=recur)
+
+    def run(code: str) -> subprocess.CompletedProcess[str]:
+        code = "import sys; sys.modules['cronsim'] = None\n" + code
+        return subprocess.run(
+            [sys.executable, "-c", code, str(tasks_dir)], capture_output=True, text=True
+        )
+
+    load = run(
+        "from pathlib import Path\n"
+        "from gptodo.utils import load_tasks\n"
+        "print([t.name for t in load_tasks(Path(sys.argv[1])) if t.issues])\n"
+    )
+    assert (load.returncode, load.stdout.strip()) == (0, "['d']"), load.stderr
+
+    before = (tasks_dir / "c.md").read_text()
+    for change in ("['state', 'done']", "['recur', '61 * * * *']"):
+        edit = run(
+            "from gptodo.cli import cli\n"
+            f"cli(['--tasks-dir', sys.argv[1], 'edit', 'c', '--set', *{change}])\n"
+        )
+        assert edit.returncode == 1, change
+        assert "Traceback" not in edit.stderr
+        assert "cronsim" in edit.stdout + edit.stderr
+        assert (tasks_dir / "c.md").read_text() == before
+
+
+@pytest.mark.parametrize("recur", ["7d", "weekly mon"])
+def test_closing_a_task_parked_at_the_last_date_is_refused(
+    tmp_path: Path, monkeypatch, recur: str
+) -> None:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    write_task(
+        tasks_dir, "parked", state="active", created="2026-01-01", recur=recur, wait="9999-12-31"
+    )
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, ["edit", "parked", "--set", "state", "done"])
+    assert result.exit_code == 1
+    assert "cannot compute the next date" in result.output
+    assert load_tasks(tasks_dir)[0].metadata["state"] == "active"
+
+
+def test_edit_refuses_a_rule_it_cannot_compute(tmp_path: Path, monkeypatch) -> None:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    write_task(tasks_dir, "review", state="todo", created="2026-01-01")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, ["edit", "review", "--set", "recur", "monthly 31"])
+    assert result.exit_code != 0
+    assert "monthly last" in result.output
+    assert "recur" not in load_tasks(tasks_dir)[0].metadata
 
 
 def test_advance_wait_sub_24h_returns_datetime() -> None:
@@ -434,7 +615,7 @@ def test_load_tasks_allows_cron_recur_without_validation_issue(tmp_path: Path) -
     )
 
     task = next(t for t in load_tasks(tasks_dir) if t.name == "cron-review")
-    assert not any("recur must be a valid interval" in issue for issue in task.issues)
+    assert not any("invalid recur" in issue for issue in task.issues)
 
 
 def test_load_tasks_rejects_invalid_recur_with_issue(tmp_path: Path) -> None:
@@ -449,7 +630,7 @@ def test_load_tasks_rejects_invalid_recur_with_issue(tmp_path: Path) -> None:
     )
 
     task = next(t for t in load_tasks(tasks_dir) if t.name == "bad-recur")
-    assert any("recur must be a valid interval" in issue for issue in task.issues)
+    assert any("invalid recur" in issue for issue in task.issues)
 
 
 def test_edit_set_recur_accepts_cron_expression(

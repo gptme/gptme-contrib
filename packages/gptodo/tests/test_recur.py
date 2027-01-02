@@ -438,10 +438,10 @@ class TestRecurResetUnticksChecklist:
         assert result.exit_code == 0, result.output
         assert "- [x] did it" in frontmatter.load(path).content
 
-    def test_cron_recur_keeps_ticks(self, workspace: Path):
-        path = write_task(workspace, "cron-task", state="active", recur='"0 9 * * 1"')
+    def test_malformed_recur_keeps_ticks(self, workspace: Path):
+        path = write_task(workspace, "odd-task", state="active", recur="sometimes")
         path.write_text(path.read_text() + "\n\n- [x] did it\n")
-        result = CliRunner().invoke(cli, ["edit", "cron-task", "--set", "state", "done"])
+        result = CliRunner().invoke(cli, ["edit", "odd-task", "--set", "state", "done"])
         assert result.exit_code == 0, result.output
         post = frontmatter.load(path)
         assert post.metadata["state"] == "done"

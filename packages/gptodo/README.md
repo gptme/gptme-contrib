@@ -194,11 +194,16 @@ Behaviour attached to particular fields:
     - type: pr_merged        # also: pr_ci, comment (with `pattern:`), time
       ref: "owner/repo#123"
   ```
-- **Recurring tasks.** With `recur: 7d`, `24h`, `weekly` or `monthly` set, marking the task
-  `done` re-parks it as `waiting` with the next `wait:` date instead of closing it.
+- **Recurring tasks.** With `recur:` set, marking the task `done` re-parks it as `waiting`
+  with the next `wait:` date instead of closing it. There are two kinds of rule:
+  - **Counted from the day you finish:** `7d`, `24h`, and `weekly` and `monthly` for 7 and
+    30 days.
+  - **On fixed days, however late you finish or snooze:** `weekly mon`, `monthly 5`,
+    `monthly last`, `yearly 12-27`, or a cron expression such as `0 0 1 */3 *` (quarterly), in
+    local time. `monthly` takes a day from 1 to 28. Missed cycles are skipped.
+
   Completed checklist items reopen for the next cycle; fenced examples and documented
-  skips remain intact. Cycle-specific skip decisions must be revisited manually. Cron
-  expressions are accepted but not evaluated, so such a task closes normally.
+  skips remain intact. Cycle-specific skip decisions must be revisited manually.
 - **Auto-unblock.** Marking a task `done` or `cancelled` updates the tasks that depend on
   it. If the `HOOK_TASK_DONE` environment variable names an executable, it is run as
   `$HOOK_TASK_DONE <task-id> <task-name> <repo-root>` for every task marked `done`, not

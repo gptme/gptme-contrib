@@ -219,14 +219,14 @@ def test_recurring_task_skips_need_no_follow_up(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
 
 
-def test_cron_recurring_task_skips_need_follow_up(tmp_path, monkeypatch):
-    # A cron recur stays in done (no reset), so an unowned skip is dropped work
+def test_malformed_recurring_task_skips_need_follow_up(tmp_path, monkeypatch):
+    # A malformed recur stays in done (no reset), so an unowned skip is dropped work
     # and the gate applies (gptme-contrib#3072).
     (path,) = make_tasks(
         tmp_path,
         monkeypatch,
         {"task": "- [x] a\n- [-] b (not needed this cycle)"},
-        extra="recur: '0 9 * * 1'\n",
+        extra="recur: sometimes\n",
     )
     before = path.read_bytes()
     result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])

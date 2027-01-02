@@ -43,6 +43,7 @@ repos:
       tomli,
       "websockets>=12.0",
       types-pyaudio,
+      "cronsim>=2.7",
     ]
     args: [--config-file=mypy.ini, --explicit-package-bases]
     types: [python]
