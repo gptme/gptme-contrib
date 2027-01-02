@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -943,3 +944,108 @@ def test_edit_inside_a_submodule_is_reported(repo: Path, tmp_path: Path, check):
     rep = _report(check, repo, since=None)
     check.check_dirty(rep)
     assert any("lib" in str(c.items) for c in rep.checks if c.name == "submodules")
+
+
+# --------------------------------------------------------------------------- #
+# No /proc (macOS, BSD): process lookups fall back to `ps`
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def no_proc(check, monkeypatch):
+    """Make every /proc read come back empty, as on a Mac (needs a real `ps`)."""
+    if shutil.which("ps") is None:
+        pytest.skip("no ps on this host")
+    monkeypatch.setattr(check, "_read", lambda path: "")
+    monkeypatch.setattr(check, "_has_proc", lambda pid: False)
+    return check
+
+
+def test_without_proc_ppid_and_cmdline_come_from_ps(no_proc):
+    me = os.getpid()
+    assert no_proc._proc_ppid(me) == os.getppid()
+    assert any("python" in os.path.basename(a) for a in no_proc._proc_cmdline(me))
+
+
+def test_without_proc_start_time_comes_from_ps(no_proc):
+    started = no_proc._proc_start_time(os.getpid())
+    assert started is not None
+    assert started.tzinfo is not None
+    assert datetime.now(timezone.utc) - started < timedelta(days=1)
+
+
+def test_without_proc_claude_pid_is_still_found(no_proc, monkeypatch):
+    victim = subprocess.Popen(["sleep", "30"])
+    try:
+        monkeypatch.setenv("CLAUDE_PID", str(victim.pid))
+        h = no_proc.find_harness()
+        assert (h.name, h.pid) == ("claude-code", victim.pid)
+        assert "sleep" in h.cmdline
+        assert h.started_at is not None
+    finally:
+        victim.kill()
+        victim.wait()
+
+
+def test_without_proc_a_dead_claude_pid_is_not_trusted(no_proc, monkeypatch):
+    victim = subprocess.Popen(["true"])
+    victim.wait()
+    monkeypatch.setenv("CLAUDE_PID", str(victim.pid))
+    assert no_proc.find_harness().pid != victim.pid
+
+
+def test_without_proc_a_process_without_a_terminal_reads_as_such(no_proc):
+    victim = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        assert no_proc._proc_tty(victim.pid) is False
+    finally:
+        victim.kill()
+        victim.wait()
+
+
+def test_without_proc_a_path_with_a_space_still_classifies(
+    check, monkeypatch, tmp_path: Path
+):
+    home = tmp_path / "Jane Doe" / ".local" / "bin"
+    home.mkdir(parents=True)
+    (home / "gptme").write_text("", encoding="utf-8")
+    monkeypatch.setattr(check, "_read", lambda path: "")
+    monkeypatch.setattr(
+        check, "_ps", lambda pid, field: f"/usr/bin/python3 {home}/gptme -n 'two words'"
+    )
+    argv = check._proc_cmdline(4242)
+    assert argv[:3] == ["/usr/bin/python3", f"{home}/gptme", "-n"]
+    assert check._classify_cmdline(argv) == "gptme"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("05:07", timedelta(minutes=5, seconds=7)),
+        ("  01:02:03", timedelta(hours=1, minutes=2, seconds=3)),
+        ("3-04:05:06", timedelta(days=3, hours=4, minutes=5, seconds=6)),
+        ("", None),
+        ("x-01:02", None),
+        ("1:2:3:4", None),
+    ],
+)
+def test_ps_elapsed_time_parses(check, value, expected):
+    assert check._parse_etime(value) == expected
+
+
+def test_a_claude_pid_out_of_range_falls_back_to_the_parent_walk(no_proc, monkeypatch):
+    monkeypatch.setenv("CLAUDE_PID", "99999999999")
+    assert no_proc.find_harness().pid != 99999999999
+
+
+def test_ps_output_is_not_cut_at_the_terminal_width(no_proc, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "80")
+    long_arg = "x" * 300
+    victim = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", long_arg]
+    )
+    try:
+        assert long_arg in no_proc._proc_cmdline(victim.pid)
+    finally:
+        victim.kill()
+        victim.wait()
