@@ -905,7 +905,12 @@ def _default_records(*roots: Path | None) -> Path:
                 return primary
             if with_archives is None and _record_archive(primary) is not None:
                 with_archives = primary
-            parent = _run(["git", "rev-parse", "--show-superproject-working-tree"], cwd=root)
+            try:
+                parent = _run(["git", "rev-parse", "--show-superproject-working-tree"], cwd=root)
+            except subprocess.CalledProcessError:
+                # Git before 2.21 has no such option, or refuses this root: the
+                # walk stops here as if there were no superproject.
+                parent = ""
             root = Path(parent) if parent else None
         if with_archives is not None:
             return with_archives
@@ -981,7 +986,9 @@ def _commits_for_file(
             raise ValueError(f"{path} was deleted, so it has no line {line}; drop --line")
         if commits:
             return abs_path, root, commits
-    if in_repo[0][0].exists():
+    # A dangling link or a link loop is on disk too, though exists() says no.
+    first = in_repo[0][0]
+    if first.exists() or first.is_symlink():
         raise ValueError(f"{path} has no commits yet")
     raise ValueError(f"{path} does not exist and no commit ever touched it")
 

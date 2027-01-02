@@ -1328,3 +1328,33 @@ def test_blame_tracked_symlink_loop_names_its_own_history(brain: Path, monkeypat
     monkeypatch.chdir(brain)
     result = blame("loop")
     assert [a.subject for a in result.attributions] == ["chore: add loop"]
+
+
+def test_blame_survives_a_failed_superproject_query(brain: Path, monkeypatch):
+    """A git that rejects ``--show-superproject-working-tree`` means "no superproject".
+
+    Git before 2.21 has no such option. The walk stops at the repo root and the
+    rotated records there are still read, instead of a CalledProcessError traceback.
+    """
+    real_run = subprocess.run
+
+    def _old_git(args, **kwargs):
+        if "--show-superproject-working-tree" in args:
+            raise subprocess.CalledProcessError(129, args, stderr="error: unknown option")
+        return real_run(args, **kwargs)
+
+    _rotate_records_to_archive(brain)
+    monkeypatch.setattr(subprocess, "run", _old_git)
+    monkeypatch.chdir(brain)
+    result = blame("scripts/run.py")
+    assert [a.session_id for a in result.attributions] == ["sess-run"]
+    assert result.attributions[0].category == "code"
+
+
+@pytest.mark.parametrize("target", ["nowhere", "link"], ids=["dangling", "loop"])
+def test_blame_untracked_symlink_has_no_commits_yet(brain: Path, monkeypatch, target: str):
+    """An untracked symlink exists on disk even when ``exists()`` can't follow it."""
+    (brain / "link").symlink_to(target)
+    monkeypatch.chdir(brain)
+    with pytest.raises(ValueError, match="link has no commits yet"):
+        blame("link")
