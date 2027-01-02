@@ -67,7 +67,7 @@ def _ps(pid: int, field: str) -> str:
     """One `ps` column for pid: the fallback where there is no /proc (macOS, BSD)."""
     try:
         out = subprocess.run(
-            ["ps", "-o", f"{field}=", "-p", str(pid)],
+            ["ps", "-ww", "-o", f"{field}=", "-p", str(pid)],
             capture_output=True,
             text=True,
             check=False,
@@ -90,7 +90,7 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
     return True
 

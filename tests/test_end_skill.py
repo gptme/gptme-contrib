@@ -1031,3 +1031,21 @@ def test_without_proc_a_path_with_a_space_still_classifies(
 )
 def test_ps_elapsed_time_parses(check, value, expected):
     assert check._parse_etime(value) == expected
+
+
+def test_a_claude_pid_out_of_range_falls_back_to_the_parent_walk(no_proc, monkeypatch):
+    monkeypatch.setenv("CLAUDE_PID", "99999999999")
+    assert no_proc.find_harness().pid != 99999999999
+
+
+def test_ps_output_is_not_cut_at_the_terminal_width(no_proc, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "80")
+    long_arg = "x" * 300
+    victim = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", long_arg]
+    )
+    try:
+        assert long_arg in no_proc._proc_cmdline(victim.pid)
+    finally:
+        victim.kill()
+        victim.wait()
