@@ -11,7 +11,7 @@ This module provides a thin wrapper over scikit-learn's
 ranking, with a relevance floor and path exclusion so it can slot into the same
 query surface as the dense :class:`~gptme_rag.indexing.indexer.Indexer`.
 
-scikit-learn is an optional dependency (``pip install gptme-rag[lexical]``)
+scikit-learn is an optional dependency (the ``lexical`` extra)
 so dense-only users do not pay its install cost.  Building or querying an index
 without scikit-learn installed raises :class:`LexicalDependencyMissing`.
 """
@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ._install import install_hint
 from .indexing.document import Document
 from .memory_type import SUPPORTED_MEMORY_TYPES, weighted_similarity
 
@@ -181,7 +182,7 @@ class TfidfIndex:
         except ImportError as exc:
             raise LexicalDependencyMissing(
                 "scikit-learn is required for lexical retrieval; "
-                "install it with `pip install gptme-rag[lexical]`"
+                f"install it with: {install_hint('full,lexical')}"
             ) from exc
 
         return TfidfVectorizer(
@@ -225,7 +226,7 @@ class TfidfIndex:
         except ImportError as exc:
             raise LexicalDependencyMissing(
                 "scikit-learn is required for lexical retrieval; "
-                "install it with `pip install gptme-rag[lexical]`"
+                f"install it with: {install_hint('full,lexical')}"
             ) from exc
 
         q_vec = self._vectorizer.transform([query])
@@ -322,7 +323,7 @@ class TfidfIndex:
         except ImportError as exc:
             raise LexicalDependencyMissing(
                 "scikit-learn is required to load a lexical index; "
-                "install it with `pip install gptme-rag[lexical]`"
+                f"install it with: {install_hint('full,lexical')}"
             ) from exc
         idx = cls(
             stop_words=payload["stop_words"],
