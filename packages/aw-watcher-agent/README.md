@@ -176,7 +176,7 @@ transcripts (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`), pairs each
 `success` / `error` / `completed` status, and emits one activity event per call:
 
 ```bash
-# Process the most recent rollout transcript
+# Process every rollout written since the last run (the first run: only the latest)
 aw-watcher-agent tail-codex
 
 # Or a specific transcript, with a custom merge window
@@ -185,7 +185,14 @@ aw-watcher-agent tail-codex --file ~/.codex/sessions/2026/05/29/rollout-...jsonl
 
 A cursor per transcript (in the same state directory) records what was already
 emitted, so it is safe to run `tail-codex` repeatedly from a timer or after
-each Codex run.
+each Codex run. Sessions that run side by side, or end before the next run, are all
+picked up. A transcript that fails is reported and tried again on the next run, and a
+`tail-codex` that starts while another one is running is skipped. To import an older session,
+name it with `--file`.
+
+A forked session, or a sub-agent given its parent's context, starts with copies of the
+parent's calls. They are left out. If you forked the session yourself, they are recognized by comparing
+with the parent's rollout. Once that is deleted, the copies are posted too.
 
 If the server connection fails, the command stops with the same actionable
 message as `tail-claude-code`. Start ActivityWatch (or correct `--server`) and

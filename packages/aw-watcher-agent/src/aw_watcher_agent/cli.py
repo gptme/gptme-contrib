@@ -162,14 +162,35 @@ def cmd_tail_codex(args: argparse.Namespace) -> int:
     client = AWClient(args.server)
     host = _hostname(args.hostname)
 
-    path: Path | None = Path(args.file) if args.file else tailer.latest_rollout()
-    if path is None:
-        print("no Codex rollout transcripts found", file=sys.stderr)
-        return 0
-    count = tailer.emit_file(client, host, path, pulsetime=args.pulsetime)
     bid = core.activity_bucket_id(host)
-    print(f"codex activity emitted: {bid} events={count} file={path.name}")
-    return 0
+    sessions = tailer.default_sessions_dir()
+    with tailer.scan_lock(sessions) as acquired:
+        if not acquired:
+            print("another tail-codex is running, skipping this one", file=sys.stderr)
+            # The running scan does the work of a second scan, but not of a named file.
+            return int(bool(args.file) and args.strict)
+        if args.file:
+            path = Path(args.file)
+            count = tailer.emit_file(client, host, path, pulsetime=args.pulsetime)
+            print(f"codex activity emitted: {bid} events={count} file={path.name}")
+            return 0
+        files = tailer.begin_scan(sessions)
+        if not files:
+            print("no new Codex rollout transcripts found", file=sys.stderr)
+            return 0
+        total = 0
+        failed: list[Path] = []
+        for path in files:
+            try:
+                total += tailer.emit_file(client, host, path, pulsetime=args.pulsetime)
+            except AWConnectionError:
+                raise
+            except _NON_FATAL as exc:
+                failed.append(path)
+                print(f"aw-watcher-agent: {path}: {exc}", file=sys.stderr)
+        tailer.finish_scan(sessions, failed)
+    print(f"codex activity emitted: {bid} events={total} transcripts={len(files)}")
+    return int(bool(failed) and args.strict)
 
 
 def cmd_tail_claude_code(args: argparse.Namespace) -> int:
@@ -290,7 +311,9 @@ def build_parser() -> argparse.ArgumentParser:
         "tail-codex", help="emit per-tool activity from a Codex rollout transcript"
     )
     p_tail.add_argument(
-        "--file", help="rollout JSONL to process (default: latest under ~/.codex/sessions)"
+        "--file",
+        help="rollout JSONL to process (default: those under ~/.codex/sessions written "
+        "since the last run; the latest on the first run)",
     )
     p_tail.add_argument(
         "--pulsetime",

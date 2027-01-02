@@ -18,8 +18,11 @@ adjacent calls of the same tool merge into a single Timeline block.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import time
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -90,13 +93,95 @@ def default_sessions_dir() -> Path:
     return Path(base) / "sessions"
 
 
-def latest_rollout(sessions_dir: Path | None = None) -> Path | None:
-    """Most recently modified ``rollout-*.jsonl`` under ``sessions_dir``."""
-    root = sessions_dir or default_sessions_dir()
-    if not root.exists():
-        return None
-    files = sorted(root.rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime)
-    return files[-1] if files else None
+def _scan_path(sessions_dir: Path, suffix: str) -> Path:
+    return _cursor_path(sessions_dir).with_name(f"{_cursor_path(sessions_dir).stem}.scan{suffix}")
+
+
+def scan_lock(sessions_dir: Path) -> AbstractContextManager[bool]:
+    """Let one scan at a time post from ``sessions_dir``."""
+    return core.process_lock(_scan_path(sessions_dir, ".lock.sqlite3"))
+
+
+def begin_scan(sessions_dir: Path) -> list[Path]:
+    """Rollouts to process now, oldest write first, recorded as unfinished.
+
+    The first scan takes the most recently written rollout only, so installing the
+    watcher does not import the whole history. Later scans take every rollout written
+    since the previous one: with two sessions at once, or a new one started before the
+    timer fired, the newest file alone would leave the end of the other unposted.
+    ``ORPHAN_GRACE`` is added because a call held back by the previous scan can come
+    due without another write to its file. That never reaches the rollouts the first
+    scan left out, which ``first`` (its time and the one it took) is kept for.
+
+    All of them are saved as unfinished first, so a scan that is killed or loses the
+    server is repeated in full. Cursors keep posted calls from being sent again.
+    """
+    started = time.time()
+    record = _scan_path(sessions_dir, ".json")
+    since: float | None = None
+    unfinished: set[str] = set()
+    first: tuple[float, str] = (started, "")
+    try:
+        state = json.loads(record.read_text(encoding="utf-8"))
+        pending, recorded = state["unfinished"], state["first"]
+        # A string ``unfinished`` iterates as characters. A short ``first``
+        # raises IndexError, which main() does not catch. NaN and Infinity
+        # compare false against every mtime, and -Infinity compares true, so
+        # the scan would replace the record and drop or backfill what it names.
+        if not isinstance(pending, list):
+            raise TypeError(f"unfinished is {type(pending).__name__}, not a list")
+        if not isinstance(recorded, list) or len(recorded) < 2:
+            raise TypeError(f"first is {recorded!r}, not [time, path]")
+        since_value, first_time = float(state["since"]), float(recorded[0])
+        if not math.isfinite(since_value) or not math.isfinite(first_time):
+            raise ValueError(f"since/first time is not finite ({since_value!r}, {first_time!r})")
+        since, unfinished = since_value, {str(p) for p in pending}
+        first = (first_time, str(recorded[1]))
+    except FileNotFoundError:
+        pass
+    except (ValueError, LookupError, TypeError) as exc:
+        # Starting over would drop the rollouts it still has to retry without a word.
+        raise ValueError(f"cannot read {record} ({exc!r}); delete it to start over") from exc
+
+    written: list[tuple[float, Path]] = []
+    for path in sessions_dir.rglob("rollout-*.jsonl"):
+        try:
+            written.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    written.sort()
+    if since is None:
+        due = [path for _, path in written[-1:]]
+        first = (started, str(due[0]) if due else "")
+    else:
+        cutoff = since - ORPHAN_GRACE.total_seconds()
+        due = [
+            path
+            for mtime, path in written
+            if str(path) in unfinished
+            or (mtime >= cutoff and (mtime >= first[0] or str(path) == first[1]))
+        ]
+    _write_scan(sessions_dir, started, due, first)
+    return due
+
+
+def finish_scan(sessions_dir: Path, failed: list[Path]) -> None:
+    """Keep only ``failed`` as unfinished; the next scan tries those again."""
+    state = json.loads(_scan_path(sessions_dir, ".json").read_text(encoding="utf-8"))
+    _write_scan(sessions_dir, state["since"], failed, state["first"])
+
+
+def _write_scan(
+    sessions_dir: Path, since: float, unfinished: list[Path], first: tuple[float, str]
+) -> None:
+    path = _scan_path(sessions_dir, ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps({"since": since, "unfinished": [str(p) for p in unfinished], "first": first}),
+        encoding="utf-8",
+    )
+    os.replace(tmp, path)
 
 
 @dataclass
@@ -290,6 +375,41 @@ def parse_rollout(lines: Iterable[str]) -> tuple[str, list[ToolActivity]]:
     return session_id, activities
 
 
+def _copied_call_ids(path: Path, lines: Iterable[str]) -> set[str]:
+    """Calls a forked rollout repeats from the session it was forked from.
+
+    Codex starts a fork, and a sub-agent that gets its parent's context, with the
+    parent's rows, stamped with the time of the fork. A sub-agent's header says at
+    which row its own work starts. Otherwise the copies are the calls whose ``call_id``
+    is in the parent's rollout too; if that is gone, they cannot be told apart.
+    """
+    records = list(_iter_records(lines))
+    meta = next((r for r in records if r.get("type") == "session_meta"), {})
+    payload = meta.get("payload")
+    if not isinstance(payload, dict):
+        return set()
+    boundary = payload.get("subagent_history_start_ordinal")
+    if isinstance(boundary, int) and boundary > 0:
+        # Rows carry their number; without one, their position is the same thing.
+        return {
+            str(r["payload"].get("call_id"))
+            for index, r in enumerate(records)
+            if isinstance(r.get("payload"), dict)
+            and (r["ordinal"] if isinstance(r.get("ordinal"), int) else index) < boundary
+        }
+    parent_id = payload.get("forked_from_id")
+    if not isinstance(parent_id, str) or not re.fullmatch(r"[\w-]+", parent_id):
+        return set()
+    name = f"rollout-*-{parent_id}.jsonl"
+    # The parent is usually from the same day; otherwise look through all of them.
+    parents = list(path.parent.glob(name)) or list(default_sessions_dir().rglob(name))
+    copied: set[str] = set()
+    for parent in parents:
+        text = parent.read_text(encoding="utf-8", errors="replace")
+        copied.update(a.call_id for a in parse_rollout(text.split("\n"))[1])
+    return copied
+
+
 def emit_file(
     client: AWClient,
     hostname: str,
@@ -302,6 +422,8 @@ def emit_file(
 
     Uses a cursor file (alongside the rollout) to skip previously-emitted
     calls, so timer-driven runs do not duplicate historical heartbeats.
+    Calls a fork copied from its parent are passed over: the parent's own rollout
+    has them, with their real times.
     Returns the count of activities actually emitted this invocation.
 
     ``pulsetime`` controls heartbeat merging: consecutive same-tool/same-status
@@ -313,7 +435,8 @@ def emit_file(
     text = path.read_text(encoding="utf-8", errors="replace")
     # Split on "\n" only: splitlines() also breaks on U+2028/U+0085, which JSON
     # encoders leave unescaped inside strings, and would cut a row in two.
-    _, activities = parse_rollout(text.split("\n"))
+    lines = text.split("\n")
+    _, activities = parse_rollout(lines)
 
     if cursor and last_index >= 0:
         last_call_id = cursor.get("last_call_id")
@@ -345,6 +468,7 @@ def emit_file(
     new = activities[last_index + 1 :]
     if not new:
         return 0
+    copied = _copied_call_ids(path, lines)
 
     # Stop short of trailing unpaired (in-flight) calls so the cursor never
     # advances past a call whose output hasn't arrived yet.
@@ -358,7 +482,7 @@ def emit_file(
     now = now or datetime.now(timezone.utc)
     cutoff = last_paired_pos + 1
     for pos in range(cutoff):
-        if new[pos].paired:
+        if new[pos].paired or new[pos].call_id in copied:
             continue
         started = _parse_ts(new[pos].timestamp)
         if started is not None and now - started < ORPHAN_GRACE:
@@ -374,7 +498,10 @@ def emit_file(
     # Checkpoint after each accepted heartbeat: if a later one fails, a re-run
     # must not resend calls the server already stored (older timestamps do not
     # merge, so they would become duplicate events).
+    emitted = 0
     for offset, activity in enumerate(to_emit, start=1):
-        client.heartbeat(bucket, activity.to_event(), pulsetime=pulsetime)
+        if activity.call_id not in copied:
+            client.heartbeat(bucket, activity.to_event(), pulsetime=pulsetime)
+            emitted += 1
         _write_cursor(path, last_index + offset, activity.timestamp, activity.call_id)
-    return len(to_emit)
+    return emitted
