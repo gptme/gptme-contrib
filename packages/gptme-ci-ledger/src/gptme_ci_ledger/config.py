@@ -39,6 +39,8 @@ class Repo:
     #: The jobs that write those artifacts, one each, as name patterns. Needed for
     #: suite_growth: without them nobody can tell a deleted test from a lost report.
     junit_jobs: tuple[str, ...] = ()
+    #: Workflow files with the checks a merge requires. Needed for latency.
+    required: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,7 @@ def load(path: Path) -> Config:
                 publish_on_master=tuple(raw.get("publish_on_master", ())),
                 junit_artifacts=tuple(raw.get("junit_artifacts", ())),
                 junit_jobs=tuple(raw.get("junit_jobs", ())),
+                required=tuple(raw.get("required", ())),
                 guards=guards,
             )
         )

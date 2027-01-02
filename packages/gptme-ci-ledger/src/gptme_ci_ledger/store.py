@@ -103,6 +103,25 @@ CREATE TABLE IF NOT EXISTS collected (
     repo TEXT PRIMARY KEY,
     at TEXT NOT NULL
 );
+-- How each attempt of a run ended. `runs` keeps only the last one.
+CREATE TABLE IF NOT EXISTS attempts (
+    repo TEXT NOT NULL,
+    run INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    conclusion TEXT NOT NULL,
+    completed TEXT NOT NULL,
+    PRIMARY KEY (repo, run, attempt)
+) WITHOUT ROWID;
+-- What GitHub's timeline says about a pull request: queued, dequeued (detail: why) and
+-- approved (detail: the commit). `read`: its timeline was read, so nothing is missing.
+CREATE TABLE IF NOT EXISTS pr_events (
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    PRIMARY KEY (repo, pr, at, kind, detail)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS notes (
     repo TEXT NOT NULL,
     pr INTEGER NOT NULL,
