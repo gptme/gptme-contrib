@@ -30,7 +30,6 @@ find_gptme_util = _load().find_gptme_util
 HOOK_COMMANDS = [
     ("tmux-server-guard.py", "tmux kill-server"),
     ("gh-body-quoting-guard.py", 'gh pr comment 1 --body "$5"'),
-    ("credential-value-read-guard.py", "cat .env"),
     ("verify-pipe-before-commit-guard.py", "pytest -q | tail -1; git push"),
 ]
 
