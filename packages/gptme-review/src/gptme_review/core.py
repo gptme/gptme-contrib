@@ -3105,7 +3105,10 @@ def primary_model_exhausted(
 #: a 404. DeepInfra replaces it: no errors on 22 seeded-bug reviews, median 42 s,
 #: 13 P0/P1 bugs caught (CoreWeave: 46 s, 13). Pinned to ``fp8`` because the bare
 #: slug can be served by DeepInfra's slower flex tier.
-DEEPSEEK_V4_FLASH_0731_PROVIDERS: tuple[str, ...] = ("wafer", "deepinfra/fp8")
+#: 2027-01-02: DeepInfra first. Over three runs of the same 22 seeded bugs it
+#: caught 36 of 66 at P0/P1 (Wafer 29) at a median of 46 s (Wafer 81 s), with
+#: no errors on either.
+DEEPSEEK_V4_FLASH_0731_PROVIDERS: tuple[str, ...] = ("deepinfra/fp8", "wafer")
 
 #: Gate-qualified ordered allowlist for ``deepseek-v4.1-flash-1017``.
 #: Shared with ``consensus-merge-gate._GATE_PROVIDER_ALLOWLIST`` (a test pins
@@ -3131,7 +3134,8 @@ DEEPSEEK_V4_FLASH_1017_GATE_PROVIDERS: tuple[str, ...] = (
 #: there hands the call to another no-train host instead of emptying the route.
 #: Public calls keep the shared pin (``only``/``allow_fallbacks: false``),
 #: which the consensus gate's allowlist is tested against. Verdict KEEP
-#: (2026-11-17, 16/16 served by Wafer); the public pin now lists Wafer first.
+#: (2026-11-17, 16/16 served by Wafer); the public pin no longer
+#: lists Inceptron.
 LOCAL_NO_TRAIN_SKIP_PROVIDERS: dict[str, tuple[str, ...]] = {
     "deepseek/deepseek-v4-flash-0731": ("inceptron",),
 }
