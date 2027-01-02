@@ -103,7 +103,8 @@ class IndexRecord(Protocol):
 # 20: refs of commands with a heredoc body, and no shell variable stored as a repo.
 # 21: turn_meta side table keeps _ranked_turns off the full-text turn_rows pages.
 # 22: a forked Codex sub-agent has no refs for what its parent did before the fork.
-INDEX_VERSION = 22
+# 23: covering index on sessions(recency_at, harness, kind, parent_reason) for lineage.coverage().
+INDEX_VERSION = 23
 # Add an entry to index_upgrade.UPGRADES with every bump.
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
@@ -163,6 +164,7 @@ CREATE INDEX sessions_by_id ON sessions(session_id);
 CREATE INDEX sessions_by_record ON sessions(record_id);
 CREATE INDEX sessions_by_recency ON sessions(recency_at);
 CREATE INDEX sessions_by_parent ON sessions(parent_session_id);
+CREATE INDEX sessions_by_coverage ON sessions(recency_at, harness, kind, parent_reason);
 CREATE TABLE files (
     path TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
