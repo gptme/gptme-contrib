@@ -87,13 +87,13 @@ from .accepted_yield import (
     read_outcome_files,
 )
 from .comparison_cli import compare
-from .store import (
-    SessionStore,
-    compute_run_analytics,
+from .stats_report import (
     format_run_analytics,
     format_stats,
-    window_start,
+    summary_options,
+    without_projects,
 )
+from .store import SessionStore, compute_run_analytics, window_start
 
 logger = logging.getLogger(__name__)
 
@@ -1066,7 +1066,7 @@ def query(
         if as_json:
             click.echo(json.dumps(s, indent=2))
         else:
-            format_stats(s)
+            format_stats(s, top=None)  # no --top here to get cut rows back
         return
     if sort_by == "subagents":
         records = sorted(records, key=_subagent_count, reverse=True)
@@ -1282,6 +1282,7 @@ def show(ctx: click.Context, session_id: str, as_json: bool) -> None:
 
 @cli.command()
 @_filter_options
+@summary_options
 @click.pass_context
 def stats(
     ctx: click.Context,
@@ -1293,6 +1294,8 @@ def stats(
     project: str | None,
     since: str | None,
     as_json: bool,
+    top: int,
+    exclude_projects: tuple[str, ...],
 ) -> None:
     """Show summary statistics.
 
@@ -1310,12 +1313,14 @@ def stats(
         since_days=since_days,
         project=project,
     )
-    s = store.stats(records)
+    records, left_out = without_projects(records, exclude_projects)
+    # An empty list would make the store load every record instead.
+    s = store.stats(records) if records else {"total": 0}
     showed_fallback = False
     if as_json:
         click.echo(json.dumps(s, indent=2))
     elif s.get("total", 0) == 0:
-        has_filters = any([model, run_type, category, harness, outcome, project, since])
+        has_filters = any([model, run_type, category, harness, outcome, project, since, left_out])
         if has_filters:
             click.echo("No records match your filters.")
         elif store.load_all(include_archives=True):
@@ -1329,7 +1334,9 @@ def stats(
     else:
         if not since:
             click.echo(f"Last {_fmt_since(since_days)} (use --since all for all-time):\n")
-        format_stats(s)
+        if left_out:
+            click.echo(f"Left out by --exclude-project: {left_out} session(s)\n")
+        format_stats(s, top=top)
     if not as_json and not showed_fallback:
         # Check for unsynced sessions regardless of whether stats matched anything —
         # hint is useful even when results exist (import may add more context).
@@ -1357,12 +1364,20 @@ def stats(
     help="outcome_class value the host counts as non-worthwhile (repeatable); "
     "adds a class-based share over monitoring-deduplicated rows",
 )
+@summary_options
 @click.pass_context
-def runs(ctx: click.Context, since: str, as_json: bool, non_worthwhile: tuple[str, ...]) -> None:
+def runs(
+    ctx: click.Context,
+    since: str,
+    as_json: bool,
+    non_worthwhile: tuple[str, ...],
+    top: int,
+    exclude_projects: tuple[str, ...],
+) -> None:
     """Run analytics (duration, NOOP rate, trends)."""
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     since_days = _parse_since(since)
-    records = store.query(since_days=since_days)
+    records, left_out = without_projects(store.query(since_days=since_days), exclude_projects)
     analytics = compute_run_analytics(records)
     if non_worthwhile and records:
         ids = {r.session_id for r in records}
@@ -1381,12 +1396,16 @@ def runs(ctx: click.Context, since: str, as_json: bool, non_worthwhile: tuple[st
         # --since always acts as a filter (default: 14d). Only show discovery
         # fallback when the store itself is empty, not when the time window
         # simply has no runs.
-        if store.query():
+        if left_out:
+            click.echo(f"No runs left: --exclude-project left out all {left_out}.")
+        elif store.query():
             click.echo(f"No runs found in the last {_fmt_since(since_days or 14)}.")
         else:
             _show_discovery_fallback(since_days=math.ceil(since_days or 14))
     else:
-        format_run_analytics(analytics)
+        if left_out:
+            click.echo(f"Left out by --exclude-project: {left_out} session(s)\n")
+        format_run_analytics(analytics, top=top)
 
 
 # -- yield -------------------------------------------------------------------

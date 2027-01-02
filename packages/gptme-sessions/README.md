@@ -207,7 +207,8 @@ gptme-sessions annotate a1b2 --extra-cost media=2.40 --extra-cost tts=0.30
 ### Querying
 
 ```bash
-gptme-sessions stats
+gptme-sessions stats                # the 10 largest harnesses, models and projects; --top 0 for all
+gptme-sessions stats --exclude-project replay-eval  # without a batch of eval or replay runs
 gptme-sessions show a1b2 --json
 gptme-sessions query --run-type autonomous --outcome productive --json
 gptme-sessions export --format csv --category code --model opus -o sessions.csv
