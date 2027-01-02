@@ -201,6 +201,27 @@ def test_prose_or_a_closing_quote_after_the_cut_is_kept() -> None:
     assert not is_moved_cli_code(NEW, [_added(HINT), closer])
 
 
+def test_blank_lines_around_a_cut_carry_no_lexical_state() -> None:
+    """Three blanks on each side leave the quotes outside the hunk."""
+    lines = [" ", " ", " ", *_removed(HINT), " ", " ", " "]
+    assert not is_moved_cli_code(NEW, [_added(HINT), _source(*lines)])
+
+
+def test_a_column_zero_comment_above_the_cut_does_not_hide_the_move() -> None:
+    lines = [" # explanation", "     return value", " ", *_removed(HINT)]
+    assert is_moved_cli_code(NEW, [_added(HINT), _source(*lines)])
+
+
+def test_a_wrapped_signature_after_the_cut_does_not_hide_the_move() -> None:
+    lines = [
+        *_removed(HINT),
+        " def next_helper(",
+        "     name: str,",
+        " ) -> None:",
+    ]
+    assert is_moved_cli_code(NEW, [_added(HINT), _source(*lines)])
+
+
 def test_a_slice_of_a_bigger_removed_statement_is_not_a_move() -> None:
     body = _removed(["def outer() -> None:", "    x = 1", "    return None"])
     assert not is_moved_cli_code(NEW, [_added(["x = 1"]), _source(*body)])

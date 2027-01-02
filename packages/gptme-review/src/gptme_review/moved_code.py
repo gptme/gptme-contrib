@@ -66,6 +66,12 @@ def _is_header(line: str) -> bool:
     return text.startswith(("def ", "class ", "async def ", "@"))
 
 
+def _is_continuation(line: str) -> bool:
+    """A wrapped signature's closing line, not a new statement and not prose."""
+    text = line.lstrip()
+    return text[:1] in ")]}:," or text.startswith("->")
+
+
 def _parses(lines: list[tuple[str, str]]) -> bool:
     try:
         ast.parse("\n".join(text for _, text in lines))
@@ -94,6 +100,7 @@ def _trim_trailing(body: list[tuple[str, str]]) -> list[tuple[str, str]]:
             last.strip()
             and not last[:1].isspace()
             and not _is_header(last)
+            and not _is_continuation(last)
             and not any(quote in last for quote in _QUOTES)
         ):
             break
@@ -110,6 +117,15 @@ def _trim_trailing(body: list[tuple[str, str]]) -> list[tuple[str, str]]:
     return candidate
 
 
+def _surrounded_only_by_blanks(hunk: list[tuple[str, str]]) -> bool:
+    """True when every context line outside the removed run is blank."""
+    deleted = [index for index, (kind, _) in enumerate(hunk) if kind == "del"]
+    if not deleted:
+        return False
+    around = hunk[: deleted[0]] + hunk[deleted[-1] + 1 :]
+    return bool(around) and all(not text.strip() for _, text in around)
+
+
 def _blocks_of_hunk(hunk: list[tuple[str, str]]) -> list[list[str]]:
     """Top-level statements of the hunk's old text that this PR removes whole.
 
@@ -123,9 +139,16 @@ def _blocks_of_hunk(hunk: list[tuple[str, str]]) -> list[list[str]]:
     """
     if any("\r" in text for _, text in hunk):
         return []
+    # Blanks around the cut carry no lexical state, so the quotes of a string
+    # can sit just outside them. A blank git shows inside the statement is not
+    # that: it sits between removed lines.
+    if _surrounded_only_by_blanks(hunk):
+        return []
     skip = 0
     for kind, text in hunk:
-        if kind != "ctx" or (text.strip() and not text[0].isspace()):
+        if kind != "ctx":
+            break
+        if text.strip() and not text[0].isspace() and not text.lstrip().startswith("#"):
             break
         skip += 1
     if _string_left_open([text for _, text in hunk[:skip]]):
