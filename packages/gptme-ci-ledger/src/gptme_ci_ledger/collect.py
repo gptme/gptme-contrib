@@ -260,12 +260,19 @@ def _store_workflow(
 
 
 def pick_sample(
-    db: sqlite3.Connection, repo: str, since: str, budget: int, rng: random.Random
+    db: sqlite3.Connection,
+    repo: str,
+    since: str,
+    budget: int,
+    rng: random.Random,
+    exclude: Collection[int] = (),
 ) -> list[int]:
     """Unread runs to read next, first where a reading says most about the total.
 
     Each day of a kind counts by itself. Otherwise a kind with many readings from last
-    week gets no new ones, and a change in what it costs stays unseen.
+    week gets no new ones, and a change in what it costs stays unseen. Runs ``exclude``
+    are left out before the budget is spent: one this pass already tried can't be read
+    now, so counting it would cost the sample a slot it could have used.
     """
     unread: dict[tuple, list[int]] = defaultdict(list)
     seen: dict[tuple, list[float]] = defaultdict(list)
@@ -277,6 +284,8 @@ def pick_sample(
     ):
         kind = (row["workflow"], row["stage"], row["outcome"])
         group = (*kind, row["created"][:10])
+        if row["id"] in exclude:
+            continue  # not a reading, and no ground it covers either
         if row["minutes"] is None:
             unread[group].append(row["id"])
         else:
@@ -330,16 +339,13 @@ def _read_jobs(
     ][:budget]
     # Spend the job-read budget on required logs first. In particular, never
     # sample an overflow required run without its logs and mark its minutes read.
-    picked = [
-        run_id
-        for run_id in (
-            pick_sample(db, repo.name, since, budget - len(needed), random.Random())
-            if sample
-            else []
-        )
-        # One whose read failed would be read without its logs, as if it weren't needed.
-        if run_id not in tried
-    ]
+    # Runs ``tried`` are left out inside pick_sample, so one whose read failed in this
+    # pass doesn't use up a slot the sample could have read.
+    picked = (
+        pick_sample(db, repo.name, since, budget - len(needed), random.Random(), tried)
+        if sample
+        else []
+    )
 
     def read(run_id: int) -> tuple[list[dict], dict[str, int], list[tuple[int, str]]]:
         jobs = github.jobs(repo.name, run_id)

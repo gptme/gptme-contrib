@@ -782,7 +782,7 @@ def test_job_budget_never_loses_required_failure_logs(db, monkeypatch, stage, at
     monkeypatch.setattr(
         collect,
         "pick_sample",
-        lambda db, repo, since, budget, rng: [3] if budget else [],
+        lambda db, repo, since, budget, rng, exclude=(): [3] if budget else [],
     )
     for _ in range(3):
         collect._read_jobs(db, REPO, ago(days=7), 1)

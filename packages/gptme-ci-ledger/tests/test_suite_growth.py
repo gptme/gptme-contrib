@@ -676,6 +676,39 @@ def test_with_enough_quota_the_sample_and_the_backfill_are_read(
     assert sum("/jobs?" in path for path in gh.asked) == 18
 
 
+def test_a_run_the_pass_already_tried_costs_the_sample_no_slot(db, monkeypatch) -> None:
+    """A read cut off by quota must not spend a job-read slot it never used."""
+    for n in range(5):  # one day, the biggest group, all of it tried before
+        add(db, 0.2 + n / 100, 50, jobs=[])
+    other = add(db, 2.5, 50, jobs=[])  # its own, older day
+    db.execute("UPDATE runs SET minutes = NULL")  # none of them is read yet
+    asked: list[int] = []
+
+    def jobs(repo: str, run_id: int, latest: bool = False) -> list[dict[str, Any]]:
+        asked.append(run_id)
+        when = "2026-03-01T10:00:00Z"
+        return [
+            {
+                "id": 1,
+                "name": "Test (1/1)",
+                "labels": ["ubuntu"],
+                "conclusion": "success",
+                "run_attempt": 1,
+                "runner_name": "r",
+                "created_at": when,
+                "started_at": when,
+                "completed_at": "2026-03-01T10:07:00Z",
+            }
+        ]
+
+    monkeypatch.setattr(github, "jobs", jobs)
+    monkeypatch.setattr(github, "workflow_blob", lambda *_: "abc")
+    collect._read_jobs(
+        db, REPO, github.iso(NOW - timedelta(days=4)), 1, tried={1, 2, 3, 4, 5}
+    )
+    assert asked == [other]
+
+
 def test_a_day_with_few_read_runs_is_filled_first(db, monkeypatch) -> None:
     for day in (1.5, 20.5):
         for n in range(4):
