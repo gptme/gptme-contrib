@@ -127,15 +127,18 @@ def _failures(
         attempts[row["run"]].append(
             (row["attempt"], row["conclusion"], row["completed"])
         )
-    # The job that failed is done before its run is.
+    # Only use a job's time when that same workflow attempt actually failed.
+    # Allowed failures in successful attempts must not start the failure clock.
     marks = ", ".join("?" * len(FAILED))
-    jobs: dict[int, str] = dict(
-        db.execute(
-            "SELECT run, MIN(completed) FROM run_jobs WHERE repo = ? "
-            f"AND conclusion IN ({marks}) AND completed IS NOT NULL GROUP BY run",
+    jobs = {
+        (row["run"], row["attempt"]): row["completed"]
+        for row in db.execute(
+            "SELECT run, attempt, MIN(completed) AS completed FROM run_jobs "
+            f"WHERE repo = ? AND conclusion IN ({marks}) AND completed IS NOT NULL "
+            "GROUP BY run, attempt",
             (repo, *FAILED),
-        ).fetchall()
-    )
+        )
+    }
     for pushes in pulls.values():
         for i, push in enumerate(pushes):
             first: tuple[str, str] | None = None
@@ -147,10 +150,12 @@ def _failures(
                 }
                 if run["status"] == "completed":
                     known[run["attempt"]] = (run["conclusion"], run["completed"])
-                ends = [at for result, at in known.values() if result in FAILED]
-                if run["id"] in jobs:
-                    ends.append(jobs[run["id"]])
-                elif run["attempt"] - (run["status"] != "completed") > len(known):
+                ends = [
+                    min(at, jobs.get((run["id"], number), at))
+                    for number, (result, at) in known.items()
+                    if result in FAILED
+                ]
+                if run["attempt"] - (run["status"] != "completed") > len(known):
                     push["lost_attempts"] += 1
                 if ends and (first is None or min(ends) < first[0]):
                     first = min(ends), run["workflow"]

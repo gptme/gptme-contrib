@@ -124,6 +124,9 @@ for the 7 days before under `previous_week`:
   commit), `passed_unchanged` (it passed on the same commit, so a flaky test or the
   infrastructure) and `unknown`. The first is the best sign of a failure worth acting on,
   not proof: a flaky test can also pass after an unrelated push.
+- Failed jobs time a failure only when that same workflow attempt failed. A failed
+  job in a successful attempt (for example with `continue-on-error`) is not a
+  workflow failure. Without jobs for a known failed attempt, its run end is used.
 - `lost_attempts` are runs started again before the ledger kept each attempt, or between
   two passes. They may hide an earlier failure.
 - `merge.missing` says why a merge has no time: `never_approved`, `stale_approval` (only an

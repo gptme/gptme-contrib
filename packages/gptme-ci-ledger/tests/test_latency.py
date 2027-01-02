@@ -312,6 +312,53 @@ def test_draft_success_has_no_negative_ready_wait(repo, green_at, ready_workflow
     assert report["ready_to_green"]["p50"] == max(0, green_at - 60)
 
 
+def failed_job(id: int, end: float, attempt: int = 1) -> dict[str, Any]:
+    return {
+        "id": id,
+        "name": "Test",
+        "labels": ["ubuntu-latest"],
+        "conclusion": "failure",
+        "run_attempt": attempt,
+        "created_at": at(end - 2),
+        "started_at": at(end - 1),
+        "runner_name": "r",
+        "completed_at": at(end),
+    }
+
+
+@pytest.mark.parametrize("conclusion", ["success", "cancelled", None])
+def test_failed_job_does_not_make_its_workflow_fail(repo, conclusion):
+    repo.pr()
+    run = repo.run("a", 0, None if conclusion is None else 30, conclusion)
+    collect.store_jobs(repo.db, "o/r", run, [failed_job(1, 8)])
+    repo.run("a", 0, 5, workflow="lint.yml")
+    failures = repo.report()["push_to_failure"]
+    assert all(result["count"] == 0 for result in failures.values())
+
+
+def test_failed_job_from_successful_attempt_does_not_time_a_later_failure(repo):
+    repo.pr()
+    run = repo.run("a", 0, 10)
+    allowed = failed_job(1, 8)
+    collect.store_jobs(repo.db, "o/r", run, [allowed])
+    # The rerun's actual failure is later than attempt one's continue-on-error job.
+    repo.run("a", 0, 30, "failure", id=run, attempt=2)
+    collect.store_jobs(repo.db, "o/r", run, [allowed, failed_job(2, 28, attempt=2)])
+    assert repo.report()["push_to_failure"]["unknown"]["p50"] == 28
+
+
+@pytest.mark.parametrize("read_jobs", [False, True])
+def test_failed_attempt_still_counts_after_a_successful_rerun(repo, read_jobs):
+    repo.pr()
+    run = repo.run("a", 0, 15, "failure")
+    if read_jobs:
+        collect.store_jobs(repo.db, "o/r", run, [failed_job(1, 8)])
+    repo.run("a", 0, 30, id=run, attempt=2)
+    failure = repo.report()["push_to_failure"]["passed_unchanged"]
+    assert failure["count"] == 1
+    assert failure["p50"] == (8 if read_jobs else 15)
+
+
 def test_a_job_listed_again_by_a_partial_rerun_waited_once(repo) -> None:
     repo.pr()
     run = repo.run("a", 0, 12)
