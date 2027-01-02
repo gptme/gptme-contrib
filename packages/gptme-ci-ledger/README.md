@@ -23,6 +23,7 @@ partial_on_pr = ["test.yml"]  # workflows that run only some of the tests on a p
 publish_on_master = ["infra.yml"]  # publish from every master commit, so never a repeat there
 junit_artifacts = ["junit-*"] # artifacts with junit files, for the three test guards
 junit_jobs = ["Test (*"]      # the jobs that write them, one artifact each
+required = ["lint.yml", "test.yml"]  # workflows with the checks a merge requires, for `latency`
 
 [limits]                      # optional, for all repositories
 cost_over_budget = 0.25
@@ -62,6 +63,7 @@ For each repository, over the last 7 days unless a key says otherwise:
 | `jobs` | the jobs inside the runs by how they `ended`, estimated from `read_runs` read runs; `covered` is the share of runs whose kind has at least one read run |
 | `workflows` | minutes, outcomes and minutes per pull request of the ten most expensive workflows; the rest is `(other)` |
 | `suite` | the full test runs of 28 days, see below. `null` without `junit_artifacts` and `junit_jobs` |
+| `latency` | how long pushes wait for CI and merges for the queue, see below. `null` without `required` |
 | `collected_at` | every run up to this time was listed. It stops at a gap (no successful pass for longer than `--hours`, because passes failed or none ran) until one `collect --hours N` reaches back over it |
 
 The averages have different denominators, so compare each one only with its own past. A
@@ -86,6 +88,40 @@ finished run in 14 days is under `missing`; one whose runs were all skipped is n
   the listing read for runner minutes. Runs read before the ledger kept job results
   have none, so `covered` starts low and rises as new runs are read; the kinds it
   leaves out are not in the sum.
+
+### How long do people wait?
+
+`latency` has the waits in minutes, for pushes and merges of the last 7 days, and the same
+for the 7 days before under `previous_week`:
+
+| Key | From | To |
+|---|---|---|
+| `push_to_green` | the push | the last of the `required` workflows passed on that commit |
+| `ready_to_green` | the same, or when it was marked ready if that was later | the same |
+| `push_to_failure` | the push | the first failed job of a `required` workflow; the end of its run if the jobs were not read |
+| `merge.approval_to_merge` | the last approval of the merged commit | the merge |
+| `merge.green_to_queue` | green | the merged commit first entered the merge queue |
+| `merge.queue_to_merge` | that entry | the merge, including times it was thrown out (`queued_again`) |
+| `runner_wait` | a job was ready to run | it got a runner; only jobs that were read |
+
+- **The time of a push is a stand-in.** GitHub doesn't keep it, so it is the first run of
+  that commit. For four force pushes to gptme/gptme, whose time is known, that was 3 to 5
+  seconds late. A commit's author or commit time is never used.
+- **Nothing is dropped.** `ends` counts every push: `green`, `failed`, `superseded` by a
+  newer push first (`superseded_draft`: while still a draft), `running`, `draft` (the long
+  checks were never asked for) and `incomplete` (cancelled, or waiting for approval to
+  run). The times describe green pushes only, so read them together with `ends`.
+- **A skipped workflow is no pass.** But a workflow passes when some of its jobs were
+  skipped, so for those in `partial_on_pr` green is not a full test run.
+- **Failures are split by what came next:** `fixed_by_push` (the workflow passed on a later
+  commit), `passed_unchanged` (it passed on the same commit, so a flaky test or the
+  infrastructure) and `unknown`. The first is the best sign of a failure worth acting on,
+  not proof: a flaky test can also pass after an unrelated push.
+- `lost_attempts` are runs started again before the ledger kept each attempt, or between
+  two passes. They may hide an earlier failure.
+- `merge.missing` says why a merge has no time: `never_approved`, `stale_approval` (only an
+  older commit was approved), `not_queued`, `queued_before_green`, `no_runs` and
+  `timeline_not_read` (merged before the ledger read approvals).
 
 ### Is the whole suite growing?
 

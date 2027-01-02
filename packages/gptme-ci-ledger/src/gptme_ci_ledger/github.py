@@ -40,6 +40,14 @@ query($owner: String!, $name: String!, $after: String) {
             ... on ConvertToDraftEvent { createdAt }
           }
         }
+        queue: timelineItems(last: 40, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+          nodes {
+            __typename
+            ... on AddedToMergeQueueEvent { createdAt }
+            ... on RemovedFromMergeQueueEvent { createdAt reason }
+          }
+        }
+        reviews(last: 20, states: [APPROVED]) { nodes { submittedAt commit { oid } } }
       }
     }
   }

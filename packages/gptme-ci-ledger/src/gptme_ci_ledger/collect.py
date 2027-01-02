@@ -14,7 +14,7 @@ import sqlite3
 import sys
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, TypeVar
@@ -93,6 +93,7 @@ def draft_history(node: dict[str, Any]) -> list[list[Any]]:
 
 
 def store_prs(db: sqlite3.Connection, repo: str, nodes: Iterable[dict]) -> None:
+    nodes = list(nodes)
     db.executemany(
         "INSERT OR REPLACE INTO prs VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
@@ -108,6 +109,24 @@ def store_prs(db: sqlite3.Connection, repo: str, nodes: Iterable[dict]) -> None:
             for node in nodes
         ],
     )
+    db.executemany(
+        "INSERT OR IGNORE INTO pr_events VALUES (?, ?, ?, ?, ?)",
+        [(repo, node["number"], *event) for node in nodes for event in pr_events(node)],
+    )
+
+
+def pr_events(node: dict[str, Any]) -> Iterator[tuple[str, str, str]]:
+    """When it entered and left the merge queue, and which commits were approved."""
+    if "queue" not in node:
+        return
+    yield node["createdAt"], "read", ""
+    for event in node["queue"]["nodes"]:
+        if event["__typename"] == "AddedToMergeQueueEvent":
+            yield event["createdAt"], "queued", ""
+        else:
+            yield event["createdAt"], "dequeued", event["reason"] or ""
+    for review in node["reviews"]["nodes"]:
+        yield review["submittedAt"], "approved", (review["commit"] or {}).get("oid", "")
 
 
 def _place(
@@ -175,6 +194,17 @@ def store_runs(
                 run["updated_at"],
             ),
         )
+        if run["status"] == "completed":
+            db.execute(
+                "INSERT OR REPLACE INTO attempts VALUES (?, ?, ?, ?, ?)",
+                (
+                    repo,
+                    run["id"],
+                    run["run_attempt"] or 1,
+                    run["conclusion"] or "",
+                    run["updated_at"],
+                ),
+            )
         count += 1
     return count
 

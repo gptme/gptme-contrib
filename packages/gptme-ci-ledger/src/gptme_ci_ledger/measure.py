@@ -22,6 +22,8 @@ from .collect import (
 )
 from .config import GUARDS, Config, Repo
 from .github import iso, parse_time
+from .latency import latency
+from .stats import distribution
 from .suite import suite_growth
 
 STAGES = ("draft", "pr", "queue", "master", "nightly", "deploy", "other")
@@ -138,28 +140,6 @@ def cost(
     }
 
 
-def _distribution(values: list[float]) -> dict[str, float | None]:
-    """Count, mean and percentiles. No values give None, never a zero."""
-    if not values:
-        return {k: None for k in ("mean", "p25", "p50", "p90", "p99")} | {"count": 0}
-    ordered = sorted(values)
-
-    def percentile(q: float) -> float:
-        place = (len(ordered) - 1) * q
-        low = int(place)
-        high = min(low + 1, len(ordered) - 1)
-        return ordered[low] + (ordered[high] - ordered[low]) * (place - low)
-
-    return {
-        "count": len(ordered),
-        "mean": statistics.fmean(ordered),
-        "p25": percentile(0.25),
-        "p50": percentile(0.5),
-        "p90": percentile(0.9),
-        "p99": percentile(0.99),
-    }
-
-
 def per_pr(
     db: sqlite3.Connection, repo: Repo, now: datetime
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
@@ -191,12 +171,12 @@ def per_pr(
             total[run["pr"]] += run["minutes"]
             by_workflow[run["workflow"]][run["pr"]] += run["minutes"]
     return {
-        **_distribution(list(total.values())),
+        **distribution(list(total.values())),
         # Merged, but no finished run is known: not a zero.
         "without_runs": len(prs.keys() - total.keys()),
         # Older than the ledger, so an early part of the cost may be missing.
         "older_than_ledger": sum(prs[pr] < (oldest or end) for pr in total),
-    }, {name: _distribution(list(prs.values())) for name, prs in by_workflow.items()}
+    }, {name: distribution(list(prs.values())) for name, prs in by_workflow.items()}
 
 
 def _is_push(run: dict[str, Any]) -> str | None:
@@ -273,8 +253,8 @@ def per_push(
         for push in found.values():
             days[push["at"][:10]].append(push["minutes"])
         result[kind] = {
-            **_distribution([p["minutes"] for p in found.values() if p["at"] >= week]),
-            "previous_week": _distribution(
+            **distribution([p["minutes"] for p in found.values() if p["at"] >= week]),
+            "previous_week": distribution(
                 [p["minutes"] for p in found.values() if p["at"] < week]
             ),
             "days": {
@@ -356,14 +336,14 @@ def workflows(
         row["runs"][run["ended"]] += 1
     order = sorted(found, key=lambda name: (-found[name]["minutes"], name))
     top = {
-        name: {**found[name], "per_pr": prs.get(name, _distribution([]))}
+        name: {**found[name], "per_pr": prs.get(name, distribution([]))}
         for name in order[:TOP_WORKFLOWS]
     }
     if rest := [found[name] for name in order[TOP_WORKFLOWS:]]:
         top["(other)"] = {
             "minutes": sum(row["minutes"] for row in rest),
             "runs": {end: sum(row["runs"][end] for row in rest) for end in OUTCOMES},
-            "per_pr": _distribution([]),
+            "per_pr": distribution([]),
         }
     return top
 
@@ -725,6 +705,7 @@ def report(db: sqlite3.Connection, config: Config, now: datetime) -> dict[str, A
             ),
             "slower_tests": slower_tests(db, repo, now),
             "suite": suite_growth(db, repo, now),
+            "latency": latency(db, repo, now),
         }
         numbers["guards"] = _breaches(repo, numbers, config.limits)
         repos[repo.name] = numbers

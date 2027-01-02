@@ -1,0 +1,277 @@
+"""How long people and agents wait for CI, beside what it costs.
+
+Three waits: from a push to its first failure, from a push to all required checks
+green, and from the approval to the merge. A wait that has not ended, or whose start
+or end nobody recorded, is counted by reason and never dropped or guessed.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
+from typing import Any
+
+from .config import Repo
+from .github import iso, parse_time
+from .stats import distribution
+
+WEEK = timedelta(days=7)
+FAILED = ("failure", "timed_out", "startup_failure")
+#: How a push can end. Only `green` has a push-to-green time.
+ENDS = (
+    "green",
+    "failed",
+    "superseded",
+    "superseded_draft",
+    "running",
+    "draft",
+    "incomplete",
+)
+
+
+def _minutes(start: str, end: str) -> float:
+    return (parse_time(end) - parse_time(start)).total_seconds() / 60
+
+
+def _pushes(
+    db: sqlite3.Connection, repo: Repo, now: datetime
+) -> dict[int, list[dict[str, Any]]]:
+    """The pushes of each pull request, oldest first, with their required runs.
+
+    GitHub doesn't keep the time of a push. The first run of a commit starts a few
+    seconds after it, so that is taken instead.
+    """
+    found: dict[tuple[int, str], dict[str, Any]] = {}
+    for row in db.execute(
+        "SELECT id, workflow, stage, pr, head_sha, status, conclusion, attempt, created, "
+        "completed FROM runs WHERE repo = ? AND stage IN ('draft', 'pr') "
+        "AND pr IS NOT NULL AND created < ? ORDER BY created, id",
+        (repo.name, iso(now)),
+    ):
+        push = found.setdefault(
+            (row["pr"], row["head_sha"]),
+            {"sha": row["head_sha"], "at": row["created"], "ready": None, "runs": []},
+        )
+        if row["stage"] == "pr" and push["ready"] is None:
+            push["ready"] = row["created"]
+        if row["workflow"] in repo.required and row["conclusion"] != "skipped":
+            push["runs"].append(dict(row))
+    pulls: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for (pr, _), push in found.items():
+        pulls[pr].append(push)
+    for pushes in pulls.values():
+        for push, later in zip(pushes, [*pushes[1:], None]):
+            push["next"] = later["at"] if later else None
+    return pulls
+
+
+def _green_at(repo: Repo, push: dict[str, Any]) -> str | None:
+    """When the last of the required workflows passed on this commit."""
+    passed: dict[str, str] = {}
+    for run in push["runs"]:
+        if run["status"] == "completed" and run["conclusion"] == "success":
+            name = run["workflow"]
+            passed[name] = min(passed.get(name, run["completed"]), run["completed"])
+    return max(passed.values()) if set(passed) >= set(repo.required) else None
+
+
+def _end(push: dict[str, Any]) -> str:
+    """How the wait for green ended."""
+    green, later = push["green"], push["next"]
+    if green and (later is None or green <= later):
+        return "green"
+    last = {run["workflow"]: run for run in push["runs"]}.values()
+    if any(run["conclusion"] in FAILED for run in last):
+        return "failed"
+    if later:
+        ready = push["ready"] and push["ready"] <= later
+        return "superseded" if ready else "superseded_draft"
+    if any(run["status"] != "completed" for run in last):
+        return "running"
+    # The long checks wait until the pull request is marked ready.
+    return "incomplete" if push["ready"] else "draft"
+
+
+def _failures(
+    db: sqlite3.Connection, repo: str, pulls: dict[int, list[dict[str, Any]]]
+) -> None:
+    """Add the first failure of each push, and what came of it."""
+    attempts: dict[int, list[tuple[int, str, str]]] = defaultdict(list)
+    for row in db.execute("SELECT * FROM attempts WHERE repo = ?", (repo,)):
+        attempts[row["run"]].append(
+            (row["attempt"], row["conclusion"], row["completed"])
+        )
+    # The job that failed is done before its run is.
+    marks = ", ".join("?" * len(FAILED))
+    jobs: dict[int, str] = dict(
+        db.execute(
+            "SELECT run, MIN(completed) FROM run_jobs WHERE repo = ? "
+            f"AND conclusion IN ({marks}) AND completed IS NOT NULL GROUP BY run",
+            (repo, *FAILED),
+        ).fetchall()
+    )
+    for pushes in pulls.values():
+        for i, push in enumerate(pushes):
+            first: tuple[str, str] | None = None
+            push["lost_attempts"] = 0
+            for run in push["runs"]:
+                known = {
+                    number: (conclusion, completed)
+                    for number, conclusion, completed in attempts[run["id"]]
+                }
+                if run["status"] == "completed":
+                    known[run["attempt"]] = (run["conclusion"], run["completed"])
+                ends = [at for result, at in known.values() if result in FAILED]
+                if run["id"] in jobs:
+                    ends.append(jobs[run["id"]])
+                elif run["attempt"] > len(known):
+                    push["lost_attempts"] += 1
+                if ends and (first is None or min(ends) < first[0]):
+                    first = min(ends), run["workflow"]
+            push["failure"] = None
+            if first and (push["next"] is None or first[0] <= push["next"]):
+                at, workflow = first
+
+                def passed(push: dict[str, Any]) -> bool:
+                    return any(
+                        run["workflow"] == workflow and run["conclusion"] == "success"
+                        for run in push["runs"]
+                    )
+
+                if passed(push):
+                    kind = "passed_unchanged"
+                elif any(passed(later) for later in pushes[i + 1 :]):
+                    kind = "fixed_by_push"
+                else:
+                    kind = "unknown"
+                push["failure"] = {"at": at, "kind": kind}
+
+
+def _merges(
+    db: sqlite3.Connection,
+    repo: str,
+    pulls: dict[int, list[dict[str, Any]]],
+    start: str,
+    end: str,
+) -> dict[str, Any]:
+    """The way from a green pull request to its merge."""
+    events: dict[int, list[sqlite3.Row]] = defaultdict(list)
+    for row in db.execute(
+        "SELECT * FROM pr_events WHERE repo = ? ORDER BY at", (repo,)
+    ):
+        events[row["pr"]].append(row)
+    times: dict[str, list[float]] = {
+        name: [] for name in ("approval_to_merge", "green_to_queue", "queue_to_merge")
+    }
+    missing: Counter[str] = Counter()
+    count = removed = 0
+    for row in db.execute(
+        "SELECT number, merged FROM prs WHERE repo = ? AND merged >= ? AND merged < ?",
+        (repo, start, end),
+    ):
+        count += 1
+        pr, merged = row["number"], row["merged"]
+        head = next((p for p in reversed(pulls[pr]) if p["at"] <= merged), None)
+        if not any(event["kind"] == "read" for event in events[pr]):
+            missing["timeline_not_read"] += 1
+            continue
+        if head is None:
+            missing["no_runs"] += 1
+            continue
+        approved = [e for e in events[pr] if e["kind"] == "approved"]
+        current = [
+            e["at"]
+            for e in approved
+            if e["detail"] == head["sha"] and e["at"] <= merged
+        ]
+        if current:
+            times["approval_to_merge"].append(_minutes(max(current), merged))
+        else:
+            missing["stale_approval" if approved else "never_approved"] += 1
+        queued = [
+            e["at"]
+            for e in events[pr]
+            if e["kind"] == "queued" and head["at"] <= e["at"] <= merged
+        ]
+        if not queued:
+            missing["not_queued"] += 1
+            continue
+        times["queue_to_merge"].append(_minutes(min(queued), merged))
+        if head["green"] and head["green"] <= min(queued):
+            times["green_to_queue"].append(_minutes(head["green"], min(queued)))
+        else:
+            missing["queued_before_green"] += 1
+        removed += len(queued) > 1
+    return {
+        "merged": count,
+        **{name: distribution(found) for name, found in times.items()},
+        "missing": dict(missing),
+        "queued_again": removed,
+    }
+
+
+def _period(
+    db: sqlite3.Connection,
+    repo: Repo,
+    pulls: dict[int, list[dict[str, Any]]],
+    start: str,
+    end: str,
+) -> dict[str, Any]:
+    pushes = [p for found in pulls.values() for p in found if start <= p["at"] < end]
+    failed = [p for p in pushes if p["failure"]]
+    green = [p for p in pushes if p["end"] == "green"]
+    ends = Counter(p["end"] for p in pushes)
+    waits = [
+        _minutes(row["created"], row["started"])
+        for row in db.execute(
+            "SELECT j.created, j.started FROM run_jobs j JOIN runs r "
+            "ON r.repo = j.repo AND r.id = j.run WHERE j.repo = ? "
+            "AND r.stage IN ('draft', 'pr') AND j.started >= j.created "
+            "AND j.created >= ? AND j.created < ?",
+            (repo.name, start, end),
+        )
+    ]
+    return {
+        "pushes": len(pushes),
+        "ends": {name: ends[name] for name in ENDS},
+        "push_to_green": distribution([_minutes(p["at"], p["green"]) for p in green]),
+        # Without the time it was a draft, when the long checks don't run.
+        "ready_to_green": distribution(
+            [
+                _minutes(max(p["at"], p["ready"]), p["green"])
+                for p in green
+                if p["ready"]
+            ]
+        ),
+        "push_to_failure": {
+            kind: distribution(
+                [
+                    _minutes(p["at"], p["failure"]["at"])
+                    for p in failed
+                    if p["failure"]["kind"] == kind
+                ]
+            )
+            for kind in ("fixed_by_push", "passed_unchanged", "unknown")
+        },
+        # Started again before the ledger kept every attempt: an earlier failure is unknown.
+        "lost_attempts": sum(p["lost_attempts"] for p in pushes),
+        "runner_wait": distribution(waits),
+        "merge": _merges(db, repo.name, pulls, start, end),
+    }
+
+
+def latency(db: sqlite3.Connection, repo: Repo, now: datetime) -> dict[str, Any] | None:
+    """The waits of the last seven days and of the seven days before."""
+    if not repo.required:
+        return None
+    pulls = _pushes(db, repo, now)
+    for pushes in pulls.values():
+        for push in pushes:
+            push["green"] = _green_at(repo, push)
+            push["end"] = _end(push)
+    _failures(db, repo.name, pulls)
+    return {
+        **_period(db, repo, pulls, iso(now - WEEK), iso(now)),
+        "previous_week": _period(db, repo, pulls, iso(now - 2 * WEEK), iso(now - WEEK)),
+    }
