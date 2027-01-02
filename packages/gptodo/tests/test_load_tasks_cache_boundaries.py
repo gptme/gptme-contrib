@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import json
 import pickle
 import shutil
+import subprocess
+import sys
 import time
 import zoneinfo
 from dataclasses import asdict
@@ -22,6 +25,7 @@ from .test_load_tasks_cache import _enable_cache, _write_task, needs_cache
 @pytest.fixture(autouse=True)
 def _fresh_zone_rules(monkeypatch):
     monkeypatch.setattr(load_cache, "_zone_snapshots", {})
+    monkeypatch.delenv("TZDIR", raising=False)
 
 
 def _new_process() -> None:
@@ -177,7 +181,10 @@ def test_changed_tzdir_refreshes_local_dates(tmp_path: Path, monkeypatch) -> Non
 
 @needs_cache
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="cannot switch zones in-process")
-def test_zone_change_during_cold_parse_is_not_cached(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("change_setting", [False, True])
+def test_zone_change_during_cold_parse_is_not_cached(
+    tmp_path: Path, monkeypatch, change_setting: bool
+) -> None:
     from gptodo import utils
 
     _enable_cache(monkeypatch, tmp_path)
@@ -197,8 +204,12 @@ def test_zone_change_during_cold_parse_is_not_cached(tmp_path: Path, monkeypatch
 
             def change_zone_after_conversion(*args, **kwargs):
                 # Called by load_tasks after it has converted the task's dates.
-                shutil.copyfile(_zone_file("Europe/London"), zone_file)
-                reload_rules()
+                if change_setting:
+                    patch.setenv("TZ", "Europe/London")
+                    time.tzset()
+                else:
+                    shutil.copyfile(_zone_file("Europe/London"), zone_file)
+                    reload_rules()
                 return make_entry(*args, **kwargs)
 
             reload_rules()
@@ -212,6 +223,43 @@ def test_zone_change_during_cold_parse_is_not_cached(tmp_path: Path, monkeypatch
             assert [asdict(t) for t in load_tasks(tasks)] == expected
     finally:
         time.tzset()
+
+
+@needs_cache
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="cannot switch zones in-process")
+def test_unsetting_tzdir_does_not_contaminate_other_processes(tmp_path: Path, monkeypatch) -> None:
+    _enable_cache(monkeypatch, tmp_path)
+    tasks = _tasks_dir(tmp_path)
+    (tasks / "alpha.md").write_text(
+        "---\nstate: todo\ncreated: 2026-07-01T12:00:00+00:00\n---\n# A\n"
+    )
+    zone_root = tmp_path / "zones"
+    (zone_root / "Europe").mkdir(parents=True)
+    shutil.copyfile(_zone_file("Africa/Abidjan"), zone_root / "Europe" / "London")
+    monkeypatch.setenv("TZDIR", str(zone_root))
+    _zone_file("Europe/London")  # The default database must contain the real London.
+    script = """
+import json, os, sys, time
+from pathlib import Path
+from gptodo.utils import load_tasks
+if sys.argv[2] == "unset":
+    os.environ.pop("TZDIR")
+for value in ("UTC", "Europe/London"):
+    os.environ["TZ"] = value
+    time.tzset()
+cached = load_tasks(Path(sys.argv[1]))[0].created.hour
+os.environ["GPTODO_NO_CACHE"] = "1"
+uncached = load_tasks(Path(sys.argv[1]))[0].created.hour
+print(json.dumps([cached, uncached]))
+"""
+    for setting, hour in (("unset", 13), ("keep", 12)):
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(tasks), setting],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert json.loads(result.stdout) == [hour, hour]
 
 
 def test_tz_identity_reads_the_system_zone_without_tz(tmp_path: Path, monkeypatch) -> None:

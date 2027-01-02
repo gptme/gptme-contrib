@@ -46,7 +46,7 @@ MAX_CACHE_AGE = 30 * 24 * 3600
 MAX_TMP_AGE = 24 * 3600
 
 SYSTEM_ZONE_FILE = Path("/etc/localtime")
-ZONE_DIR = Path(os.environ.get("TZDIR") or "/usr/share/zoneinfo")
+ZONE_DIR = Path("/usr/share/zoneinfo")
 _zone_snapshots: dict[str | None, str | None] = {}
 
 
@@ -136,7 +136,7 @@ def _zone_rules(configured: str | None, system_zone_file: Path, zone_dir: Path) 
         # No such zone: the text of TZ is the rule itself ("CET-1CEST", or empty
         # for UTC), and without TZ the C library uses UTC.
         rules = "no zone file"
-    except OSError:
+    except (OSError, ValueError):
         return None
     return f"TZ={configured} {rules}"
 
@@ -186,13 +186,6 @@ def read_cache(cache_path: Path) -> CacheMap:
     # only read a cache whose ownership can be checked. Processes of the same
     # user are trusted; the fingerprint is a compatibility check, not a signature.
     if not hasattr(os, "getuid"):
-        return {}
-    try:
-        # Snapshot before parsing even on a cold miss. Otherwise a rule change
-        # during parsing could tag already converted dates with the new rules.
-        if tz_identity() is None:
-            return {}
-    except Exception:
         return {}
     try:
         fd = os.open(cache_path, os.O_RDONLY)
@@ -282,12 +275,11 @@ def make_entry(
     return identity, task, include_subtasks, multi_dep
 
 
-def write_cache(cache_path: Path, entries: CacheMap) -> None:
-    """Best-effort. A pickling or IO failure must not break ``load_tasks``."""
+def write_cache(cache_path: Path, entries: CacheMap, zone: str | None) -> None:
+    """Best-effort; persist only with the zone captured before parsing began."""
     tmp_name: str | None = None
     try:
-        zone = tz_identity()
-        if zone is None:
+        if zone is None or zone != tz_identity():
             return
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {

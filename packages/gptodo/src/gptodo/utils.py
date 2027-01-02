@@ -50,6 +50,7 @@ from .load_cache import (
     fresh_hit,
     make_entry,
     read_cache,
+    tz_identity,
     write_cache,
 )
 
@@ -1570,6 +1571,7 @@ def load_tasks(
     )
     cache_path = cache_path_for(tasks_dir, recursive) if use_cache else None
     use_cache = cache_path is not None
+    cache_zone = tz_identity() if cache_path is not None else None
     cache_entries = read_cache(cache_path) if cache_path is not None else {}
     new_cache_entries: CacheMap = {}
     cache_dirty = False
@@ -1771,7 +1773,7 @@ def load_tasks(
                 errors_out.append((file, str(e)))
 
     if cache_path is not None and (cache_dirty or len(new_cache_entries) != len(cache_entries)):
-        write_cache(cache_path, new_cache_entries)
+        write_cache(cache_path, new_cache_entries, cache_zone)
 
     return tasks
 

@@ -80,13 +80,13 @@ def test_older_writer_cannot_restore_stale_tasks(tmp_path: Path, monkeypatch) ->
     original_stat = alpha.stat()
     real_write = utils.write_cache
 
-    def delayed_write(cache_path, entries):
+    def delayed_write(cache_path, entries, zone):
         # Process B commits newer metadata before process A's old snapshot.
         _write_task(alpha, state="done")
         _freeze_stat(monkeypatch, alpha, original_stat)
         monkeypatch.setattr(utils, "write_cache", real_write)
         assert load_tasks(tasks)[0].state == "done"
-        real_write(cache_path, entries)
+        real_write(cache_path, entries, zone)
 
     monkeypatch.setattr(utils, "write_cache", delayed_write)
     assert load_tasks(tasks)[0].state == "todo"
