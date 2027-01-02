@@ -246,7 +246,9 @@ def _retrieve_gptme_rag(query: str, max_results: int) -> list[dict[str, Any]]:
 
     except FileNotFoundError:
         logger.warning(
-            'gptme-rag not found - install with: pipx install "gptme-rag[full]"'
+            "gptme-rag not found - install with: "
+            'pipx install "gptme-rag[full] @ git+https://github.com/gptme/gptme-contrib'
+            '#subdirectory=packages/gptme-rag"'
         )
         return []
     except subprocess.TimeoutExpired:

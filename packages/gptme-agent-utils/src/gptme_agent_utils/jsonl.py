@@ -13,7 +13,9 @@ the de-facto majority pattern, with explicit opt-ins for the strict callers:
   ``"skip"`` (silent, default), ``"warn"`` (``logging.warning`` per line),
   or ``"raise"`` (``ValueError`` with path and line number).
 - Bytes that aren't valid in ``encoding`` raise ``UnicodeDecodeError`` in every
-  mode. Readers rely on it to report a ledger as unreadable.
+  mode. Readers rely on it to report a ledger as unreadable. ``tail=N`` with
+  ``"skip"`` reads only the end of the file, so it doesn't notice bad bytes
+  further up: read the whole file to check a ledger.
 - ``.gz`` paths are opened transparently with :mod:`gzip`.
 """
 

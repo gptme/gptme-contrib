@@ -7,6 +7,7 @@ The base install is the lesson-matcher library only; the CLI needs the
 import sys
 from typing import Any
 
+from . import _install
 from ._install import install_hint
 
 # Top-level modules provided by the ``full`` extra and imported by the CLI.
@@ -32,6 +33,7 @@ INSTALL_HINT = (
 
 
 def main() -> Any:
+    _install.running_as_program = True
     try:
         from .cli import main as cli_main
     except ModuleNotFoundError as e:

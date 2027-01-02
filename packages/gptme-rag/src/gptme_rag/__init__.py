@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING
 
+from ._install import library_hint
 from .lesson_matcher import (
     filter_by_session_category,
     keyword_to_regex,
@@ -69,7 +70,7 @@ def __getattr__(name: str) -> object:
         except ImportError as e:
             raise AttributeError(
                 f"module 'gptme_rag' has no attribute {name!r} "
-                "(heavy deps not installed; install gptme-rag[full])"
+                f"(heavy deps not installed; install them with: {library_hint('full')})"
             ) from e
     if name == "ContextAssembler":
         try:
@@ -81,7 +82,7 @@ def __getattr__(name: str) -> object:
         except ImportError as e:
             raise AttributeError(
                 f"module 'gptme_rag' has no attribute {name!r} "
-                "(heavy deps not installed; install gptme-rag[full])"
+                f"(heavy deps not installed; install them with: {library_hint('full')})"
             ) from e
     raise AttributeError(f"module 'gptme_rag' has no attribute {name!r}")
 

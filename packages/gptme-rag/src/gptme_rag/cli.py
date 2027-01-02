@@ -1221,7 +1221,9 @@ def mcp(persist_dir: Path):
     Exposes ``rag_query``, ``rag_index_status``, and ``rag_index_refresh``
     tools to any MCP-capable client (Claude Code, Cursor, Codex, gptme).
 
-    Requires the ``mcp`` extra: ``pip install gptme-rag[mcp]``.
+    \b
+    Requires the ``mcp`` extra:
+      pipx install --force "gptme-rag[mcp] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-rag"
     """
     from gptme_rag.mcp_server import run as run_mcp
 
