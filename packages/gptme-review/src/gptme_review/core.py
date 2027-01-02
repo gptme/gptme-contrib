@@ -3105,10 +3105,12 @@ def primary_model_exhausted(
 #: a 404. DeepInfra replaces it: no errors on 22 seeded-bug reviews, median 42 s,
 #: 13 P0/P1 bugs caught (CoreWeave: 46 s, 13). Pinned to ``fp8`` because the bare
 #: slug can be served by DeepInfra's slower flex tier.
-#: 2027-01-02: DeepInfra first. Over three runs of the same 22 seeded bugs it
-#: caught 36 of 66 at P0/P1 (Wafer 29) at a median of 46 s (Wafer 81 s), with
-#: no errors on either.
-DEEPSEEK_V4_FLASH_0731_PROVIDERS: tuple[str, ...] = ("deepinfra/fp8", "wafer")
+#: 2027-01-02: DeepInfra was first for a few hours. It won a benchmark that asks
+#: three narrow questions (median 46 s, Wafer 81 s), but production asks one
+#: general question: there it took a median of 177 s (n=58) against 79 s (n=739)
+#: and cost 1.8 times as much, because Wafer stops reasoning at 12k tokens and
+#: DeepInfra doesn't. Measure a new order on ``until_dry`` before changing this.
+DEEPSEEK_V4_FLASH_0731_PROVIDERS: tuple[str, ...] = ("wafer", "deepinfra/fp8")
 
 #: Gate-qualified ordered allowlist for ``deepseek-v4.1-flash-1017``.
 #: Shared with ``consensus-merge-gate._GATE_PROVIDER_ALLOWLIST`` (a test pins
@@ -7826,8 +7828,6 @@ def _fanout_until_dry(
     reasoning_efforts: list[str | None] = []
     for wave_idx in range(cap):
         lifecycle.stage("until_dry", wave=wave_idx + 1)
-        if deadline is not None:
-            deadline.remaining(f"until-dry wave {wave_idx + 1}")
         extra = build_already_found_context(accumulated)
         if extra and base_note:
             wave_note = base_note + "\n\n" + extra
@@ -7840,6 +7840,8 @@ def _fanout_until_dry(
         )
         reasoning_efforts.append(wave_reasoning_effort)
         try:
+            if deadline is not None:
+                deadline.remaining(f"until-dry wave {wave_idx + 1}")
             kept, usage = fanout_llm_review(
                 **wave_kwargs,
                 note=wave_note,

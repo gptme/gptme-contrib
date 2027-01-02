@@ -313,6 +313,27 @@ def test_until_dry_waves_do_not_invent_pass_numbers(monkeypatch):
     assert kept[0]["until_dry_wave"] == 1
 
 
+def test_until_dry_keeps_the_first_wave_when_time_runs_out_between_waves(monkeypatch):
+    now = [0.0]
+
+    def answer(_payload):
+        now[0] = 100.0  # the answer arrives, and then the budget is gone
+        return _response([_finding()])
+
+    kept, usage = _fanout(
+        monkeypatch,
+        answer,
+        until_dry=True,
+        until_dry_max=5,
+        aspects={"general": ""},
+        deadline=core.ReviewDeadline(10, clock=lambda: now[0]),
+    )
+
+    assert len(kept) == 1
+    assert usage["until_dry_stopped"] == "error"
+    assert usage["until_dry_new_groups"] == [1]
+
+
 def test_until_dry_does_not_sum_distinct_independence_keys(monkeypatch):
     # Every wave runs the same single lens, so there is one independent source
     # however many waves run. Summing each wave's set size reported one source
