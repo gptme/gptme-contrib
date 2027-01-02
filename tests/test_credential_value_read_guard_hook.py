@@ -12,6 +12,7 @@ import importlib.util
 import io
 import itertools
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -684,6 +685,127 @@ def test_ripgrep_value_free_and_replacement_forms(rg_tree: Path) -> None:
     assert decision("rg --hidden unrelated", rg_tree) is None
     assert decision("rg --hidden -r X TOKEN", rg_tree)
     assert decision("rg --hidden -S token", rg_tree)
+
+
+def _home_without_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A home git cannot inherit, so this machine's excludes file stays out."""
+    home = tmp_path / "home"
+    (home / "xdg").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "xdg"))
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key, raising=False)
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="compares with the real ripgrep")
+def test_repo_local_excludes_file_does_not_hide_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewer's probe: local core.excludesFile, then rg --hidden KEY ."""
+    _home_without_git_config(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".env").write_text("KEY=synthetic-fixture-only\n")
+    (repo / "myignore").write_text(".env\n")
+    subprocess.run(
+        ["git", "config", "core.excludesFile", "myignore"], cwd=repo, check=True
+    )
+    # git itself reports the file ignored. ripgrep still opens it.
+    assert (
+        subprocess.run(
+            ["git", "check-ignore", "-q", "--no-index", "--", ".env"],
+            cwd=repo,
+        ).returncode
+        == 0
+    )
+    printed = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" in printed.stdout
+    assert decision("rg --hidden KEY .", repo)
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="compares with the real ripgrep")
+def test_a_gitignore_and_a_global_excludes_file_still_hide_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _home_without_git_config(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".env").write_text("KEY=synthetic-fixture-only\n")
+    (repo / ".gitignore").write_text(".env\n")
+    hidden = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" not in hidden.stdout
+    assert decision("rg --hidden KEY .", repo) is None
+    assert decision("rg --hidden --no-ignore KEY .", repo)
+
+    excludes = tmp_path / "home" / "excludes"
+    excludes.write_text(".env\n")
+    (repo / ".gitignore").write_text("")
+    subprocess.run(
+        ["git", "config", "--global", "core.excludesFile", str(excludes)],
+        check=True,
+    )
+    guard._global_excludes_file.cache_clear()
+    hidden = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" not in hidden.stdout
+    assert decision("rg --hidden KEY .", repo) is None
+
+
+def test_a_symlink_to_a_credential_file_is_a_read(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "README").write_text("hello\n")
+    (tmp_path / "settings").symlink_to(".env")
+    (tmp_path / "again").symlink_to("settings")
+    (tmp_path / "notes").symlink_to("README")
+    assert decision("cat settings", tmp_path)
+    assert decision("cat again", tmp_path)
+    assert decision("dd if=settings", tmp_path)
+    assert decision("diff --from-file=settings README", tmp_path)
+    assert decision("echo $(cat settings)", tmp_path)
+    assert decision("grep TOKEN settings", tmp_path)
+    assert decision("grep ZZZ settings", tmp_path) is None
+    assert decision("cat notes", tmp_path) is None
+
+
+def test_a_pipe_inside_an_unquoted_substitution_is_checked(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "README").write_text("hello\n")
+    assert decision("echo $(grep TOKEN .env | head -1)", tmp_path)
+    assert decision("echo `grep TOKEN .env | head -1`", tmp_path)
+    assert decision('echo "$(grep TOKEN .env | head -1)"', tmp_path)
+    assert decision("echo $(grep -c TOKEN .env | head -1)", tmp_path) is None
+    assert decision("echo $(cat README)", tmp_path) is None
+
+
+def test_a_later_name_cut_does_not_hide_a_value_cut_inside_a_substitution(
+    tmp_path: Path,
+) -> None:
+    # echo $(cat .env | cut -d= -f2) | cut -d= -f1 prints the secret: the inner
+    # cut already removed the name, so the outer cut passes the value through.
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    assert decision("echo $(cat .env | cut -d= -f2) | cut -d= -f1", tmp_path)
+    assert decision("echo `cat .env | cut -d= -f2` | cut -d= -f1", tmp_path)
+    assert decision("echo $(cut -d= -f2 .env) | cut -d= -f1", tmp_path)
+    assert decision("echo $(cat .env) | cut -d= -f1", tmp_path) is None
+    assert decision("echo $(cat .env | cut -d= -f1)", tmp_path) is None
+    assert decision("echo $(cat .env | cut -d= -f2) | wc -l", tmp_path) is None
 
 
 def test_apostrophes_outside_quotes_do_not_hide_later_commands() -> None:
