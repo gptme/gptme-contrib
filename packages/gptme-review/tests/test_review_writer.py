@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 from gptme_review import writer
 from gptme_review.core import ReviewError
+from gptme_review.round_cap import p2_rounds_spent
 from gptme_review.shard import Shard
 from gptme_review.sweep import sweep_identity
 
@@ -1897,3 +1898,47 @@ def test_publish_review_retains_only_same_head_demotions(
     assert published.get("non_blocking_findings", []) == (
         [demotion] if same_head else []
     )
+
+
+_P2 = {"severity": "P2", "file": "a.py", "line": 1, "body": "minor"}
+_LATER_ROUND = "instead of pushing again"
+
+
+def _heads(*scores):
+    return [{"sha": f"{i:012x}", "score": s} for i, s in enumerate(scores, 1)]
+
+
+@pytest.mark.parametrize(
+    ("scores", "spent"),
+    [
+        ((), 0),  # first review: the one prompt fix round is still open
+        ((3,), 0),  # the last push fixed a P1, not a P2
+        ((4, 3), 0),
+        ((5,), 0),
+        ((4, None), 0),
+        ((4,), 1),
+        ((4, 5), 1),
+        ((3, 4, 4), 2),
+    ],
+)
+def test_p2_only_review_asks_for_replies_after_one_fix_round(scores, spent):
+    history = _heads(*scores)
+    assert p2_rounds_spent(history, "f" * 12) == spent
+    body = _render(writer.bind_io(_bob_io()), [_P2], history=history, head_sha="f" * 12)
+    assert (_LATER_ROUND in body) is bool(spent)
+    if spent:
+        noun = "commit" if spent == 1 else "commits"
+        assert f"{spent} earlier {noun} of this PR" in body
+
+
+def test_a_second_review_of_the_same_head_is_not_a_round():
+    history = [{"sha": "f" * 12, "score": 4}]
+    assert p2_rounds_spent(history, "f" * 40) == 0
+
+
+@pytest.mark.parametrize(
+    "finding", [{**_P2, "severity": "P1"}, {**_P2, "security": True}]
+)
+def test_a_p1_or_a_security_p2_may_always_be_pushed(finding):
+    body = _render(writer.bind_io(_bob_io()), [finding], history=_heads(4, 4))
+    assert _LATER_ROUND not in body

@@ -110,6 +110,7 @@ from gptme_review.lockfile_diff import (
 )
 from gptme_review.logins import bare_login, login_matches
 from gptme_review.policy import carried_non_blocking_findings, non_blocking_finding_fps
+from gptme_review.round_cap import p2_rounds_spent
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -3438,6 +3439,19 @@ def render(
         f"Confidence {score}/5" if score else "Confidence N/A",
         "",
     ]
+    # One prompt fix round for P2s, then answer them (Erik, 2026-11-25). Every
+    # push buys another review, which usually finds another P2. A security
+    # finding is worth a push at any severity.
+    if score == 4 and not any(f.get("security") for f in findings):
+        spent = p2_rounds_spent(history, head_sha)
+        if spent:
+            lines += [
+                f"{spent} earlier {'commit' if spent == 1 else 'commits'} of this PR "
+                "also had P2 findings only. Please answer these with a reply "
+                "(a follow-up, or why not) instead of pushing again, unless one "
+                "can lose data.",
+                "",
+            ]
     # The rationale sentence earns its line only when there is no score to
     # explain itself: "4/5 — P2 findings only" followed by "No P0/P1 on this
     # head, but 1 P2 issue outstanding" and then a findings headline saying it

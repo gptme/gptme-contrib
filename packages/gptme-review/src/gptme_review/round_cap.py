@@ -63,3 +63,29 @@ def adjudication_spent(history: Sequence[dict], head_sha: str) -> bool:
         entry.get(ADJUDICATED_KEY)
         for entry in blocking_streak_entries(history, head_sha)
     )
+
+
+def p2_rounds_spent(history: Sequence[dict], head_sha: str) -> int:
+    """Earlier heads in a row, newest first, whose review found nothing above P2.
+
+    Counts only the heads that had a P2 (score 4): each is a round in which the
+    P2s could have been fixed. A clean head (5) neither counts nor ends the run;
+    an open P0/P1 or an unscored head ends it.
+    """
+    seen: set[str] = set()
+    rounds = 0
+    for entry in reversed(history):
+        sha = str(entry.get("sha") or "")
+        if (
+            not sha
+            or sha in seen
+            or head_sha.startswith(sha)
+            or sha.startswith(head_sha)
+        ):
+            continue
+        seen.add(sha)
+        score = entry.get("score")
+        if not isinstance(score, int) or isinstance(score, bool) or score < 4:
+            break
+        rounds += score == 4
+    return rounds
