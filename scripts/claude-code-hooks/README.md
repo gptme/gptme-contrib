@@ -519,8 +519,11 @@ When the file being read holds a quoted value that spans lines, such as a
 private key, only counts, file names and quiet modes stay allowed: `cut`, `sed`
 and name patterns would print the later lines.
 Quoted prose and quoted heredoc file contents are data. Literal command
-substitutions passed to printing commands, and expansions in unquoted heredocs,
-are inspected with bounded nesting. Commands that share a line with a heredoc
+substitutions, whatever the outer command is, and expansions in unquoted heredocs,
+are inspected with bounded nesting. The outer command may print its arguments (a
+verbose `curl`, a diagnostic from `export`), so `export $(cat .env)` and
+`docker run -e T=$(cat .env)` are refused; a captured assignment
+(`T=$(cat .env)`) and a quoted `-n`/`-z` presence test stay allowed. Commands that share a line with a heredoc
 are still checked, and a heredoc fed to a shell is checked as commands. A capture
 exempts only the assignment: in `X=$(pwd) cat .env` the read is still printed.
 
@@ -528,7 +531,9 @@ For recursive `rg`, each path is judged by ripgrep's own order: a `-g`/`--iglob`
 glob first, then hidden, ignored and type rules. Git is asked whether a path is
 ignored. `core.excludesFile` is taken from the global git config only, which is
 the file ripgrep reads, or `git/ignore` in the user's config folder when it is not
-set; a repository-local value does not count, nor does `core.ignoreCase`. `.ignore`,
+set; a repository-local value does not count, nor does `core.ignoreCase`. Other
+repository-local git settings still apply (`core.worktree`, which ripgrep does not
+read, can point git at a different `.gitignore`). `.ignore`,
 `.rgignore` and ripgrep's config file are not modelled. This is a guard against
 mistakes, not against someone who wants to get around it.
 

@@ -1201,6 +1201,8 @@ def _git_ignored(path: str) -> bool:
     Ripgrep does not, and that file is writable from the workspace, so the
     global value is passed explicitly and the local one cannot hide a file. The
     same goes for ``core.ignoreCase``: ripgrep matches ignore rules by case.
+    Other repository-local settings still apply; ``core.worktree`` is one that
+    ripgrep ignores and this function does not pin.
     """
     excludes = _global_excludes_file(
         os.environ.get("HOME", ""),
