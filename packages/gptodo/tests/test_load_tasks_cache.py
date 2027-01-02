@@ -118,8 +118,24 @@ def test_load_tasks_cache_invalidation_on_edit_and_delete(tmp_path: Path, monkey
     beta = tasks_dir / "beta.md"
     _write_task(alpha, state="todo")
     _write_task(beta, state="backlog")
+    _settle(alpha)
+    _settle(beta)
 
     assert [t.state for t in load_tasks(tasks_dir)] == ["todo", "backlog"]
+
+    import gptodo.utils as utils_mod
+
+    frontmatter = utils_mod._get_frontmatter()
+    real_load = frontmatter.load
+    parsed = []
+
+    def counted(path):
+        parsed.append(path)
+        return real_load(path)
+
+    monkeypatch.setattr(frontmatter, "load", counted)
+    assert len(load_tasks(tasks_dir)) == 2
+    assert parsed == []  # Both initial entries are real hits, not racy misses.
 
     # Edit alpha (different size + bumped mtime)
     _write_task(alpha, state="active", body="- [x] step 1\n- [x] step 2\n- [ ] step 3\n")
@@ -132,10 +148,14 @@ def test_load_tasks_cache_invalidation_on_edit_and_delete(tmp_path: Path, monkey
         ("beta", "backlog", SubtaskCount(1, 2, 0)),
     ]
 
+    assert parsed == [alpha]  # The unchanged beta was served from cache.
+
     # Delete beta
     beta.unlink()
     after_delete = load_tasks(tasks_dir)
     assert [t.name for t in after_delete] == ["alpha"]
+    payload = pickle.loads(cache_path_for(tasks_dir, False).read_bytes())
+    assert set(payload["entries"]) == {"alpha.md"}
 
 
 def test_load_tasks_cache_include_subtasks_interop(tmp_path: Path, monkeypatch) -> None:
@@ -469,6 +489,12 @@ def test_load_tasks_new_ctime_same_coarse_stat_rereads(tmp_path: Path, monkeypat
             return real_get().load(path)
 
     monkeypatch.setattr(utils_mod, "_get_frontmatter", lambda: _Counting)
+    # Prove the same entry hits without the forged ctime. A missing cache or
+    # failed write must fail this control, not masquerade as invalidation.
+    _freeze_stat(monkeypatch, alpha, real)
+    assert load_tasks(tasks_dir)[0].state == "todo"
+    assert calls["n"] == 0
+    _freeze_stat(monkeypatch, alpha, _stat_like(real, st_ctime_ns=real.st_ctime_ns + 1_000_000))
     assert load_tasks(tasks_dir)[0].state == "todo"
     assert calls["n"] == 1
 

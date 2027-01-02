@@ -1577,9 +1577,11 @@ def load_tasks(
     for file in sorted(files, key=_task_path_order):
         try:
             stats = file.stat()
+            cache_stats = stats
             # Before parsing. A multi-second validate must not look like a later observation.
             observed_at_ns = stamp() if use_cache else 0
-            cache_key = str(file) if use_cache else ""
+            # The cache file is shared by all spellings of this directory.
+            cache_key = str(file.relative_to(tasks_dir)) if use_cache else ""
             if use_cache:
                 hit = fresh_hit(
                     cache_entries.get(cache_key),
@@ -1595,10 +1597,14 @@ def load_tasks(
                             DeprecationWarning,
                             stacklevel=2,
                         )
-                    task_out = (
-                        replace(c_task, subtasks=SubtaskCount(0, 0, 0))
-                        if (not include_subtasks and c_has_subtasks)
-                        else c_task
+                    task_out = replace(
+                        c_task,
+                        path=file,
+                        subtasks=(
+                            SubtaskCount(0, 0, 0)
+                            if not include_subtasks and c_has_subtasks
+                            else c_task.subtasks
+                        ),
                     )
                     tasks.append(task_out)
                     new_cache_entries[cache_key] = cached_entry
@@ -1607,6 +1613,9 @@ def load_tasks(
             # Read frontmatter and content
             post = frontmatter.load(file)
             metadata = post.metadata
+            # Keep timestamp fallbacks as observed after the read, as without
+            # the cache. Cache identity still uses the pre-read stat/clock.
+            stats = file.stat()
 
             # Validate file format and required fields
             issues = validate_task_file(file, post)
@@ -1740,7 +1749,7 @@ def load_tasks(
             tasks.append(task)
             if use_cache:
                 new_cache_entries[cache_key] = make_entry(
-                    stats,
+                    cache_stats,
                     task,
                     include_subtasks,
                     fields_present if len(fields_present) > 1 else [],

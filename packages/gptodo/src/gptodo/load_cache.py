@@ -165,6 +165,8 @@ def fresh_hit(
     A malformed entry misses too, so ``load_tasks`` reparses instead of dropping
     the file.
     """
+    from gptodo.utils import TaskInfo
+
     try:
         if not isinstance(cached, tuple) or len(cached) != _ENTRY_LEN:
             return None
@@ -185,7 +187,11 @@ def fresh_hit(
             return None
         if include_subtasks and not c_has_subtasks:
             return None
-        if not isinstance(c_multi_dep, list):
+        if (
+            not isinstance(c_task, TaskInfo)
+            or not isinstance(c_has_subtasks, bool)
+            or not isinstance(c_multi_dep, list)
+        ):
             return None
     except (TypeError, ValueError):
         return None
