@@ -417,6 +417,27 @@ def test_a_move_does_not_make_the_other_file_of_that_name_certain(db) -> None:
     assert changes["maybe_renamed"] == {}
 
 
+def test_a_file_that_moved_is_not_also_a_maybe_rename_of_another(db) -> None:
+    for when in history():
+        modules = {"tests.test_keep": 100.0}
+        tests: dict[str, float] = {}
+        if when > 5:
+            modules["tests.api.test_utils"] = 20.0
+            tests["tests.api.test_utils::test_shared"] = 9.0
+        else:
+            modules["tests.test_b"] = 20.0
+            modules["tests.cli.test_utils"] = 20.0
+            tests["tests.test_b::test_shared"] = 9.0
+        add(db, when, 50, modules, tests=tests)
+        db.execute(
+            "DELETE FROM test_times WHERE name LIKE '%::test_fast' AND name NOT LIKE "
+            "'tests.test_keep::%'"
+        )
+    changes = report(db)["changes"]
+    assert changes["renamed"] == {"tests.test_b": "tests.api.test_utils"}
+    assert changes["maybe_renamed"] == {}
+
+
 def test_weeks_without_reports_say_which_days_are_compared(db) -> None:
     for when in history():
         add(db, when, 50, {"tests.test_a": 100.0} if when < 6 else None)
@@ -477,6 +498,26 @@ def test_a_blob_call_the_quota_stopped_is_not_an_unknown_version(
     assert db.execute("SELECT count(*) FROM run_jobs").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM run_workflow").fetchone()[0] == 0
     assert run  # the run itself is still there to be read again
+
+
+def test_the_last_calls_of_a_pass_are_not_spent_on_reports_it_drops(
+    db, monkeypatch
+) -> None:
+    """Reports can expire before the next pass, so none is downloaded in vain."""
+    add(db, 0.1, 50, jobs=[])
+    downloaded: list[int] = []
+
+    def refused(*_: str) -> str:
+        raise github.QuotaError("this pass has made its calls")
+
+    def download(_repo: str, run_id: int, _names: object) -> dict[str, None]:
+        downloaded.append(run_id)
+        return {}
+
+    monkeypatch.setattr(github, "workflow_blob", refused)
+    monkeypatch.setattr(github, "junit_artifacts", download)
+    collect._read_test_times(db, REPO, github.iso(NOW - timedelta(days=1)), most=5)
+    assert downloaded == []
 
 
 def test_a_workflow_without_test_reports_is_no_suite(db) -> None:

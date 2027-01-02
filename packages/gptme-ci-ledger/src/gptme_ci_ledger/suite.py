@@ -281,10 +281,15 @@ def _renames(
     maybe = {}
     for name in left:
         # Every file of either side counts, also one already paired as a move: a name
-        # two files had stays ambiguous however one of them was matched.
+        # two files had stays ambiguous however one of them was matched. And a file that
+        # surely moved elsewhere is not the source of this one too.
         same = [other for other in old if base(other) == base(name)]
         alike = [other for other in mine if base(other) == base(name)]
-        if len(same) == 1 == len(alike) and not (mine[name] and old[same[0]]):
+        if (
+            len(same) == 1 == len(alike)
+            and same[0] in free
+            and not (mine[name] and old[same[0]])
+        ):
             maybe[name] = same[0]
     return moved, maybe
 

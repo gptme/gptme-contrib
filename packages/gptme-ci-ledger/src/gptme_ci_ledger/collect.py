@@ -548,11 +548,13 @@ def _read_test_times(db: sqlite3.Connection, repo: Repo, since: str, most: int) 
         f"{named}ORDER BY created DESC LIMIT ?",
         (repo.name, since, *repo.partial_on_pr, most),
     ).fetchall()
-    for row, (reports, blob) in _each(
+    # The one call for the version goes first: where the quota ends there, no reports
+    # were downloaded only to be dropped. They can expire before the next pass.
+    for row, (blob, reports) in _each(
         full,
         lambda row: (
-            github.junit_artifacts(repo.name, row["id"], repo.junit_artifacts),
             github.workflow_blob(repo.name, row["workflow"], row["head_sha"]),
+            github.junit_artifacts(repo.name, row["id"], repo.junit_artifacts),
         ),
     ):
         run_id = row["id"]
