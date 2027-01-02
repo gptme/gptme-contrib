@@ -111,12 +111,17 @@ def read_cache(cache_path: Path) -> CacheMap:
     fresh path lookup: ``stat`` then ``read_bytes`` is a TOCTOU window in which
     another user can swap in their own pickle, which ``pickle.loads`` would run.
     """
+    # Pickle is executable: only use it where fd ownership can be checked.
+    # Same-uid processes are the trust boundary, not the payload fingerprint.
+    if not hasattr(os, "getuid"):
+        return {}
     try:
         fd = os.open(cache_path, os.O_RDONLY)
     except OSError:
         return {}
     try:
-        if hasattr(os, "getuid") and os.fstat(fd).st_uid != os.getuid():
+        stats = os.fstat(fd)
+        if stats.st_uid != os.getuid() or stats.st_mode & 0o022:
             return {}
         with os.fdopen(fd, "rb", closefd=False) as handle:
             data = handle.read()

@@ -72,6 +72,7 @@ def test_alternate_directory_spellings_hit_and_preserve_task_paths(
         result = load_tasks(directory)
         assert len(result) == 1
         assert result[0].path == directory / "alpha.md"
+        assert result[0].path.read_text() == alpha.read_text()
         assert result[0].state == "todo"
 
 
@@ -123,11 +124,16 @@ def test_caller_mutation_after_return_does_not_rewrite_cache(
     _write_task(tasks / "beta.md")
     loaded = load_tasks(tasks, include_subtasks=False)
     loaded[0].store = "caller-specific"
+    loaded[0].tags.append("caller-specific")
+    loaded[0].metadata["caller-specific"] = True
     if count_subtasks:
         utils.fill_subtask_counts(loaded)
         assert loaded[0].subtasks.total == 2
     again = load_tasks(tasks, include_subtasks=False)
     assert all(t.store is None and t.subtasks.total == 0 for t in again)
+    assert all(
+        "caller-specific" not in t.tags and "caller-specific" not in t.metadata for t in again
+    )
 
 
 def test_recent_entry_is_reparsed_once_after_settling(tmp_path: Path, monkeypatch) -> None:
@@ -157,3 +163,57 @@ def test_recent_entry_is_reparsed_once_after_settling(tmp_path: Path, monkeypatc
     calls.clear()
     assert len(load_tasks(tasks)) == 1
     assert calls == []  # Not an every-other-invocation reparse loop.
+
+
+def test_cache_is_bypassed_without_uid_ownership_checks(tmp_path: Path, monkeypatch) -> None:
+    """Platforms without getuid cannot establish the pickle's trust boundary."""
+    from gptodo import load_cache
+
+    _enable_cache(monkeypatch, tmp_path)
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    alpha = tasks / "alpha.md"
+    _write_task(alpha)
+    _settle(alpha)
+    assert len(load_tasks(tasks)) == 1
+    cache = cache_path_for(tasks, False)
+    original = cache.read_bytes()
+    monkeypatch.delattr(load_cache.os, "getuid")
+    deserialized = []
+    real_loads = load_cache.pickle.loads
+
+    def counted(data):
+        deserialized.append(True)
+        return real_loads(data)
+
+    monkeypatch.setattr(load_cache.pickle, "loads", counted)
+    assert load_cache.read_cache(cache) == {}
+    _write_task(alpha, state="done")
+    assert load_tasks(tasks)[0].state == "done"
+    assert deserialized == []
+    assert cache.read_bytes() == original  # No useless cache write either.
+
+
+def test_group_writable_cache_is_not_deserialized(tmp_path: Path, monkeypatch) -> None:
+    from gptodo import load_cache
+
+    _enable_cache(monkeypatch, tmp_path)
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    alpha = tasks / "alpha.md"
+    _write_task(alpha)
+    _settle(alpha)
+    assert len(load_tasks(tasks)) == 1
+    cache = cache_path_for(tasks, False)
+    cache.chmod(0o660)
+    deserialized = []
+
+    def unexpected(data):
+        deserialized.append(True)
+        return {}
+
+    monkeypatch.setattr(load_cache.pickle, "loads", unexpected)
+    assert load_cache.read_cache(cache) == {}
+    assert deserialized == []
+    assert load_tasks(tasks)[0].state == "todo"
+    assert deserialized == []
