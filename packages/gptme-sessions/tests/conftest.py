@@ -40,6 +40,19 @@ def isolate_extra_claude_project_roots(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def isolate_session_ledger(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Never let a test read the host's session ledger.
+
+    ``index`` joins every record of the default ledger. On a host with 128k
+    records, three tests in ``test_config.py`` took 37 to 52 seconds each.
+    """
+    empty_root = tmp_path_factory.mktemp("no-session-ledger")
+    monkeypatch.setenv("GPTME_SESSIONS_DIR", str(empty_root))
+
+
+@pytest.fixture(autouse=True)
 def isolate_ambient_log_root_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host log-root variables out of default-root discovery.
 
