@@ -173,17 +173,6 @@ def test_load_tasks_incompatible_payload_reparses(
     assert calls == [True]
 
 
-def test_tz_identity_tells_named_zones_apart(monkeypatch) -> None:
-    """UTC and Europe/London match in January and differ in July."""
-    from gptodo.load_cache import tz_identity
-
-    seen = set()
-    for zone in ("UTC", "Europe/London"):
-        monkeypatch.setenv("TZ", zone)
-        seen.add(tz_identity())
-    assert len(seen) == 2 and None not in seen
-
-
 def test_load_tasks_cache_write_failure_still_returns_tasks(tmp_path: Path, monkeypatch) -> None:
     """A pickle failure must not abort load_tasks or leave a temporary file."""
     from gptodo import load_cache

@@ -169,7 +169,7 @@ def test_cache_is_bypassed_without_uid_ownership_checks(tmp_path: Path, monkeypa
         "_TaskUnpickler",
         lambda source: deserialized.append(source) or pickle.Unpickler(source),
     )
-    assert load_cache.read_cache(cache) == {}
+    assert load_cache.read_cache(cache, load_cache.tz_identity()) == {}
     _write_task(alpha, state="done")
     assert load_tasks(tasks)[0].state == "done"
     assert deserialized == []
@@ -195,7 +195,7 @@ def test_group_writable_cache_is_not_deserialized(tmp_path: Path, monkeypatch) -
         "_TaskUnpickler",
         lambda source: deserialized.append(source) or pickle.Unpickler(source),
     )
-    assert load_cache.read_cache(cache) == {}
+    assert load_cache.read_cache(cache, load_cache.tz_identity()) == {}
     assert deserialized == []
     assert load_tasks(tasks)[0].state == "todo"
     assert deserialized == []

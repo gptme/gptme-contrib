@@ -1572,7 +1572,7 @@ def load_tasks(
     cache_path = cache_path_for(tasks_dir, recursive) if use_cache else None
     use_cache = cache_path is not None
     cache_zone = tz_identity() if cache_path is not None else None
-    cache_entries = read_cache(cache_path) if cache_path is not None else {}
+    cache_entries = read_cache(cache_path, cache_zone) if cache_path is not None else {}
     new_cache_entries: CacheMap = {}
     cache_dirty = False
 

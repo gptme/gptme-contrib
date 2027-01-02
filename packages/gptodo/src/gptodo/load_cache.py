@@ -45,9 +45,10 @@ MAX_CACHE_FILES = 64
 MAX_CACHE_AGE = 30 * 24 * 3600
 MAX_TMP_AGE = 24 * 3600
 
-SYSTEM_ZONE_FILE = Path("/etc/localtime")
-ZONE_DIR = Path("/usr/share/zoneinfo")
-_zone_snapshots: dict[str | None, str | None] = {}
+# tz_identity looks for clock changes from 1970 to 2100, one week at a time. No
+# zone has gone back to its old offset within a week.
+ZONE_STEP = 7 * 24 * 3600
+ZONE_END = 4102444800
 
 
 def cache_path_for(tasks_dir: Path, recursive: bool) -> Path | None:
@@ -97,48 +98,37 @@ def parser_fingerprint() -> str:
 
 
 def tz_identity() -> str | None:
-    """Rules that turn a timestamp into local time, not today's UTC offset.
+    """Every clock change in the local time this process uses, as a hash.
 
     UTC and Europe/London share a winter offset and disagree in summer, so a
-    cache built in one must not be read in the other. CPython cannot name the
-    system zone (London in January is just ``GMT``), so the zone file itself is
-    hashed. A named zone is hashed too: a tzdata upgrade can change its rules.
-    ``None`` means the rules are unknown: don't cache. If a zone file changes
-    during this process, stop caching that configuration until restart. libc
-    may keep its old rules or a caller may reload them with ``tzset``; neither
-    the old nor the new file hash can safely label both cases.
+    cache built in one must not be read in the other. Neither ``TZ`` nor the
+    zone file can say which rules apply: the C library loads them once, and the
+    file may have been replaced since. So ask for the offsets themselves, from
+    the same conversion that fills a cached ``TaskInfo``.
+
+    ``None`` means the C library cannot tell: don't cache.
     """
-    zone_dir = Path(os.environ.get("TZDIR") or ZONE_DIR)
-    key = os.environ.get("TZ")
-    rules = _zone_rules(key, SYSTEM_ZONE_FILE, zone_dir)
-    if key not in _zone_snapshots:
-        # Never evict a snapshot: revisiting an evicted configuration after a
-        # file change could label libc's old dates with the new file's rules.
-        if len(_zone_snapshots) >= 8:
-            return None
-        _zone_snapshots[key] = rules
-    elif _zone_snapshots[key] != rules:
-        # Sticky even if the old file comes back: libc may have been reloaded.
-        _zone_snapshots[key] = None
-    return _zone_snapshots[key]
 
+    def offset(when: int) -> int:
+        return time.localtime(when).tm_gmtoff
 
-def _zone_rules(configured: str | None, system_zone_file: Path, zone_dir: Path) -> str | None:
-    if configured is None:
-        zone_file = system_zone_file
-    else:
-        # TZ=:/etc/localtime is common, and names a file whose content can change.
-        # A relative name is looked up in the zone database.
-        zone_file = zone_dir / configured.removeprefix(":")
     try:
-        rules = hashlib.sha256(zone_file.read_bytes()).hexdigest()
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
-        # No such zone: the text of TZ is the rule itself ("CET-1CEST", or empty
-        # for UTC), and without TZ the C library uses UTC.
-        rules = "no zone file"
-    except (OSError, ValueError):
+        rules = [offset(0)]
+        for end in range(ZONE_STEP, ZONE_END, ZONE_STEP):
+            changed = offset(end)
+            if changed == rules[-1]:
+                continue
+            before, after = end - ZONE_STEP, end
+            while after - before > 1:
+                middle = (before + after) // 2
+                if offset(middle) == rules[-1]:
+                    before = middle
+                else:
+                    after = middle
+            rules += [after, changed]
+    except (OSError, OverflowError, ValueError):
         return None
-    return f"TZ={configured} {rules}"
+    return hashlib.sha256(repr(rules).encode()).hexdigest()
 
 
 @functools.lru_cache(maxsize=1)
@@ -175,56 +165,47 @@ class _TaskUnpickler(pickle.Unpickler):
             raise pickle.UnpicklingError(f"not part of a task: {module}.{name}") from None
 
 
-def read_cache(cache_path: Path) -> CacheMap:
+def read_cache(cache_path: Path, zone: str | None) -> CacheMap:
     """Return entries, or ``{}`` when missing, stale, or not ours.
 
-    The pickled bytes come from the fd that was ownership-checked, never from a
-    fresh path lookup: ``stat`` then ``read_bytes`` is a TOCTOU window in which
-    another user can swap in their own file.
+    ``zone`` is the caller's ``tz_identity()``. The pickled bytes come from the
+    fd that was ownership-checked, never from a fresh path lookup: ``stat`` then
+    ``read_bytes`` is a TOCTOU window in which another user can swap in their
+    own file.
     """
     # The unpickler cannot run code, but forged tasks would still be believed:
     # only read a cache whose ownership can be checked. Processes of the same
     # user are trusted; the fingerprint is a compatibility check, not a signature.
-    if not hasattr(os, "getuid"):
+    if zone is None or not hasattr(os, "getuid"):
         return {}
     try:
-        fd = os.open(cache_path, os.O_RDONLY)
-    except OSError:
-        return {}
-    try:
-        stats = os.fstat(fd)
-        if stats.st_uid != os.getuid() or stats.st_mode & 0o022:
-            return {}
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            data = handle.read()
-    except OSError:
-        return {}
-    finally:
-        os.close(fd)
-    try:
-        zone = tz_identity()
-        if zone is None:
-            return {}
-        payload = _TaskUnpickler(io.BytesIO(data)).load()
-        if (
-            isinstance(payload, dict)
-            and payload.get("version") == CACHE_VERSION
-            and payload.get("fingerprint") == parser_fingerprint()
-            and payload.get("tz") == zone
-            and isinstance(payload.get("entries"), dict)
-        ):
-            _mark_used(cache_path, stats.st_mtime)
-            return cast(CacheMap, payload["entries"])
+        with open(cache_path, "rb") as handle:
+            stats = os.fstat(handle.fileno())
+            if stats.st_uid != os.getuid() or stats.st_mode & 0o022:
+                return {}
+            payload = _TaskUnpickler(io.BytesIO(handle.read())).load()
+            if (
+                isinstance(payload, dict)
+                and payload.get("version") == CACHE_VERSION
+                and payload.get("fingerprint") == parser_fingerprint()
+                and payload.get("tz") == zone
+                and isinstance(payload.get("entries"), dict)
+            ):
+                _mark_used(handle.fileno(), stats.st_mtime)
+                return cast(CacheMap, payload["entries"])
     except Exception:
         return {}
     return {}
 
 
-def _mark_used(cache_path: Path, mtime: float) -> None:
-    """Keep a cache that is only ever read from looking old to ``prune_cache``."""
-    if time.time() - mtime > MAX_TMP_AGE:
+def _mark_used(fd: int, mtime: float) -> None:
+    """Keep a cache that is only ever read from looking old to ``prune_cache``.
+
+    Takes the open file: the path may name another one by now.
+    """
+    if time.time() - mtime > MAX_TMP_AGE and os.utime in os.supports_fd:
         try:
-            os.utime(cache_path)
+            os.utime(fd)
         except OSError:
             pass
 
