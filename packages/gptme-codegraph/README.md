@@ -175,6 +175,10 @@ Also exported: `SymbolIndex`, `SqliteIndexCache`, `parse_file`,
 - A name means every definition it fits: `start` each function and method of that
   name, `app::start` the one in `app` or, without such a module, those in modules
   ending in `.app`. Give the full qualified ID to ask about one of them.
+- A module that both imports a name and defines it links the definition,
+  whatever the statement order. Python binds the later one, so `def loads`
+  followed by `from json import loads` calls `json.loads`, and the graph links the
+  local `loads` instead. Import first, definition after is right.
 - `search` has only the `lexical` backend.
 
 ## Development
