@@ -7,6 +7,7 @@ stubbed out so a test run writes nothing.
 """
 
 import json
+import threading
 from typing import Any
 
 from gptme_review import core
@@ -311,6 +312,39 @@ def test_until_dry_waves_do_not_invent_pass_numbers(monkeypatch):
     assert len(kept) == 1
     assert kept[0]["provenance"] == [{"model": MODEL, "pass": 1, "aspect": "general"}]
     assert kept[0]["until_dry_wave"] == 1
+
+
+def test_until_dry_keeps_the_first_wave_when_time_runs_out_between_waves(monkeypatch):
+    now = [0.0]
+
+    def answer(_payload):
+        now[0] = 100.0  # the answer arrives, and then the budget is gone
+        return _response([_finding()])
+
+    # Let each job finish before the main thread goes on. That order is possible
+    # in any run, and a check after the start would then lose the first wave.
+    start = threading.Thread.start
+
+    def start_and_finish(thread):
+        start(thread)
+        if thread.name.startswith("review-"):
+            thread.join(30)
+
+    monkeypatch.setattr(threading.Thread, "start", start_and_finish)
+
+    kept, usage = _fanout(
+        monkeypatch,
+        answer,
+        until_dry=True,
+        until_dry_max=5,
+        aspects={"general": ""},
+        deadline=core.ReviewDeadline(10, clock=lambda: now[0]),
+    )
+
+    assert len(kept) == 1
+    assert usage["until_dry_stopped"] == "error"
+    assert usage["until_dry_new_groups"] == [1]
+    assert len(usage["until_dry_reasoning_efforts"]) == 1  # wave 2 never started
 
 
 def test_until_dry_does_not_sum_distinct_independence_keys(monkeypatch):
