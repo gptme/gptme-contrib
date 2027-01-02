@@ -449,6 +449,26 @@ NESTED_STDLIB = {
         "jobs/queue.py",
         "jobs.queue::Queue",
     ),
+    "package-sibling": (
+        {
+            "mypkg/__init__.py": "",
+            "mypkg/logging.py": "def getLogger(name): return name\n",
+            "mypkg/runner.py": "import logging\n"
+            "def f(): return logging.getLogger('x')\n",
+        },
+        "mypkg/logging.py",
+        "mypkg.logging::getLogger",
+    ),
+    "package-subpackage": (
+        {
+            "mypkg/__init__.py": "",
+            "mypkg/json.py": "def loads(s): return s\n",
+            "mypkg/sub/__init__.py": "",
+            "mypkg/sub/mod.py": "import json\ndef f(s): return json.loads(s)\n",
+        },
+        "mypkg/json.py",
+        "mypkg.json::loads",
+    ),
     "email": (
         {
             "mail/email/__init__.py": "",

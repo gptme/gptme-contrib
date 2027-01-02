@@ -188,7 +188,9 @@ def _shadows(file: Symbol, module: str, importer: Path) -> bool:
     An absolute import finds a local file only from an import root: the
     directory ``module`` starts in must hold the importer, as the indexed
     root or a script's own directory does. ``formats/json.py`` does not hide
-    ``json`` from a file outside ``formats/``.
+    ``json`` from a file outside ``formats/``. A package is never an import
+    root: ``pkg/json.py`` in a package ``pkg`` does not hide ``json`` from
+    ``pkg/sub/mod.py``, which imports the standard library.
     """
     path = Path(file.file)
     path = path.parent if path.stem == "__init__" else path.with_suffix("")
@@ -196,4 +198,7 @@ def _shadows(file: Symbol, module: str, importer: Path) -> bool:
     if path.parts[-len(wanted) :] != wanted:
         return False
     root = path.parents[len(wanted) - 1]
+    # An empty ``__init__.py`` has no symbols, so the index does not list it.
+    if (root / "__init__.py").exists():
+        return False
     return importer.parent.is_relative_to(root)
