@@ -1622,9 +1622,8 @@ def _printed_substitution_values(
     if level >= 32:
         return False
     stage = _without_captures(stage)
-    tokens = _command_tokens(stage)
-    if not tokens or tokens[0] not in _READERS | {"echo", "printf", "git", "gh"}:
-        return False
+    # Substitutions run before the outer command, regardless of its name.
+    # Assignment captures have already been removed above.
     return any(
         _prints_credential_values(_drop_captures(body), cwd)
         or any(

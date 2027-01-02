@@ -832,6 +832,55 @@ def test_a_symlink_to_a_credential_file_is_a_read(tmp_path: Path) -> None:
     assert decision("cat notes", tmp_path) is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "basename $(cat ordinary.txt)",
+        "expr $(cat ordinary.txt)",
+        "ls $(cat ordinary.txt)",
+        "$(cat ordinary.txt)",
+        "`cat ordinary.txt`",
+        "basename `cat ordinary.txt`",
+        'basename "$(cat ordinary.txt)"',
+        'basename "$(basename $(cat ordinary.txt))"',
+        "bash -c \"$(cat <<'X'\ncat ordinary.txt\nX\n)\"",
+    ],
+)
+def test_substitution_traversal_is_independent_of_outer_command(
+    command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Exercise the hook's caller path with benign text: replace only the leaf
+    # file classifier, not parsing, substitution traversal or policy handling.
+    monkeypatch.setattr(
+        guard,
+        "_stage_reads_cred_file",
+        lambda text: text.strip() == "cat ordinary.txt",
+    )
+    assert decision(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "result=$(cat ordinary.txt)",
+        "result=`cat ordinary.txt`",
+        "basename '$(cat ordinary.txt)'",
+        r"basename \$(cat ordinary.txt)",
+        "basename $(cat ordinary.txt) | wc -l",
+        "AGENT_ALLOW_CREDENTIAL_READ=1 basename $(cat ordinary.txt)",
+    ],
+)
+def test_substitution_traversal_preserves_existing_exemptions(
+    command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        guard,
+        "_stage_reads_cred_file",
+        lambda text: text.strip() == "cat ordinary.txt",
+    )
+    assert decision(command) is None
+
+
 def test_a_pipe_inside_an_unquoted_substitution_is_checked(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
     (tmp_path / "README").write_text("hello\n")
