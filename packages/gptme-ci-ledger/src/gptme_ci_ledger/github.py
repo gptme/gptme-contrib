@@ -89,7 +89,12 @@ _allowance: Allowance | None = None
 
 @contextmanager
 def allowance(calls: int) -> Iterator[Allowance]:
-    """Bound every call made inside, in any thread, to ``calls`` together."""
+    """Bound every call made inside, in any thread, to ``calls`` together.
+
+    For one pass at a time in a process, as the CLI runs them. It is a module global
+    so that the reader threads of the pass are counted too; a ``ContextVar`` would not
+    reach them.
+    """
     global _allowance
     previous, _allowance = _allowance, Allowance(calls)
     try:
