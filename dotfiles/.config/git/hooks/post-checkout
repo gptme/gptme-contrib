@@ -31,9 +31,10 @@ fi
 # single directory symlink that follows the link and EMPTIES THE MAIN CHECKOUT's
 # dependencies (aw-webui 2026-09-25, gptme 2026-10-02: ~400 MB gone each time, and
 # every sibling worktree's hooks fail with exit 127). Removing a directory of
-# per-entry links deletes only the links. `.cache` and `.vite` are deliberately
-# NOT linked, so tool caches stay worktree-local instead of racing in the main
-# checkout. Writes INTO a linked package (a postinstall, a patch) still land in
+# per-entry links deletes only the links. Tool caches and build state (`.cache`,
+# `.vite`, `.vite-temp`, `.vitest-cache`, tsc's `.tmp`) are deliberately NOT
+# linked, so they stay worktree-local instead of racing in the main checkout.
+# Writes INTO a linked package (a postinstall, a patch) still land in
 # the shared tree, so installers remain unwelcome here.
 #
 # An installer still replaces this directory of links with a real tree and
@@ -83,7 +84,7 @@ if [ -n "$_gw_git_dir" ] && [ "$_gw_git_dir" != "$_gw_common_dir" ]; then
                 mkdir "$_gw_target"
                 for _gw_entry in "$_gw_base"/* "$_gw_base"/.[!.]*; do
                     [ -e "$_gw_entry" ] || [ -L "$_gw_entry" ] || continue
-                    case "${_gw_entry##*/}" in .cache | .vite) continue ;; esac
+                    case "${_gw_entry##*/}" in .*cache* | .vite* | .tmp) continue ;; esac
                     ln -s "$_gw_entry" "$_gw_target/${_gw_entry##*/}"
                 done
                 echo "[git-worktree] Linked $_gw_rel entries from $_gw_base"
