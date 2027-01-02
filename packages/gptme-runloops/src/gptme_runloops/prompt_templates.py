@@ -1130,8 +1130,9 @@ Git runs no pre-commit hook during a rebase; do not assume the repo's pre-push
 hook runs the checks either. A rebased branch can fail Lint without a conflict
 in sight (two sides that together push a file over its size limit).
 For repos with `.pre-commit-config.yaml` and `prek` installed, run in the worktree
-before pushing. Replace REMOTE/BASE with the ref you rebased onto. In a clone of a
-fork that is not `origin`, and an older ref also checks files the PR does not change:
+before pushing. Replace REMOTE/BASE with the exact ref you rebased onto. In a clone
+of a fork, the remote is usually not `origin`. With an older ref, the command also
+checks files that the PR does not change.
 
 ```bash
 prek run --from-ref REMOTE/BASE --to-ref HEAD
