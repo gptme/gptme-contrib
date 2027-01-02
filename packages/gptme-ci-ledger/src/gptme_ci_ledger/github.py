@@ -13,6 +13,7 @@ import zlib
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 #: GitHub returns at most this many runs for one ``created`` range.
 MAX_RESULTS = 1000
@@ -162,6 +163,27 @@ def workflow_blob(repo: str, workflow: str, commit: str) -> str | None:
         return _gh(path, "--jq", ".sha").decode().strip()
     except ApiError:
         return None
+
+
+def file_text(repo: str, path: str, commit: str) -> str | None:
+    """The file as that commit has it; None when the commit has no such file.
+
+    A commit that can't be read raises ApiError: that says nothing about the file.
+    """
+    try:
+        raw = _gh(
+            f"repos/{repo}/contents/{quote(path)}?ref={commit}",
+            "-H",
+            "Accept: application/vnd.github.raw",
+        )
+    except QuotaError:
+        raise
+    except ApiError as exc:
+        # A missing commit is a 404 too, but says "No commit found for the ref".
+        if str(exc).endswith(": gh: Not Found (HTTP 404)"):
+            return None
+        raise
+    return raw.decode("utf-8", "replace")
 
 
 def pull_requests(repo: str, since: datetime) -> Iterator[dict[str, Any]]:

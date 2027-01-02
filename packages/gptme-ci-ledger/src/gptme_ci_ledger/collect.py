@@ -434,6 +434,22 @@ def test_key(test: str) -> str:
     return "::".join([module_of(test), *test.split("::")[1:]])
 
 
+#: A test file path from a log, which the pull request's code wrote.
+_TEST_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.(?:/|$))[\w./-]+\.py$")
+#: ``left_out`` of a test that wasn't in the code the PR's run tested: it reached master,
+#: or a pull request ahead in the queue, later. The selection had no part in that.
+NOT_THERE_YET = -1
+
+
+def _defines(text: str, test: str) -> bool:
+    """Whether the file has the test's function. Inherited or generated tests don't
+    show, so they count as not there."""
+    name = test.split("::")[-1].split("[")[0]
+    return bool(
+        re.search(rf"^\s*(?:async\s+)?def\s+{re.escape(name)}\s*\(", text, re.M)
+    )
+
+
 def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
     """For each test that failed in the queue: had the pull request run it?
 
@@ -452,39 +468,82 @@ def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
         (repo.name, since, *repo.partial_on_pr),
     ).fetchall()
 
-    def read(queue_run: sqlite3.Row) -> set[str] | None:
+    files: dict[tuple[str, str], str | None] = {}
+    files_lock = threading.Lock()
+
+    def text(path: str, commit: str) -> str | None:
+        # Runs are read in parallel and often fail in the same file: read it once.
+        with files_lock:
+            if (path, commit) not in files:
+                files[path, commit] = github.file_text(repo.name, path, commit)
+            return files[path, commit]
+
+    def left_out(test: str, executed: set[str], commits: list[str]) -> int | None:
+        if test_key(test) in executed:
+            return 0
+        path = test.split("::")[0]
+        if not _TEST_PATH.match(path):
+            return None
+        for commit in commits:
+            found = text(path, commit)
+            if found is not None and _defines(found, test):
+                return 1
+        return NOT_THERE_YET
+
+    def read(queue_run: sqlite3.Row) -> dict[str, int | None] | None:
         green = green_runs.get(queue_run["id"])
         if green is None:
             return None
-        times = github.run_test_times(repo.name, green, repo.junit_artifacts)
-        return {test_key(name) for name in times} or None
+        run_id, commits = green
+        times = github.run_test_times(repo.name, run_id, repo.junit_artifacts)
+        executed = {test_key(name) for name in times}
+        if not executed:
+            return None
+        return {
+            test: left_out(test, executed, commits) for test in tests[queue_run["id"]]
+        }
 
-    green_runs = {}
+    green_runs: dict[int, tuple[int, list[str]]] = {}
+    tests = {}
     for row in failed:
         green = db.execute(
-            "SELECT id FROM runs WHERE repo = ? AND pr = ? AND workflow = ? "
+            "SELECT id, head_sha, event, created FROM runs "
+            "WHERE repo = ? AND pr = ? AND workflow = ? "
             "AND stage = 'pr' AND conclusion = 'success' AND created < ? "
             "ORDER BY created DESC LIMIT 1",
             (repo.name, row["pr"], row["workflow"], row["created"]),
         ).fetchone()
         if green:
-            green_runs[row["id"]] = green["id"]
-    for row, executed in _each(failed, read):
-        if executed is None:
+            commits = [green["head_sha"]]
+            if green["event"] == "pull_request":
+                # GitHub tested the branch merged into master as master was then. A
+                # commit's date can't tell: the merge queue dates a commit when the PR
+                # enters it, not when master gets it. Each push to master starts a run
+                # 2 to 5 seconds later (all 480 of gptme/gptme, 26-31 December 2026);
+                # one without a run would only turn a miss into unknown.
+                master = db.execute(
+                    "SELECT head_sha FROM runs WHERE repo = ? AND stage = 'master' "
+                    "AND created <= ? ORDER BY created DESC LIMIT 1",
+                    (repo.name, green["created"]),
+                ).fetchone()
+                if master:
+                    commits.append(master["head_sha"])
+            green_runs[row["id"]] = (green["id"], commits)
+        tests[row["id"]] = [
+            failure["test"]
+            for failure in db.execute(
+                "SELECT DISTINCT test FROM failures WHERE repo = ? AND run = ? "
+                "AND test LIKE '%.py::%'",
+                (repo.name, row["id"]),
+            )
+        ]
+    for row, found in _each(failed, read):
+        if found is None:
             continue
-        for failure in db.execute(
-            "SELECT DISTINCT test FROM failures WHERE repo = ? AND run = ? "
-            "AND test LIKE '%.py::%'",
-            (repo.name, row["id"]),
-        ).fetchall():
+        for test, value in found.items():
             db.execute(
                 "UPDATE failures SET left_out = ? WHERE repo = ? AND run = ? AND test = ?",
-                (
-                    test_key(failure["test"]) not in executed,
-                    repo.name,
-                    row["id"],
-                    failure["test"],
-                ),
+                (value, repo.name, row["id"], test),
             )
 
 

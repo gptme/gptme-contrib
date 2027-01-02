@@ -484,7 +484,10 @@ def missed_faults(
         if row["left_out"] is None:
             unknown.add(row["pr"])
         elif row["left_out"] and first.setdefault(row["test"], row["pr"]) == row["pr"]:
-            missed[row["pr"]].append(row["test"])
+            if row["left_out"] > 0:
+                missed[row["pr"]].append(row["test"])
+            else:  # not in the code its run tested, so not the selection's fault
+                unknown.add(row["pr"])
     return {
         # Under 100 merges one miss would already be over the limit.
         "value": len(missed) / max(merged, 100),

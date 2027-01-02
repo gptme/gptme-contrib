@@ -144,6 +144,10 @@ calculation detects growth of 0.7 minutes a day in 281 of 300 trials (94%).
 - **Failed tests come from the log**: pytest, vitest and playwright are understood.
 - **The test guards need junit artifacts** and read them within a day, before they expire.
   `missed_faults` works for pytest only and reports the pull requests it could not check as
-  `unknown`.
+  `unknown`. A test the PR's run didn't have yet, because it reached master or a PR ahead
+  in the queue later, is `unknown` too: the test file at the run's head, or for a
+  `pull_request` run at master as it was then, must define the test's function. Master's
+  head then is taken from the ledger's last master run before it. So an inherited or
+  generated test is `unknown` as well.
   `slower_tests` skips runs that were started again: their artifacts mix the reports of all
   attempts.
