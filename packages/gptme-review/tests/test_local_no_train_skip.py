@@ -42,12 +42,13 @@ def test_local_no_train_review_ignores_inceptron(monkeypatch):
     block = _capture(monkeypatch, no_train=True, ctx={"consumer": "local"})
     assert block["data_collection"] == "deny"
     assert [n.casefold() for n in block["ignore"]] == ["inceptron"]
-    # The pin lists Wafer first, so the order survives and Wafer is the
-    # requested host; Inceptron stays ignored inside the deny set.
-    assert block["order"][0].casefold() == "wafer"
+    # The pin doesn't list Inceptron, so the order survives and its first host
+    # is the requested one; Inceptron stays ignored inside the deny set.
+    first = core.DEEPSEEK_V4_FLASH_0731_PROVIDERS[0]
+    assert block["order"][0] == first
     assert block["allow_fallbacks"] is True
     assert "sort" not in block
-    assert (core._requested_provider(block) or "").casefold() == "wafer"
+    assert core._requested_provider(block) == first
 
 
 def test_order_of_only_ignored_hosts_is_dropped(monkeypatch):

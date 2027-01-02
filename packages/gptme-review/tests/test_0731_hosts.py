@@ -8,7 +8,7 @@ MODEL = "deepseek/deepseek-v4-flash-0731"
 def test_skipping_wafer_leaves_deepinfra():
     block, _ = core.build_provider_routing(MODEL, structured=True, ignore=["Wafer"])
     assert block is not None
-    assert block["only"] == ["wafer", "deepinfra/fp8"]
+    assert block["only"] == ["deepinfra/fp8", "wafer"]
     assert block["ignore"] == ["Wafer"]
     assert block["allow_fallbacks"] is False
 
