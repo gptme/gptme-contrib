@@ -66,6 +66,10 @@ def _graph(root: Path, files: dict[str, str]) -> dict[str, set[str]]:
     return callees
 
 
+@pytest.mark.parametrize(
+    ("distractor", "unrelated"),
+    [("tools/pkg.py", "tools.pkg::load"), ("pkg.py", "pkg::load")],
+)
 @pytest.mark.parametrize("reexport", ["from .core import load", "from .core import *"])
 @pytest.mark.parametrize(
     "use",
@@ -76,21 +80,21 @@ def _graph(root: Path, files: dict[str, str]) -> dict[str, set[str]]:
     ],
 )
 def test_package_reexport_beats_an_unrelated_module_suffix(
-    tmp_path: Path, reexport: str, use: str
+    tmp_path: Path, reexport: str, use: str, distractor: str, unrelated: str
 ):
     graph = _graph(
         tmp_path,
         {
             "pkg/__init__.py": reexport + "\n",
             "pkg/core.py": "def load(): return 1\n",
-            "tools/pkg.py": "def load(): return 2\n",
+            distractor: "def load(): return 2\n",
             "use.py": use,
         },
     )
     assert graph["use::go"] == {"pkg.core::load"}
     _, callers = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
     assert callers["pkg.core::load"] == {"use::go"}
-    assert callers["tools.pkg::load"] == set()
+    assert callers[unrelated] == set()
     assert impact_radius("pkg.core::load", callers)["depth_1"] == {"use::go"}
 
 

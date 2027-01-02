@@ -108,11 +108,13 @@ class ImportedDefinitions:
 
             # Select the module before looking for a definition in it. A deeper
             # suffix match must not hide a re-export in the actual package.
-            def depth(file: Symbol) -> int:
+            def depth(file: Symbol) -> tuple[int, bool]:
                 path = Path(file.file)
-                return len(path.parts) - (path.stem == "__init__")
+                package = path.stem == "__init__"
+                # Python prefers pkg/__init__.py over a sibling pkg.py.
+                return len(path.parts) - package, not package
 
-            best = min(map(depth, found), default=0)
+            best = min(map(depth, found), default=(0, False))
             return [file for file in found if depth(file) == best]
 
         self._files_for = files_for
