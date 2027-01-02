@@ -109,6 +109,11 @@ def store_prs(db: sqlite3.Connection, repo: str, nodes: Iterable[dict]) -> None:
             for node in nodes
         ],
     )
+    # An approval that was dismissed is no longer listed.
+    db.executemany(
+        "DELETE FROM pr_events WHERE repo = ? AND pr = ? AND kind = 'approved'",
+        [(repo, node["number"]) for node in nodes if "reviews" in node],
+    )
     db.executemany(
         "INSERT OR IGNORE INTO pr_events VALUES (?, ?, ?, ?, ?)",
         [(repo, node["number"], *event) for node in nodes for event in pr_events(node)],

@@ -7,6 +7,7 @@ or end nobody recorded, is counted by reason and never dropped or guessed.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -57,8 +58,18 @@ def _pushes(
             push["ready"] = row["created"]
         if row["workflow"] in repo.required and row["conclusion"] != "skipped":
             push["runs"].append(dict(row))
+    marked = {
+        row["number"]: [at for at, draft in json.loads(row["drafts"]) if not draft]
+        for row in db.execute(
+            "SELECT number, drafts FROM prs WHERE repo = ?", (repo.name,)
+        )
+    }
     pulls: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for (pr, _), push in found.items():
+        if push["ready"]:
+            # The first run after it was marked ready can be late.
+            before = [at for at in marked.get(pr, ()) if at <= push["ready"]]
+            push["ready"] = max([push["at"], *before])
         pulls[pr].append(push)
     for pushes in pulls.values():
         for push, later in zip(pushes, [*pushes[1:], None]):
@@ -82,7 +93,10 @@ def _end(push: dict[str, Any]) -> str:
     if green and (later is None or green <= later):
         return "green"
     last = {run["workflow"]: run for run in push["runs"]}.values()
-    if any(run["conclusion"] in FAILED for run in last):
+    if any(
+        run["conclusion"] in FAILED and (later is None or run["completed"] <= later)
+        for run in last
+    ):
         return "failed"
     if later:
         ready = push["ready"] and push["ready"] <= later
@@ -225,7 +239,9 @@ def _period(
     waits = [
         _minutes(row["created"], row["started"])
         for row in db.execute(
-            "SELECT j.created, j.started FROM run_jobs j JOIN runs r "
+            # A partial rerun lists the jobs it did not repeat again, under a new id.
+            "SELECT DISTINCT j.run, j.name, j.runner, j.created, j.started, j.completed "
+            "FROM run_jobs j JOIN runs r "
             "ON r.repo = j.repo AND r.id = j.run WHERE j.repo = ? "
             "AND r.stage IN ('draft', 'pr') AND j.started >= j.created "
             "AND j.created >= ? AND j.created < ?",
@@ -238,11 +254,7 @@ def _period(
         "push_to_green": distribution([_minutes(p["at"], p["green"]) for p in green]),
         # Without the time it was a draft, when the long checks don't run.
         "ready_to_green": distribution(
-            [
-                _minutes(max(p["at"], p["ready"]), p["green"])
-                for p in green
-                if p["ready"]
-            ]
+            [_minutes(p["ready"], p["green"]) for p in green if p["ready"]]
         ),
         "push_to_failure": {
             kind: distribution(

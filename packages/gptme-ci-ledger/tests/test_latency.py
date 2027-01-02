@@ -223,6 +223,50 @@ def test_the_failed_job_ends_before_its_run(repo) -> None:
     assert report["runner_wait"]["p50"] == 2
 
 
+def test_a_failure_after_the_next_push_is_nobodys_wait(repo) -> None:
+    repo.pr()
+    repo.run("a", 0, 12, conclusion="failure")
+    repo.green("b", 10, 30)
+    report = repo.report()
+    assert ends(report) == {"green": 1, "superseded": 1}
+    assert all(kind["count"] == 0 for kind in report["push_to_failure"].values())
+
+
+def test_ready_is_when_it_was_marked_not_when_a_run_started(repo) -> None:
+    repo.pr(ready=60)
+    repo.run("a", 0, 2, workflow="lint.yml")
+    repo.run("a", 65, 80)  # five minutes late
+    assert repo.report()["ready_to_green"]["p50"] == 20
+
+
+def test_a_job_listed_again_by_a_partial_rerun_waited_once(repo) -> None:
+    repo.pr()
+    run = repo.run("a", 0, 12)
+    job = {
+        "name": "Test",
+        "labels": ["ubuntu-latest"],
+        "conclusion": "success",
+        "created_at": at(1),
+        "started_at": at(3),
+        "runner_name": "r",
+        "completed_at": at(7),
+    }
+    collect.store_jobs(
+        repo.db,
+        "o/r",
+        run,
+        [job | {"id": 1, "run_attempt": 1}, job | {"id": 2, "run_attempt": 2}],
+    )
+    assert repo.report()["runner_wait"]["count"] == 1
+
+
+def test_a_dismissed_approval_no_longer_counts(repo) -> None:
+    repo.pr(approved=[(20, "a")])
+    repo.green("a", 0, 30)
+    repo.pr(merged=60, queue=[(50, None)])
+    assert repo.report()["merge"]["missing"] == {"never_approved": 1}
+
+
 def test_open_pull_requests_and_unfinished_runs_stay_visible(repo) -> None:
     repo.pr(approved=[(5, "a")])
     repo.run("a", 0, 1, workflow="lint.yml")
