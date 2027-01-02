@@ -7,7 +7,6 @@ that cost most. Failures that a guard needs are always read.
 
 from __future__ import annotations
 
-import functools
 import json
 import random
 import re
@@ -469,9 +468,15 @@ def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
         (repo.name, since, *repo.partial_on_pr),
     ).fetchall()
 
-    @functools.cache
+    files: dict[tuple[str, str], str | None] = {}
+    files_lock = threading.Lock()
+
     def text(path: str, commit: str) -> str | None:
-        return github.file_text(repo.name, path, commit)
+        # Runs are read in parallel and often fail in the same file: read it once.
+        with files_lock:
+            if (path, commit) not in files:
+                files[path, commit] = github.file_text(repo.name, path, commit)
+            return files[path, commit]
 
     def left_out(test: str, executed: set[str], commits: list[str]) -> int | None:
         if test_key(test) in executed:
@@ -513,7 +518,9 @@ def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
             if green["event"] == "pull_request":
                 # GitHub tested the branch merged into master as master was then. A
                 # commit's date can't tell: the merge queue dates a commit when the PR
-                # enters it, not when master gets it.
+                # enters it, not when master gets it. Each push to master starts a run
+                # 2 to 5 seconds later (all 480 of gptme/gptme, 26-31 December 2026);
+                # one without a run would only turn a miss into unknown.
                 master = db.execute(
                     "SELECT head_sha FROM runs WHERE repo = ? AND stage = 'master' "
                     "AND created <= ? ORDER BY created DESC LIMIT 1",

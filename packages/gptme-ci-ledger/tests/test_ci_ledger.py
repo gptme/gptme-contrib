@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
+import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -40,12 +41,15 @@ def no_network(monkeypatch) -> None:
     monkeypatch.setattr(github, "_gh", gh)
 
 
-def files(monkeypatch, tree: dict[tuple[str, str], str]) -> list[tuple[str, str]]:
+def files(
+    monkeypatch, tree: dict[tuple[str, str], str], seconds: float = 0
+) -> list[tuple[str, str]]:
     """Stand in for the files at each commit; returns the reads in order."""
     reads: list[tuple[str, str]] = []
 
     def file_text(repo: str, path: str, commit: str) -> str | None:
         reads.append((path, commit))
+        time.sleep(seconds)
         return tree.get((path, commit))
 
     monkeypatch.setattr(github, "file_text", file_text)
@@ -200,6 +204,20 @@ def test_missed_faults(db) -> None:
     # The same test passing unchanged is a false alarm, not a missed fault.
     add_run(db, 4, ago(days=2), tree="tree3", pr=3)
     assert "missed_faults" not in broken(db)
+
+
+@pytest.mark.parametrize("first", [1, collect.NOT_THERE_YET])
+def test_a_pr_behind_a_broken_one_is_neither_missed_nor_unknown(db, first) -> None:
+    # PR 1 brings the broken test; PR 2, queued behind it, never had the test.
+    add_run(db, 1, ago(days=2), conclusion="failure", pr=1)
+    add_run(db, 2, ago(days=1), conclusion="failure", pr=2)
+    add_failure(db, 1, "tests/test_a.py::x", left_out=first)
+    add_failure(db, 2, "tests/test_a.py::x", left_out=collect.NOT_THERE_YET)
+    measured = measure.missed_faults(db, REPO, set(), 100, ago(days=7))
+    assert measured is not None
+    assert (measured["prs"], measured["unknown"]) == (
+        ({1: ["tests/test_a.py::x"]}, 0) if first == 1 else ({}, 1)
+    )
 
 
 def test_one_fault_in_the_queue_is_missed_once(db) -> None:
@@ -769,7 +787,8 @@ def test_each_file_is_read_once_per_commit(db, monkeypatch) -> None:
         add_failure(db, run, "tests/test_a.py::test_y")
     monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::z": 1})
     text = "class TestA:\n    def test_x(self, n): ...\n"
-    reads = files(monkeypatch, {("tests/test_a.py", "sha1"): text})
+    # Slow enough that both runs, read in parallel, ask while the first read is on.
+    reads = files(monkeypatch, {("tests/test_a.py", "sha1"): text}, seconds=0.2)
     collect._read_left_out(db, REPO, ago(days=1))
     rows = db.execute("SELECT run, test, left_out FROM failures ORDER BY run, test")
     assert [tuple(row) for row in rows] == [
