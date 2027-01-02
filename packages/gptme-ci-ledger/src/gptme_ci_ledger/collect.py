@@ -656,6 +656,10 @@ def _collect(
         else:
             # The file is gone: the configured budget applies again.
             db.execute("DELETE FROM budgets WHERE repo = ?", (repo.name,))
+    except github.QuotaError:
+        # Out of calls, not a broken file: naming the file would send someone after
+        # the wrong thing.
+        raise
     except github.ApiError as exc:
         broken = exc
     db.commit()

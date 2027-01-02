@@ -686,6 +686,22 @@ def test_a_broken_budget_file_fails_the_pass_only_after_the_reads(
     assert db.execute("SELECT count(*) FROM failures WHERE run = 1").fetchone()[0] == 1
 
 
+def test_a_pass_with_no_calls_left_stops_at_the_budget_read(db, monkeypatch) -> None:
+    """It says it has no calls left, and the reads that would only warn never start."""
+    gh = FakeGh(collect.CALLS_RESERVED + 5000)
+    gh.runs = [gh.api_run(1, NOW - timedelta(minutes=30), "failure")]
+    monkeypatch.setattr(github.subprocess, "run", gh)
+
+    def refused(repo: str) -> None:
+        raise github.QuotaError(f"{repo}: only 2 API calls left this hour")
+
+    monkeypatch.setattr(github, "budget", refused)
+    with pytest.raises(github.QuotaError, match="only 2 API calls left"):
+        collect.collect(db, REPO, NOW, timedelta(hours=1), 40)
+    # It stops there: the reads that would only warn and store nothing don't start.
+    assert not [path for path in gh.asked if "/jobs?" in path]
+
+
 def test_with_enough_quota_the_sample_and_the_backfill_are_read(
     db, monkeypatch
 ) -> None:
