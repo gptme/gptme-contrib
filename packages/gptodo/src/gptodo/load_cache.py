@@ -1,13 +1,9 @@
 """On-disk metadata cache for ``load_tasks``.
 
-An entry is fresh when ``(st_dev, st_ino, st_mtime_ns, st_size, st_ctime_ns)``
-matches and the file's mtime is older than the moment that file was stat'd by
-``RACY_WINDOW_NS``. The clock is the per-entry observation, not the cache
-file's mtime: the cache is written after the whole directory is parsed, which
-can be seconds later. The window is the coarse tick of FAT and SMB, where a
-same-length rewrite (``state: todo`` → ``state: done``) leaves mtime, size and
-ctime unchanged and an in-place write keeps the inode. Device and inode catch
-an atomic replace whose timestamps were copied.
+Every lookup hashes the bytes that will be parsed on a miss. Timestamps alone
+cannot identify content on coarse-tick filesystems or an SMB server whose clock
+is behind the client. The mtime and ctime remain part of the key only because
+TaskInfo uses them as fallback dates, not as evidence that content is unchanged.
 
 The payload stores a fingerprint of the gptodo package source. ``~/.cache``
 outlives a package upgrade, and an editable install (the normal dev setup)
@@ -22,20 +18,18 @@ import hashlib
 import os
 import pickle
 import tempfile
-import time
+
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from gptodo.utils import TaskInfo
 
-CACHE_VERSION = 2
-# FAT and SMB advance timestamps in 1–2s steps. A file touched inside that
-# tick can be rewritten without mtime, size, ctime or inode moving.
-RACY_WINDOW_NS = 2_000_000_000
-# (dev, ino, mtime_ns, size, ctime_ns, observed_at_ns, task, include_subtasks, multi_dep)
-_ENTRY_LEN = 9
-CacheEntry = tuple[int, int, int, int, int, int, "TaskInfo", bool, list[str]]
+CACHE_VERSION = 3
+CacheIdentity = tuple[bytes, int, int]
+# (content identity, task, include_subtasks, multi_dep)
+_ENTRY_LEN = 4
+CacheEntry = tuple[CacheIdentity, "TaskInfo", bool, list[str]]
 CacheMap = dict[str, CacheEntry]
 
 
@@ -99,11 +93,6 @@ def tz_identity() -> str:
     return repr(tz)
 
 
-def stamp() -> int:
-    """Clock at the ``stat`` call, before parsing. Parsing can outlast one tick."""
-    return time.time_ns()
-
-
 def read_cache(cache_path: Path) -> CacheMap:
     """Return entries, or ``{}`` when missing, stale, or not ours.
 
@@ -144,27 +133,17 @@ def read_cache(cache_path: Path) -> CacheMap:
     return {}
 
 
-def _identity(stats: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (
-        stats.st_dev,
-        stats.st_ino,
-        stats.st_mtime_ns,
-        stats.st_size,
-        stats.st_ctime_ns,
-    )
+def content_identity(content: bytes, stats: os.stat_result) -> CacheIdentity:
+    return hashlib.sha256(content).digest(), stats.st_mtime_ns, stats.st_ctime_ns
 
 
 def fresh_hit(
     cached: object,
-    stats: os.stat_result,
+    identity: CacheIdentity,
     *,
     include_subtasks: bool,
 ) -> tuple[CacheEntry, TaskInfo, bool, list[str]] | None:
-    """Return the stored entry when its file identity is current and not racy.
-
-    Raciness uses the timestamp stored when this file was stat'd. Comparing
-    against the cache file's mtime treats an entry as settled just because
-    later files took a long time to parse.
+    """Return the stored entry when its content and fallback dates match.
 
     A request for subtask counts misses when the entry was stored without them.
     A malformed entry misses too, so ``load_tasks`` reparses instead of dropping
@@ -175,20 +154,8 @@ def fresh_hit(
     try:
         if not isinstance(cached, tuple) or len(cached) != _ENTRY_LEN:
             return None
-        (
-            c_dev,
-            c_ino,
-            c_mtime,
-            c_size,
-            c_ctime,
-            c_observed,
-            c_task,
-            c_has_subtasks,
-            c_multi_dep,
-        ) = cached
-        if (c_dev, c_ino, c_mtime, c_size, c_ctime) != _identity(stats):
-            return None
-        if stats.st_mtime_ns >= c_observed - RACY_WINDOW_NS:
+        c_identity, c_task, c_has_subtasks, c_multi_dep = cached
+        if c_identity != identity:
             return None
         if include_subtasks and not c_has_subtasks:
             return None
@@ -204,24 +171,12 @@ def fresh_hit(
 
 
 def make_entry(
-    stats: os.stat_result,
+    identity: CacheIdentity,
     task: TaskInfo,
     include_subtasks: bool,
     multi_dep: list[str],
-    observed_at_ns: int,
 ) -> CacheEntry:
-    dev, ino, mtime_ns, size, ctime_ns = _identity(stats)
-    return (
-        dev,
-        ino,
-        mtime_ns,
-        size,
-        ctime_ns,
-        observed_at_ns,
-        task,
-        include_subtasks,
-        multi_dep,
-    )
+    return identity, task, include_subtasks, multi_dep
 
 
 def write_cache(cache_path: Path, entries: CacheMap) -> None:

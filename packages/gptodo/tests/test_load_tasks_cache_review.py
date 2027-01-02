@@ -13,7 +13,7 @@ from gptodo.utils import load_tasks
 from .test_load_tasks_cache import _enable_cache, _settle, _write_task
 
 
-@pytest.mark.parametrize("field,value", [(6, "not a task"), (7, "not a boolean")])
+@pytest.mark.parametrize("field,value", [(1, "not a task"), (2, "not a boolean")])
 def test_malformed_entry_reparses_instead_of_dropping_task(
     tmp_path: Path, monkeypatch, field, value
 ) -> None:
@@ -36,16 +36,16 @@ def test_malformed_entry_reparses_instead_of_dropping_task(
     frontmatter = utils._get_frontmatter()
     real_load = frontmatter.load
 
-    def counted(path):
-        calls.append(path)
-        return real_load(path)
+    def counted(source):
+        calls.append(True)
+        return real_load(source)
 
     monkeypatch.setattr(frontmatter, "load", counted)
     errors = []
     result = load_tasks(tasks, errors_out=errors)
     assert [(t.name, t.state) for t in result] == [("alpha", "todo")]
     assert errors == []
-    assert calls == [alpha]
+    assert calls == [True]
 
 
 def test_alternate_directory_spellings_hit_and_preserve_task_paths(
@@ -90,22 +90,32 @@ def test_fallback_modified_uses_post_parse_stat(tmp_path: Path, monkeypatch, cac
     frontmatter = utils._get_frontmatter()
     real_load = frontmatter.load
 
-    def concurrent_write(path):
-        # The real reader sees an edit made after the initial cache stat.
-        _write_task(path, state="done")
-        return real_load(path)
+    if cached:
+        real_read = Path.read_bytes
 
-    monkeypatch.setattr(frontmatter, "load", concurrent_write)
+        def concurrent_read(path):
+            if path == alpha:
+                _write_task(path, state="done")
+            return real_read(path)
+
+        monkeypatch.setattr(Path, "read_bytes", concurrent_read)
+    else:
+
+        def concurrent_write(path):
+            _write_task(path, state="done")
+            return real_load(path)
+
+        monkeypatch.setattr(frontmatter, "load", concurrent_write)
     result = load_tasks(tasks)
     assert result[0].state == "done"
     assert alpha.stat().st_mtime != old_mtime
     assert result[0].modified == datetime.fromtimestamp(alpha.stat().st_mtime)
     if cached:
-        # Never tag the pre-read data with a newer identity: that would hide a
-        # write made after reading. Keep the pre-read observation in the entry.
+        # Timestamp identity stays pre-read. If a concurrent writer changes it,
+        # the next invocation reparses and obtains the updated fallback dates.
         payload = pickle.loads(cache_path_for(tasks, False).read_bytes())
         entry = next(iter(payload["entries"].values()))
-        assert entry[2] != alpha.stat().st_mtime_ns
+        assert entry[0][1] != alpha.stat().st_mtime_ns
 
 
 @pytest.mark.parametrize("count_subtasks", [False, True])
@@ -134,35 +144,6 @@ def test_caller_mutation_after_return_does_not_rewrite_cache(
     assert all(
         "caller-specific" not in t.tags and "caller-specific" not in t.metadata for t in again
     )
-
-
-def test_recent_entry_is_reparsed_once_after_settling(tmp_path: Path, monkeypatch) -> None:
-    """A frozen racy observation cannot age into trust; the next parse can."""
-    from gptodo import load_cache
-
-    _enable_cache(monkeypatch, tmp_path)
-    tasks = tmp_path / "tasks"
-    tasks.mkdir()
-    alpha = tasks / "alpha.md"
-    _write_task(alpha)
-    observed = alpha.stat().st_mtime_ns
-    monkeypatch.setattr(load_cache.time, "time_ns", lambda: observed)
-    assert len(load_tasks(tasks)) == 1
-    frontmatter = utils._get_frontmatter()
-    real_load = frontmatter.load
-    calls = []
-
-    def counted(path):
-        calls.append(path)
-        return real_load(path)
-
-    monkeypatch.setattr(frontmatter, "load", counted)
-    monkeypatch.setattr(load_cache.time, "time_ns", lambda: observed + 3_000_000_000)
-    assert len(load_tasks(tasks)) == 1
-    assert calls == [alpha]  # Intentional reparse of the original racy snapshot.
-    calls.clear()
-    assert len(load_tasks(tasks)) == 1
-    assert calls == []  # Not an every-other-invocation reparse loop.
 
 
 def test_cache_is_bypassed_without_uid_ownership_checks(tmp_path: Path, monkeypatch) -> None:

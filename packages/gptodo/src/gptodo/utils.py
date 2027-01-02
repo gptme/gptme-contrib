@@ -11,6 +11,7 @@ This module contains:
 from __future__ import annotations
 
 import errno
+import io
 import json
 import logging
 import os
@@ -45,10 +46,10 @@ from typing import (
 from .load_cache import (
     CacheMap,
     cache_path_for,
+    content_identity,
     fresh_hit,
     make_entry,
     read_cache,
-    stamp,
     write_cache,
 )
 
@@ -1579,15 +1580,14 @@ def load_tasks(
     for file in sorted(files, key=_task_path_order):
         try:
             stats = file.stat()
-            cache_stats = stats
-            # Before parsing. A multi-second validate must not look like a later observation.
-            observed_at_ns = stamp() if use_cache else 0
+            raw = file.read_bytes() if use_cache else None
+            identity = content_identity(raw, stats) if raw is not None else None
             # The cache file is shared by all spellings of this directory.
             cache_key = str(file.relative_to(tasks_dir)) if use_cache else ""
-            if use_cache:
+            if identity is not None:
                 hit = fresh_hit(
                     cache_entries.get(cache_key),
-                    stats,
+                    identity,
                     include_subtasks=include_subtasks,
                 )
                 if hit is not None:
@@ -1612,11 +1612,17 @@ def load_tasks(
                     new_cache_entries[cache_key] = cached_entry
                     continue
 
-            # Read frontmatter and content
-            post = frontmatter.load(file)
+            # Parse the exact bytes hashed above, never a second file read that
+            # could pair newer content with the old identity. TextIOWrapper
+            # preserves the UTF-8/universal-newline behavior of Path.read_text.
+            if raw is not None:
+                with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8") as source:
+                    post = frontmatter.load(source)
+            else:
+                post = frontmatter.load(file)
             metadata = post.metadata
             # Keep timestamp fallbacks as observed after the read, as without
-            # the cache. Cache identity still uses the pre-read stat/clock.
+            # the cache. A concurrent edit will miss on the next content check.
             stats = file.stat()
 
             # Validate file format and required fields
@@ -1749,13 +1755,12 @@ def load_tasks(
                 pool=metadata.get("pool"),
             )
             tasks.append(task)
-            if use_cache:
+            if identity is not None:
                 new_cache_entries[cache_key] = make_entry(
-                    cache_stats,
+                    identity,
                     task,
                     include_subtasks,
                     fields_present if len(fields_present) > 1 else [],
-                    observed_at_ns,
                 )
                 cache_dirty = True
 
