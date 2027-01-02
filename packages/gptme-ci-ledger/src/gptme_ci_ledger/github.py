@@ -18,7 +18,7 @@ from urllib.parse import quote
 #: GitHub returns at most this many runs for one ``created`` range.
 MAX_RESULTS = 1000
 #: A pull request's artifact is written by its code, so don't unpack just anything.
-#: The limit is for one report and for all reports of one artifact together.
+#: The limit is for all reports of one run together: it can have many artifacts.
 MAX_JUNIT_BYTES = 50_000_000
 
 _RUN_FIELDS = (
@@ -280,8 +280,11 @@ def junit_times(xml: bytes) -> dict[str, float]:
     return times
 
 
-def _junit_reports(blob: bytes) -> Iterator[bytes]:
-    """The XML files in an artifact. Its name was matched already; any may be a report."""
+def _junit_reports(blob: bytes, limit: int) -> Iterator[bytes]:
+    """The XML files in an artifact. Its name was matched already; any may be a report.
+
+    ``limit`` is how many bytes the run may still unpack.
+    """
     unpacked = 0
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         for entry in archive.infolist():
@@ -292,9 +295,9 @@ def _junit_reports(blob: bytes) -> Iterator[bytes]:
                 and entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
             ):
                 unpacked += entry.file_size
-                if unpacked > MAX_JUNIT_BYTES:
+                if unpacked > limit:
                     raise zipfile.BadZipFile(
-                        f"its reports unpack to more than {MAX_JUNIT_BYTES} bytes"
+                        f"the run's reports unpack to more than {MAX_JUNIT_BYTES} bytes"
                     )
                 with archive.open(entry) as file:
                     yield file.read(MAX_JUNIT_BYTES)
@@ -319,6 +322,7 @@ def junit_artifacts(
             break
         page += 1
     found: dict[str, dict[str, float] | None] = {}
+    left = MAX_JUNIT_BYTES
     for artifact in listed:
         if not any(fnmatch.fnmatch(artifact["name"], pattern) for pattern in patterns):
             continue
@@ -329,7 +333,8 @@ def junit_artifacts(
         times = found.get(artifact["name"]) or {}
         blob = _gh(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip")
         try:
-            for report in _junit_reports(blob):
+            for report in _junit_reports(blob, left):
+                left -= len(report)
                 for test, seconds in junit_times(report).items():
                     times[test] = times.get(test, 0.0) + seconds
         except (
