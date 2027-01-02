@@ -102,12 +102,12 @@ for the 7 days before under `previous_week`:
 | Key | From | To |
 |---|---|---|
 | `push_to_green` | the push | every `required` workflow was passing at once on that commit (one that failed on a rerun is failing until it passes again) |
-| `ready_to_green` | the same, or when it was marked ready if that was later | the same |
+| `ready_to_green` | the same, or when it was marked ready if that was later; a commit replaced before the mark has no ready time | the same |
 | `push_to_failure` | the push | the first failed job of a `required` workflow; the end of its run if the jobs were not read |
 | `merge.approval_to_merge` | the last approval of the merged commit | the merge |
 | `merge.green_to_queue` | green | the merged commit first entered the merge queue |
 | `merge.queue_to_merge` | that entry | the merge, including times it was thrown out (`queued_again`) |
-| `runner_wait` | a job was ready to run | it got a runner; only jobs that were read |
+| `runner_wait` | a job was ready to run | it got a runner; only jobs that were read, each execution once (a partial rerun's copies of jobs it did not repeat are left out) |
 
 - **A rerun of a passing workflow is not dated.** A failed attempt is recorded when it ends,
   so a workflow that failed is not green until it passes again. The start of a rerun is not
