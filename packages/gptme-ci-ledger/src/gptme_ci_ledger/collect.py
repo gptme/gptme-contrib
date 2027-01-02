@@ -121,7 +121,10 @@ def store_prs(db: sqlite3.Connection, repo: str, nodes: Iterable[dict]) -> None:
 
 
 def pr_events(node: dict[str, Any]) -> Iterator[tuple[str, str, str]]:
-    """When it entered and left the merge queue, and which commits were approved."""
+    """Queue, approval and force-push times from the pull request timeline."""
+    for event in node.get("forces", {}).get("nodes", []):
+        if event["afterCommit"]:
+            yield event["createdAt"], "forced", event["afterCommit"]["oid"]
     if "queue" not in node:
         return
     yield node["createdAt"], "read", ""

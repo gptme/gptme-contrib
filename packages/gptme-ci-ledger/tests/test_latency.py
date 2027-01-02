@@ -34,6 +34,7 @@ class Repository:
         queue: list[tuple[float, str | None]] | None = None,
         approved: list[tuple[float, str]] | None = None,
         ready: float | None = None,
+        forced: list[tuple[float, str | None]] | None = None,
     ) -> None:
         """Pull request 1. A queue entry with a reason is one that left the queue."""
         drafts = [{"__typename": "ReadyForReviewEvent", "createdAt": at(ready or 0)}]
@@ -56,6 +57,15 @@ class Repository:
                     for when, why in queue or []
                 ]
             },
+            "forces": {
+                "nodes": [
+                    {
+                        "createdAt": at(when),
+                        "afterCommit": {"oid": sha} if sha else None,
+                    }
+                    for when, sha in forced or []
+                ]
+            },
             "reviews": {
                 "nodes": [
                     {"submittedAt": at(when), "commit": {"oid": sha}}
@@ -74,6 +84,7 @@ class Repository:
         workflow: str = "test.yml",
         attempt: int = 1,
         id: int | None = None,
+        status: str = "in_progress",
     ) -> int:
         if id is None:
             self.runs += 1
@@ -86,7 +97,7 @@ class Repository:
             "head_sha": sha,
             "head_repo": "o/r",
             "tree": sha,
-            "status": "in_progress" if end is None else "completed",
+            "status": status if end is None else "completed",
             "conclusion": None if end is None else conclusion,
             "run_attempt": attempt,
             "created_at": at(start),
@@ -156,6 +167,39 @@ def test_a_new_push_ends_the_wait_and_the_old_green_and_approval(repo) -> None:
     assert merge["queue_to_merge"]["p50"] == 10
 
 
+@pytest.mark.parametrize("returns", [1, 2])
+def test_force_push_back_to_an_earlier_commit_is_a_separate_wait(repo, returns):
+    forced = [(20, "a")] if returns == 1 else [(20, "a"), (40, "a")]
+    repo.pr(forced=[(-5, None), *forced])  # a deleted target is unavailable
+    # A later page no longer lists these events; ones already read are retained.
+    repo.pr(merged=80, queue=[(70, None)], approved=[(65, "a")])
+    repo.green("a", 0, 25)  # superseded before it passed
+    repo.green("b", 10, 35)
+    repo.green("a", 20, 45)
+    if returns == 2:
+        repo.green("c", 30, 55)
+        repo.green("a", 40, 60)
+    report = repo.report()
+    assert report["pushes"] == 2 * returns + 1
+    assert ends(report) == {"green": 1, "superseded": 2 * returns}
+    assert report["push_to_green"]["p50"] == (25 if returns == 1 else 20)
+    assert report["merge"]["approval_to_merge"]["p50"] == 15
+    assert report["merge"]["green_to_queue"]["p50"] == (25 if returns == 1 else 10)
+    assert report["merge"]["missing"] == {}
+
+
+def test_a_late_workflow_on_an_old_commit_is_not_a_force_push(repo):
+    repo.pr(merged=60, queue=[(50, None)], approved=[(45, "b")])
+    repo.green("a", 0, 25)
+    repo.green("b", 10, 40)
+    repo.run("a", 20, 30)  # delayed workflow: no head change in the timeline
+    report = repo.report()
+    assert report["pushes"] == 2
+    assert ends(report) == {"green": 1, "superseded": 1}
+    assert report["merge"]["approval_to_merge"]["p50"] == 15
+    assert report["merge"]["green_to_queue"]["p50"] == 10
+
+
 def test_the_last_approval_of_the_merged_commit_starts_the_clock(repo) -> None:
     repo.pr(merged=60, queue=[(50, None)], approved=[(20, "a"), (45, "a"), (70, "a")])
     repo.green("a", 0, 30)
@@ -190,6 +234,22 @@ def test_an_attempt_nobody_saw_is_counted_as_lost(repo) -> None:
     report = repo.report()
     assert report["lost_attempts"] == 1
     assert all(kind["count"] == 0 for kind in report["push_to_failure"].values())
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+@pytest.mark.parametrize(
+    ("attempt", "recorded", "lost"),
+    [(1, (), 0), (2, (1,), 0), (3, (1, 2), 0), (2, (), 1), (3, (1,), 1)],
+)
+def test_only_missing_finished_attempts_are_lost(repo, status, attempt, recorded, lost):
+    repo.pr()
+    run = repo.run("a", 0, None, status=status)
+    for number in recorded:
+        repo.run("a", 0, number * 5, conclusion="failure", attempt=number, id=run)
+    repo.run("a", 0, None, attempt=attempt, id=run, status=status)
+    report = repo.report()
+    assert ends(report) == {"running": 1}
+    assert report["lost_attempts"] == lost
 
 
 def test_a_failure_says_what_came_of_it(repo) -> None:

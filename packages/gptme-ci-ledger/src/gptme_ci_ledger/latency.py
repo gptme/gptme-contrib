@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from typing import Any
@@ -43,15 +44,25 @@ def _pushes(
     GitHub doesn't keep the time of a push. The first run of a commit starts a few
     seconds after it, so that is taken instead.
     """
-    found: dict[tuple[int, str], dict[str, Any]] = {}
+    forced: dict[tuple[int, str], list[str]] = defaultdict(list)
+    for row in db.execute(
+        "SELECT pr, at, detail FROM pr_events WHERE repo = ? AND kind = 'forced' "
+        "ORDER BY at",
+        (repo.name,),
+    ):
+        forced[row["pr"], row["detail"]].append(row["at"])
+    found: dict[tuple[int, str, int], dict[str, Any]] = {}
     for row in db.execute(
         "SELECT id, workflow, stage, pr, head_sha, status, conclusion, attempt, created, "
         "completed FROM runs WHERE repo = ? AND stage IN ('draft', 'pr') "
         "AND pr IS NOT NULL AND created < ? ORDER BY created, id",
         (repo.name, iso(now)),
     ):
+        # Returning to a previous SHA is a new push, not more runs of the old one.
+        # A late workflow alone is not evidence that the branch moved back.
+        epoch = bisect_right(forced[row["pr"], row["head_sha"]], row["created"])
         push = found.setdefault(
-            (row["pr"], row["head_sha"]),
+            (row["pr"], row["head_sha"], epoch),
             {"sha": row["head_sha"], "at": row["created"], "ready": None, "runs": []},
         )
         if row["stage"] == "pr" and push["ready"] is None:
@@ -65,7 +76,7 @@ def _pushes(
         )
     }
     pulls: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for (pr, _), push in found.items():
+    for (pr, _, _), push in found.items():
         if push["ready"]:
             # The first run after it was marked ready can be late.
             before = [at for at in marked.get(pr, ()) if at <= push["ready"]]
@@ -139,7 +150,7 @@ def _failures(
                 ends = [at for result, at in known.values() if result in FAILED]
                 if run["id"] in jobs:
                     ends.append(jobs[run["id"]])
-                elif run["attempt"] > len(known):
+                elif run["attempt"] - (run["status"] != "completed") > len(known):
                     push["lost_attempts"] += 1
                 if ends and (first is None or min(ends) < first[0]):
                     first = min(ends), run["workflow"]

@@ -106,7 +106,12 @@ for the 7 days before under `previous_week`:
 
 - **The time of a push is a stand-in.** GitHub doesn't keep it, so it is the first run of
   that commit. For four force pushes to gptme/gptme, whose time is known, that was 3 to 5
-  seconds late. A commit's author or commit time is never used.
+  seconds late. A commit's author or commit time is never used. Returning to an earlier
+  commit is a separate push when its force-push timeline event was read; a delayed
+  workflow on an older commit alone is not a new push. This needs newly created runs
+  after the return (reruns keep their original creation time). Collection reads the
+  latest 100 force-push events and retains those already seen; missing events or deleted
+  target commits can leave historical returns indistinguishable from delayed workflows.
 - **Nothing is dropped.** `ends` counts every push: `green`, `failed`, `superseded` by a
   newer push first (`superseded_draft`: while still a draft), `running`, `draft` (the long
   checks were never asked for) and `incomplete` (cancelled, or waiting for approval to
