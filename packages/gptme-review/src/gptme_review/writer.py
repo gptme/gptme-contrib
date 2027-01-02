@@ -719,6 +719,10 @@ def render_provisional_body(head_sha: str) -> str:
     )
 
 
+# Publishing takes seconds. Whoever still holds the lock after this hangs in a GitHub call.
+PUBLICATION_LOCK_WAIT_SEC = 90.0
+
+
 def _publication_lock(repo: str, number: int):
     """Acquire the host-local per-PR publication lock.
 
@@ -726,13 +730,26 @@ def _publication_lock(repo: str, number: int):
     is serialized. The marker's provisional state remains the cross-process
     crash record, while this lock prevents two local sweep/local-publish
     processes from interleaving POST/PATCH/review calls.
+
+    Raises ``ReviewError`` if another process keeps it for too long.
     """
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", repo).strip("-") or "repo"
     lock = Path(f"/tmp/{_io.MARKER_NAMESPACE}-publish-{safe}-{number}.lock").open(
         "a+", encoding="utf-8"
     )
-    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-    return lock
+    deadline = time.monotonic() + PUBLICATION_LOCK_WAIT_SEC
+    while True:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                lock.close()
+                raise ReviewError(
+                    f"another process has been publishing to {repo}#{number} for "
+                    f"over {PUBLICATION_LOCK_WAIT_SEC:.0f}s ({lock.name})"
+                ) from None
+            time.sleep(0.2)
 
 
 def record_unreviewable(
@@ -1062,7 +1079,11 @@ def publish_review(
         print(f"--- would resolve {len(stale_threads)} superseded thread(s) ---")
         return True
 
-    lock = _io._publication_lock(repo, number)
+    try:
+        lock = _io._publication_lock(repo, number)
+    except ReviewError as exc:
+        print_error(f"error: {exc}; not publishing this run")
+        return False
     try:
         # Re-read after acquiring the lock. If another local publisher changed
         # the comment while this run was analysing, its result wins; overwriting
