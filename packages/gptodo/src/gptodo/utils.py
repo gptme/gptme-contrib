@@ -65,6 +65,7 @@ from gptodo.recurrence import advance_wait as advance_wait
 from gptodo.recurrence import is_cron_recur_expression as is_cron_recur_expression
 from gptodo.recurrence import is_valid_recur_value as is_valid_recur_value
 from gptodo.recurrence import parse_recur_interval as parse_recur_interval
+from gptodo.recurrence import recur_was_checked
 from gptodo.recurrence import resets_on_done as resets_on_done
 
 logger = logging.getLogger(__name__)
@@ -1662,7 +1663,10 @@ def load_tasks(
                 pool=metadata.get("pool"),
             )
             tasks.append(task)
-            if identity is not None:
+            # Scripts with and without cronsim share the cache: don't store an unchecked rule.
+            # Entries stored before this check are not read: parser_fingerprint() drops the
+            # whole cache when any gptodo source file changes.
+            if identity is not None and recur_was_checked(task.recur):
                 new_cache_entries[cache_key] = make_entry(
                     identity,
                     task,
