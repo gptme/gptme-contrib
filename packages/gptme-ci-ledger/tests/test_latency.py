@@ -145,7 +145,8 @@ def test_a_skipped_workflow_is_not_a_pass(repo) -> None:
     repo.pr(ready=60)
     repo.run("a", 0, 2, workflow="lint.yml")
     repo.run("a", 0, 0, conclusion="skipped")
-    assert ends(repo.report()) == {"draft": 1}
+    # The observed ready event makes this incomplete even without a new run yet.
+    assert ends(repo.report()) == {"incomplete": 1}
     repo.run("a", 60, 75)  # marked ready: the long checks run
     report = repo.report()
     assert ends(report) == {"green": 1}
@@ -359,6 +360,62 @@ def test_failed_attempt_still_counts_after_a_successful_rerun(repo, read_jobs):
     assert failure["p50"] == (8 if read_jobs else 15)
 
 
+@pytest.mark.parametrize("rerun_end", [None, 30])
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped"])
+def test_first_green_survives_a_running_or_failed_rerun(repo, rerun_end, conclusion):
+    repo.pr()
+    repo.run("a", 0, 1, workflow="lint.yml")
+    run = repo.run("a", 0, 10)
+    repo.run("a", 0, rerun_end, conclusion, id=run, attempt=2)
+    report = repo.report()
+    assert ends(report) == {"green": 1}
+    assert report["push_to_green"]["p50"] == 10
+
+
+@pytest.mark.parametrize("same_run", [False, True])
+def test_success_before_failure_is_not_recovery(repo, same_run):
+    repo.pr()
+    run = repo.run("a", 0, 10)
+    repo.run(
+        "a",
+        0 if same_run else 20,
+        30,
+        "failure",
+        id=run if same_run else None,
+        attempt=2 if same_run else 1,
+    )
+    report = repo.report()["push_to_failure"]
+    assert report["unknown"]["count"] == 1
+    assert report["passed_unchanged"]["count"] == 0
+    repo.run(
+        "a",
+        0 if same_run else 40,
+        50,
+        id=run if same_run else None,
+        attempt=3 if same_run else 1,
+    )
+    report = repo.report()["push_to_failure"]
+    assert report["unknown"]["count"] == 0
+    assert report["passed_unchanged"]["count"] == 1
+
+
+def test_ready_event_without_a_new_run_counts_the_zero_wait(repo):
+    repo.pr(ready=60)
+    repo.green("a", 0, 20)
+    report = repo.report()
+    assert report["ready_to_green"]["count"] == 1
+    assert report["ready_to_green"]["p50"] == 0
+
+
+def test_readiness_does_not_apply_to_a_superseded_draft(repo):
+    repo.pr(ready=60)
+    repo.green("a", 0, 20)
+    repo.green("b", 30, 50)
+    report = repo.report()
+    assert report["ready_to_green"]["count"] == 1
+    assert report["ready_to_green"]["p50"] == 0
+
+
 def test_a_job_listed_again_by_a_partial_rerun_waited_once(repo) -> None:
     repo.pr()
     run = repo.run("a", 0, 12)
@@ -402,7 +459,7 @@ def test_a_push_replaced_while_a_draft_never_asked_for_the_long_checks(repo) -> 
     repo.pr(ready=500)
     repo.run("a", 0, 2, workflow="lint.yml")
     repo.run("b", 10, 12, workflow="lint.yml")
-    assert ends(repo.report()) == {"draft": 1, "superseded_draft": 1}
+    assert ends(repo.report()) == {"incomplete": 1, "superseded_draft": 1}
 
 
 def test_a_timeline_nobody_read_is_not_a_missing_approval(repo) -> None:

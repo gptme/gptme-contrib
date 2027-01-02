@@ -51,6 +51,12 @@ def _pushes(
         (repo.name,),
     ):
         forced[row["pr"], row["detail"]].append(row["at"])
+    successes: dict[int, list[str]] = defaultdict(list)
+    for row in db.execute(
+        "SELECT run, completed FROM attempts WHERE repo = ? AND conclusion = 'success'",
+        (repo.name,),
+    ):
+        successes[row["run"]].append(row["completed"])
     found: dict[tuple[int, str, int], dict[str, Any]] = {}
     for row in db.execute(
         "SELECT id, workflow, stage, pr, head_sha, status, conclusion, attempt, created, "
@@ -67,8 +73,15 @@ def _pushes(
         )
         if row["stage"] == "pr" and push["ready"] is None:
             push["ready"] = row["created"]
-        if row["workflow"] in repo.required and row["conclusion"] != "skipped":
-            push["runs"].append(dict(row))
+        if row["workflow"] in repo.required and (
+            row["conclusion"] != "skipped" or successes[row["id"]]
+        ):
+            run = dict(row)
+            run["successes"] = list(successes[row["id"]])
+            # Older ledgers may have a result without an attempts row.
+            if row["status"] == "completed" and row["conclusion"] == "success":
+                run["successes"].append(row["completed"])
+            push["runs"].append(run)
     marked = {
         row["number"]: [at for at, draft in json.loads(row["drafts"]) if not draft]
         for row in db.execute(
@@ -82,9 +95,17 @@ def _pushes(
             before = [at for at in marked.get(pr, ()) if at <= push["ready"]]
             push["ready"] = max([push["at"], *before])
         pulls[pr].append(push)
-    for pushes in pulls.values():
+    for pr, pushes in pulls.items():
         for push, later in zip(pushes, [*pushes[1:], None]):
             push["next"] = later["at"] if later else None
+            if push["ready"] is None:
+                # Readiness does not necessarily trigger another workflow run.
+                marks = [
+                    at
+                    for at in marked.get(pr, ())
+                    if push["at"] <= at < (push["next"] or iso(now))
+                ]
+                push["ready"] = min(marks) if marks else None
     return pulls
 
 
@@ -92,9 +113,9 @@ def _green_at(repo: Repo, push: dict[str, Any]) -> str | None:
     """When the last of the required workflows passed on this commit."""
     passed: dict[str, str] = {}
     for run in push["runs"]:
-        if run["status"] == "completed" and run["conclusion"] == "success":
-            name = run["workflow"]
-            passed[name] = min(passed.get(name, run["completed"]), run["completed"])
+        if run["successes"]:
+            name, completed = run["workflow"], min(run["successes"])
+            passed[name] = min(passed.get(name, completed), completed)
     return max(passed.values()) if set(passed) >= set(repo.required) else None
 
 
@@ -165,7 +186,8 @@ def _failures(
 
                 def passed(push: dict[str, Any]) -> bool:
                     return any(
-                        run["workflow"] == workflow and run["conclusion"] == "success"
+                        run["workflow"] == workflow
+                        and any(completed >= at for completed in run["successes"])
                         for run in push["runs"]
                     )
 
