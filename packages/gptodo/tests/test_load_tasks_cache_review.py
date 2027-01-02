@@ -10,9 +10,10 @@ from gptodo import utils
 from gptodo.load_cache import cache_path_for
 from gptodo.utils import load_tasks
 
-from .test_load_tasks_cache import _enable_cache, _settle, _write_task
+from .test_load_tasks_cache import _enable_cache, _settle, _write_task, needs_cache
 
 
+@needs_cache
 @pytest.mark.parametrize("field,value", [(1, "not a task"), (2, "not a boolean")])
 def test_malformed_entry_reparses_instead_of_dropping_task(
     tmp_path: Path, monkeypatch, field, value
@@ -48,6 +49,7 @@ def test_malformed_entry_reparses_instead_of_dropping_task(
     assert calls == [True]
 
 
+@needs_cache
 def test_alternate_directory_spellings_hit_and_preserve_task_paths(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -76,7 +78,7 @@ def test_alternate_directory_spellings_hit_and_preserve_task_paths(
         assert result[0].state == "todo"
 
 
-@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("cached", [False, pytest.param(True, marks=needs_cache)])
 def test_fallback_modified_uses_post_parse_stat(tmp_path: Path, monkeypatch, cached) -> None:
     _enable_cache(monkeypatch, tmp_path)
     if not cached:
@@ -146,6 +148,7 @@ def test_caller_mutation_after_return_does_not_rewrite_cache(
     )
 
 
+@needs_cache
 def test_cache_is_bypassed_without_uid_ownership_checks(tmp_path: Path, monkeypatch) -> None:
     """Platforms without getuid cannot establish the pickle's trust boundary."""
     from gptodo import load_cache
@@ -161,13 +164,11 @@ def test_cache_is_bypassed_without_uid_ownership_checks(tmp_path: Path, monkeypa
     original = cache.read_bytes()
     monkeypatch.delattr(load_cache.os, "getuid")
     deserialized = []
-    real_loads = load_cache.pickle.loads
-
-    def counted(data):
-        deserialized.append(True)
-        return real_loads(data)
-
-    monkeypatch.setattr(load_cache.pickle, "loads", counted)
+    monkeypatch.setattr(
+        load_cache,
+        "_TaskUnpickler",
+        lambda source: deserialized.append(source) or pickle.Unpickler(source),
+    )
     assert load_cache.read_cache(cache) == {}
     _write_task(alpha, state="done")
     assert load_tasks(tasks)[0].state == "done"
@@ -175,6 +176,7 @@ def test_cache_is_bypassed_without_uid_ownership_checks(tmp_path: Path, monkeypa
     assert cache.read_bytes() == original  # No useless cache write either.
 
 
+@needs_cache
 def test_group_writable_cache_is_not_deserialized(tmp_path: Path, monkeypatch) -> None:
     from gptodo import load_cache
 
@@ -188,12 +190,11 @@ def test_group_writable_cache_is_not_deserialized(tmp_path: Path, monkeypatch) -
     cache = cache_path_for(tasks, False)
     cache.chmod(0o660)
     deserialized = []
-
-    def unexpected(data):
-        deserialized.append(True)
-        return {}
-
-    monkeypatch.setattr(load_cache.pickle, "loads", unexpected)
+    monkeypatch.setattr(
+        load_cache,
+        "_TaskUnpickler",
+        lambda source: deserialized.append(source) or pickle.Unpickler(source),
+    )
     assert load_cache.read_cache(cache) == {}
     assert deserialized == []
     assert load_tasks(tasks)[0].state == "todo"

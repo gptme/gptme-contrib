@@ -1569,6 +1569,7 @@ def load_tasks(
         single_file is None and hasattr(os, "getuid") and not os.environ.get("GPTODO_NO_CACHE")
     )
     cache_path = cache_path_for(tasks_dir, recursive) if use_cache else None
+    use_cache = cache_path is not None
     cache_entries = read_cache(cache_path) if cache_path is not None else {}
     new_cache_entries: CacheMap = {}
     cache_dirty = False
