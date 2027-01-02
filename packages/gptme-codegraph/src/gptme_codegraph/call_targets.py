@@ -101,6 +101,8 @@ class ImportedDefinitions:
                 else:
                     python_files[path.stem].append(file)
 
+        self._python_files = python_files
+
         @functools.cache
         def files_for(module: str, importer: Path) -> list[Symbol]:
             tail = module.rpartition(".")[2]
@@ -174,5 +176,35 @@ class ImportedDefinitions:
             bool(modules)
             and _is_python(importer)
             and all(m.split(".")[0] in sys.stdlib_module_names for m in modules)
-            and not any(self._files_for(m, importer) for m in modules)
+            and not any(
+                _shadows(file, m, importer)
+                for m in modules
+                # Not ``_files_for``: it keeps the shallowest matches only, and
+                # an unrelated shallower file must not hide the shadowing one.
+                for file in self._matches(
+                    self._python_files.get(m.rpartition(".")[2], []), m, importer
+                )
+            )
         )
+
+
+def _shadows(file: Symbol, module: str, importer: Path) -> bool:
+    """Whether ``file`` hides the standard library's ``module`` from ``importer``.
+
+    An absolute import finds a local file only from an import root: the
+    directory ``module`` starts in must hold the importer, as the indexed
+    root or a script's own directory does. ``formats/json.py`` does not hide
+    ``json`` from a file outside ``formats/``. A package is never an import
+    root: ``pkg/json.py`` in a package ``pkg`` does not hide ``json`` from
+    ``pkg/sub/mod.py``, which imports the standard library.
+    """
+    path = Path(file.file)
+    path = path.parent if path.stem == "__init__" else path.with_suffix("")
+    wanted = tuple(module.split("."))
+    if path.parts[-len(wanted) :] != wanted:
+        return False
+    root = path.parents[len(wanted) - 1]
+    # An empty ``__init__.py`` has no symbols, so the index does not list it.
+    if (root / "__init__.py").exists():
+        return False
+    return importer.parent.is_relative_to(root)

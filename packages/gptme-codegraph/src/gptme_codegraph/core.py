@@ -3694,10 +3694,12 @@ def build_cross_file_call_graph(
 
         Methods of ``owner`` (the ``Type`` in ``Type::name``), when there are
         any, are the only candidates.
-        Order: the only definition; the caller's own method (implicit-``this``
-        languages); a definition in an imported module (``modules``); a
-        same-file definition (top-level, then the caller's class); otherwise
-        the first definition in qualified-ID order.
+        Order: the caller's own method (implicit-``this`` languages); the only
+        top-level definition in the caller's file; a definition in an imported
+        module (``modules``), following a package that passes it on under
+        another name; the only definition; a same-file definition (top-level,
+        then the caller's class); otherwise the first definition in
+        qualified-ID order.
         """
         candidates = defs_by_name.get(name)
         if not candidates:
@@ -3709,18 +3711,28 @@ def build_cross_file_call_graph(
                 c for c in candidates if (c.parent_class or "").split("<")[0] == bare
             ]
             candidates = owned or candidates
-        if len(candidates) == 1:
-            return candidates[0].qualified_id()
         same_file = [c for c in candidates if c.file == file_path]
         own = [c for c in same_file if caller_class and c.parent_class == caller_class]
         if own and _detect_language(Path(file_path)) in _IMPLICIT_THIS_LANGS:
             return own[0].qualified_id()
+        # Only a top-level definition in this file is the module binding.
+        # A method is not a bare name, so it must not skip the import.
+        if (
+            len(candidates) == 1
+            and candidates[0].file == file_path
+            and candidates[0].parent_class is None
+        ):
+            return candidates[0].qualified_id()
+        # Before the only definition: an unrelated one of the same name must
+        # not win over ``from .core import load as read`` in the imported package.
         for module in modules:
             imported = imported_definitions.find(
                 name, module, Path(file_path), candidates
             )
             if imported:
                 return imported[0].qualified_id()
+        if len(candidates) == 1:
+            return candidates[0].qualified_id()
         if same_file:
             return min(
                 same_file,
