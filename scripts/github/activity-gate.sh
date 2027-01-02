@@ -223,6 +223,8 @@ portable_hash() {
 # not kept.
 # shellcheck source=activity-gate-comments-cache.sh
 . "$(dirname "${BASH_SOURCE[0]}")/activity-gate-comments-cache.sh"
+# shellcheck source=activity-gate-assigned-state.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-assigned-state.sh"
 
 fetch_issue_comments_json() {
     local repo=$1 number=$2 expected_updated_at=${3:-} raw memo=""
@@ -1284,13 +1286,8 @@ check_assigned_issues() {
 
         # Someone else is awaiting our reply. Emit on first sight or when activity
         # advances; otherwise re-nag once the cooldown elapses.
-        if [ -f "$state_file" ]; then
-            local last_updated last_emit
-            IFS='|' read -r last_updated last_emit < "$state_file"
-            if [ "$activity_key" = "$last_updated" ]; then
-                local elapsed=$(( now - ${last_emit:-0} ))
-                [ "$elapsed" -lt "$cooldown_seconds" ] && continue
-            fi
+        if _activity_gate_assigned_in_cooldown "$state_file" "$updated_at" "$activity_key" "$now" "$cooldown_seconds"; then
+            continue
         fi
         emit_item "assigned_issue" "$repo" "$issue_number" "$issue_title" "awaiting your reply (last: $last_actor)"
         echo "${activity_key}|${now}" > "$state_file"

@@ -8,7 +8,10 @@
 # Bypass-mode per-run memos must likewise stay separate from disk-backed ones.
 
 _activity_gate_cache_path() {
-    local prefix=$1 repo=$2 number=$3
+    local prefix=$1 repo=$2 number=$3 updated_at=${4:-}
+    # Separate paired entries from single-file entries: an unlocked ordinary
+    # writer must never replace a payload underneath a validated sidecar.
+    [ -z "$updated_at" ] || prefix="${prefix}-validated"
     printf '%s/%s-%s-%s.json' "$GH_CACHE_DIR" "$prefix" "${repo//\//__}" "$number"
 }
 
@@ -53,8 +56,12 @@ _activity_gate_cache_read() {
     [ "${ACTIVITY_GATE_BYPASS_COMMENTS_CACHE:-0}" != "1" ] || return 1
     [ -n "${GH_CACHE_DIR:-}" ] && [ "${ttl:-0}" -gt 0 ] || return 1
     local cache_file
-    cache_file=$(_activity_gate_cache_path "$prefix" "$repo" "$number")
+    cache_file=$(_activity_gate_cache_path "$prefix" "$repo" "$number" "$expected_updated_at")
     [ -e "$cache_file" ] || [ -e "${cache_file}.updated_at" ] || return 1
+    if [ -z "$expected_updated_at" ]; then
+        _activity_gate_cache_read_locked "$cache_file" "$ttl" "$memo" ""
+        return $?
+    fi
     mkdir -p "$GH_CACHE_DIR" 2>/dev/null || return 1
     _activity_gate_cache_locked "${cache_file}.lock" \
         _activity_gate_cache_read_locked "$cache_file" "$ttl" "$memo" "$expected_updated_at" \
@@ -88,7 +95,7 @@ _activity_gate_cache_write() {
     [ "${ACTIVITY_GATE_BYPASS_COMMENTS_CACHE:-0}" != "1" ] || return 0
     [ -n "${GH_CACHE_DIR:-}" ] && [ "${ttl:-0}" -gt 0 ] || return 0
     local cache_file temp_file temp_meta=""
-    cache_file=$(_activity_gate_cache_path "$prefix" "$repo" "$number")
+    cache_file=$(_activity_gate_cache_path "$prefix" "$repo" "$number" "$updated_at")
     mkdir -p "$GH_CACHE_DIR" 2>/dev/null || return 0
     # Comment and review bodies may be private; mktemp keeps them owner-only.
     # Build both temps before either rename. A sidecar mktemp failure must
@@ -106,6 +113,10 @@ _activity_gate_cache_write() {
     fi
     if ! printf '%s\n' "$payload" > "$temp_file"; then
         rm -f "$temp_file" "$temp_meta"
+        return 0
+    fi
+    if [ -z "$updated_at" ]; then
+        mv "$temp_file" "$cache_file" 2>/dev/null || rm -f "$temp_file"
         return 0
     fi
     if ! _activity_gate_cache_locked "${cache_file}.lock" \

@@ -305,3 +305,70 @@ def test_comment_objects_do_not_enter_the_activity_key(tmp_path):
         ],
     )
     assert [item["type"] for item in second] == ["assigned_issue"]
+
+
+@pytest.mark.parametrize(
+    ("changed", "elapsed", "expected"),
+    [
+        (False, 60, []),
+        (False, 3601, ["assigned_issue"]),
+        (True, 60, ["assigned_issue"]),
+    ],
+)
+def test_legacy_state_preserves_cooldown(tmp_path, changed, elapsed, expected):
+    """Run the gate against the timestamp-only state deployed before this PR."""
+    import time
+
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text(FAKE_GH)
+    fake_gh.chmod(0o755)
+    payload = tmp_path / "issue.json"
+    stamp = "2026-12-30T08:00:00Z"
+    current = "2026-12-30T08:01:00Z" if changed else stamp
+    payload.write_text(
+        json.dumps({"actor": "maintainer", "updatedAt": current, "comments": 1})
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    last_emit = int(time.time()) - elapsed
+    state_file = state / "o-r-issue-7.state"
+    state_file.write_text(f"{stamp}|{last_emit}\n")
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "ISSUE_PAYLOAD": str(payload),
+        "COMMENTS_CALLS": str(tmp_path / "comments-calls"),
+        "GH_CACHE_DIR": str(tmp_path / "cache"),
+        "GH_CACHE_TTL_COMMENTS": "180",
+        "ACTIVITY_GATE_BYPASS_COMMENTS_CACHE": "0",
+    }
+    command = [
+        str(GATE),
+        "--author",
+        "test-author",
+        "--repo",
+        "o/r",
+        "--state-dir",
+        str(state),
+        "--format",
+        "jsonl",
+    ]
+    result = subprocess.run(
+        command, env=env, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == expected
+    if not expected:
+        # Migrate the key without resetting the cooldown clock. The next reply,
+        # even within the same second, must still advance this new key.
+        assert state_file.read_text().strip() == f"{stamp}#1|{last_emit}"
+        payload.write_text(
+            json.dumps({"actor": "maintainer", "updatedAt": stamp, "comments": 2})
+        )
+        result = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=30
+        )
+        assert result.returncode == 0, result.stderr
+        assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == [
+            "assigned_issue"
+        ]
