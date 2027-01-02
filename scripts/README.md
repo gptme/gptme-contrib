@@ -58,6 +58,7 @@ files are skipped. Keep ShellCheck enabled alongside it.
 | [find-dupes.py](./find-dupes.py) | Find duplicate/near-duplicate files |
 | [fleet_vitals.py](./fleet_vitals.py) | Health overview across an agent fleet |
 | [gptme-heartbeat-validate.py](./gptme-heartbeat-validate.py) | Validate heartbeat protocol messages ([protocol docs](../docs/protocols/gptme-heartbeat.md)) |
+| [job-output.py](./job-output.py) | Check or save a background job file against its receipt ([example](#save-a-background-job-file)) |
 | [kuma_push.py](./kuma_push.py) | Uptime Kuma push helper: URL encoding, acknowledgement checks, ack ledger ([docs](../docs/principal-notify.md)) |
 | [perplexity.py](./perplexity.py) | Web search via the Perplexity API |
 | [print-agent-changelog.py](./print-agent-changelog.py) | Print `recommended`/`required` [`CHANGELOG.md`](../CHANGELOG.md) rows between two submodule pins |
@@ -68,6 +69,36 @@ files are skipped. Keep ShellCheck enabled alongside it.
 | [subscription-token-probe.py](./subscription-token-probe.py) | Probe subscription credential health |
 | [vent.py](./vent.py) | Register friction/blockers to the shared friction ledger |
 | [wordcount.py](./wordcount.py) | Word/token counting helper |
+
+## Save a background job file
+
+A gptme agent can leave a long [write-loss scan](#agent-write-loss-scan)
+running and pick up its JSON report in a later session. Keep the report
+on disk. A shell redirect to the final path can truncate a good copy
+before a failed retry returns.
+
+Have the job runner keep the completed report and a trusted receipt in
+a private directory. The scanner produces the report. The runner writes
+the receipt separately, with the job ID, `"status": "succeeded"`, the
+integer byte count in `bytes` and the hex digest in `sha256`.
+
+From the checkout, set `job` to that directory and `out` to a private
+destination directory. Use the ID the agent recorded when it started
+the job. To save the report and then check it in a later session, run
+
+```bash
+python3 scripts/job-output.py "$job/receipt.json" "$out/report.json" --id scan-17 --save < "$job/scan.json"
+python3 scripts/job-output.py "$job/receipt.json" "$out/report.json" --id scan-17
+```
+
+The agent gets a short JSON response with `saved` or `verified` and the
+byte count. A repeat save checks the original without replacing it. If
+the file is missing, retrieve it from the same job. If the bytes differ,
+keep both sources and investigate before retrying.
+
+Use Python 3.10+ and a local filesystem with hard links. Receipts can be
+up to 64 KiB. A match verifies the bytes against the receipt. The runner
+is still responsible for using the right inputs.
 
 ## agent-write-loss-scan
 
