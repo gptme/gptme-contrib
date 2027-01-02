@@ -72,6 +72,9 @@ if [ -n "$_gw_git_dir" ] && [ "$_gw_git_dir" != "$_gw_common_dir" ]; then
             _gw_target="$_gw_wt_root/$_gw_rel"
             _gw_parent=$(dirname "$_gw_target")
             [ -d "$_gw_parent" ] || continue
+            # Git tracks no empty directories, so an empty parent is a submodule that
+            # is not checked out. Anything put there makes its clone fail.
+            [ -n "$(ls -A "$_gw_parent")" ] || continue
             if [ -L "$_gw_target" ] && [ ! -d "$_gw_target" ]; then
                 rm "$_gw_target"  # broken symlink: rebuild below
                 echo "[git-worktree] Fixed broken symlink $_gw_rel"
