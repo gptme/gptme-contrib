@@ -24,14 +24,16 @@ if args[:2] == ["issue", "list"]:
         "number": 7,
         "title": payload.get("title", "Please help"),
         "updatedAt": payload.get("updatedAt"),
-        "comments": payload.get("comments", 0),
+        "comments": payload.get("comments", 1),
     }]))
 elif args[:2] in (["pr", "list"], ["run", "list"]):
     print("[]")
 elif args[0] == "api" and "comments" in args[1]:
     with Path(os.environ["COMMENTS_CALLS"]).open("a") as f:
         f.write("read\n")
-    print(json.dumps([{"id": 1, "user": {"login": payload["actor"]}}]))
+    listed = payload.get("comments", 1)
+    count = listed if isinstance(listed, int) else len(listed)
+    print(json.dumps([{"id": i, "user": {"login": payload["actor"]}} for i in range(count)]))
 elif args[0] == "api" and "notifications" in args[1]:
     pass
 else:
