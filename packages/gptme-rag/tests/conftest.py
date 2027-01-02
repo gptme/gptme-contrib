@@ -16,6 +16,12 @@ def isolated_local_embedding_cache(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def not_running_as_program(monkeypatch):
+    """Undo ``_entry.main()``, which marks the whole process as the gptme-rag program."""
+    monkeypatch.setattr("gptme_rag._install.running_as_program", False)
+
+
+@pytest.fixture(autouse=True)
 def cleanup_chroma():
     """Clean up ChromaDB between tests."""
     yield
