@@ -284,11 +284,13 @@ def pick_sample(
     ):
         kind = (row["workflow"], row["stage"], row["outcome"])
         group = (*kind, row["created"][:10])
-        if row["id"] in exclude:
-            continue  # not a reading, and no ground it covers either
         if row["minutes"] is None:
-            unread[group].append(row["id"])
+            # One this pass tried and could not read is not a candidate again, but it
+            # is no reading either.
+            if row["id"] not in exclude:
+                unread[group].append(row["id"])
         else:
+            # Read, perhaps by this pass: a reading, and ground the group covers.
             seen[kind].append(row["minutes"])
             taken[group] += 1
     for ids in unread.values():
@@ -675,7 +677,17 @@ def _collect(
         except github.ApiError as exc:
             print(f"WARN: {exc}; the rest waits for the next pass", file=sys.stderr)
             calls.limit(0)
-    _read_jobs(db, repo, window, max(0, budget - len(tried)), tried=set(tried))
+    # Only a run whose jobs were read used a slot; one the quota refused did not.
+    spent = (
+        db.execute(
+            "SELECT count(*) FROM runs WHERE repo = ? AND minutes IS NOT NULL "
+            f"AND id IN ({', '.join('?' * len(tried))})",
+            (repo.name, *tried),
+        ).fetchone()[0]
+        if tried
+        else 0
+    )
+    _read_jobs(db, repo, window, max(0, budget - spent), tried=set(tried))
     db.commit()
     _read_suite_jobs(db, repo, now, most=budget)
     db.commit()

@@ -735,6 +735,21 @@ def test_a_run_the_pass_already_tried_costs_the_sample_no_slot(db, monkeypatch) 
     assert asked == [other]
 
 
+def test_a_run_read_earlier_is_evidence_even_when_it_is_not_picked_again(db) -> None:
+    """A run of this pass's first read counts for its day, as any other reading."""
+    alone = add(db, 0.2, 50, jobs=[])  # a day of its own, one run
+    pair = [add(db, 1.2, 50, jobs=[]) for _ in range(2)]  # another day, two runs
+    read = add(db, 1.2, 50, jobs=[])  # this pass read it, so it is not picked again
+    db.execute("UPDATE runs SET minutes = NULL WHERE id IN (?, ?, ?)", (alone, *pair))
+    picked = collect.pick_sample(
+        db, "o/r", github.iso(NOW - timedelta(days=4)), 1, random.Random(1), {read}
+    )
+    # The day of two still has one reading next to its unread pair, so the lone day
+    # comes first. Were the read run struck out entirely, the pair would win.
+    assert picked == [alone]
+    assert set(pair) | {alone, read}
+
+
 def test_a_day_with_few_read_runs_is_filled_first(db, monkeypatch) -> None:
     for day in (1.5, 20.5):
         for n in range(4):
