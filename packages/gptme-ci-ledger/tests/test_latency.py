@@ -314,6 +314,32 @@ def test_draft_success_has_no_negative_ready_wait(repo, green_at, ready_workflow
     assert report["ready_to_green"]["p50"] == max(0, green_at - 60)
 
 
+@pytest.mark.parametrize("late_workflow", ["docs.yml", "test.yml"])
+def test_a_late_run_on_a_replaced_draft_keeps_no_readiness(repo, late_workflow):
+    repo.pr(ready=60)
+    repo.green("a", 0, 20)  # a draft
+    repo.run("b", 30, 31, workflow="lint.yml")  # replaced while still a draft
+    repo.run("b", 60, 75)  # marked ready: the long checks run
+    repo.run("a", 65, 70, workflow=late_workflow)  # delayed, on the old commit
+    report = repo.report()
+    assert ends(report) == {"green": 2}
+    assert report["push_to_green"]["count"] == 2
+    # Only "b" was ever ready, and it waited 15 minutes after that.
+    assert report["ready_to_green"]["count"] == 1
+    assert report["ready_to_green"]["p50"] == 15
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_readiness_without_another_run_still_counts(repo, replaced) -> None:
+    repo.pr(ready=40)
+    repo.green("a", 0, 20)
+    if replaced:
+        repo.green("b", 50, 70)
+    report = repo.report()
+    assert report["ready_to_green"]["count"] == 1 + replaced
+    assert report["ready_to_green"]["p50"] == (10 if replaced else 0)
+
+
 def failed_job(id: int, end: float, attempt: int = 1) -> dict[str, Any]:
     return {
         "id": id,
@@ -484,13 +510,49 @@ def test_a_job_listed_again_by_a_partial_rerun_waited_once(repo) -> None:
         "runner_name": "r",
         "completed_at": at(7),
     }
+    # GitHub lists the copy with the time of the rerun as its creation time.
+    copy = {"run_attempt": 2, "created_at": at(30)}
     collect.store_jobs(
         repo.db,
         "o/r",
         run,
-        [job | {"id": 1, "run_attempt": 1}, job | {"id": 2, "run_attempt": 2}],
+        [
+            job | {"id": 1, "run_attempt": 1},
+            job | {"id": 2, "run_attempt": 2},
+            job | {"id": 3} | copy,
+        ],
     )
     assert repo.report()["runner_wait"]["count"] == 1
+
+
+def test_same_named_jobs_of_one_attempt_each_waited(repo) -> None:
+    repo.pr()
+    run = repo.run("a", 0, 20)
+    job = {
+        "name": "Test",
+        "labels": ["ubuntu-latest"],
+        "conclusion": "success",
+        "run_attempt": 1,
+        "created_at": at(1),
+        "started_at": at(3),
+        "runner_name": "r",
+        "completed_at": at(7),
+    }
+    first = [job | {"id": 1}, job | {"id": 2}, job | {"id": 3, "started_at": at(11)}]
+    collect.store_jobs(repo.db, "o/r", run, first)
+    wait = repo.report()["runner_wait"]
+    assert wait["count"] == 3
+    assert wait["mean"] == pytest.approx(14 / 3)
+    # Listed again under a later attempt with the same times, they waited once each.
+    # (GitHub's copies have a later creation time; `started >= created` drops those.)
+    again = [
+        execution | {"id": 10 + i, "run_attempt": 2}
+        for i, execution in enumerate(first)
+    ]
+    collect.store_jobs(repo.db, "o/r", run, first + again)
+    wait = repo.report()["runner_wait"]
+    assert wait["count"] == 3
+    assert wait["mean"] == pytest.approx(14 / 3)
 
 
 def test_a_dismissed_approval_no_longer_counts(repo) -> None:

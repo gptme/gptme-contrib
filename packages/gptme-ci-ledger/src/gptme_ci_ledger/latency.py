@@ -103,6 +103,10 @@ def _pushes(
     for pr, pushes in pulls.items():
         for push, later in zip(pushes, [*pushes[1:], None]):
             push["next"] = later["at"] if later else None
+            if push["next"] and push["ready"] and push["ready"] >= push["next"]:
+                # A late run on a replaced commit: it was ready only after the
+                # next push, so the readiness belongs to that push.
+                push["ready"] = None
             if push["ready"] is None:
                 # Readiness does not necessarily trigger another workflow run.
                 marks = [
@@ -289,12 +293,17 @@ def _period(
     waits = [
         _minutes(row["created"], row["started"])
         for row in db.execute(
-            # A partial rerun lists the jobs it did not repeat again, under a new id.
-            "SELECT DISTINCT j.run, j.name, j.runner, j.created, j.started, j.completed "
-            "FROM run_jobs j JOIN runs r "
+            # A partial rerun lists the jobs it did not repeat again, under a new id
+            # and attempt, with the same runner times. Only the first attempt that
+            # ran one counts. `runner` holds labels, so jobs of one attempt with
+            # the same name and times are still different executions.
+            "SELECT j.created, j.started FROM run_jobs j JOIN runs r "
             "ON r.repo = j.repo AND r.id = j.run WHERE j.repo = ? "
             "AND r.stage IN ('draft', 'pr') AND j.started >= j.created "
-            "AND j.created >= ? AND j.created < ?",
+            "AND j.created >= ? AND j.created < ? AND j.attempt = ("
+            "SELECT MIN(c.attempt) FROM run_jobs c WHERE c.repo = j.repo "
+            "AND c.run = j.run AND c.name = j.name AND c.runner = j.runner "
+            "AND c.started = j.started AND c.completed IS j.completed)",
             (repo.name, start, end),
         )
     ]
