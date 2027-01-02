@@ -167,6 +167,18 @@ Also exported: `SymbolIndex`, `SqliteIndexCache`, `parse_file`,
 
 - Non-Python import resolution is best-effort, not fully semantic.
 - Python namespace packages (no `__init__.py`) are not resolved yet.
+- Calls through an instance are linked only inside the class that defines the
+  method (`self.step()`, `this.step()`). Calls through a variable (`x.step()`)
+  and calls to an inherited method are not.
+- Methods of one type spread over several files (Go, Rust, C++) are linked only
+  within a file.
+- A name means every definition it fits: `start` each function and method of that
+  name, `app::start` the one in `app` or, without such a module, those in modules
+  ending in `.app`. Give the full qualified ID to ask about one of them.
+- A module that both imports a name and defines it links the definition,
+  whatever the statement order. Python binds the later one, so `def loads`
+  followed by `from json import loads` calls `json.loads`, and the graph links the
+  local `loads` instead. Import first, definition after is right.
 - `search` has only the `lexical` backend.
 
 ## Development
