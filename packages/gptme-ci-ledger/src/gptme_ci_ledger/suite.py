@@ -239,11 +239,13 @@ def _renames(
     repo: str,
     gone: dict[str, dict[str, Any]],
     new: dict[str, dict[str, Any]],
-) -> dict[str, str]:
-    """Modules that look moved: new name -> old name.
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Modules that moved, and those that may have: new name -> old name, for each.
 
     The slow tests decide, because only those are kept by name. Where one of the two
-    files has none, the same file name in another folder has to do.
+    files has none, only the same file name in another folder is left, and
+    ``tests.api.test_utils`` and ``tests.cli.test_utils`` can be unrelated. So such a
+    pair is only a maybe, and only when no other file has that name.
     """
 
     def tests(name: str, run: dict[str, Any]) -> set[str]:
@@ -257,20 +259,39 @@ def _renames(
             if module_of(row["name"]) == name
         }
 
+    def base(name: str) -> str:
+        return name.rsplit(".", 1)[-1]
+
     old = {name: tests(name, run) for name, run in gone.items()}
-    found = {}
-    for name, run in new.items():
-        mine = tests(name, run)
-        for other, theirs in old.items():
-            if mine and theirs:
-                moved = 2 * len(mine & theirs) > max(len(mine), len(theirs))
-            else:
-                moved = name.rsplit(".", 1)[-1] == other.rsplit(".", 1)[-1]
-            if moved:
-                found[name] = other
-                del old[other]
+    mine = {name: tests(name, run) for name, run in new.items()}
+    free = dict(old)
+    moved = {}
+    for name, found in mine.items():
+        for other, theirs in free.items():
+            if (
+                found
+                and theirs
+                and 2 * len(found & theirs) > max(len(found), len(theirs))
+            ):
+                moved[name] = other
+                del free[other]
                 break
-    return found
+    # Left over: those that share no slow tests with any file.
+    left = [name for name in mine if name not in moved]
+    maybe = {}
+    for name in left:
+        # Every file of either side counts, also one already paired as a move: a name
+        # two files had stays ambiguous however one of them was matched. And a file that
+        # surely moved elsewhere is not the source of this one too.
+        same = [other for other in old if base(other) == base(name)]
+        alike = [other for other in mine if base(other) == base(name)]
+        if (
+            len(same) == 1 == len(alike)
+            and same[0] in free
+            and not (mine[name] and old[same[0]])
+        ):
+            maybe[name] = same[0]
+    return moved, maybe
 
 
 def _changes(
@@ -318,7 +339,7 @@ def _changes(
     speed = statistics.median(ratios) if ratios else 1.0
     first = {name: run for run in reversed(before + after) for name in times[run["id"]]}
     last = {name: run for run in before + after for name in times[run["id"]]}
-    renamed = _renames(
+    renamed, maybe_renamed = _renames(
         db,
         repo.name,
         {name: last[name] for name in removed},
@@ -337,11 +358,15 @@ def _changes(
             row["example"] = _example(first[name])
             if name in renamed:
                 row["renamed_from"] = renamed[name]
+            elif name in maybe_renamed:
+                row["maybe_renamed_from"] = maybe_renamed[name]
         elif name in removed:
             kind = "removed" if sure_after else "maybe_removed"
             row["example"] = _example(last[name])
             if name in renamed.values():
                 row["renamed"] = True
+            elif name in maybe_renamed.values():
+                row["maybe_renamed"] = True
         else:
             seconds -= old[name] * (speed - 1)
             kind = "slower" if seconds > 0 else "faster"
@@ -369,6 +394,7 @@ def _changes(
             for when, period in (("before", before), ("after", after))
         },
         "renamed": renamed,
+        "maybe_renamed": maybe_renamed,
     }
 
 

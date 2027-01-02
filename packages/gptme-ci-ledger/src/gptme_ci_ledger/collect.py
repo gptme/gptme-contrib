@@ -14,7 +14,7 @@ import sqlite3
 import sys
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, TypeVar
@@ -62,8 +62,9 @@ def _each(items: Iterable[T], read: Callable[[T], R]) -> list[tuple[T, R]]:
         try:
             return item, read(item)
         except github.QuotaError as exc:
+            if not stop.is_set():  # once, not from every thread
+                print(f"WARN: {exc}", file=sys.stderr)
             stop.set()  # the rest would only fail too
-            print(f"WARN: {exc}", file=sys.stderr)
             return None
         except (github.ApiError, ValueError, SyntaxError, OSError) as exc:
             print(f"WARN: {exc}", file=sys.stderr)
@@ -259,12 +260,19 @@ def _store_workflow(
 
 
 def pick_sample(
-    db: sqlite3.Connection, repo: str, since: str, budget: int, rng: random.Random
+    db: sqlite3.Connection,
+    repo: str,
+    since: str,
+    budget: int,
+    rng: random.Random,
+    exclude: Collection[int] = (),
 ) -> list[int]:
     """Unread runs to read next, first where a reading says most about the total.
 
     Each day of a kind counts by itself. Otherwise a kind with many readings from last
-    week gets no new ones, and a change in what it costs stays unseen.
+    week gets no new ones, and a change in what it costs stays unseen. Runs ``exclude``
+    are left out before the budget is spent: one this pass already tried can't be read
+    now, so counting it would cost the sample a slot it could have used.
     """
     unread: dict[tuple, list[int]] = defaultdict(list)
     seen: dict[tuple, list[float]] = defaultdict(list)
@@ -277,8 +285,12 @@ def pick_sample(
         kind = (row["workflow"], row["stage"], row["outcome"])
         group = (*kind, row["created"][:10])
         if row["minutes"] is None:
-            unread[group].append(row["id"])
+            # One this pass tried and could not read is not a candidate again, but it
+            # is no reading either.
+            if row["id"] not in exclude:
+                unread[group].append(row["id"])
         else:
+            # Read, perhaps by this pass: a reading, and ground the group covers.
             seen[kind].append(row["minutes"])
             taken[group] += 1
     for ids in unread.values():
@@ -300,7 +312,20 @@ def pick_sample(
     return picked
 
 
-def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> None:
+def _read_jobs(
+    db: sqlite3.Connection,
+    repo: Repo,
+    since: str,
+    budget: int,
+    *,
+    sample: bool = True,
+    tried: Collection[int] = (),
+) -> list[int]:
+    """Read the runs the guards need, then a sample. Returns the runs it tried.
+
+    Without ``sample`` only the needed ones are read, so that other reads can come
+    between them and the sample. Runs ``tried`` already in this pass are not tried again.
+    """
     # Failures in the queue, on master or at night, and runs that were started again:
     # the guards need every one of them, with the names of the failed tests.
     needed = [
@@ -310,12 +335,19 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
             f"AND {COSTS} AND conclusion != 'cancelled' "
             "AND ((stage IN ('queue', 'master', 'nightly') AND conclusion = 'failure') OR attempt > 1) "
             "ORDER BY created DESC LIMIT ?",
-            (repo.name, since, budget),
+            (repo.name, since, budget + len(tried)),
         )
-    ]
+        if row["id"] not in tried
+    ][:budget]
     # Spend the job-read budget on required logs first. In particular, never
     # sample an overflow required run without its logs and mark its minutes read.
-    sample = pick_sample(db, repo.name, since, budget - len(needed), random.Random())
+    # Runs ``tried`` are left out inside pick_sample, so one whose read failed in this
+    # pass doesn't use up a slot the sample could have read.
+    picked = (
+        pick_sample(db, repo.name, since, budget - len(needed), random.Random(), tried)
+        if sample
+        else []
+    )
 
     def read(run_id: int) -> tuple[list[dict], dict[str, int], list[tuple[int, str]]]:
         jobs = github.jobs(repo.name, run_id)
@@ -336,9 +368,8 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
         return jobs, job_ends(latest), failures
 
     needed_ids = set(needed)
-    for run_id, (jobs, ends, failures) in _each(
-        dict.fromkeys([*needed, *sample]), read
-    ):
+    runs = dict.fromkeys([*needed, *picked])
+    for run_id, (jobs, ends, failures) in _each(runs, read):
         db.execute(
             "UPDATE runs SET minutes = ? WHERE repo = ? AND id = ?",
             (runner_minutes(jobs), repo.name, run_id),
@@ -352,6 +383,7 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
             "INSERT OR IGNORE INTO failures VALUES (?, ?, ?, ?, NULL)",
             [(repo.name, run_id, attempt, test) for attempt, test in failures],
         )
+    return list(runs)
 
 
 def has_suite(repo: Repo) -> bool:
@@ -575,11 +607,13 @@ def _read_test_times(db: sqlite3.Connection, repo: Repo, since: str, most: int) 
         f"{named}ORDER BY created DESC LIMIT ?",
         (repo.name, since, *repo.partial_on_pr, most),
     ).fetchall()
-    for row, (reports, blob) in _each(
+    # The one call for the version goes first: where the quota ends there, no reports
+    # were downloaded only to be dropped. They can expire before the next pass.
+    for row, (blob, reports) in _each(
         full,
         lambda row: (
-            github.junit_artifacts(repo.name, row["id"], repo.junit_artifacts),
             github.workflow_blob(repo.name, row["workflow"], row["head_sha"]),
+            github.junit_artifacts(repo.name, row["id"], repo.junit_artifacts),
         ),
     ):
         run_id = row["id"]
@@ -601,12 +635,26 @@ def _read_test_times(db: sqlite3.Connection, repo: Repo, since: str, most: int) 
 def collect(
     db: sqlite3.Connection, repo: Repo, now: datetime, lookback: timedelta, budget: int
 ) -> None:
-    """One pass over one repository. ``budget`` bounds the job reads."""
+    """One pass over one repository. ``budget`` bounds the runs whose jobs are read.
+
+    Every call of the pass counts against the quota left above ``CALLS_RESERVED``, so
+    the pass stops there however many pages, logs and artifacts its reads turn out to
+    need. What is read first is what would be lost or what a guard needs.
+    """
     if (left := github.calls_left(repo.name)) < CALLS_RESERVED:
         raise github.QuotaError(f"only {left} API calls left this hour; not started")
-    # Two calls for each run of the sample, and two for each full test run if there are any.
-    calls = 4 if has_suite(repo) else 2
-    budget = min(budget, (left - CALLS_RESERVED) // calls)
+    with github.allowance(left - CALLS_RESERVED) as calls:
+        _collect(db, repo, now, lookback, budget, calls)
+
+
+def _collect(
+    db: sqlite3.Connection,
+    repo: Repo,
+    now: datetime,
+    lookback: timedelta,
+    budget: int,
+    calls: github.Allowance,
+) -> None:
     since = now - lookback
     default_branch = github.default_branch(repo.name)
     store_prs(db, repo.name, github.pull_requests(repo.name, since))
@@ -658,20 +706,55 @@ def collect(
         store_runs(db, repo.name, [run], default_branch)
     db.commit()
 
+    # Before the reads, which may use up the calls; a broken file still fails the pass
+    # only after them, as it must not stop the reading.
+    broken = None
+    try:
+        if (minutes := github.budget(repo.name)) is not None:
+            db.execute(
+                "INSERT OR REPLACE INTO budgets VALUES (?, ?)", (repo.name, minutes)
+            )
+        else:
+            # The file is gone: the configured budget applies again.
+            db.execute("DELETE FROM budgets WHERE repo = ?", (repo.name,))
+    except github.QuotaError:
+        # Out of calls, not a broken file: naming the file would send someone after
+        # the wrong thing.
+        raise
+    except github.ApiError as exc:
+        broken = exc
+    db.commit()
+
     window = github.iso(now - max(lookback, SAMPLE_WINDOW))
-    _read_jobs(db, repo, window, budget)
+    # The failures the guards need, then the test reports: artifacts live a day in
+    # some repositories. The sample and the days long past can wait for the next pass.
+    tried = _read_jobs(db, repo, window, budget, sample=False)
     db.commit()
-    _read_suite_jobs(db, repo, now, most=budget)
-    db.commit()
-    # Artifacts live a day in some repositories.
     recent = github.iso(now - timedelta(days=1))
     _read_left_out(db, repo, recent)
     db.commit()  # don't hold the write lock while reading the next part
     _read_test_times(db, repo, recent, most=20)
     db.commit()
-    if (minutes := github.budget(repo.name)) is not None:
-        db.execute("INSERT OR REPLACE INTO budgets VALUES (?, ?)", (repo.name, minutes))
-    else:
-        # The file is gone: the configured budget applies again.
-        db.execute("DELETE FROM budgets WHERE repo = ?", (repo.name,))
+    if calls.left:
+        # Others on the account may have used some of the calls meanwhile.
+        try:
+            calls.limit(github.calls_left(repo.name) - CALLS_RESERVED)
+        except github.ApiError as exc:
+            print(f"WARN: {exc}; the rest waits for the next pass", file=sys.stderr)
+            calls.limit(0)
+    # Only a run whose jobs were read used a slot; one the quota refused did not.
+    spent = (
+        db.execute(
+            "SELECT count(*) FROM runs WHERE repo = ? AND minutes IS NOT NULL "
+            f"AND id IN ({', '.join('?' * len(tried))})",
+            (repo.name, *tried),
+        ).fetchone()[0]
+        if tried
+        else 0
+    )
+    _read_jobs(db, repo, window, max(0, budget - spent), tried=set(tried))
     db.commit()
+    _read_suite_jobs(db, repo, now, most=budget)
+    db.commit()
+    if broken is not None:
+        raise broken
