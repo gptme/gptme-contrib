@@ -713,6 +713,7 @@ _LINKED_VALUE_OPTS = {"if", "--from-file", "--to-file"}
 
 
 # diff options whose separate value is a label, regex, name or number, not a file.
+# ``--unified`` and ``--context`` are absent: their value is optional and attached.
 _DIFF_VALUE_OPTS = {
     "--label",
     "-L",
@@ -726,9 +727,7 @@ _DIFF_VALUE_OPTS = {
     "-D",
     "--width",
     "-W",
-    "--unified",
     "-U",
-    "--context",
     "-C",
 }
 

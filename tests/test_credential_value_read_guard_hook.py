@@ -931,7 +931,17 @@ def test_diff_label_is_not_an_input_file(label: str, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "option", ["-I settings", "-F settings", "-x settings", "-D settings", "-W 80"]
+    "option",
+    [
+        "-I settings",
+        "-F settings",
+        "-x settings",
+        "-D settings",
+        "-W 80",
+        "--unified=3",
+        "--context=3",
+        "-U 3",
+    ],
 )
 def test_diff_option_values_are_not_input_files(option: str, tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
@@ -946,6 +956,18 @@ def test_diff_option_values_are_not_input_files(option: str, tmp_path: Path) -> 
     assert decision(command, tmp_path) is None
     # The same word as an input file is still a read of the credential file.
     assert decision(f"diff {option} before.txt settings", tmp_path)
+
+
+@pytest.mark.parametrize("option", ["--unified", "--context"])
+def test_diff_optional_value_options_leave_the_input_file(
+    option: str, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "settings").symlink_to(".env")
+    (tmp_path / "before.txt").write_text("before\n")
+    command = f"diff {option} before.txt settings"
+    assert decision(command, tmp_path)
+    assert guard._path_operands(shlex.split(command)) == ["before.txt", "settings"]
 
 
 def test_a_pipe_inside_an_unquoted_substitution_is_checked(tmp_path: Path) -> None:
