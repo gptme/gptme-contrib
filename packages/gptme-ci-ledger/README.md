@@ -118,6 +118,8 @@ for the 7 days before under `previous_week`:
   run). The times describe green pushes only, so read them together with `ends`.
 - **A skipped workflow is no pass.** But a workflow passes when some of its jobs were
   skipped, so for those in `partial_on_pr` green is not a full test run.
+  If the required workflows already passed while the PR was a draft, its
+  `ready_to_green` wait is zero; `push_to_green` keeps the original completion time.
 - **Failures are split by what came next:** `fixed_by_push` (the workflow passed on a later
   commit), `passed_unchanged` (it passed on the same commit, so a flaky test or the
   infrastructure) and `unknown`. The first is the best sign of a failure worth acting on,

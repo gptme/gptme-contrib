@@ -263,9 +263,9 @@ def _period(
         "pushes": len(pushes),
         "ends": {name: ends[name] for name in ENDS},
         "push_to_green": distribution([_minutes(p["at"], p["green"]) for p in green]),
-        # Without the time it was a draft, when the long checks don't run.
+        # Checks that already passed while a draft leave no wait after readiness.
         "ready_to_green": distribution(
-            [_minutes(p["ready"], p["green"]) for p in green if p["ready"]]
+            [max(0.0, _minutes(p["ready"], p["green"])) for p in green if p["ready"]]
         ),
         "push_to_failure": {
             kind: distribution(

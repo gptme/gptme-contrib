@@ -299,6 +299,19 @@ def test_ready_is_when_it_was_marked_not_when_a_run_started(repo) -> None:
     assert repo.report()["ready_to_green"]["p50"] == 20
 
 
+@pytest.mark.parametrize("green_at", [20, 60, 80])
+@pytest.mark.parametrize("ready_workflow", ["docs.yml", "test.yml"])
+def test_draft_success_has_no_negative_ready_wait(repo, green_at, ready_workflow):
+    repo.pr(ready=60)
+    repo.green("a", 0, green_at)
+    # A ready_for_review run can be unrelated to the required checks, or rerun one.
+    repo.run("a", 60, 90, workflow=ready_workflow)
+    report = repo.report()
+    assert report["push_to_green"]["p50"] == green_at
+    assert report["ready_to_green"]["count"] == 1
+    assert report["ready_to_green"]["p50"] == max(0, green_at - 60)
+
+
 def test_a_job_listed_again_by_a_partial_rerun_waited_once(repo) -> None:
     repo.pr()
     run = repo.run("a", 0, 12)
