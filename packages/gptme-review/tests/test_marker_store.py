@@ -8,7 +8,10 @@ submitted review can be edited with PUT and cannot be deleted.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from gptme_review import marker_store, writer
@@ -213,3 +216,33 @@ def test_a_recovered_comment_read_is_an_error_not_an_empty_list():
         return subprocess.CompletedProcess(cmd, 0, json.dumps([]), "")
 
     assert marker_store.read_candidates(fork.gh_json, run, "o/r", 7) is None
+
+
+def test_a_hung_publisher_does_not_block_the_next_one(monkeypatch, capsys):
+    monkeypatch.setattr(writer, "PUBLICATION_LOCK_WAIT_SEC", 0.5)
+    marker = f"lock-test-{os.getpid()}"
+    fork = _Fork()
+    io = writer.default_io(sweep_identity("alice-agent", marker))
+    io.gh_json, io.run = fork.gh_json, fork.run
+    w = writer.bind_io(io)
+    lock = Path(f"/tmp/{marker}-publish-o-r-7.lock")
+    hold = (
+        "import fcntl, sys, time; f = open(sys.argv[1], 'a+');"
+        "fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(60)"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", hold, str(lock)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline() == "held\n"
+        assert _publish(w, "a") is False
+        assert fork.writes == []
+        assert "not publishing this run" in capsys.readouterr().err
+        holder.kill()
+        holder.wait()
+        assert _publish(w, "a") is True
+    finally:
+        holder.kill()
+        holder.wait()
+        lock.unlink(missing_ok=True)
