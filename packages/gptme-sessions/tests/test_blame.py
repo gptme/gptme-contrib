@@ -1328,3 +1328,63 @@ def test_blame_tracked_symlink_loop_names_its_own_history(brain: Path, monkeypat
     monkeypatch.chdir(brain)
     result = blame("loop")
     assert [a.subject for a in result.attributions] == ["chore: add loop"]
+
+
+@pytest.mark.parametrize("failure", ["git-error", "missing-root", "unreadable-root"])
+def test_blame_survives_a_failed_superproject_query(brain: Path, monkeypatch, failure: str):
+    """A rejected or inaccessible root still allows reading its rotated records."""
+    real_run = subprocess.run
+
+    def _failed_probe(args, **kwargs):
+        if "--show-superproject-working-tree" in args:
+            if failure == "missing-root":
+                raise FileNotFoundError("root removed before probe")
+            if failure == "unreadable-root":
+                raise PermissionError("root inaccessible during probe")
+            raise subprocess.CalledProcessError(128, args, stderr="fatal: cannot inspect root")
+        return real_run(args, **kwargs)
+
+    _rotate_records_to_archive(brain)
+    monkeypatch.setattr(subprocess, "run", _failed_probe)
+    monkeypatch.chdir(brain)
+    result = blame("scripts/run.py")
+    assert [a.session_id for a in result.attributions] == ["sess-run"]
+    assert result.attributions[0].category == "code"
+
+
+def test_blame_survives_an_unsupported_superproject_query(brain: Path, monkeypatch):
+    """Use real git's unknown-option echo, not a fabricated nonzero exit."""
+    real_run = subprocess.run
+    probes = []
+
+    def _unsupported_probe(args, **kwargs):
+        if "--show-superproject-working-tree" in args:
+            args = [
+                "--unsupported-superproject-query-for-test"
+                if arg == "--show-superproject-working-tree"
+                else arg
+                for arg in args
+            ]
+            result = real_run(args, **kwargs)
+            assert result.returncode == 0
+            assert result.stdout.strip() == "--unsupported-superproject-query-for-test"
+            probes.append(result.stdout)
+            return result
+        return real_run(args, **kwargs)
+
+    _rotate_records_to_archive(brain)
+    monkeypatch.setattr(subprocess, "run", _unsupported_probe)
+    monkeypatch.chdir(brain)
+    result = blame("scripts/run.py")
+    assert len(probes) == 1
+    assert [a.session_id for a in result.attributions] == ["sess-run"]
+    assert result.attributions[0].category == "code"
+
+
+@pytest.mark.parametrize("target", ["nowhere", "link"], ids=["dangling", "loop"])
+def test_blame_untracked_symlink_has_no_commits_yet(brain: Path, monkeypatch, target: str):
+    """An untracked symlink exists on disk even when ``exists()`` can't follow it."""
+    (brain / "link").symlink_to(target)
+    monkeypatch.chdir(brain)
+    with pytest.raises(ValueError, match="link has no commits yet"):
+        blame("link")

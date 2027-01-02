@@ -11,6 +11,7 @@ This module contains:
 from __future__ import annotations
 
 import errno
+import io
 import json
 import logging
 import os
@@ -26,7 +27,7 @@ try:
 except ImportError:
     _HAVE_FLOCK = False
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import (
@@ -40,6 +41,16 @@ from typing import (
     Optional,
     Set,
     Tuple,
+)
+
+from .load_cache import (
+    CacheMap,
+    cache_path_for,
+    content_identity,
+    fresh_hit,
+    make_entry,
+    read_cache,
+    write_cache,
 )
 
 if TYPE_CHECKING:
@@ -1554,15 +1565,65 @@ def load_tasks(
             and (not recursive or not any(d in f.parts for d in excluded_dirs))
         ]
 
+    use_cache = (
+        single_file is None and hasattr(os, "getuid") and not os.environ.get("GPTODO_NO_CACHE")
+    )
+    cache_path = cache_path_for(tasks_dir, recursive) if use_cache else None
+    cache_entries = read_cache(cache_path) if cache_path is not None else {}
+    new_cache_entries: CacheMap = {}
+    cache_dirty = False
+
     # Directory order changes when a file is rewritten on some filesystems.
     # Callers sort by date and number the rows, so ties need a fixed order.
     # A directory's own files come before its subdirectories (what `**` yields),
     # so a live task still beats an archived copy of the same stem.
     for file in sorted(files, key=_task_path_order):
         try:
-            # Read frontmatter and content
-            post = frontmatter.load(file)
+            stats = file.stat()
+            raw = file.read_bytes() if use_cache else None
+            identity = content_identity(raw, stats) if raw is not None else None
+            # The cache file is shared by all spellings of this directory.
+            cache_key = str(file.relative_to(tasks_dir)) if use_cache else ""
+            if identity is not None:
+                hit = fresh_hit(
+                    cache_entries.get(cache_key),
+                    identity,
+                    include_subtasks=include_subtasks,
+                )
+                if hit is not None:
+                    cached_entry, c_task, c_has_subtasks, c_multi_dep = hit
+                    if c_multi_dep:
+                        warnings.warn(
+                            f"Task '{file.stem}' has multiple dependency fields: {c_multi_dep}. "
+                            f"Using 'requires' (canonical). Note: 'blocks' has different semantics and is ignored.",
+                            DeprecationWarning,
+                            stacklevel=2,
+                        )
+                    task_out = replace(
+                        c_task,
+                        path=file,
+                        subtasks=(
+                            SubtaskCount(0, 0, 0)
+                            if not include_subtasks and c_has_subtasks
+                            else c_task.subtasks
+                        ),
+                    )
+                    tasks.append(task_out)
+                    new_cache_entries[cache_key] = cached_entry
+                    continue
+
+            # Parse the exact bytes hashed above, never a second file read that
+            # could pair newer content with the old identity. TextIOWrapper
+            # preserves the UTF-8/universal-newline behavior of Path.read_text.
+            if raw is not None:
+                with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8") as source:
+                    post = frontmatter.load(source)
+            else:
+                post = frontmatter.load(file)
             metadata = post.metadata
+            # Keep timestamp fallbacks as observed after the read, as without
+            # the cache. A concurrent edit will miss on the next content check.
+            stats = file.stat()
 
             # Validate file format and required fields
             issues = validate_task_file(file, post)
@@ -1601,7 +1662,6 @@ def load_tasks(
 
             # Parse created and modified independently to avoid git fallback
             # when only one field is missing (common: modified is rarely in frontmatter)
-            stats = file.stat()
 
             # Parse created timestamp
             try:
@@ -1695,11 +1755,22 @@ def load_tasks(
                 pool=metadata.get("pool"),
             )
             tasks.append(task)
+            if identity is not None:
+                new_cache_entries[cache_key] = make_entry(
+                    identity,
+                    task,
+                    include_subtasks,
+                    fields_present if len(fields_present) > 1 else [],
+                )
+                cache_dirty = True
 
         except Exception as e:
             logging.error(f"Error reading {file}: {e}")
             if errors_out is not None:
                 errors_out.append((file, str(e)))
+
+    if cache_path is not None and (cache_dirty or len(new_cache_entries) != len(cache_entries)):
+        write_cache(cache_path, new_cache_entries)
 
     return tasks
 

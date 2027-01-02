@@ -277,6 +277,8 @@ def _git_submodule_dirs(directory: Path) -> list[Path]:
         if not path or not meta.startswith(b"160000 "):
             continue
         sub = directory / os.fsdecode(path)
-        if sub.is_dir():
+        # Without its own ``.git`` it was never fetched: git would answer for the
+        # parent repository there and list the folder itself, without end.
+        if (sub / ".git").exists():
             dirs.append(sub)
     return dirs

@@ -133,9 +133,10 @@ def test_merge_conflict_checks_follow_target_repo_setup(
 
     assert f"gh pr view 1234 --repo {repo}" in rendered
     assert "baseRefName" in rendered
-    assert "rebase onto its base branch (BASE)" in rendered
+    assert "fetch and rebase onto its base branch (BASE)" in rendered
     assert "For repos with `.pre-commit-config.yaml` and `prek` installed" in rendered
-    assert "prek run --from-ref origin/BASE --to-ref HEAD" in rendered
+    assert "prek run --from-ref REMOTE/BASE --to-ref HEAD" in rendered
+    assert "origin/BASE" not in rendered
     assert "If only `pre-commit` is installed, use it in place of `prek`." in rendered
     assert (
         "Without that config or either runner, follow the repo's documented" in rendered

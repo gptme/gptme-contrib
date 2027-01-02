@@ -23,6 +23,7 @@ from chromadb.errors import NotFoundError
 from pathspec import GitIgnoreSpec
 from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
+from .._install import extra_hint
 from ..cache import SmartRAGCache, CacheKey, CacheEntry
 from ..embeddings import (
     GenericSentenceTransformerEmbedding,
@@ -528,8 +529,9 @@ class Indexer:
                         self._stored_model_name = "modernbert"
                         logger.warning(
                             "Stored index uses ModernBERT model but it could not be loaded "
-                            "(install gptme-rag[torch] or rebuild explicitly with "
-                            "--embedding-function default); preserving the existing collection"
+                            "(install it with %s, or rebuild explicitly with "
+                            "--embedding-function default); preserving the existing collection",
+                            extra_hint("torch"),
                         )
                 elif detected_backend == "sentence-transformers" or (
                     detected_backend is None
@@ -549,9 +551,10 @@ class Indexer:
                         self._stored_model_name = detected
                         logger.warning(
                             "Stored index uses sentence-transformer model %r but it could not be "
-                            "loaded (install gptme-rag[torch] or rebuild explicitly with "
+                            "loaded (install it with %s, or rebuild explicitly with "
                             "--embedding-function default); preserving the existing collection",
                             detected,
+                            extra_hint("torch"),
                         )
                 elif detected_backend == "openrouter" or (
                     detected_backend is None

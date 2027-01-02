@@ -113,6 +113,10 @@ def test_mcp_without_its_extra_says_what_to_install(run, monkeypatch):
     assert install_hint("mcp") in result.output
 
 
+def test_mcp_help_names_the_same_command(run):
+    assert install_hint("mcp") in run("mcp", "--help").output
+
+
 def test_a_file_that_is_not_utf8_is_named(tmp_path, caplog):
     path = tmp_path / "menu.txt"
     path.write_bytes("café menu\n".encode("latin-1"))
