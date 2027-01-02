@@ -907,11 +907,12 @@ def _default_records(*roots: Path | None) -> Path:
                 with_archives = primary
             try:
                 parent = _run(["git", "rev-parse", "--show-superproject-working-tree"], cwd=root)
-            except subprocess.CalledProcessError:
-                # Git before 2.21 has no such option, or refuses this root: the
-                # walk stops here as if there were no superproject.
+            except (subprocess.CalledProcessError, OSError):
+                # A failed optional probe must not hide this root's archives.
                 parent = ""
-            root = Path(parent) if parent else None
+            # Older git echoes unsupported options and exits successfully.
+            # A real superproject result is an absolute working-tree path.
+            root = Path(parent) if parent and Path(parent).is_absolute() else None
         if with_archives is not None:
             return with_archives
     if first is not None:
