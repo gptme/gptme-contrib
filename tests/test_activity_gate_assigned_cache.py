@@ -315,7 +315,10 @@ def test_comment_objects_do_not_enter_the_activity_key(tmp_path):
         (True, 60, ["assigned_issue"]),
     ],
 )
-def test_legacy_state_preserves_cooldown(tmp_path, changed, elapsed, expected):
+@pytest.mark.parametrize("missing_timestamp", [False, True])
+def test_legacy_state_preserves_cooldown(
+    tmp_path, changed, elapsed, expected, missing_timestamp
+):
     """Run the gate against the timestamp-only state deployed before this PR."""
     import time
 
@@ -323,8 +326,10 @@ def test_legacy_state_preserves_cooldown(tmp_path, changed, elapsed, expected):
     fake_gh.write_text(FAKE_GH)
     fake_gh.chmod(0o755)
     payload = tmp_path / "issue.json"
-    stamp = "2026-12-30T08:00:00Z"
-    current = "2026-12-30T08:01:00Z" if changed else stamp
+    stamp = "null" if missing_timestamp else "2026-12-30T08:00:00Z"
+    current = (
+        "2026-12-30T08:01:00Z" if changed else (None if missing_timestamp else stamp)
+    )
     payload.write_text(
         json.dumps({"actor": "maintainer", "updatedAt": current, "comments": 1})
     )
@@ -361,7 +366,10 @@ def test_legacy_state_preserves_cooldown(tmp_path, changed, elapsed, expected):
     if not expected:
         # Migrate the key without resetting the cooldown clock. The next reply,
         # even within the same second, must still advance this new key.
-        assert state_file.read_text().strip() == f"{stamp}#1|{last_emit}"
+        expected_key = "" if missing_timestamp else f"{stamp}#1"
+        assert state_file.read_text().strip() == f"{expected_key}|{last_emit}"
+        if missing_timestamp:
+            return  # Without updatedAt, the existing last-actor/TTL fallback applies.
         payload.write_text(
             json.dumps({"actor": "maintainer", "updatedAt": stamp, "comments": 2})
         )
