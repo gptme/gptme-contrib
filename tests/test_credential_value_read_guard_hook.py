@@ -15,6 +15,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -121,7 +122,6 @@ def test_ordinary_credential_files(reader: str, filename: str, tmp_path: Path) -
         "grep -n '\\.env' app.py",
         "echo 'cat .env'",
         "AGENT_ALLOW_CREDENTIAL_READ=1 cat .env",
-        "BOB_ALLOW_CREDENTIAL_READ=1 cat .env",
     ],
 )
 def test_loading_names_counts_captures_and_override_remain_allowed(
@@ -221,7 +221,6 @@ def test_environment_value_dumps_are_refused(command: str) -> None:
         "./run.sh -x",
         "ssh -x host uptime",
         "AGENT_ALLOW_XTRACE=1 bash -x no-secrets.sh",
-        "BOB_ALLOW_XTRACE=1 bash -x no-secrets.sh",
     ],
 )
 def test_safe_environment_and_trace_controls(command: str) -> None:
@@ -342,7 +341,6 @@ ALLOWED_NAMED = [
     "git commit -m 'document .env loading'",
     "echo .env",
     "AGENT_ALLOW_CREDENTIAL_READ=1 grep -n '^#' .env",
-    "BOB_ALLOW_CREDENTIAL_READ=1 cat .env",
     "FOO=1 AGENT_ALLOW_CREDENTIAL_READ=1 cat .env",
 ]
 
@@ -787,6 +785,11 @@ def test_context_around_a_harmless_match_can_print_values(
 
 
 REDUCERS = [
+    "cut -d= -f1 .env",
+    "sed 's/=.*//' .env",
+    "F=.env; cut -d= -f1 $F",
+    "bash -c 'cat .env' | cut -d= -f1",
+    "bash -c 'cat .env | cut -d= -f1'",
     "cat .env | cut -d= -f1",
     "cat .env | cut -s -d= -f1",
     "cat .env | sed 's/=.*//'",
@@ -817,3 +820,213 @@ def test_hidden_child_directories_are_searched(tmp_path: Path) -> None:
     assert decision("grep -r TOKEN .", tmp_path)
     assert decision("rg --hidden TOKEN", tmp_path)
     assert decision("rg TOKEN", tmp_path) is None
+
+
+@pytest.fixture
+def folder_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Synthetic keys in the folder itself and in one below it, none in docs/."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    tree = tmp_path / "tree"
+    for folder in ("proj", "docs"):
+        (tree / folder).mkdir(parents=True)
+    for env in (tree / ".env", tree / "proj/.env"):
+        env.write_text("TOKEN=synthetic-fixture-only\n")
+    (tree / "README").write_text("TOKEN setup\n")
+    (tree / "docs/notes.md").write_text("TOKEN setup\n")
+    return tree
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # A redirect is not a file argument: these still search ".".
+        "grep -rn TOKEN 2>/dev/null",
+        "grep -rn TOKEN 2>&1",
+        "grep -rn TOKEN 2> /dev/null | head",
+        "grep -rn TOKEN &>out.txt",
+        "rg -uu TOKEN 2>/dev/null",
+        "2>/dev/null cat .env",
+        "grep TOKEN < .env",
+        "cat <> .env",
+        'cat .env >"$D/a b"',
+        'cat .env >$D"/a b"',
+        "env 2>/dev/null",
+        # A glob that expands to folders.
+        "grep -rn TOKEN *",
+        "grep -r TOKEN pro*/",
+        "rg -uu TOKEN pro*/",
+        # A command in quotes.
+        "bash -c 'cat .env'",
+        'sh -c "grep TOKEN .env"',
+        "bash -lc 'cd proj && cat .env'",
+        "bash -o pipefail -c 'cat .env | sort'",
+        "sudo timeout 5 bash -c 'cat .env' 2>&1 | tail -3",
+        "bash -c 'bash -c \"cat .env\"'",
+        "bash -c 'for f in .env; do cat $f; done' | sort",
+        "bash -c 'env'",
+        "AGENT_ALLOW_XTRACE=1 bash -c 'set -x; cat .env'",
+        # The file name in a variable.
+        "F=.env; cat $F",
+        'F=.env && cat "$F"',
+        "export F=.env; head -5 ${F}",
+        "D=proj; cat $D/.env*",
+        'for f in .env*; do cat "$f"; done',
+        'for f in README ".env"; do cat "$f"; done',
+        "for f in README .env; do\n  grep TOKEN $f\ndone",
+        "for d in proj; do grep -rn TOKEN $d; done",
+        'F=.env; echo "$(cat $F)"',
+        'F=.env; bash -c "cat $F"',
+        # A reader after a shell keyword.
+        "if true; then cat .env; fi",
+        "if false; then :; else cat .env; fi",
+        "{ cat .env; }",
+    ],
+)
+def test_redirect_folder_glob_shell_and_variable_reads_are_refused(
+    command: str, folder_tree: Path
+) -> None:
+    assert decision(command, folder_tree)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -rn no_such_word 2>/dev/null",
+        "grep -rn TOKEN docs 2>/dev/null",
+        "grep -rn '>TOKEN' docs",
+        "grep -rn TOKEN do*",
+        "grep -rln TOKEN * 2>/dev/null",
+        "grep -rn --exclude='.env*' TOKEN *",
+        "cat .env | cut -d= -f1 2>/dev/null",
+        "cut -d= -f1 .env",
+        "cut -d '=' -f 1 .env proj/.env | sort",
+        "sed 's/=.*//' .env",
+        "sed -n 1,5p .env | cut -d= -f1",
+        "cut -d= -f2 .env | wc -l",
+        "env | sort | cut -d= -f1",
+        "sed -E -e 's/=.*/=<set>/' .env",
+        "bash -c 'grep -c TOKEN .env'",
+        "bash -c 'cat README'",
+        "bash -c 'cat .env' | wc -l",
+        "bash -c 'X=$(cat .env); ./run.sh'",
+        "bash -c 'source .env; ./run.sh'",
+        "bash run.sh -c 'cat .env'",
+        "AGENT_ALLOW_CREDENTIAL_READ=1 bash -c 'cat .env'",
+        "AGENT_ALLOW_XTRACE=1 bash -c 'set -x; true'",
+        "F=.env; grep -c . $F",
+        "F=.env; grep -oE '^[A-Z_]+=' \"$F\"",
+        "F=.env; source $F",
+        "F=.env; echo $F",
+        "F=.env; F=README; cat $F",
+        "F=.env; F=$(mktemp); cat $F",
+        "F=.env; F=$(mktemp -d); cat $F",
+        "F=.env; awk '{print $F}' README",
+        'for f in .env*; do cut -d= -f1 "$f"; done',
+        'for f in .env*; do head -3 "$f" | cut -d= -f1; done',
+        'for f in README docs/*; do cat "$f"; done',
+    ],
+)
+def test_redirect_folder_glob_shell_and_variable_controls(
+    command: str, folder_tree: Path
+) -> None:
+    assert decision(command, folder_tree) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -rnE 'TOKEN|>/dev/null' .",
+        "grep -rn TOKEN . >/dev/null 1>&2",
+        "grep -rn TOKEN . >/dev/null >out.txt; cat out.txt",
+        "F='x -l'; grep -rn TOKEN . \"$F\"",
+        "F='x -l'; grep -rn TOKEN \"$F\" 2>/dev/null .",
+        "A=-l; grep -e \"'\" -e TOKEN -rn . '$A'",
+        "false && F=-l; grep -rn TOKEN . $F",
+        "F=-l; unset F; if true; then grep -rn TOKEN . $F; fi",
+        "sed 's/=.*//' -e p .env",
+        "sed -n p .env",
+        "sed 's/=.*//;p' .env",
+        "cut -d= -f2 .env",
+        "cut -d= -f1 --complement .env",
+        "cut -d= -f1 .env; cat .env",
+        # The second stage takes the value for a name.
+        "cut -d= -f2 .env | cut -d= -f1 2>/dev/null",
+        "awk -F= '{print $2}' .env | cut -d= -f1",
+        "sed 's/^[A-Z]*=//' .env | cut -d= -f1",
+        "grep -o '[a-z-]*$' .env | sed 's/=.*//'",
+    ],
+)
+def test_a_guess_never_loosens_a_refusal(command: str, folder_tree: Path) -> None:
+    assert decision(command, folder_tree)
+
+
+def test_names_only_over_globbed_folders_depends_on_multiline_values(
+    folder_tree: Path,
+) -> None:
+    command = "grep -rohE '^[A-Za-z0-9_]+' pro*"
+    assert decision(command, folder_tree) is None
+    (folder_tree / "proj/.env").write_text('TOKEN="first\nSECOND_LINE\n"\n')
+    assert decision(command, folder_tree)
+
+
+def test_a_folder_with_glob_characters_in_its_name(folder_tree: Path) -> None:
+    (folder_tree / "proj").rename(folder_tree / "dir[1]")
+    assert decision("grep -rn TOKEN 'dir[1]'", folder_tree)
+
+
+def test_a_glob_over_files_does_not_stat_each_one(
+    folder_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for n in range(50):
+        (folder_tree / f"docs/{n}.jsonl").write_text("")
+    asked: list[str] = []
+    real = guard.os.path.isdir
+
+    def record(path: str) -> Any:
+        asked.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(guard.os.path, "isdir", record)
+    assert decision("grep -rn TOKEN */*.jsonl", folder_tree) is None
+    # Asking once for the pattern itself is fine: it can be a folder's name.
+    assert not [p for p in asked if p.endswith(".jsonl") and "*" not in p]
+
+
+def test_both_looks_list_a_folder_once_and_the_next_command_again(
+    folder_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed: list[str] = []
+    real = guard.os.listdir
+
+    def record(path: str) -> Any:
+        listed.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(guard.os, "listdir", record)
+    assert decision("grep -rn nothing .; grep -rn nothing .", folder_tree) is None
+    assert listed.count(str(folder_tree / "proj")) == 1
+    assert decision("grep -rn LATER docs", folder_tree) is None
+    (folder_tree / "docs/.env").write_text("LATER=synthetic-fixture-only\n")
+    assert decision("grep -rn LATER docs", folder_tree)
+
+
+@pytest.mark.parametrize(
+    ("command", "refused"),
+    [
+        ("cat " + "1" * 50_000 + " >x", False),
+        ("for f in " + "a " * 20_000 + "; do " + 'cat "$f"; ' * 300 + "done", False),
+        ("for f in " + "a " * 20_000 + '.env; do cat "$f"; done', True),
+        ("F=" + "x/" * 900 + "; cat " + "$F " * 10_000 + "; cat .env", True),
+        ("grep -rn TOKEN d* 2>/dev/null", False),
+        ("bash -c 'cat README' | " * 200 + "sort", False),
+    ],
+    ids=["digits", "long-list", "list-with-env", "repeats", "folders", "shells"],
+)
+def test_long_input_is_judged_in_time(
+    command: str, refused: bool, folder_tree: Path
+) -> None:
+    for n in range(2000):
+        (folder_tree / f"d{n}").mkdir()
+    start = time.monotonic()
+    assert bool(decision(command, folder_tree)) is refused
+    assert time.monotonic() - start < 3

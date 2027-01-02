@@ -512,7 +512,8 @@ name selector and a printing `-exec`/`-execdir` reader is checked too.
 
 It preserves supported value-free work: loading with `source`/`.`, presence
 checks, `grep`/`rg` names/counts/quiet modes, anchored name-only patterns,
-reducing pipelines and captured reads. A pattern mentioning a credential name
+names-only `cut -d= -f1 .env` and `sed 's/=.*//' .env`, reducing pipelines and
+captured reads. A pattern mentioning a credential name
 while searching an ordinary source file is data, not a credential read.
 When the file being read holds a quoted value that spans lines, such as a
 private key, only counts, file names and quiet modes stay allowed: `cut`, `sed`
@@ -533,6 +534,20 @@ credential files in the search root and one child level; it does not maintain
 a host-specific path index or walk the entire workspace. A discovered credential
 file matters only when the search pattern could print a value line, including
 quoted multiline continuations. Ordinary unrelated searches remain usable.
+A glob that expands to folders is searched the same way, up to 500 folders.
+
+Redirects are not read as file arguments. The text of `bash -c '...'` or
+`sh -c "..."` is judged like any other command. Plain values of `F=.env`,
+`export F=.env` and `for f in .env*` are followed to the command that uses them.
+A command is judged as written first; the look with values filled in and globs
+followed to folders can only add a refusal.
+
+Not covered: brace expansion (`cat .e{nv,x}`), `while read ... < .env`,
+`$(<.env)`, `mapfile`, `xargs cat` after `ls` or `find`, `eval`, Python and other
+programs, `cp .env /dev/stdout`, printing a variable after sourcing, and a
+variable that is unset, is set from `$(...)`, from another variable or in an earlier
+call, or is used inside a single-quoted `bash -c`.
+
 This bounded mistake guard does not interpret arbitrary nested programs, shell
 expansions, reader-specific configuration or every filesystem alias.
 
@@ -541,9 +556,8 @@ program launches through `env`, named `printenv` variables and shell setup
 commands stay allowed. Refusal reasons suggest a safe alternative and never
 include command text or file contents. Malformed payloads remain no-ops.
 
-A deliberate scoped read can prefix `AGENT_ALLOW_CREDENTIAL_READ=1` (the
-`BOB_ALLOW_CREDENTIAL_READ=1` alias is retained). A deliberate trace of a
-secret-free command can use `AGENT_ALLOW_XTRACE=1` or `BOB_ALLOW_XTRACE=1`.
+A deliberate scoped read can prefix `AGENT_ALLOW_CREDENTIAL_READ=1`. A deliberate
+trace of a secret-free command can use `AGENT_ALLOW_XTRACE=1`.
 An override applies only to its own command, not to a later one or to another
 stage of the same pipeline.
 

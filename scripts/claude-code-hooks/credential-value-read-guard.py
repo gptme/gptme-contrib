@@ -15,6 +15,7 @@ outside this bounded check. Reasons never echo command text or file contents.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import glob
 import json
 import os
@@ -22,12 +23,12 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-_READ_OVERRIDE_RE = re.compile(r"^(?:AGENT|BOB)_ALLOW_CREDENTIAL_READ=1$")
-_XTRACE_OVERRIDE_RE = re.compile(r"^(?:AGENT|BOB)_ALLOW_XTRACE=1$")
+_READ_OVERRIDE_RE = re.compile(r"^AGENT_ALLOW_CREDENTIAL_READ=1$")
+_XTRACE_OVERRIDE_RE = re.compile(r"^AGENT_ALLOW_XTRACE=1$")
 _CRED_FILE_RE = re.compile(
     r"(?<![*\w])(?:\.env(?![\w.])"
     r"|\.env(?=\.)(?!(?:\.[\w-]+)*\.(?:example|sample|template|dist)(?![\w.-]))"
@@ -59,15 +60,34 @@ def _is_cred_path(path: str) -> bool:
     return bool(_CRED_FILE_RE.search("/" + os.path.basename(path)))
 
 
-def _recursive_candidates(directory: str) -> list[str]:
-    root = glob.escape(directory)
+# Both looks at a command ask for the same folders, and /tmp can hold thousands, so
+# the answers are kept until the next command.
+@functools.cache
+def _globbed(pattern: str) -> tuple[str, ...]:
+    return tuple(glob.glob(pattern))
+
+
+@functools.cache
+def _recursive_candidates(directory: str) -> tuple[str, ...]:
+    """Credential files in a folder and in the folders directly below it."""
+    folders = [directory]
+    try:
+        with os.scandir(directory) as entries:
+            folders += [entry.path for entry in entries if entry.is_dir()]
+    except OSError:
+        return ()
     found: list[str] = []
-    for child in ("", "*", ".*"):
-        for name in (".env*", "config.local.toml"):
-            found += glob.glob(os.path.join(root, child, name))
-    return list(
-        dict.fromkeys(p for p in found if os.path.isfile(p) and _is_cred_path(p))
-    )
+    for folder in folders:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        found += [
+            os.path.join(folder, name)
+            for name in names
+            if name.startswith(".env") or name == "config.local.toml"
+        ]
+    return tuple(p for p in found if os.path.isfile(p) and _is_cred_path(p))
 
 
 _SHELL_XTRACE_RE = re.compile(
@@ -544,9 +564,33 @@ def _unwrapped(tokens: list[str]) -> list[str] | None:
     return args or None
 
 
+# Quoted text is matched first and kept, so that a ">" in it is not a redirect.
+_REDIRECT_RE = re.compile(
+    r"""(?P<keep>'[^']*'|"(?:\\.|[^"\\])*"|\\.)"""
+    r"|(?:(?<![\w.-])\d{1,4}|&)?[<>]&\s*(?:\d+-?|-)(?![\w./])"
+    r"|(?:(?<![\w.-])\d{1,4}|&)?(?<!<)>{1,2}\s*"
+    r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;|&<>()'"\\])+"""
+    r"|(?<!<)(?:(?<![\w.-])\d{1,4})?<(?![<(&>])",
+    re.DOTALL,
+)
+
+
+def _strip_redirects(stage: str) -> str:
+    """Drop redirects, which are not arguments; keep the file of ``< file``."""
+    return _REDIRECT_RE.sub(lambda m: m.group("keep") or " ", stage)
+
+
 def _command_tokens(stage: str) -> list[str] | None:
+    tokens = _parsed_tokens(stage)
+    return None if tokens is None else list(tokens)
+
+
+@functools.lru_cache(maxsize=4096)
+def _parsed_tokens(stage: str) -> tuple[str, ...] | None:
     try:
-        lexer = shlex.shlex(stage, posix=True, punctuation_chars="()<>{}")
+        lexer = shlex.shlex(
+            _strip_redirects(stage), posix=True, punctuation_chars="()<>{}"
+        )
         lexer.whitespace_split = True
         lexer.commenters = ""
         tokens = list(lexer)
@@ -559,6 +603,8 @@ def _command_tokens(stage: str) -> list[str] | None:
             "!",
             "then",
             "do",
+            "else",
+            "elif",
             "if",
             "while",
             "until",
@@ -585,7 +631,7 @@ def _command_tokens(stage: str) -> list[str] | None:
     tokens = operands
     if tokens:
         tokens[0] = os.path.basename(tokens[0])
-    return tokens
+    return tuple(tokens)
 
 
 def _stage_reads_cred_file(stage: str) -> bool:
@@ -800,21 +846,23 @@ def _value_lines(lines: list[str], continuations_only: bool = False) -> list[str
     return out
 
 
+def _has_multiline_value(path: str) -> bool:
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(_value_lines(text.splitlines(), continuations_only=True))
+
+
 def _reads_multiline_value(args: list[str], cwd: str) -> bool:
     """True when a credential file among ``args`` has a value that spans lines."""
     for arg in args:
         path = _abspath(os.path.expandvars(arg), cwd)
-        found = glob.glob(path) if _GLOB_CHARS_RE.search(arg) else [path]
+        found = _globbed(path) if _GLOB_CHARS_RE.search(arg) else (path,)
         if os.path.isdir(path):
             found = _recursive_candidates(path)
         for candidate in found:
-            if not _is_cred_path(candidate):
-                continue
-            try:
-                text = Path(candidate).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if _value_lines(text.splitlines(), continuations_only=True):
+            if _is_cred_path(candidate) and _has_multiline_value(candidate):
                 return True
     return False
 
@@ -956,11 +1004,42 @@ def _rg_searches(g: _Grep, candidate: str, directory: str, cwd: str) -> bool:
     return True
 
 
-def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
-    """A glob or recursive grep reaches a credential file it never names."""
+# The hook has 5 s, and after that no guard runs at all.
+_MAX_GLOBBED_FOLDERS = 500
+
+
+def _glob_folders(path: str) -> list[str]:
+    """Folders a glob names, without a stat for each file it also matches."""
+    parent, pattern = os.path.split(path)
+    parents = glob.glob(parent) if _GLOB_CHARS_RE.search(parent) else [parent]
+    found: list[str] = []
+    for folder in parents:
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if (
+                        fnmatch.fnmatchcase(entry.name, pattern)
+                        and (pattern.startswith(".") or not entry.name.startswith("."))
+                        and entry.is_dir()
+                    ):
+                        found.append(entry.path)
+                        if len(found) >= _MAX_GLOBBED_FOLDERS:
+                            return found
+        except OSError:
+            continue
+    return found
+
+
+def _reached_cred_files(
+    stage: str, cwd: str, *, glob_folders: bool = False
+) -> list[str]:
+    """Credential files that a glob or recursive grep prints without naming them.
+
+    ``glob_folders`` also enters the folders that a glob expands to.
+    """
     tokens = _command_tokens(stage)
     if not tokens:
-        return False
+        return []
     # Past a command substitution the real argv is unknowable: `$(find . -prune`
     # would otherwise parse as `-r` over `.`.
     for idx, tok in enumerate(tokens):
@@ -968,7 +1047,7 @@ def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
             tokens = tokens[:idx]
             break
     if not tokens:
-        return False
+        return []
     is_grep = tokens[0] in _GREP_COMMANDS
     g = _parse_grep(tokens) if is_grep else None
     if g is not None:
@@ -979,7 +1058,7 @@ def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
     for arg in args:
         path = _abspath(arg, cwd)
         if _GLOB_CHARS_RE.search(arg):
-            reached += [p for p in glob.glob(path) if _is_cred_path(p)]
+            reached += [p for p in _globbed(path) if _is_cred_path(p)]
     if g is not None:
         is_rg = tokens[0] == "rg"
         recursive = (
@@ -989,13 +1068,21 @@ def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
         )
         if recursive:
             includes, excludes, exclude_dirs = _grep_filters(g)
+            folders: list[str] = []
             for arg in g.files or ["."]:
-                directory = _abspath(arg, cwd)
-                if not os.path.isdir(directory):
-                    continue
+                path = _abspath(arg, cwd)
+                # Also for a name with glob characters: quoted, it is that folder.
+                if os.path.isdir(path):
+                    folders.append(path)
+                if glob_folders and _GLOB_CHARS_RE.search(arg):
+                    folders += _glob_folders(path)
+            for directory in folders:
                 for cand in _recursive_candidates(directory):
                     if is_rg:
-                        if _rg_searches(g, cand, directory, cwd):
+                        # The content first: _rg_searches may have to ask git.
+                        if _pattern_hits_values(g, cand) and _rg_searches(
+                            g, cand, directory, cwd
+                        ):
                             reached.append(cand)
                         continue
                     name = os.path.basename(cand)
@@ -1011,11 +1098,9 @@ def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
                     ):
                         continue
                     reached.append(cand)
-    if not reached:
-        return False
     if g is None:
-        return True
-    return any(_pattern_hits_values(g, p) for p in reached)
+        return reached
+    return [p for p in reached if _pattern_hits_values(g, p)]
 
 
 def _find_prints_credential_values(stage: str) -> bool:
@@ -1059,36 +1144,47 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
                 }
                 possible_cwds.update(path for path in targets if os.path.isdir(path))
             continue
-        for i, stage in enumerate(stages):
-            tokens = _command_tokens(stage)
-            if _find_prints_credential_values(stage) and not _names_only_after(
-                stages, i
-            ):
-                return True
-            if not tokens or tokens[0] not in _READERS:
-                continue
-            if not (
-                _stage_reads_cred_file(stage)
-                or any(
-                    _stage_reaches_cred_file(stage, possible)
-                    for possible in possible_cwds
-                )
-            ):
-                continue
-            multiline = any(
-                _reads_multiline_value(tokens[1:], possible)
-                for possible in possible_cwds
-            )
-            if _grep_is_names_only(stage, multiline):
-                continue
-            if _names_only_after(stages, i, multiline):
-                continue
+        if _pipeline_prints_values(stages, possible_cwds):
+            return True
+    return False
+
+
+def _pipeline_prints_values(
+    stages: list[str], cwds: Iterable[str], reads: list[str] | None = None
+) -> bool:
+    """Judge one pipeline. ``reads`` are its stages with variables filled in.
+
+    They only tell which files are read. Whether the output is names only is
+    always judged on the text as written, because a filled-in value can look
+    like an option that the shell never passes as one.
+    """
+    second_look = reads is not None
+    for i, (stage, read) in enumerate(zip(stages, reads or stages)):
+        if _find_prints_credential_values(read) and not _names_only_after(stages, i):
+            return True
+        tokens = _command_tokens(read)
+        if not tokens or tokens[0] not in _READERS:
+            continue
+        reached = [
+            path
+            for cwd in cwds
+            for path in _reached_cred_files(read, cwd, glob_folders=second_look)
+        ]
+        if not reached and not _stage_reads_cred_file(read):
+            continue
+        multiline = any(map(_has_multiline_value, reached)) or any(
+            _reads_multiline_value(tokens[1:], cwd) for cwd in cwds
+        )
+        if not (
+            _reduces_to_names(stage, multiline)
+            or _names_only_after(stages, i, multiline)
+        ):
             return True
     return False
 
 
 def _reduces_to_names(stage: str, multiline: bool = False) -> bool:
-    """True when a filter stage prints only names or counts of its input.
+    """True when a stage prints only names or counts of its input or files.
 
     ``cut`` and ``sed`` pass a line without ``=`` through, so they do not reduce
     a file whose quoted values span lines.
@@ -1103,15 +1199,45 @@ def _reduces_to_names(stage: str, multiline: bool = False) -> bool:
         return True
     if multiline:
         return False
-    if tokens[0] == "sed":
-        scripts = [a for a in args if a not in {"-E", "-r", "-e"}]
-        return len(scripts) == 1 and bool(_NAMES_ONLY_SED_RE.fullmatch(scripts[0]))
+    if tokens[0] not in {"sed", "cut"}:
+        return False
+    # Options that take a value, and the long spellings of those of cut.
+    valued = {"-e"} if tokens[0] == "sed" else {"-d", "-f"}
+    plain = {"-E", "-r"} if tokens[0] == "sed" else {"-s"}
+    values: list[str] = []
+    operands: list[str] = []
+    rest = iter(args)
+    for arg in rest:
+        if tokens[0] == "cut":
+            arg = re.sub(r"^--delimiter(?:=|$)", "-d", arg)
+            arg = re.sub(r"^--fields(?:=|$)", "-f", arg)
+        if arg[:2] in valued:
+            values.append(arg[:2] + (arg[2:] or next(rest, "")))
+        elif arg.startswith("-") and arg != "-":
+            if arg not in plain:
+                return False
+        else:
+            operands.append(arg)
     if tokens[0] == "cut":
-        text = " ".join(args)
-        text = re.sub(r"--delimiter[= ]|-d ", "-d", text)
-        text = re.sub(r"--fields[= ]|-f ", "-f", text)
-        return sorted(a for a in text.split() if a != "-s") == ["-d=", "-f1"]
-    return False
+        return sorted(values) == ["-d=", "-f1"]
+    scripts = [value[2:] for value in values] or operands[:1]
+    return len(scripts) == 1 and bool(_NAMES_ONLY_SED_RE.fullmatch(scripts[0]))
+
+
+# These do not pass NAME=value lines on as they are, so what a later stage takes for
+# the name can be part of the value.
+_REWRITERS = {
+    "cut", "awk", "gawk", "mawk", "nawk", "tr", "rev", "paste", "fold", "base64",
+    "xxd", "od", "hexdump", "jq", "yq",
+}  # fmt: skip
+
+
+def _rewrites_lines(tokens: list[str]) -> bool:
+    if tokens[0] in _GREP_COMMANDS:
+        return "o" in _parse_grep(tokens).letters
+    if tokens[0] == "sed":
+        return any("=" in arg for arg in tokens[1:])
+    return tokens[0] in _REWRITERS
 
 
 def _names_only_after(stages: list[str], index: int, multiline: bool = False) -> bool:
@@ -1125,6 +1251,7 @@ def _names_only_after(stages: list[str], index: int, multiline: bool = False) ->
             and {"/dev/stderr", "/dev/tty", "/dev/fd/2"} & set(tokens[1:])
         ):
             return False
+        multiline = multiline or _rewrites_lines(tokens)
     return False
 
 
@@ -1245,8 +1372,121 @@ def _printed_substitution_values(
     )
 
 
-def evaluate(command: str, cwd: str | None = None) -> str | None:
+# A longer list is cut to the words that can lead to a credential file: the value
+# is copied into every stage that uses it.
+_VALUE_MAX_CHARS = 2000
+_EXPANDED_MAX_CHARS = 50_000
+_ASSIGN_RE = re.compile(r"^(\w+)=(.*)$", re.DOTALL)
+_FOR_RE = re.compile(r"^\s*for\s+(\w+)\s+in\s+(.*)$", re.DOTALL)
+# Values that can be put back into a command without changing how it splits.
+_PLAIN_VALUE_RE = re.compile(r"^[\w./~*?\[\]:@%+=, -]+$")
+_EXPANSION_RE = re.compile(
+    r"""'[^']*'|\\.|"\$\{?(?P<whole>\w+)\}?"|\$\{?(?P<name>\w+)\}?""", re.DOTALL
+)
+
+
+def _expand(stage: str, variables: Mapping[str, str]) -> str:
+    """Put known variable values into a stage, except inside single quotes."""
+    if not variables or "$" not in stage:
+        return stage
+    if stage.count("$") * max(map(len, variables.values())) > _EXPANDED_MAX_CHARS:
+        return stage
+
+    def value(match: re.Match[str]) -> str:
+        name = match.group("whole") or match.group("name")
+        return variables.get(name, match.group(0)) if name else match.group(0)
+
+    return _EXPANSION_RE.sub(value, stage)
+
+
+def _track_variables(stage: str, variables: dict[str, str]) -> None:
+    """Record ``F=.env``, ``export F=.env`` and ``for f in .env*``.
+
+    A value that is not plain text (``$(...)``, another variable) makes the name
+    unknown again, so an older value is never used in its place.
+    """
+    if loop := _FOR_RE.match(stage):
+        found = [(loop.group(1), loop.group(2).replace('"', "").replace("'", ""))]
+    else:
+        try:
+            tokens = shlex.split(stage)
+        except ValueError:
+            return
+        if tokens and tokens[0] in {"export", "local", "declare", "readonly"}:
+            tokens = [t for t in tokens[1:] if not t.startswith("-")]
+        matches = [_ASSIGN_RE.match(t) for t in tokens]
+        # With a command behind it (`F=x cat y`) it is that command's environment.
+        found = [(m.group(1), m.group(2)) for m in matches if m]
+        if len(found) != len(tokens):
+            # `F=$(mktemp -d)` splits into several words, but still sets F.
+            if matches and matches[0] and "$(" in matches[0].group(2):
+                variables.pop(matches[0].group(1), None)
+            return
+    for name, text in found:
+        if not _PLAIN_VALUE_RE.match(text):
+            variables.pop(name, None)
+            continue
+        if len(text) > _VALUE_MAX_CHARS:
+            text = " ".join(
+                word
+                for word in text.split()
+                if _CRED_FILE_RE.search(word) or _GLOB_CHARS_RE.search(word)
+            )[:_VALUE_MAX_CHARS]
+        variables[name] = text
+
+
+def _shell_script(stage: str) -> str | None:
+    """The quoted command of ``bash -c '...'``."""
+    tokens = _command_tokens(stage)
+    if not tokens or tokens[0] not in _SHELLS:
+        return None
+    runs_text = False
+    args = iter(tokens[1:])
+    for arg in args:
+        if arg in {"--rcfile", "--init-file"}:
+            next(args, None)
+        elif arg[:1] in {"-", "+"} and len(arg) > 1:
+            if arg.startswith("--"):
+                continue
+            runs_text = runs_text or "c" in arg
+            if arg[-1] in "oO":
+                next(args, None)
+        else:
+            return arg if runs_text else None
+    return None
+
+
+_MAX_SHELL_LEVELS = 4
+
+
+def _shell_refusal(
+    stages: list[str], index: int, script: str, cwds: Iterable[str], level: int
+) -> str | None:
+    """Judge the text a shell runs as if it stood in the pipeline itself."""
+    if _names_only_after(stages, index, multiline=True):
+        return None
+    if level >= _MAX_SHELL_LEVELS:
+        return None
+    if _names_only_after(stages, index):
+        # Allowed unless a value spans lines, which the script's files decide.
+        script = ";".join(
+            "|".join(inner)
+            if (_command_tokens(inner[0]) or ["cd"])[0]
+            in {"cd", "pushd", "export", "for"}
+            else "|".join([*inner, "cut -d= -f1"])
+            for inner in _split_pipelines(script)
+        )
+    for cwd in cwds:
+        if reason := evaluate(script, cwd, _level=level + 1):
+            return reason
+    return None
+
+
+def evaluate(command: str, cwd: str | None = None, *, _level: int = 0) -> str | None:
     """Return a refusal reason, without executing the inspected command."""
+    if not _level:
+        _globbed.cache_clear()
+        _recursive_candidates.cache_clear()
     try:
         current_cwd = cwd or os.getcwd()
     except OSError:
@@ -1254,17 +1494,22 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
     command, bodies = _extract_heredocs(command.replace("\0", ""))
     command = _strip_prose(command)
     possible_cwds = {current_cwd}
+    variables: dict[str, str] = {}
+    second_looks: list[tuple[list[str], list[str], tuple[str, ...]]] = []
     for marked_stages in _split_pipelines(command):
         stages = [_HEREDOC_MARK_RE.sub("", stage) for stage in marked_stages]
         segment = "|".join(stages)
         if not segment.strip():
             continue
         if any(
-            _uses_xtrace(_strip_quoted_data(stage))
+            not _level  # the outer look has seen the text of `bash -c` too
+            and _uses_xtrace(_strip_quoted_data(stage))
             and not _leading_override(stage, _XTRACE_OVERRIDE_RE)
             for stage in stages
         ):
             return _XTRACE_REASON
+        if len(stages) == 1:
+            _track_variables(stages[0], variables)
         marked_stages = [
             "true" if _leading_override(stage, _READ_OVERRIDE_RE) else marked
             for stage, marked in zip(stages, marked_stages)
@@ -1295,6 +1540,13 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
             return READ_REASON
         if _dumps_environment(segment):
             return _ENV_DUMP_REASON
+        for i, stage in enumerate(stages):
+            if script := _shell_script(stage):
+                if reason := _shell_refusal(stages, i, script, possible_cwds, _level):
+                    return reason
+        second_looks.append(
+            (stages, [_expand(s, variables) for s in stages], tuple(possible_cwds))
+        )
         tokens = _command_tokens(stages[0]) if len(stages) == 1 else None
         if tokens and tokens[0] in {"cd", "pushd"}:
             args = [t for t in tokens[1:] if t == "-" or not t.startswith("-")]
@@ -1305,6 +1557,22 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
                     for possible in possible_cwds
                 }
                 possible_cwds.update(path for path in targets if os.path.isdir(path))
+    # A second look, with variables filled in and globs followed to folders. It
+    # can only add a refusal, and it comes after every first look: when it runs
+    # out of time, those have been made.
+    for stages, reads, cwds in second_looks:
+        if _pipeline_prints_values(stages, cwds, reads):
+            return READ_REASON
+        for i, (stage, read) in enumerate(zip(stages, reads)):
+            if read == stage:
+                continue
+            if any(
+                _printed_substitution_values(read, cwd) for cwd in cwds
+            ) and not _names_only_after(stages, i):
+                return READ_REASON
+            if script := _shell_script(read):
+                if reason := _shell_refusal(stages, i, script, cwds, _level):
+                    return reason
     return None
 
 
