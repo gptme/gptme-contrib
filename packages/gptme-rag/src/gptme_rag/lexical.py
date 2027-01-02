@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ._install import install_hint
+from ._install import library_hint
 from .indexing.document import Document
 from .memory_type import SUPPORTED_MEMORY_TYPES, weighted_similarity
 
@@ -182,7 +182,7 @@ class TfidfIndex:
         except ImportError as exc:
             raise LexicalDependencyMissing(
                 "scikit-learn is required for lexical retrieval; "
-                f"install it with: {install_hint('full,lexical')}"
+                f"install it with: {library_hint('lexical')}"
             ) from exc
 
         return TfidfVectorizer(
@@ -226,7 +226,7 @@ class TfidfIndex:
         except ImportError as exc:
             raise LexicalDependencyMissing(
                 "scikit-learn is required for lexical retrieval; "
-                f"install it with: {install_hint('full,lexical')}"
+                f"install it with: {library_hint('lexical')}"
             ) from exc
 
         q_vec = self._vectorizer.transform([query])
@@ -323,7 +323,7 @@ class TfidfIndex:
         except ImportError as exc:
             raise LexicalDependencyMissing(
                 "scikit-learn is required to load a lexical index; "
-                f"install it with: {install_hint('full,lexical')}"
+                f"install it with: {library_hint('lexical')}"
             ) from exc
         idx = cls(
             stop_words=payload["stop_words"],
