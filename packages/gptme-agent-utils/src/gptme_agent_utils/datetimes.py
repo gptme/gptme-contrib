@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 UTC = timezone.utc
 
 
 def parse_datetime(
-    value: str | datetime | None, *, assume_utc: bool = True
+    value: str | date | datetime | None, *, assume_utc: bool = True
 ) -> datetime | None:
     """Parse an ISO 8601 timestamp string into an aware datetime.
 
     Handles:
-    - None / non-string input → returns None
+    - None / any other type → returns None
+    - A plain date (YAML reads an unquoted ``2027-01-05`` as one) → midnight,
+      the same as the string "2027-01-05"
     - Already a datetime → coerces naive to UTC if assume_utc, returns as-is if aware
     - Z-suffix (both Python 3.11+ native and manual replacement)
     - Naive result → coerces to UTC when assume_utc=True
@@ -32,6 +34,9 @@ def parse_datetime(
         if value.tzinfo is None:
             return value.replace(tzinfo=UTC) if assume_utc else value
         return value
+
+    if isinstance(value, date):
+        value = value.isoformat()
 
     if not isinstance(value, str):
         return None
