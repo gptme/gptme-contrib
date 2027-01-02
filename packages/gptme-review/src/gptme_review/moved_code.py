@@ -7,6 +7,8 @@ adds no command or flag, and the gptme/gptme self-merge gate need not ask a pers
 from __future__ import annotations
 
 import ast
+import io
+import tokenize
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -45,33 +47,79 @@ def _hunks(patch: str) -> list[list[tuple[str, str]]] | None:
 
 
 def _string_left_open(lines: list[str]) -> bool:
-    """True when a triple quote in `lines` is still open on the last line."""
-    opener: str | None = None
-    for line in lines:
-        index = 0
-        while index < len(line):
-            if opener is None:
-                found = next((q for q in _QUOTES if line.startswith(q, index)), None)
-                if found is None:
-                    index += 1
-                    continue
-                opener = found
-                index += 3
-            elif line.startswith(opener, index):
-                opener = None
-                index += 3
-            else:
-                index += 1
-    return opener is not None
+    """True when a quote in `lines` is still open at the end.
+
+    Indentation is removed first. The tail of a function does not tokenize while
+    it stays indented, and a comment's quotes are not a string.
+    """
+    source = "\n".join(line.lstrip() for line in lines) + "\n"
+    try:
+        list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return True
+    return False
+
+
+def _is_header(line: str) -> bool:
+    """A def, class or decorator line, which may be the unfinished next statement."""
+    text = line.lstrip()
+    return text.startswith(("def ", "class ", "async def ", "@"))
+
+
+def _parses(lines: list[tuple[str, str]]) -> bool:
+    try:
+        ast.parse("\n".join(text for _, text in lines))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+def _trim_trailing(body: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Drop the unfinished next statement so the removed one can be parsed.
+
+    A bare closing quote stays, and so does column-0 prose. Either may be what
+    shows that the removed lines sit inside a string. A docstring we have
+    already read past (its first lines, then the opener) does not.
+    """
+    candidate = body
+    dropped_body = False
+    while candidate and not _parses(candidate) and candidate[-1][0] == "ctx":
+        texts = [text for _, text in candidate]
+        last = texts[-1]
+        if any(quote in last for quote in _QUOTES) and _string_left_open(texts[:-1]):
+            break
+        if last.strip() in _QUOTES and not dropped_body:
+            break
+        if (
+            last.strip()
+            and not last[:1].isspace()
+            and not _is_header(last)
+            and not any(quote in last for quote in _QUOTES)
+        ):
+            break
+        indented_plain = bool(
+            last[:1].isspace()
+            and last.strip()
+            and not any(quote in last for quote in _QUOTES)
+        )
+        if indented_plain:
+            dropped_body = True
+        elif last.strip():
+            dropped_body = False
+        candidate = candidate[:-1]
+    return candidate
 
 
 def _blocks_of_hunk(hunk: list[tuple[str, str]]) -> list[list[str]]:
     """Top-level statements of the hunk's old text that this PR removes whole.
 
     Boundaries come from that old text, not from the removed lines alone. The
-    indented tail of the function above is not part of them, unless a triple
-    quote there is still open: the lines below may be the inside of that string.
-    A statement that still holds a non-blank unchanged line was not moved.
+    indented tail of the function above is not part of them, unless a quote
+    there is still open: the lines below may be the inside of that string.
+    The unfinished next statement is not part of them either. A closing quote
+    and column-0 prose stay, so a sample cut out of a string does not parse as
+    its own statement. A statement that still holds a non-blank unchanged line
+    was not moved.
     """
     if any("\r" in text for _, text in hunk):
         return []
@@ -82,7 +130,7 @@ def _blocks_of_hunk(hunk: list[tuple[str, str]]) -> list[list[str]]:
         skip += 1
     if _string_left_open([text for _, text in hunk[:skip]]):
         return []
-    body = hunk[skip:]
+    body = _trim_trailing(hunk[skip:])
     if not body:
         return []
     try:

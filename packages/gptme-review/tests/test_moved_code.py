@@ -178,6 +178,29 @@ def test_an_open_quote_above_the_cut_hides_what_follows() -> None:
     assert not is_moved_cli_code(NEW, [_added(HINT), _source(*lines)])
 
 
+def test_the_next_function_s_unfinished_docstring_does_not_hide_the_move() -> None:
+    """Three lines of context can end inside the next function's docstring."""
+    for tail in (
+        [" def next_helper():", '     """Explain', "     more"],
+        [" def next_helper():", '     """', "     Explain more"],
+    ):
+        lines = [*_removed(HINT), *tail]
+        assert is_moved_cli_code(NEW, [_added(HINT), _source(*lines)])
+
+
+def test_a_comment_mentioning_quotes_does_not_hide_the_move() -> None:
+    lines = ['     # Match """ delimiters', *_removed(HINT)]
+    assert is_moved_cli_code(NEW, [_added(HINT), _source(*lines)])
+
+
+def test_prose_or_a_closing_quote_after_the_cut_is_kept() -> None:
+    """Those lines are what show the cut was not a statement of its own."""
+    prose = _source(*_removed(HINT), " It returns a shell command.")
+    closer = _source(" x = 1", " y = 2", " z = 3", *_removed(HINT), ' """')
+    assert not is_moved_cli_code(NEW, [_added(HINT), prose])
+    assert not is_moved_cli_code(NEW, [_added(HINT), closer])
+
+
 def test_a_slice_of_a_bigger_removed_statement_is_not_a_move() -> None:
     body = _removed(["def outer() -> None:", "    x = 1", "    return None"])
     assert not is_moved_cli_code(NEW, [_added(["x = 1"]), _source(*body)])
