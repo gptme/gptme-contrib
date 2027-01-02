@@ -1090,6 +1090,42 @@ def test_blame_deleted_file_still_has_its_history(brain: Path, monkeypatch, cwd:
         blame("scripts/run.py", line=1)
 
 
+def test_blame_a_recreated_untracked_file_says_it_is_not_tracked(brain: Path, monkeypatch):
+    """A path that exists but is untracked is not "deleted", even with history.
+
+    ``gptme-sessions blame scripts/run.py --line 1`` after the file was removed
+    and written again. The history is there, so the line cannot be blamed; the
+    reason is that the file on disk is not tracked.
+    """
+    _git(brain, "rm", "-q", "scripts/run.py")
+    _git(brain, "commit", "-qm", "chore: drop run")
+    (brain / "scripts").mkdir(exist_ok=True)  # git rm drops the empty folder
+    (brain / "scripts" / "run.py").write_text("one\ntwo\n")
+    monkeypatch.chdir(brain)
+    with pytest.raises(ValueError, match="is not tracked"):
+        blame("scripts/run.py", line=1)
+
+
+def test_blame_trajectory_does_not_match_another_checkouts_submodule_path(
+    brain: Path, monkeypatch, tmp_path: Path
+):
+    """A submodule file is matched by its caller-relative path, not ``src/plain.py``.
+
+    ``gptme-sessions blame shared/src/plain.py``. A trajectory from an unrelated
+    project that wrote ``…/otherproject/src/plain.py`` must not be blamed for it:
+    the file's own repo sees ``src/plain.py``, the caller sees
+    ``shared/src/plain.py``.
+    """
+    (brain / "shared/src/plain.py").write_text("x\n")
+    _git(brain / "shared", "add", "src/plain.py")
+    _git(brain / "shared", "commit", "-qm", "chore: plain")
+    decoy = _make_traj_record("sess-other", "Write", "/home/u/otherproject/src/plain.py")
+    trajs = _traj_dir(tmp_path, [decoy])
+    monkeypatch.chdir(brain)
+    result = blame("shared/src/plain.py", trajectories_dirs=[trajs])
+    assert [(a.session_id, a.method) for a in result.attributions] == [(None, "unattributable")]
+
+
 def test_blame_cli_says_why_there_is_nothing_to_show(brain: Path, monkeypatch):
     monkeypatch.chdir(brain)
     (brain / "new.py").write_text("x\n")

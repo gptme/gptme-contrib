@@ -974,6 +974,10 @@ def _commits_for_file(
         if not commits and limit <= 0 and commits_for_path(rel_path, 1, cwd=root):
             return abs_path, root, []  # --limit 0 asked for no commits
         if commits and line is not None:
+            if on_disk:
+                raise ValueError(
+                    f"{path} is not tracked, so it has no committed line {line}; drop --line"
+                )
             raise ValueError(f"{path} was deleted, so it has no line {line}; drop --line")
         if commits:
             return abs_path, root, commits
@@ -1022,6 +1026,14 @@ def blame(
     here = _repo_root(Path.cwd())
     abs_path, root, attributions = _commits_for_file(path_or_ref, here, line, limit)
     rel_path = str(abs_path.relative_to(root))
+    # Name the file as seen from the caller's repo, not from the submodule that holds it.
+    shown = abs_path
+    if here is not None and abs_path.is_relative_to(here):
+        shown = abs_path.relative_to(here)
+        # Trajectory paths are matched on a suffix of this value, so a
+        # submodule-relative ``src/lib.py`` would also match another project's
+        # ``src/lib.py``. The caller-relative ``shared/src/lib.py`` does not.
+        rel_path = str(shown)
     windows = load_windows(records or _default_records(here, root))
     attribute_all(attributions, windows)
 
@@ -1033,8 +1045,4 @@ def blame(
             ):
                 enrich_with_trajectory(a, rel_path, abs_path_str, windows, trajectories_dirs)
 
-    # Name the file as seen from the caller's repo, not from the submodule that holds it.
-    shown = abs_path
-    if here is not None and abs_path.is_relative_to(here):
-        shown = abs_path.relative_to(here)
     return BlameResult(path=str(shown), line=line, attributions=attributions)
