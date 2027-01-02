@@ -70,6 +70,9 @@ def is_moved_cli_code(path: str, file_shapes: Sequence[Mapping[str, Any]]) -> bo
     added = [line[1:] for line in patch.split("\n") if line.startswith("+")]
     if entry.get("additions") != len(added):
         return False
+    # Python ends a line at a lone one too, and its line numbers must fit `added`.
+    if any("\r" in line for line in added):
+        return False
     try:
         body = ast.parse("\n".join(added)).body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -93,7 +96,7 @@ def is_moved_cli_code(path: str, file_shapes: Sequence[Mapping[str, Any]]) -> bo
         decorators = getattr(node, "decorator_list", [])
         first = min([node.lineno, *(d.lineno for d in decorators)])
         block = [line for line in added[first - 1 : node.end_lineno] if line.strip()]
-        if not _take(block, runs):
+        if not block or not _take(block, runs):
             return False
         moved = True
     return moved

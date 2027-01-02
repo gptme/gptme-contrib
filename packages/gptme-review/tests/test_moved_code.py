@@ -112,3 +112,9 @@ def test_code_from_outside_the_cli_is_new_there() -> None:
 def test_a_file_that_was_not_read_in_full(changes: dict[str, Any]) -> None:
     shapes = [_added(HINT, **changes), _source(*_removed(HINT))]
     assert not is_moved_cli_code(NEW, shapes)
+
+
+def test_a_carriage_return_cannot_shift_the_line_numbers() -> None:
+    """Python ends a line at a lone one, a patch does not."""
+    lines = ['"""Text.' + "\r" * 9 + '"""', "@main.command()", "def new(): ..."]
+    assert not is_moved_cli_code(NEW, [_added(lines), _source(*_removed(HINT))])
