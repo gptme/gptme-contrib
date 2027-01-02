@@ -118,3 +118,21 @@ def test_a_carriage_return_cannot_shift_the_line_numbers() -> None:
     """Python ends a line at a lone one, a patch does not."""
     lines = ['"""Text.' + "\r" * 9 + '"""', "@main.command()", "def new(): ..."]
     assert not is_moved_cli_code(NEW, [_added(lines), _source(*_removed(HINT))])
+
+
+TEXT = ["def text() -> str:", '    return """one', "", 'two"""']
+TEXT_NO_BLANK = ["def text() -> str:", '    return """one', 'two"""']
+
+
+def test_a_blank_line_inside_a_string_is_part_of_the_code() -> None:
+    """A blank line dropped from, or added to, a string changes what it returns."""
+    assert is_moved_cli_code(NEW, [_added(TEXT), _source(*_removed(TEXT))])
+    assert not is_moved_cli_code(NEW, [_added(TEXT_NO_BLANK), _source(*_removed(TEXT))])
+    assert not is_moved_cli_code(NEW, [_added(TEXT), _source(*_removed(TEXT_NO_BLANK))])
+
+
+def test_a_string_spread_over_lines_has_no_blank_line_shown_as_unchanged() -> None:
+    """Fails closed: the removed lines no longer show the blank line."""
+    lines = _removed(TEXT)
+    lines[2] = " "
+    assert not is_moved_cli_code(NEW, [_added(TEXT), _source(*lines)])
