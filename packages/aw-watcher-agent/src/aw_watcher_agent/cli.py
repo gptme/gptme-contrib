@@ -6,7 +6,7 @@ Subcommands:
     emit-end        Replace the placeholder with one event carrying duration + outcome.
 
 Designed to be called from harness lifecycle hooks (e.g. Claude Code
-SessionStart/Stop). Failures are non-fatal by default (``--strict`` to opt in)
+SessionStart/SessionEnd). Failures are non-fatal by default (``--strict`` to opt in)
 so a watcher problem never breaks the agent session it observes.
 """
 
