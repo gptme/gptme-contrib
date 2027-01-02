@@ -200,7 +200,8 @@ def workflow_blob(repo: str, workflow: str, commit: str) -> str | None:
 
     GitHub's own workflows have no file, a commit of the merge queue can be gone, and the
     token may not read contents. It only explains the other numbers, so it must never
-    cost a run its test times, which can't be read a day later.
+    cost a run its test times, which can't be read a day later. A QuotaError does drop
+    the run's read, so ask for this before downloading anything that can expire.
     """
     path = f"repos/{repo}/contents/.github/workflows/{workflow}?ref={commit}"
     try:
