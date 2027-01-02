@@ -19,7 +19,7 @@ from chromadb import Collection
 from chromadb.api.types import Documents, EmbeddingFunction
 from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 
-from ._install import install_hint
+from ._install import extra_hint
 
 logger = logging.getLogger(__name__)
 
@@ -96,9 +96,7 @@ def stored_model_error(problem: str, name: str, backend: str | None) -> RuntimeE
             f"{problem}: the stored embedding model {name!r} is not in use. Leave out "
             "--embedding-function to use it, or rebuild the index with --force-recreate."
         )
-    remedy = (
-        "set OPENROUTER_API_KEY" if backend == "openrouter" else f"run `{install_hint('torch')}`"
-    )
+    remedy = "set OPENROUTER_API_KEY" if backend == "openrouter" else f"run `{extra_hint('torch')}`"
     return RuntimeError(
         f"{problem}: the stored embedding model {name!r} is not in use. "
         "If you passed --embedding-function, leave it out. "
@@ -176,7 +174,7 @@ def _load_sentence_transformer_cls() -> Any:
         except ModuleNotFoundError as exc:
             raise ImportError(
                 "This embedding model requires the optional 'torch' extra "
-                f"(sentence-transformers). Install it with: {install_hint('torch')}"
+                f"(sentence-transformers). Install it with: {extra_hint('torch')}"
             ) from exc
         _REAL_SENTENCE_TRANSFORMER = _st
         SentenceTransformer = _st

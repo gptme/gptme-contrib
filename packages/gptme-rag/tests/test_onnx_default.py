@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from gptme_rag import embeddings as emb_mod
-from gptme_rag._install import install_hint
+from gptme_rag._install import library_hint
 from gptme_rag.embeddings import ONNXMiniLMEmbedding, _effective_cpu_count
 from gptme_rag.indexing.indexer import Indexer
 
@@ -70,7 +70,7 @@ def test_auto_index_preserves_collection_when_stored_model_unavailable(tmp_path:
     assert indexer._stored_model_name == "modernbert"
     with pytest.raises(RuntimeError) as error:
         indexer.search("content")
-    assert f"leave it out. Otherwise run `{install_hint('torch')}` to keep" in str(error.value)
+    assert f"leave it out. Otherwise run `{library_hint('torch')}` to keep" in str(error.value)
 
     # Explicit --embedding-function default with allow_recreate=True rebuilds on request.
     rebuilt = Indexer(
