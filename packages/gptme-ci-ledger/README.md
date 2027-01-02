@@ -109,6 +109,10 @@ for the 7 days before under `previous_week`:
 | `merge.queue_to_merge` | that entry | the merge, including times it was thrown out (`queued_again`) |
 | `runner_wait` | a job was ready to run | it got a runner; only jobs that were read |
 
+- **A rerun of a passing workflow is not dated.** A failed attempt is recorded when it ends,
+  so a workflow that failed is not green until it passes again. The start of a rerun is not
+  kept, so one still running, or one that failed after all required workflows had passed,
+  leaves the green that was reached before it.
 - **The time of a push is a stand-in.** GitHub doesn't keep it, so it is the first run of
   that commit. For four force pushes to gptme/gptme, whose time is known, that was 3 to 5
   seconds late. A commit's author or commit time is never used. Returning to an earlier
