@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 GATE = Path(__file__).resolve().parents[1] / "scripts" / "github" / "activity-gate.sh"
+requires_flock = pytest.mark.skipif(
+    shutil.which("flock") is None, reason="requires flock"
+)
 
 
 def _run(tmp_path: Path, body: str, *, memo_dir: bool = True) -> tuple[list[str], int]:
@@ -270,3 +276,245 @@ def test_persistent_cache_harness_ignores_host_cache_settings(tmp_path, monkeypa
         include_reviews=True,
     )
     assert reads == 2
+
+
+@pytest.mark.parametrize("include_reviews", [False, True])
+def test_unvalidated_cache_works_without_flock(tmp_path, include_reviews):
+    """Use the real fetch callers, with no memo masking a persistent cache miss."""
+    fetch = "fetch_pr_reviews_json" if include_reviews else "fetch_issue_comments_json"
+    lines, reads = _run_with_cache(
+        tmp_path,
+        "command() { "
+        'if [ "$1" = "-v" ] && [ "$2" = "flock" ]; then return 1; fi; '
+        'builtin command "$@"; };'
+        f'a=$({fetch} o/r 7); echo "$a"; b=$({fetch} o/r 7); echo "$b"',
+        include_reviews=include_reviews,
+    )
+    assert reads == 1
+    assert len(lines) == 2 and lines[0] == lines[1]
+
+
+@requires_flock
+def test_updated_at_validated_comments_cache_hits_when_unchanged(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        f'PARALLEL_TMPDIR="{tmp_path}/r1"; mkdir -p "$PARALLEL_TMPDIR";'
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z";'
+        f'PARALLEL_TMPDIR="{tmp_path}/r2"; mkdir -p "$PARALLEL_TMPDIR";'
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z"',
+    )
+    assert reads == 1
+    assert len(lines) == 2 and lines[0] == lines[1]
+
+
+@requires_flock
+def test_updated_at_change_invalidates_comments_cache_within_ttl(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z";'
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:01:00Z";'
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:01:00Z"',
+    )
+    assert reads == 2
+    assert lines[0] != lines[1]
+    assert lines[1] == lines[2]
+
+
+def test_unvalidated_cache_entry_does_not_satisfy_updated_at_read(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        "fetch_issue_comments_json o/r 7;"
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z"',
+    )
+    assert reads == 2
+    assert lines[0] != lines[1]
+
+
+@requires_flock
+def test_updated_at_sidecar_file_is_private(tmp_path):
+    _run_with_cache(
+        tmp_path,
+        'umask 022; fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z"',
+    )
+    meta_file = tmp_path / "gh-cache" / "comments-validated-o__r-7.json.updated_at"
+    assert meta_file.read_text().strip() == "2027-01-02T07:00:00Z"
+    assert meta_file.stat().st_mode & 0o777 == 0o600
+
+
+@requires_flock
+def test_sidecar_temp_failure_does_not_relabel_the_new_payload(tmp_path):
+    """If the sidecar temp cannot be created, the previous updatedAt must not label the new body."""
+    cache_sh = GATE.parent / "activity-gate-comments-cache.sh"
+    cache_dir = tmp_path / "gh-cache"
+    script = f"""set -euo pipefail
+source "{cache_sh}"
+GH_CACHE_DIR="{cache_dir}"
+_activity_gate_cache_write comments o/r 7 180 'OLD' 'U-old'
+mktemp() {{
+    case "$1" in
+        *.updated_at.*) return 1 ;;
+    esac
+    command mktemp "$@"
+}}
+_activity_gate_cache_write comments o/r 7 180 'NEW' 'U-new'
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-old'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-OLD
+fi
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-new'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-NEW
+fi
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    assert out.stdout.splitlines() == ["OLD", "MISS-NEW"]
+
+
+@requires_flock
+def test_overlapping_cache_writes_keep_payload_with_its_updated_at(tmp_path):
+    """Two writers must not leave one payload labelled with the other's updatedAt."""
+    cache_sh = GATE.parent / "activity-gate-comments-cache.sh"
+    cache_dir = tmp_path / "gh-cache"
+    script = f"""set -euo pipefail
+source "{cache_sh}"
+GH_CACHE_DIR="{cache_dir}"
+GH_CACHE_LOCK_TIMEOUT=5
+cache_file="{cache_dir}/comments-validated-o__r-7.json"
+order="{tmp_path}/order"
+: > "$order"
+mv() {{
+    local dest=$2
+    if [ "$dest" = "$cache_file" ]; then
+        command mv "$1" "$2"
+        echo "$BASHPID" >> "$order"
+        sleep 0.2
+        return
+    fi
+    if [ "$dest" = "${{cache_file}}.updated_at" ]; then
+        local first
+        first=$(head -n 1 "$order" 2>/dev/null || true)
+        if [ -n "$first" ] && [ "$BASHPID" = "$first" ]; then
+            sleep 0.3
+        fi
+        command mv "$1" "$2"
+        return
+    fi
+    command mv "$@"
+}}
+_activity_gate_cache_write comments o/r 7 180 'PA' 'UA' &
+_activity_gate_cache_write comments o/r 7 180 'PB' 'UB' &
+wait
+body=$(cat "$cache_file")
+label=$(cat "${{cache_file}}.updated_at")
+printf 'body=%s label=%s\\n' "$body" "$label"
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    line = out.stdout.strip()
+    assert line in {"body=PA label=UA", "body=PB label=UB"}, line
+
+
+@requires_flock
+def test_lock_timeout_does_not_publish_a_new_pair(tmp_path):
+    """A writer that cannot take the lock leaves the previous pair in place."""
+    cache_sh = GATE.parent / "activity-gate-comments-cache.sh"
+    cache_dir = tmp_path / "gh-cache"
+    script = f"""set -euo pipefail
+source "{cache_sh}"
+GH_CACHE_DIR="{cache_dir}"
+_activity_gate_cache_write comments o/r 7 180 'OLD' 'U-old'
+cache_file="{cache_dir}/comments-validated-o__r-7.json"
+ready="{tmp_path}/held"
+flock -x "$cache_file.lock" bash -c 'echo held > "{tmp_path}/held"; sleep 2' &
+holder=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -f "$ready" ] && break
+    sleep 0.05
+done
+[ -f "$ready" ]
+GH_CACHE_LOCK_TIMEOUT=0
+_activity_gate_cache_write comments o/r 7 180 'NEW' 'U-new' || true
+kill "$holder" 2>/dev/null || true
+wait "$holder" 2>/dev/null || true
+GH_CACHE_LOCK_TIMEOUT=30
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-old'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-OLD
+fi
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-new'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-NEW
+fi
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    assert out.stdout.splitlines() == ["OLD", "MISS-NEW"]
+
+
+@requires_flock
+def test_missing_flock_does_not_publish_a_new_pair(tmp_path):
+    """Without flock the two renames are not atomic, so the write must not publish."""
+    cache_sh = GATE.parent / "activity-gate-comments-cache.sh"
+    cache_dir = tmp_path / "gh-cache"
+    script = f"""set -euo pipefail
+source "{cache_sh}"
+GH_CACHE_DIR="{cache_dir}"
+_activity_gate_cache_write comments o/r 7 180 'OLD' 'U-old'
+command() {{
+    if [ "$1" = "-v" ] && [ "$2" = "flock" ]; then
+        return 1
+    fi
+    builtin command "$@"
+}}
+_activity_gate_cache_write comments o/r 7 180 'NEW' 'U-new' || true
+unset -f command
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-old'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-OLD
+fi
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-new'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-NEW
+fi
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    assert out.stdout.splitlines() == ["OLD", "MISS-NEW"]
+
+
+@requires_flock
+def test_unvalidated_write_does_not_replace_validated_payload(tmp_path):
+    """The two caller variants cannot relabel each other's body."""
+    lines, reads = _run_with_cache(
+        tmp_path,
+        'fetch_issue_comments_json o/r 7 "U-old";'
+        "fetch_issue_comments_json o/r 7;"
+        'fetch_issue_comments_json o/r 7 "U-old"',
+    )
+    assert reads == 2
+    assert lines[0] == lines[2] and lines[0] != lines[1]
+
+
+def test_missing_flock_validated_fetch_stays_live(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        "command() { "
+        'if [ "$1" = "-v" ] && [ "$2" = "flock" ]; then return 1; fi; '
+        'builtin command "$@"; };'
+        'fetch_issue_comments_json o/r 7 "U-old";'
+        'fetch_issue_comments_json o/r 7 "U-old"',
+    )
+    assert reads == 2
+    assert lines[0] != lines[1]
+    assert not list((tmp_path / "gh-cache").glob("*.json*"))
