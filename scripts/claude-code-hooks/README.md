@@ -527,7 +527,8 @@ exempts only the assignment: in `X=$(pwd) cat .env` the read is still printed.
 For recursive `rg`, each path is judged by ripgrep's own order: a `-g`/`--iglob`
 glob first, then hidden, ignored and type rules. Git is asked whether a path is
 ignored. `core.excludesFile` is taken from the global git config only, which is
-the file ripgrep reads; a repository-local value does not count. `.ignore`,
+the file ripgrep reads, or `git/ignore` in the user's config folder when it is not
+set; a repository-local value does not count, nor does `core.ignoreCase`. `.ignore`,
 `.rgignore` and ripgrep's config file are not modelled. This is a guard against
 mistakes, not against someone who wants to get around it.
 

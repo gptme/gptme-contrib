@@ -1138,9 +1138,13 @@ def _git_subprocess_env() -> dict[str, str]:
 def _global_excludes_file(home: str, xdg: str) -> str:
     """``core.excludesFile`` from the global git config, which is what rg reads.
 
+    Without one, git and rg both read ``git/ignore`` in the user's config folder.
+
     ``home`` and ``xdg`` are the cache key. A repository-local config must not
     be able to change the answer cached for another home.
     """
+    config = xdg or (os.path.join(home, ".config") if home else "")
+    default = os.path.join(config, "git", "ignore") if config else ""
     env = _git_subprocess_env()
     env["HOME"] = home
     if xdg:
@@ -1157,9 +1161,9 @@ def _global_excludes_file(home: str, xdg: str) -> str:
             timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return default
     if proc.returncode != 0:
-        return ""
+        return default
     return os.path.expanduser(proc.stdout.strip())
 
 
@@ -1168,7 +1172,8 @@ def _git_ignored(path: str) -> bool:
 
     ``git check-ignore`` also applies a repository-local ``core.excludesFile``.
     Ripgrep does not, and that file is writable from the workspace, so the
-    global value is passed explicitly and the local one cannot hide a file.
+    global value is passed explicitly and the local one cannot hide a file. The
+    same goes for ``core.ignoreCase``: ripgrep matches ignore rules by case.
     """
     excludes = _global_excludes_file(
         os.environ.get("HOME", ""),
@@ -1181,6 +1186,8 @@ def _git_ignored(path: str) -> bool:
                     "git",
                     "-c",
                     f"core.excludesFile={excludes}",
+                    "-c",
+                    "core.ignoreCase=false",
                     "check-ignore",
                     "-q",
                     "--no-index",

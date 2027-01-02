@@ -768,6 +768,54 @@ def test_a_gitignore_and_a_global_excludes_file_still_hide_a_credential(
     assert decision("rg --hidden KEY .", repo) is None
 
 
+@pytest.mark.skipif(not shutil.which("rg"), reason="compares with the real ripgrep")
+@pytest.mark.parametrize("xdg", [True, False])
+def test_the_default_global_ignore_file_hides_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg: bool
+) -> None:
+    _home_without_git_config(tmp_path, monkeypatch)
+    config = tmp_path / ("xdg" if xdg else "home/.config")
+    if xdg:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    else:
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    (config / "git").mkdir(parents=True)
+    (config / "git" / "ignore").write_text(".env\n")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".env").write_text("KEY=synthetic-fixture-only\n")
+    hidden = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" not in hidden.stdout
+    assert decision("rg --hidden KEY .", repo) is None
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="compares with the real ripgrep")
+def test_repo_local_ignore_case_does_not_hide_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _home_without_git_config(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "core.ignoreCase", "true"], cwd=repo, check=True)
+    (repo / ".env").write_text("KEY=synthetic-fixture-only\n")
+    (repo / ".gitignore").write_text(".ENV\n")
+    printed = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" in printed.stdout
+    assert decision("rg --hidden KEY .", repo)
+
+
 def test_a_symlink_to_a_credential_file_is_a_read(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
     (tmp_path / "README").write_text("hello\n")
