@@ -48,7 +48,7 @@ def isolate_session_ledger(
     ``index`` joins every record of the default ledger. On a host with 128k
     records, three tests in ``test_config.py`` took 37 to 52 seconds each.
     """
-    empty_root = tmp_path_factory.getbasetemp() / "no-session-ledger"
+    empty_root = tmp_path_factory.mktemp("no-session-ledger")
     monkeypatch.setenv("GPTME_SESSIONS_DIR", str(empty_root))
 
 
