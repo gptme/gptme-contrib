@@ -760,6 +760,9 @@ def _path_operands(tokens: list[str]) -> list[str]:
     return found
 
 
+_LINKED_GLOB_MAX = 200
+
+
 def _linked_cred_files(stage: str, cwd: str) -> list[str]:
     """Credential files reached by a symlink, including one link of a chain.
 
@@ -775,10 +778,16 @@ def _linked_cred_files(stage: str, cwd: str) -> list[str]:
         else _path_operands(tokens)
     )
     found: list[str] = []
+    paths: list[str] = []
     for operand in operands:
-        if _GLOB_CHARS_RE.search(operand):
-            continue
         path = _abspath(os.path.expanduser(os.path.expandvars(operand)), cwd)
+        # The shell expands a glob before the reader opens what it matches.
+        paths += (
+            _globbed(path)[:_LINKED_GLOB_MAX]
+            if _GLOB_CHARS_RE.search(operand)
+            else [path]
+        )
+    for path in paths:
         try:
             if not os.path.islink(path):
                 continue

@@ -831,6 +831,9 @@ def test_a_symlink_to_a_credential_file_is_a_read(tmp_path: Path) -> None:
     assert decision("grep TOKEN settings", tmp_path)
     assert decision("grep ZZZ settings", tmp_path) is None
     assert decision("cat notes", tmp_path) is None
+    assert decision("cat settings*", tmp_path)
+    assert decision("cat set*gs", tmp_path)
+    assert decision("cat not*", tmp_path) is None
 
 
 @pytest.mark.parametrize(
