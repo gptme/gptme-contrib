@@ -25,11 +25,22 @@ EVERY_HARNESS = "*"
 # Which harnesses' sessions each index version reads again: ``("copilot",)`` names
 # them, ``("*",)`` is all of them. None is a rebuild, for a version that changes a
 # table, or what is stored for harnesses you cannot name.
-UPGRADES: dict[int, tuple[str, ...] | None] = {19: None, 20: ("*",), 21: (), 22: ("codex",)}
+UPGRADES: dict[int, tuple[str, ...] | None] = {
+    19: None,
+    20: ("*",),
+    21: (),
+    22: ("codex",),
+    23: (),
+}
 _TARGET = "upgrading_to"  # meta key: sessions due for this version are listed in upgrade_due
 
 
 _DUE_TABLE = "CREATE TABLE IF NOT EXISTS upgrade_due (path TEXT PRIMARY KEY)"
+
+COVERAGE_INDEX_STATEMENT = (
+    "CREATE INDEX IF NOT EXISTS sessions_by_coverage"
+    " ON sessions(recency_at, harness, kind, parent_reason)"
+)
 
 TURN_META_STATEMENTS = (
     """
@@ -176,6 +187,8 @@ def begin(conn: sqlite3.Connection) -> None:
             conn.execute("BEGIN")
         if current >= 21:
             _ensure_turn_meta(conn)
+        if current >= 23:
+            conn.execute(COVERAGE_INDEX_STATEMENT)
         conn.execute(_DUE_TABLE)
         where, params = _touched(harnesses)
         conn.execute(

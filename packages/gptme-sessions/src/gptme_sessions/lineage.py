@@ -199,12 +199,20 @@ def coverage(
 ) -> Coverage:
     """Count the sessions of *harness* since *since* that :func:`run_filter` takes in."""
     wanted = DEFAULT_KINDS if kinds is None else kinds
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    if harness is not None:
+        clauses.append("harness = :harness")
+        params["harness"] = harness
+    if since is not None:
+        clauses.append("recency_at >= :since")
+        params["since"] = since
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     out = Coverage()
     for kind, child, n in conn.execute(
-        "SELECT kind, parent_reason IS 'subagent', count(*) FROM sessions"
-        " WHERE (:harness IS NULL OR harness = :harness) AND (:since IS NULL OR recency_at >= :since)"
+        f"SELECT kind, parent_reason IS 'subagent', count(*) FROM sessions{where}"  # noqa: S608
         " GROUP BY 1, 2 ORDER BY 1, 2",
-        {"harness": harness, "since": since},
+        params,
     ):
         if kind not in wanted:
             out.excluded[kind] = out.excluded.get(kind, 0) + n
