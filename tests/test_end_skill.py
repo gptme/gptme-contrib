@@ -313,6 +313,56 @@ def test_classify_cmdline(check):
     assert check._classify_cmdline([]) is None
 
 
+@pytest.fixture
+def no_proc(check, monkeypatch):
+    """Make /proc unreadable so the `ps` fallback (macOS) is what answers."""
+    real = check._read
+    monkeypatch.setattr(
+        check, "_read", lambda path: "" if path.startswith("/proc") else real(path)
+    )
+    return check
+
+
+def test_parse_etime(check):
+    assert check._parse_etime("05:07") == timedelta(minutes=5, seconds=7)
+    assert check._parse_etime("02:05:07") == timedelta(hours=2, minutes=5, seconds=7)
+    assert check._parse_etime("3-02:05:07") == timedelta(
+        days=3, hours=2, minutes=5, seconds=7
+    )
+    assert check._parse_etime("garbage") is None
+
+
+def test_ps_fallback_matches_proc(check, no_proc, monkeypatch):
+    """Without /proc, ppid, cmdline and start time still resolve via ps."""
+    victim = subprocess.Popen(["sleep", "30"])
+    try:
+        assert no_proc._proc_ppid(victim.pid) == os.getpid()
+        assert no_proc._proc_cmdline(victim.pid) == ["sleep", "30"]
+        started = no_proc._proc_start_time(victim.pid)
+        assert started is not None
+        assert abs((datetime.now(timezone.utc) - started).total_seconds()) < 70
+    finally:
+        victim.kill()
+
+
+def test_ps_fallback_finds_harness_and_session_start(check, no_proc, monkeypatch):
+    """A dirty file older than the harness process must not count as this session's."""
+    monkeypatch.delenv("CLAUDE_PID", raising=False)
+    monkeypatch.setattr(no_proc, "_classify_cmdline", lambda argv: "claude-code")
+    h = no_proc.find_harness()
+    assert h.name == "claude-code"
+    assert h.pid == os.getppid()
+    assert h.started_at is not None
+    assert h.started_at < datetime.now(timezone.utc)
+
+
+def test_pid_alive(check):
+    assert check._pid_alive(os.getpid())
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    assert not check._pid_alive(gone.pid)
+
+
 def test_exit_dry_run_never_signals(tmp_path: Path):
     """--dry-run with an explicit pid reports the target and sends nothing."""
     victim = subprocess.Popen(["sleep", "30"])

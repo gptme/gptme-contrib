@@ -59,8 +59,40 @@ def _read(path: str) -> str:
         return ""
 
 
+def _ps(pid: int, field_name: str) -> str:
+    """One `ps -o FIELD= -p PID` value: the fallback where /proc does not exist (macOS, BSD)."""
+    try:
+        p = subprocess.run(
+            ["ps", "-o", f"{field_name}=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _proc_ppid(pid: int) -> int | None:
-    for line in _read(f"/proc/{pid}/status").splitlines():
+    status = _read(f"/proc/{pid}/status")
+    if not status:
+        ppid = _ps(pid, "ppid")
+        return int(ppid) if ppid.isdigit() else None
+    for line in status.splitlines():
         if line.startswith("PPid:"):
             try:
                 return int(line.split()[1])
@@ -71,14 +103,26 @@ def _proc_ppid(pid: int) -> int | None:
 
 def _proc_cmdline(pid: int) -> list[str]:
     raw = _read(f"/proc/{pid}/cmdline")
+    if not raw:
+        return _ps(pid, "command").split()
     return [a for a in raw.split("\0") if a]
 
 
+def _parse_etime(value: str) -> timedelta | None:
+    """`ps -o etime=` is [[dd-]hh:]mm:ss, the same on Linux and macOS."""
+    m = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)", value.strip())
+    if not m:
+        return None
+    days, hours, minutes, seconds = (int(g or 0) for g in m.groups())
+    return timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
+
+
 def _proc_start_time(pid: int) -> datetime | None:
-    """Process start time from /proc/<pid>/stat + /proc/stat btime."""
+    """Process start time: /proc/<pid>/stat + btime, else now minus `ps` elapsed time."""
     stat = _read(f"/proc/{pid}/stat")
     if not stat or ")" not in stat:
-        return None
+        elapsed = _parse_etime(_ps(pid, "etime"))
+        return datetime.now(timezone.utc) - elapsed if elapsed is not None else None
     # Field 22 (1-based) is starttime, counted after the ")" of comm.
     fields = stat.rsplit(")", 1)[1].split()
     try:
@@ -112,7 +156,7 @@ def _classify_cmdline(argv: list[str]) -> str | None:
 def find_harness() -> Harness:
     h = Harness()
     env_pid = os.environ.get("CLAUDE_PID")
-    if env_pid and env_pid.isdigit() and os.path.exists(f"/proc/{env_pid}"):
+    if env_pid and env_pid.isdigit() and _pid_alive(int(env_pid)):
         h.name = "claude-code"
         h.pid = int(env_pid)
     else:

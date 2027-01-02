@@ -2,7 +2,7 @@
 """Exit the harness that is running this session (the `/end` skill's last step).
 
 Finds the interactive harness process (Claude Code, gptme, Codex) that owns
-this shell — via CLAUDE_PID or the /proc parent chain — and schedules a
+this shell — via CLAUDE_PID or the parent chain (/proc, else `ps`, so it also works on macOS) — and schedules a
 SIGTERM to it from a detached helper, so the tool call that launched us
 returns cleanly before the process goes away.
 
@@ -51,7 +51,13 @@ def _is_interactive(pid: int) -> bool:
         tty_nr = int(stat.rsplit(")", 1)[1].split()[4])
         return tty_nr != 0
     except (OSError, ValueError, IndexError):
-        return True  # unknown → assume interactive (safer: don't silently skip)
+        pass
+    tty: str = _load_check_module()._ps(
+        pid, "tty"
+    )  # no /proc: "??" (macOS) / "?" = none
+    if tty:
+        return bool(tty.strip("?"))
+    return True  # unknown → assume interactive (safer: don't silently skip)
 
 
 def main(argv: list[str] | None = None) -> int:
