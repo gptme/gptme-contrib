@@ -205,6 +205,10 @@ def workflow_blob(repo: str, workflow: str, commit: str) -> str | None:
     path = f"repos/{repo}/contents/.github/workflows/{workflow}?ref={commit}"
     try:
         return _gh(path, "--jq", ".sha").decode().strip()
+    except QuotaError:
+        # A call the pass could not make is not an answer. Swallowing it would let the
+        # caller store the run as read, with the blob unknown for good.
+        raise
     except ApiError:
         return None
 

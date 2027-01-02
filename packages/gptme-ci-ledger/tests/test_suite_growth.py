@@ -399,9 +399,7 @@ def test_weeks_without_reports_say_which_days_are_compared(db) -> None:
     assert changes["before"]["last"] < changes["after"]["first"]
 
 
-@pytest.mark.parametrize(
-    "error", ["Not Found (HTTP 404)", "HTTP 403", "HTTP 422", "API rate limit exceeded"]
-)
+@pytest.mark.parametrize("error", ["Not Found (HTTP 404)", "HTTP 403", "HTTP 422"])
 def test_an_unknown_workflow_version_costs_no_other_data(
     db, monkeypatch, error
 ) -> None:
@@ -410,8 +408,7 @@ def test_an_unknown_workflow_version_costs_no_other_data(
 
     def gh(path: str, *_: str) -> bytes:
         if "/contents/" in path:
-            kind = github.QuotaError if "rate limit" in error else github.ApiError
-            raise kind(f"gh api {path}: {error}")
+            raise github.ApiError(f"gh api {path}: {error}")
         job = {"id": 1, "name": "Test (1/1)", "conclusion": "success", "labels": []}
         job |= dict.fromkeys(["created_at", "started_at", "completed_at"])
         return json.dumps([job | {"runner_name": "r", "run_attempt": 1}]).encode()
@@ -426,6 +423,34 @@ def test_an_unknown_workflow_version_costs_no_other_data(
     collect._read_suite_jobs(db, REPO, NOW, most=5)
     assert db.execute("SELECT run FROM run_jobs").fetchone()[0] == run
     assert db.execute("SELECT count(*) FROM run_workflow").fetchone()[0] == 0
+
+
+def test_a_blob_call_the_quota_stopped_is_not_an_unknown_version(
+    db, monkeypatch
+) -> None:
+    """An unasked call is not an answer: the whole read waits for the next pass."""
+    run = add(db, 0.1, 50, jobs=[])
+    db.execute("DELETE FROM run_workflow")
+
+    def gh(path: str, *_: str) -> bytes:
+        if "/contents/" in path:
+            raise github.QuotaError(f"gh api {path}: this pass has made its calls")
+        job = {"id": 1, "name": "Test (1/1)", "conclusion": "success", "labels": []}
+        job |= dict.fromkeys(["created_at", "started_at", "completed_at"])
+        return json.dumps([job | {"runner_name": "r", "run_attempt": 1}]).encode()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    monkeypatch.setattr(
+        github, "junit_artifacts", lambda *_: {"junit-1": {"a::b": 2.0}}
+    )
+    collect._read_test_times(db, REPO, github.iso(NOW - timedelta(days=1)), most=5)
+    collect._read_suite_jobs(db, REPO, NOW, most=5)
+    # Nothing of either read was stored, so both are retried once there are calls.
+    assert db.execute("SELECT tests_read FROM runs").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM run_reports").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM run_jobs").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM run_workflow").fetchone()[0] == 0
+    assert run  # the run itself is still there to be read again
 
 
 def test_a_workflow_without_test_reports_is_no_suite(db) -> None:
