@@ -20,50 +20,97 @@ def _path(entry: Mapping[str, Any]) -> str:
 _QUOTES = ('"""', "'''")
 
 
-def _spans(run: list[str | None]) -> set[tuple[int, int]] | None:
-    """The line ranges of the top-level statements of a run, None if it isn't code.
+def _hunks(patch: str) -> list[list[tuple[str, str]]] | None:
+    """The old side of each hunk, as ('del' or 'ctx', text). None if it is not a diff.
 
-    A run that is only the inside of a string (or a method) does not parse whole,
-    and a moved block must be a statement of it, not a slice of a bigger one.
+    Added lines belong to the new side. A ``\\ No newline`` marker is not source.
+    ``split('\\n')`` rather than ``splitlines()``: a form feed must stay in the line.
     """
-    try:
-        body = ast.parse("\n".join(x or "" for x in run)).body
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return None
-    return {
-        (
-            min([n.lineno, *(d.lineno for d in getattr(n, "decorator_list", []))]) - 1,
-            (n.end_lineno or n.lineno) - 1,
-        )
-        for n in body
-    }
-
-
-def _removed_runs(patch: str) -> list[tuple[list[str | None], set[tuple[int, int]]]]:
-    """The removed lines of a patch that stand alone as code, with their statements.
-
-    A run is split where an unchanged line stays between. A removed blank line is
-    kept as "": it matters inside a multi-line string. Git may show a blank line of
-    a moved block as unchanged, and then it is missing. A run next to an unchanged
-    line with a triple quote may be the inside of a string: it is left out.
-    """
-    runs: list[list[str | None]] = [[]]
-    quoted = [False]  # whether the unchanged line before or after has a triple quote
-    for line in patch.split("\n"):  # splitlines() also cuts at a form feed
+    hunks: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] | None = None
+    for line in patch.split("\n"):
+        if line.startswith("@@"):
+            current = []
+            hunks.append(current)
+            continue
+        if current is None or line.startswith(("+", "\\")) or line == "":
+            continue
         if line.startswith("-"):
-            runs[-1].append(line[1:])
-        elif line.startswith("@@") or (line.startswith(" ") and line.strip()):
-            has_quote = line.startswith(" ") and any(q in line for q in _QUOTES)
-            if runs[-1] and has_quote:
-                quoted[-1] = True
-            runs.append([])
-            quoted.append(has_quote)
-    found = []
-    for run, near_quote in zip(runs, quoted):
-        spans = None if near_quote or not run else _spans(run)
-        if spans:
-            found.append((run, spans))
-    return found
+            current.append(("del", line[1:]))
+        elif line.startswith(" "):
+            current.append(("ctx", line[1:]))
+        else:
+            return None
+    return hunks
+
+
+def _string_left_open(lines: list[str]) -> bool:
+    """True when a triple quote in `lines` is still open on the last line."""
+    opener: str | None = None
+    for line in lines:
+        index = 0
+        while index < len(line):
+            if opener is None:
+                found = next((q for q in _QUOTES if line.startswith(q, index)), None)
+                if found is None:
+                    index += 1
+                    continue
+                opener = found
+                index += 3
+            elif line.startswith(opener, index):
+                opener = None
+                index += 3
+            else:
+                index += 1
+    return opener is not None
+
+
+def _blocks_of_hunk(hunk: list[tuple[str, str]]) -> list[list[str]]:
+    """Top-level statements of the hunk's old text that this PR removes whole.
+
+    Boundaries come from that old text, not from the removed lines alone. The
+    indented tail of the function above is not part of them, unless a triple
+    quote there is still open: the lines below may be the inside of that string.
+    A statement that still holds a non-blank unchanged line was not moved.
+    """
+    if any("\r" in text for _, text in hunk):
+        return []
+    skip = 0
+    for kind, text in hunk:
+        if kind != "ctx" or (text.strip() and not text[0].isspace()):
+            break
+        skip += 1
+    if _string_left_open([text for _, text in hunk[:skip]]):
+        return []
+    body = hunk[skip:]
+    if not body:
+        return []
+    try:
+        parsed = ast.parse("\n".join(text for _, text in body)).body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return []
+    blocks = []
+    for node in parsed:
+        decorators = getattr(node, "decorator_list", [])
+        first = min([node.lineno, *(d.lineno for d in decorators)]) - 1
+        last = (node.end_lineno or node.lineno) - 1
+        if first < 0 or last >= len(body):
+            return []
+        span = body[first : last + 1]
+        if any(kind != "del" and text.strip() for kind, text in span):
+            continue
+        if not any(kind == "del" and text.strip() for kind, text in span):
+            continue
+        blocks.append([text for _, text in span])
+    return blocks
+
+
+def _removed_blocks(patch: str) -> list[list[str]]:
+    """Removed top-level statements, read from the old side of each hunk."""
+    hunks = _hunks(patch)
+    if hunks is None:
+        return []
+    return [block for hunk in hunks for block in _blocks_of_hunk(hunk)]
 
 
 def _is_setup(node: ast.stmt) -> bool:
@@ -89,32 +136,25 @@ def _has_multiline_string(node: ast.stmt) -> bool:
     )
 
 
-def _take(
-    block: list[str],
-    exact: bool,
-    runs: list[tuple[list[str | None], set[tuple[int, int]]]],
-) -> bool:
-    """Find `block` as a statement of one run and use it up, so it can't count twice.
+def _take(block: list[str], exact: bool, blocks: list[list[str] | None]) -> bool:
+    """Find `block` as one removed statement and use it up, so it can't count twice.
 
-    Blank lines are ignored unless `exact`: then the removed lines must hold the
-    same blank lines, as they are in a string's value.
+    Blank lines are ignored unless `exact`: then the statement must hold the same
+    blank lines, as they are in a string's value.
     """
     code = [line for line in block if line.strip()]
-    size = len(code)
-    if not size:
+    if not code:
         return False
-    for run, spans in runs:
-        where = [i for i, line in enumerate(run) if line is not None and line.strip()]
-        for start in range(len(where) - size + 1):
-            first, last = where[start], where[start + size - 1]
-            if (first, last) not in spans:
+    for index, candidate in enumerate(blocks):
+        if candidate is None:
+            continue
+        if exact:
+            if candidate != block:
                 continue
-            if [run[i] for i in where[start : start + size]] != code:
-                continue
-            if exact and run[first : last + 1] != block:
-                continue
-            run[first : last + 1] = [None] * (last + 1 - first)
-            return True
+        elif [line for line in candidate if line.strip()] != code:
+            continue
+        blocks[index] = None
+        return True
     return False
 
 
@@ -145,12 +185,13 @@ def is_moved_cli_code(path: str, file_shapes: Sequence[Mapping[str, Any]]) -> bo
         and isinstance(body[0].value, ast.Constant)
     ):
         body = body[1:]
-    runs = [
-        run
-        for other in file_shapes
-        if _path(other).startswith(_CLI_DIR)
-        for run in _removed_runs(other.get("patch") or "")
-    ]
+    blocks: list[list[str] | None] = []
+    for other in file_shapes:
+        if not _path(other).startswith(_CLI_DIR):
+            continue
+        source = other.get("patch")
+        if isinstance(source, str):
+            blocks.extend(_removed_blocks(source))
     moved = False
     for node in body:
         if _is_setup(node):
@@ -158,7 +199,7 @@ def is_moved_cli_code(path: str, file_shapes: Sequence[Mapping[str, Any]]) -> bo
         decorators = getattr(node, "decorator_list", [])
         first = min([node.lineno, *(d.lineno for d in decorators)])
         block = added[first - 1 : node.end_lineno]
-        if not _take(block, _has_multiline_string(node), runs):
+        if not _take(block, _has_multiline_string(node), blocks):
             return False
         moved = True
     return moved

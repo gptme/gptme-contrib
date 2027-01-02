@@ -131,19 +131,51 @@ def test_a_blank_line_inside_a_string_is_part_of_the_code() -> None:
     assert not is_moved_cli_code(NEW, [_added(TEXT), _source(*_removed(TEXT_NO_BLANK))])
 
 
-def test_a_string_spread_over_lines_has_no_blank_line_shown_as_unchanged() -> None:
-    """Fails closed: the removed lines no longer show the blank line."""
+def test_a_blank_line_git_shows_inside_a_string_is_still_part_of_it() -> None:
+    """An unchanged blank line is visible as context, so it still has to match."""
     lines = _removed(TEXT)
     lines[2] = " "
-    assert not is_moved_cli_code(NEW, [_added(TEXT), _source(*lines)])
+    assert is_moved_cli_code(NEW, [_added(TEXT), _source(*lines)])
+    assert not is_moved_cli_code(NEW, [_added(TEXT_NO_BLANK), _source(*lines)])
 
 
 def test_code_inside_a_removed_string_is_not_code_that_moved() -> None:
     """A docstring example shown in main.py is not the function it looks like."""
     inside = _source(' EXAMPLE = """', *_removed(HINT), ' """')
     whole = _source(*_removed(['EXAMPLE = """', *HINT, '"""']))
+    prose = _source(
+        " This is an example of a helper.",
+        *_removed(HINT),
+        " It returns a shell command.",
+    )
+    further = _source(
+        ' EXAMPLE = """',
+        " prose before the sample",
+        *_removed(HINT),
+        " prose after the sample",
+        ' """',
+    )
     assert not is_moved_cli_code(NEW, [_added(HINT), inside])
     assert not is_moved_cli_code(NEW, [_added(HINT), whole])
+    assert not is_moved_cli_code(NEW, [_added(HINT), prose])
+    assert not is_moved_cli_code(NEW, [_added(HINT), further])
+
+
+def test_the_tail_of_the_function_above_does_not_hide_a_move() -> None:
+    """gptme#8336's hunk starts at the indented end of goodbye_handler."""
+    lines = [
+        "                print_exit_stats()",
+        "            except Exception:",
+        '                """Done."""',
+        *_removed(HINT),
+    ]
+    assert is_moved_cli_code(NEW, [_added(HINT), _source(*lines)])
+
+
+def test_an_open_quote_above_the_cut_hides_what_follows() -> None:
+    """Dropping the indented lines must not drop a string those lines opened."""
+    lines = ['     notes = """', *_removed(HINT), " x = 1"]
+    assert not is_moved_cli_code(NEW, [_added(HINT), _source(*lines)])
 
 
 def test_a_slice_of_a_bigger_removed_statement_is_not_a_move() -> None:
