@@ -28,6 +28,18 @@ def _insert_session(
     )
 
 
+def _coverage_plan(conn: sqlite3.Connection, **filters: str | None) -> list[str]:
+    """Query plan of the statement that ``lineage.coverage()`` itself sends."""
+    sent: list[str] = []
+    conn.set_trace_callback(sent.append)
+    try:
+        lineage.coverage(conn, None, False, **filters)
+    finally:
+        conn.set_trace_callback(None)
+    (statement,) = sent
+    return [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {statement}")]
+
+
 def test_coverage_uses_covering_index_and_matches_unindexed_counts() -> None:
     conn = sqlite3.connect(":memory:")
     conn.executescript(session_index._SCHEMA)
@@ -60,28 +72,16 @@ def test_coverage_uses_covering_index_and_matches_unindexed_counts() -> None:
         (("work", "eval"), True, None, "2026-12-31"),
     ]
 
-    # Verify query plans use the covering index (and seek on recency_at when since is set).
-    plan_all = [
-        row[3]
-        for row in conn.execute(
-            "EXPLAIN QUERY PLAN SELECT kind, parent_reason IS 'subagent', count(*)"
-            " FROM sessions GROUP BY 1, 2 ORDER BY 1, 2"
-        )
-    ]
+    plan_all = _coverage_plan(conn)
     assert any("COVERING INDEX sessions_by_coverage" in step for step in plan_all), plan_all
 
-    plan_since = [
-        row[3]
-        for row in conn.execute(
-            "EXPLAIN QUERY PLAN SELECT kind, parent_reason IS 'subagent', count(*)"
-            " FROM sessions WHERE recency_at >= :since GROUP BY 1, 2 ORDER BY 1, 2",
-            {"since": "2027-01-01"},
-        )
-    ]
-    assert any(
-        "SEARCH sessions USING COVERING INDEX sessions_by_coverage (recency_at>?)" in step
-        for step in plan_since
-    ), plan_since
+    # With a start date, the index is searched from that date on, not read in full.
+    for harness in (None, "gptme"):
+        plan_since = _coverage_plan(conn, harness=harness, since="2027-01-01")
+        assert any(
+            "COVERING INDEX sessions_by_coverage" in step and "recency_at>?" in step
+            for step in plan_since
+        ), plan_since
 
     indexed = [
         lineage.coverage(conn, kinds, subagents, harness=harness, since=since)
