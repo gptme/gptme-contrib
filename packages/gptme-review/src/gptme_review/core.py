@@ -8118,8 +8118,6 @@ def fanout_llm_review(
         )
         for i, (pass_idx, name, instruction) in enumerate(jobs)
     ]
-    for t in threads:
-        t.start()
     # Every job gets its own full budget, and since they all start together
     # that budget is one uniform deadline rather than a per-thread `join` in a
     # loop (which handed later threads a larger, order-dependent allowance and
@@ -8136,6 +8134,10 @@ def fanout_llm_review(
             wave_deadline,
             time.monotonic() + deadline.remaining("fan-out wave"),
         )
+    # Start only after the deadline check: a check that fails once the jobs run
+    # throws away answers they have already returned.
+    for t in threads:
+        t.start()
     for t in threads:
         t.join(max(0.0, wave_deadline - time.monotonic()))
     for idx in range(len(jobs)):

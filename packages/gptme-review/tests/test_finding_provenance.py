@@ -7,6 +7,7 @@ stubbed out so a test run writes nothing.
 """
 
 import json
+import threading
 from typing import Any
 
 from gptme_review import core
@@ -319,6 +320,17 @@ def test_until_dry_keeps_the_first_wave_when_time_runs_out_between_waves(monkeyp
     def answer(_payload):
         now[0] = 100.0  # the answer arrives, and then the budget is gone
         return _response([_finding()])
+
+    # Let each job finish before the main thread goes on. That order is possible
+    # in any run, and a check after the start would then lose the first wave.
+    start = threading.Thread.start
+
+    def start_and_finish(thread):
+        start(thread)
+        if thread.name.startswith("review-"):
+            thread.join(30)
+
+    monkeypatch.setattr(threading.Thread, "start", start_and_finish)
 
     kept, usage = _fanout(
         monkeypatch,
