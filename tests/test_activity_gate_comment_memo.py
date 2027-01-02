@@ -396,3 +396,42 @@ printf 'body=%s label=%s\\n' "$body" "$label"
     )
     line = out.stdout.strip()
     assert line in {"body=PA label=UA", "body=PB label=UB"}, line
+
+
+def test_lock_timeout_does_not_publish_a_new_pair(tmp_path):
+    """A writer that cannot take the lock leaves the previous pair in place."""
+    cache_sh = GATE.parent / "activity-gate-comments-cache.sh"
+    cache_dir = tmp_path / "gh-cache"
+    script = f"""set -euo pipefail
+source "{cache_sh}"
+GH_CACHE_DIR="{cache_dir}"
+_activity_gate_cache_write comments o/r 7 180 'OLD' 'U-old'
+cache_file="{cache_dir}/comments-o__r-7.json"
+ready="{tmp_path}/held"
+flock -x "$cache_file.lock" bash -c 'echo held > "{tmp_path}/held"; sleep 2' &
+holder=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -f "$ready" ] && break
+    sleep 0.05
+done
+[ -f "$ready" ]
+GH_CACHE_LOCK_TIMEOUT=0
+_activity_gate_cache_write comments o/r 7 180 'NEW' 'U-new' || true
+kill "$holder" 2>/dev/null || true
+wait "$holder" 2>/dev/null || true
+GH_CACHE_LOCK_TIMEOUT=30
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-old'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-OLD
+fi
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-new'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-NEW
+fi
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    assert out.stdout.splitlines() == ["OLD", "MISS-NEW"]

@@ -24,6 +24,7 @@ if args[:2] == ["issue", "list"]:
         "number": 7,
         "title": payload.get("title", "Please help"),
         "updatedAt": payload.get("updatedAt"),
+        "comments": payload.get("comments", 0),
     }]))
 elif args[:2] in (["pr", "list"], ["run", "list"]):
     print("[]")
@@ -184,3 +185,58 @@ def test_assigned_issue_blank_updated_at_keeps_backslash_title(tmp_path):
     assert items[0]["number"] == 7
     assert items[0]["title"] == title
     assert items[0]["type"] == "assigned_issue"
+
+
+def test_same_second_reply_is_not_hidden_by_updated_at(tmp_path):
+    """updatedAt is one-second precision. A new comment in that second bumps the count."""
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text(FAKE_GH)
+    fake_gh.chmod(0o755)
+    payload = tmp_path / "issue.json"
+    calls = tmp_path / "comments-calls"
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "ISSUE_PAYLOAD": str(payload),
+        "COMMENTS_CALLS": str(calls),
+        "GH_CACHE_DIR": str(tmp_path / "cache"),
+        "GH_CACHE_TTL_ISSUE": "600",
+        "GH_CACHE_TTL_COMMENTS": "180",
+        "ACTIVITY_GATE_BYPASS_COMMENTS_CACHE": "0",
+    }
+    stamp = "2026-12-30T08:00:00Z"
+
+    def scan(actor: str, comments: int) -> list[dict]:
+        payload.write_text(
+            json.dumps(
+                {
+                    "actor": actor,
+                    "updatedAt": stamp,
+                    "comments": comments,
+                }
+            )
+        )
+        result = subprocess.run(
+            [
+                str(GATE),
+                "--author",
+                "test-author",
+                "--repo",
+                "o/r",
+                "--state-dir",
+                str(tmp_path / "state"),
+                "--format",
+                "jsonl",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    assert scan("test-author", 1) == []
+    second = scan("maintainer", 2)
+    assert [item["type"] for item in second] == ["assigned_issue"]
+    assert len(calls.read_text().splitlines()) == 2

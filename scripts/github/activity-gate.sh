@@ -60,8 +60,9 @@
 #   immediately). This self-heals dropped sessions: a watermark would mark the
 #   issue handled the moment it emitted, so one missed session silenced it
 #   forever. Re-nag cooldown (1h) prevents flooding. Each run refreshes the
-#   assigned-issue list so updatedAt is current, and reuses a comment body
-#   only while that updatedAt still matches.
+#   assigned-issue list so updatedAt and the comment count are current, and
+#   reuses a comment body only while that pair still matches. GitHub timestamps
+#   are one-second precision, so a reply in the same second only moves the count.
 #
 #   Greptile score sweep: Proactively finds PRs with low Greptile scores (< 5/5)
 #   that need code fixes. Greptile updates comments in-place, so updatedAt never
@@ -1219,17 +1220,17 @@ check_ci_failures() {
 # Check for assigned issues with new activity (state-tracked like PRs).
 # The issue list used to sit in GH_CACHE_TTL_ISSUE (default 600s), which is
 # longer than the comments TTL. Last-actor decisions key the comments cache on
-# updatedAt, so that timestamp has to be from this run: a reply that lands
-# while the list still shows the old value must not validate the old snapshot.
-# Comment bodies stay cached while updatedAt matches, so this is one list call
-# per repo per run, not one comments fetch per issue. GH_CACHE_TTL_ISSUE does
-# not apply here.
+# updatedAt plus the comment count, so both have to be from this run: a reply
+# that lands while the list still shows the old pair must not validate the old
+# snapshot. Comment bodies stay cached while that pair matches, so this is one
+# list call per repo per run, not one comments fetch per issue.
+# GH_CACHE_TTL_ISSUE does not apply here.
 check_assigned_issues() {
     local repo=$1
     local issues
     issues=$(gh_cache_get_or_fetch "issue-${repo}" 0 \
         "gh issue list --repo '$repo' --assignee '$AUTHOR' --state open \
-            --json number,title,updatedAt 2>/dev/null" \
+            --json number,title,updatedAt,comments 2>/dev/null" \
         "[]")
     [ "$issues" = "[]" ] || [ -z "$issues" ] && return 0
 
@@ -1241,10 +1242,16 @@ check_assigned_issues() {
     cooldown_seconds=3600
 
     # NUL fields, not @tsv. @tsv escapes backslashes, and bash read merges a
-    # blank updatedAt into the title.
-    while IFS= read -r -d '' issue_number && IFS= read -r -d '' updated_at && IFS= read -r -d '' issue_title; do
-        local state_file last_actor
+    # blank updatedAt into the title. Comment count is part of the key because
+    # updatedAt has one-second precision: a reply in that same second does not
+    # change it, but it does change the count.
+    while IFS= read -r -d '' issue_number && IFS= read -r -d '' updated_at && IFS= read -r -d '' comment_count && IFS= read -r -d '' issue_title; do
+        local state_file last_actor activity_key
         state_file="$STATE_DIR/${repo//\//-}-issue-${issue_number}.state"
+        activity_key="$updated_at"
+        if [ -n "$updated_at" ] && [ "$updated_at" != "null" ]; then
+            activity_key="${updated_at}#${comment_count:-0}"
+        fi
 
         # Resolution is keyed on the LAST ACTOR, not a timestamp watermark. An
         # assigned issue is "handled" only once AUTHOR is the last commenter.
@@ -1255,7 +1262,7 @@ check_assigned_issues() {
         # Validate persistent comments cache by updatedAt when available; fall
         # back to live bypass only when updatedAt is missing.
         if [ -n "$updated_at" ] && [ "$updated_at" != "null" ]; then
-            last_actor=$(fetch_issue_comments_json "$repo" "$issue_number" "$updated_at" \
+            last_actor=$(fetch_issue_comments_json "$repo" "$issue_number" "$activity_key" \
                 | jq -r 'last.user.login // empty' 2>/dev/null || true)
         else
             last_actor=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$issue_number" \
@@ -1267,7 +1274,7 @@ check_assigned_issues() {
         if [ "$last_actor" = "$AUTHOR" ]; then
             # Loop closed — record current activity so a future non-AUTHOR comment
             # re-triggers, and suppress emitting.
-            echo "${updated_at}|${now}" > "$state_file"
+            echo "${activity_key}|${now}" > "$state_file"
             continue
         fi
 
@@ -1276,14 +1283,14 @@ check_assigned_issues() {
         if [ -f "$state_file" ]; then
             local last_updated last_emit
             IFS='|' read -r last_updated last_emit < "$state_file"
-            if [ "$updated_at" = "$last_updated" ]; then
+            if [ "$activity_key" = "$last_updated" ]; then
                 local elapsed=$(( now - ${last_emit:-0} ))
                 [ "$elapsed" -lt "$cooldown_seconds" ] && continue
             fi
         fi
         emit_item "assigned_issue" "$repo" "$issue_number" "$issue_title" "awaiting your reply (last: $last_actor)"
-        echo "${updated_at}|${now}" > "$state_file"
-    done < <(printf '%s\n' "$issues" | jq -j '.[] | (.number | tostring), "\u0000", (.updatedAt // ""), "\u0000", (.title // ""), "\u0000"')
+        echo "${activity_key}|${now}" > "$state_file"
+    done < <(printf '%s\n' "$issues" | jq -j '.[] | (.number | tostring), "\u0000", (.updatedAt // ""), "\u0000", ((.comments // 0) | tostring), "\u0000", (.title // ""), "\u0000"')
 }
 
 # GitHub's branch-only Actions run index can lag days behind live runs.

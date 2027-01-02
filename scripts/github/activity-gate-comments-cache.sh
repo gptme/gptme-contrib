@@ -19,7 +19,9 @@ _activity_gate_cache_locked() {
     shift
     if command -v flock >/dev/null 2>&1; then
         {
-            flock -w "${GH_CACHE_LOCK_TIMEOUT:-30}" -x 200 2>/dev/null || true
+            # A timed-out lock must not publish or read the pair. The two
+            # renames are only safe while this process holds it.
+            flock -w "${GH_CACHE_LOCK_TIMEOUT:-30}" -x 200 2>/dev/null || return 1
             "$@"
         } 200>"$lock_file"
     else
@@ -108,7 +110,8 @@ _activity_gate_cache_write() {
         rm -f "$temp_file" "$temp_meta"
         return 0
     fi
-    _activity_gate_cache_locked "${cache_file}.lock" \
-        _activity_gate_cache_publish_unlocked "$cache_file" "$temp_file" "$temp_meta" \
-        || true
+    if ! _activity_gate_cache_locked "${cache_file}.lock" \
+        _activity_gate_cache_publish_unlocked "$cache_file" "$temp_file" "$temp_meta"; then
+        rm -f "$temp_file" "$temp_meta"
+    fi
 }
