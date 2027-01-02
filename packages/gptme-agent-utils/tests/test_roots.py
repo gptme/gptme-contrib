@@ -10,6 +10,13 @@ import pytest
 from gptme_agent_utils.roots import find_repo_root
 
 
+@pytest.fixture(autouse=True)
+def _no_inherited_git_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run from a hook, the tests' own ``git init`` would follow its GIT_DIR."""
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def test_find_repo_root_returns_path_with_git(tmp_path: Path) -> None:
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     result = find_repo_root(tmp_path)
