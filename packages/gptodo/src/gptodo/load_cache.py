@@ -46,6 +46,7 @@ MAX_CACHE_AGE = 30 * 24 * 3600
 MAX_TMP_AGE = 24 * 3600
 
 SYSTEM_ZONE_FILE = Path("/etc/localtime")
+ZONE_DIR = Path(os.environ.get("TZDIR") or "/usr/share/zoneinfo")
 
 
 def cache_path_for(tasks_dir: Path, recursive: bool) -> Path | None:
@@ -99,24 +100,26 @@ def tz_identity() -> str | None:
 
     UTC and Europe/London share a winter offset and disagree in summer, so a
     cache built in one must not be read in the other. CPython cannot name the
-    system zone (London in January is just ``GMT``), so without ``TZ`` the zone
-    file itself is hashed. ``None`` means the rules are unknown: don't cache.
+    system zone (London in January is just ``GMT``), so the zone file itself is
+    hashed. A named zone is hashed too: a tzdata upgrade can change its rules.
+    ``None`` means the rules are unknown: don't cache.
     """
     configured = os.environ.get("TZ")
     if configured is None:
         zone_file = SYSTEM_ZONE_FILE
     else:
         # TZ=:/etc/localtime is common, and names a file whose content can change.
-        zone_file = Path(configured.removeprefix(":"))
-        if not zone_file.is_absolute():
-            return f"TZ={configured}"
+        # A relative name is looked up in the zone database.
+        zone_file = ZONE_DIR / configured.removeprefix(":")
     try:
-        return f"file:{hashlib.sha256(zone_file.read_bytes()).hexdigest()}"
-    except FileNotFoundError:
-        # The C library uses UTC then, as in a container without tzdata.
-        return "no zone file"
+        rules = hashlib.sha256(zone_file.read_bytes()).hexdigest()
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        # No such zone: the text of TZ is the rule itself ("CET-1CEST", or empty
+        # for UTC), and without TZ the C library uses UTC.
+        rules = "no zone file"
     except OSError:
         return None
+    return f"TZ={configured} {rules}"
 
 
 @functools.lru_cache(maxsize=1)
@@ -191,10 +194,20 @@ def read_cache(cache_path: Path) -> CacheMap:
             and payload.get("tz") == zone
             and isinstance(payload.get("entries"), dict)
         ):
+            _mark_used(cache_path, stats.st_mtime)
             return cast(CacheMap, payload["entries"])
     except Exception:
         return {}
     return {}
+
+
+def _mark_used(cache_path: Path, mtime: float) -> None:
+    """Keep a cache that is only ever read from looking old to ``prune_cache``."""
+    if time.time() - mtime > MAX_TMP_AGE:
+        try:
+            os.utime(cache_path)
+        except OSError:
+            pass
 
 
 def content_identity(content: bytes, stats: os.stat_result) -> CacheIdentity:
@@ -281,7 +294,7 @@ def write_cache(cache_path: Path, entries: CacheMap) -> None:
 def prune_cache(keep: Path) -> None:
     """Drop old cache files when a directory gets its first one.
 
-    Keeps the ``MAX_CACHE_FILES`` most recently written files of the last
+    Keeps the ``MAX_CACHE_FILES`` most recently used files of the last
     ``MAX_CACHE_AGE`` seconds, and ``keep`` itself. Removing a file another
     process still wants costs that process one parse, so no lock is needed.
     """

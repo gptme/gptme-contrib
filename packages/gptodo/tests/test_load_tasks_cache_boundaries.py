@@ -126,8 +126,39 @@ def test_tz_identity_reads_the_file_that_tz_names(tmp_path: Path, monkeypatch) -
     before = tz_identity()
     zone.write_bytes(b"rules B")
     assert tz_identity() != before
-    monkeypatch.setenv("TZ", "")  # Means UTC, unlike an unset TZ.
-    assert tz_identity() == "TZ="
+
+
+def test_tz_identity_follows_a_tzdata_upgrade(tmp_path: Path, monkeypatch) -> None:
+    """The name stays the same when a country drops daylight saving time."""
+    monkeypatch.setattr(load_cache, "ZONE_DIR", tmp_path)
+    (tmp_path / "Europe").mkdir()
+    zone = tmp_path / "Europe" / "London"
+    monkeypatch.setenv("TZ", "Europe/London")
+    zone.write_bytes(b"2026 rules")
+    before = tz_identity()
+    zone.write_bytes(b"2027 rules")
+    assert before != tz_identity()
+    # These name no file: the text is the rule. Empty means UTC.
+    seen = set()
+    for value in ("", "CET-1CEST", "EST5EDT,M3.2.0,M11.1.0/2"):
+        monkeypatch.setenv("TZ", value)
+        seen.add(tz_identity())
+    assert len(seen) == 3 and None not in seen
+
+
+@needs_cache
+def test_reading_a_cache_keeps_it_from_getting_old(tmp_path: Path, monkeypatch) -> None:
+    _enable_cache(monkeypatch, tmp_path)
+    tasks = _tasks_dir(tmp_path)
+    _write_task(tasks / "alpha.md")
+    load_tasks(tasks)
+    cache = cache_path_for(tasks, False)
+    assert cache is not None
+    old = time.time() - 40 * 24 * 3600
+    os.utime(cache, (old, old))
+    load_tasks(tasks)  # A hit: nothing is written.
+    load_tasks(tasks, recursive=True)  # Another cache file, so old ones go.
+    assert cache.exists()
 
 
 @needs_cache
@@ -136,7 +167,9 @@ def test_unknown_zone_is_not_cached(tmp_path: Path, monkeypatch) -> None:
     tasks = _tasks_dir(tmp_path)
     _write_task(tasks / "alpha.md")
     monkeypatch.delenv("TZ", raising=False)
-    monkeypatch.setattr(load_cache, "SYSTEM_ZONE_FILE", tmp_path)  # Reading a directory fails.
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)  # Unreadable, and not simply missing.
+    monkeypatch.setattr(load_cache, "SYSTEM_ZONE_FILE", loop)
     assert tz_identity() is None
     assert [t.state for t in load_tasks(tasks)] == ["todo"]
     cache = cache_path_for(tasks, False)

@@ -173,13 +173,15 @@ def test_load_tasks_incompatible_payload_reparses(
     assert calls == [True]
 
 
-def test_tz_identity_names_the_zone_not_the_current_offset(monkeypatch) -> None:
+def test_tz_identity_tells_named_zones_apart(monkeypatch) -> None:
     """UTC and Europe/London match in January and differ in July."""
     from gptodo.load_cache import tz_identity
 
+    seen = set()
     for zone in ("UTC", "Europe/London"):
         monkeypatch.setenv("TZ", zone)
-        assert tz_identity() == f"TZ={zone}"
+        seen.add(tz_identity())
+    assert len(seen) == 2 and None not in seen
 
 
 def test_load_tasks_cache_write_failure_still_returns_tasks(tmp_path: Path, monkeypatch) -> None:
