@@ -7,6 +7,7 @@ import random
 import sqlite3
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -27,6 +28,28 @@ REPO = Repo(
 @pytest.fixture
 def db() -> sqlite3.Connection:
     return connect(":memory:")
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch) -> None:
+    """A test that forgot to stand in for GitHub fails instead of asking it."""
+
+    def gh(*args: str) -> bytes:
+        raise AssertionError(f"gh api {args[0]} was called")
+
+    monkeypatch.setattr(github, "_gh", gh)
+
+
+def files(monkeypatch, tree: dict[tuple[str, str], str]) -> list[tuple[str, str]]:
+    """Stand in for the files at each commit; returns the reads in order."""
+    reads: list[tuple[str, str]] = []
+
+    def file_text(repo: str, path: str, commit: str) -> str | None:
+        reads.append((path, commit))
+        return tree.get((path, commit))
+
+    monkeypatch.setattr(github, "file_text", file_text)
+    return reads
 
 
 def ago(**delta: float) -> str:
@@ -663,6 +686,7 @@ def test_left_out_reads_the_pull_requests_own_run(
     add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
     add_failure(db, 2, "tests/test_a.py::x")
     monkeypatch.setattr(github, "run_test_times", lambda repo, run, patterns: junit)
+    files(monkeypatch, {("tests/test_a.py", "sha1"): "def x():\n    pass\n"})
     collect._read_left_out(db, REPO, ago(days=1))
     assert db.execute("SELECT left_out FROM failures").fetchone()[0] == expected
 
@@ -676,6 +700,139 @@ def test_other_test_runners_stay_unknown(db, monkeypatch) -> None:
     collect._read_left_out(db, REPO, ago(days=1))
     rows = db.execute("SELECT left_out FROM failures ORDER BY test").fetchall()
     assert [row[0] for row in rows] == [None, 0]
+
+
+def _newer_test(db, monkeypatch, event: str = "pull_request") -> None:
+    # The PR's green run tested sha1, which has test_old only.
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4, event=event)
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    add_failure(db, 2, "tests/test_jobs.py::test_new")
+    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_jobs::x": 1})
+    monkeypatch.setattr(
+        github,
+        "commit_at",
+        lambda repo, branch, when: "m1"
+        if (branch, when) == ("main", ago(hours=5))
+        else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("event", "tree", "expected"),
+    [
+        # gptme/gptme#7754: the test reached master after the green run started.
+        ("pull_request", {}, None),
+        # The test file itself is new since then.
+        ("pull_request", {("tests/test_jobs.py", "sha1"): "def x(): ..."}, None),
+        # The branch has it: the selection left it out.
+        ("pull_request", {("tests/test_jobs.py", "sha1"): "def test_new(): ..."}, 1),
+        ("push", {("tests/test_jobs.py", "sha1"): "async def test_new(x): ..."}, 1),
+        # Master had it when the run started, and GitHub tested the merge with it.
+        ("pull_request", {("tests/test_jobs.py", "m1"): "def test_new(): ..."}, 1),
+        # A push run tested the branch alone: master's test wasn't in it.
+        ("push", {("tests/test_jobs.py", "m1"): "def test_new(): ..."}, None),
+        # Named in a comment or a longer name only.
+        (
+            "pull_request",
+            {("tests/test_jobs.py", "m1"): "# test_new\ndef test_newer(): ..."},
+            None,
+        ),
+    ],
+)
+def test_a_test_newer_than_the_green_run_is_no_missed_fault(
+    db, monkeypatch, event, tree, expected
+) -> None:
+    _newer_test(db, monkeypatch, event)
+    reads = files(monkeypatch, tree)
+    collect._read_left_out(db, REPO, ago(days=1), "main")
+    assert db.execute("SELECT left_out FROM failures").fetchone()[0] == expected
+    assert reads[0] == ("tests/test_jobs.py", "sha1")
+    # Master is read only when the branch lacks the test and GitHub merged it in.
+    branch_has_it = "def test_new(" in tree.get(("tests/test_jobs.py", "sha1"), "")
+    looked_at_master = ("tests/test_jobs.py", "m1") in reads
+    assert looked_at_master == (event == "pull_request" and not branch_has_it)
+    measured = measure.missed_faults(db, REPO, set(), 100, ago(days=7))
+    assert measured is not None
+    assert (measured["prs"], measured["unknown"]) == (
+        ({4: ["tests/test_jobs.py::test_new"]}, 0) if expected else ({}, 1)
+    )
+
+
+def test_each_file_is_read_once_per_commit(db, monkeypatch) -> None:
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4, event="push")
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    add_run(db, 3, ago(hours=3), pr=4, conclusion="failure")
+    for run in (2, 3):
+        add_failure(db, run, "tests/test_a.py::TestA::test_x[1]")
+        add_failure(db, run, "tests/test_a.py::test_y")
+    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::z": 1})
+    text = "class TestA:\n    def test_x(self, n): ...\n"
+    reads = files(monkeypatch, {("tests/test_a.py", "sha1"): text})
+    collect._read_left_out(db, REPO, ago(days=1))
+    rows = db.execute("SELECT run, test, left_out FROM failures ORDER BY run, test")
+    assert [tuple(row) for row in rows] == [
+        (2, "tests/test_a.py::TestA::test_x[1]", 1),
+        (2, "tests/test_a.py::test_y", None),
+        (3, "tests/test_a.py::TestA::test_x[1]", 1),
+        (3, "tests/test_a.py::test_y", None),
+    ]
+    assert reads == [("tests/test_a.py", "sha1")]
+
+
+@pytest.mark.parametrize(
+    "path", ["../../../user.py", "tests/../../x.py", "/etc/x.py", "tests/a b.py"]
+)
+def test_a_test_path_from_a_log_is_not_requested_as_it_is(db, monkeypatch, path):
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4, event="push")
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    add_failure(db, 2, f"{path}::test_x")
+    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::z": 1})
+    reads = files(monkeypatch, {})
+    collect._read_left_out(db, REPO, ago(days=1))
+    assert db.execute("SELECT left_out FROM failures").fetchone()[0] is None
+    assert reads == []
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        ("gh: Not Found (HTTP 404)", None),
+        # The commit is gone: that says nothing about the file.
+        ("gh: No commit found for the ref sha1 (HTTP 404)", github.ApiError),
+        ("gh: Server Error (HTTP 502)", github.ApiError),
+        ("gh: API rate limit exceeded (HTTP 403)", github.QuotaError),
+    ],
+)
+def test_a_missing_file_is_told_from_a_missing_commit(monkeypatch, stderr, expected):
+    calls = []
+
+    def run(argv, **_):
+        calls.append(argv)
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=stderr.encode())
+
+    monkeypatch.undo()  # the real _gh, not the autouse stand-in
+    monkeypatch.setattr(github.subprocess, "run", run)
+    if expected is None:
+        assert github.file_text("o/r", "tests/test a.py", "sha1") is None
+    else:
+        with pytest.raises(expected):
+            github.file_text("o/r", "tests/test a.py", "sha1")
+    assert calls[0][2] == "repos/o/r/contents/tests/test%20a.py?ref=sha1"
+
+
+def test_a_failed_read_of_the_commit_leaves_the_failure_for_the_next_pass(
+    db, monkeypatch
+) -> None:
+    _newer_test(db, monkeypatch)
+
+    def gone(*_):
+        raise github.ApiError(
+            "gh api x: gh: No commit found for the ref sha1 (HTTP 404)"
+        )
+
+    monkeypatch.setattr(github, "file_text", gone)
+    collect._read_left_out(db, REPO, ago(days=1), "main")
+    assert db.execute("SELECT left_out FROM failures").fetchone()[0] is None
 
 
 @pytest.mark.parametrize("partial", [(), ("test.yml",)])
@@ -1066,6 +1223,7 @@ def test_a_failure_in_a_module_that_ran_other_tests_is_left_out(db, monkeypatch)
     for test in github.failed_tests("FAILED tests/test_a.py::test_full_only - boom"):
         add_failure(db, 2, test)
     monkeypatch.setattr(github, "run_test_times", lambda *_: github.junit_times(xml))
+    files(monkeypatch, {("tests/test_a.py", "sha1"): "def test_full_only(): ..."})
     collect._read_left_out(db, REPO, ago(days=1))
     assert db.execute("SELECT left_out FROM failures").fetchone()[0] == 1
 

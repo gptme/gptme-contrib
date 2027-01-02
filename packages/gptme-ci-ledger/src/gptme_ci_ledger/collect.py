@@ -7,6 +7,7 @@ that cost most. Failures that a guard needs are always read.
 
 from __future__ import annotations
 
+import functools
 import json
 import random
 import re
@@ -434,11 +435,27 @@ def test_key(test: str) -> str:
     return "::".join([module_of(test), *test.split("::")[1:]])
 
 
-def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
+#: A test file path from a log, which the pull request's code wrote.
+_TEST_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.(?:/|$))[\w./-]+\.py$")
+
+
+def _defines(text: str, test: str) -> bool:
+    """Whether the file has the test's function. Inherited or generated tests don't
+    show, and stay unknown."""
+    name = test.split("::")[-1].split("[")[0]
+    return bool(
+        re.search(rf"^\s*(?:async\s+)?def\s+{re.escape(name)}\s*\(", text, re.M)
+    )
+
+
+def _read_left_out(
+    db: sqlite3.Connection, repo: Repo, since: str, default_branch: str = "master"
+) -> None:
     """For each test that failed in the queue: had the pull request run it?
 
     Only pytest names in a log can be matched with those in a junit file. Failures of
-    other test runners stay unknown.
+    other test runners stay unknown. So does a test the run didn't have yet: it came
+    from master, or a pull request ahead in the queue, after the run started.
     """
     if not (repo.partial_on_pr and repo.junit_artifacts):
         return
@@ -452,39 +469,72 @@ def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
         (repo.name, since, *repo.partial_on_pr),
     ).fetchall()
 
-    def read(queue_run: sqlite3.Row) -> set[str] | None:
+    @functools.cache
+    def text(path: str, commit: str) -> str | None:
+        return github.file_text(repo.name, path, commit)
+
+    @functools.cache
+    def master_at(when: str) -> str | None:
+        return github.commit_at(repo.name, default_branch, when)
+
+    def existed(test: str, green: sqlite3.Row) -> bool:
+        """Whether the test was in the code that the green run tested."""
+        path = test.split("::")[0]
+        if not _TEST_PATH.match(path):
+            return False
+
+        def has(commit: str | None) -> bool:
+            found = text(path, commit) if commit else None
+            return found is not None and _defines(found, test)
+
+        if has(green["head_sha"]):
+            return True
+        # GitHub tests the branch merged into master as master was then.
+        return green["event"] == "pull_request" and has(master_at(green["created"]))
+
+    def read(queue_run: sqlite3.Row) -> dict[str, bool | None] | None:
         green = green_runs.get(queue_run["id"])
         if green is None:
             return None
-        times = github.run_test_times(repo.name, green, repo.junit_artifacts)
-        return {test_key(name) for name in times} or None
+        times = github.run_test_times(repo.name, green["id"], repo.junit_artifacts)
+        executed = {test_key(name) for name in times}
+        if not executed:
+            return None
+        return {
+            test: False
+            if test_key(test) in executed
+            # Not run, and not there yet either, says nothing about the selection.
+            else (True if existed(test, green) else None)
+            for test in tests[queue_run["id"]]
+        }
 
     green_runs = {}
+    tests = {}
     for row in failed:
         green = db.execute(
-            "SELECT id FROM runs WHERE repo = ? AND pr = ? AND workflow = ? "
+            "SELECT id, head_sha, event, created FROM runs "
+            "WHERE repo = ? AND pr = ? AND workflow = ? "
             "AND stage = 'pr' AND conclusion = 'success' AND created < ? "
             "ORDER BY created DESC LIMIT 1",
             (repo.name, row["pr"], row["workflow"], row["created"]),
         ).fetchone()
         if green:
-            green_runs[row["id"]] = green["id"]
-    for row, executed in _each(failed, read):
-        if executed is None:
+            green_runs[row["id"]] = green
+        tests[row["id"]] = [
+            failure["test"]
+            for failure in db.execute(
+                "SELECT DISTINCT test FROM failures WHERE repo = ? AND run = ? "
+                "AND test LIKE '%.py::%'",
+                (repo.name, row["id"]),
+            )
+        ]
+    for row, found in _each(failed, read):
+        if found is None:
             continue
-        for failure in db.execute(
-            "SELECT DISTINCT test FROM failures WHERE repo = ? AND run = ? "
-            "AND test LIKE '%.py::%'",
-            (repo.name, row["id"]),
-        ).fetchall():
+        for test, left_out in found.items():
             db.execute(
                 "UPDATE failures SET left_out = ? WHERE repo = ? AND run = ? AND test = ?",
-                (
-                    test_key(failure["test"]) not in executed,
-                    repo.name,
-                    row["id"],
-                    failure["test"],
-                ),
+                (left_out, repo.name, row["id"], test),
             )
 
 
@@ -606,7 +656,7 @@ def collect(
     db.commit()
     # Artifacts live a day in some repositories.
     recent = github.iso(now - timedelta(days=1))
-    _read_left_out(db, repo, recent)
+    _read_left_out(db, repo, recent, default_branch)
     db.commit()  # don't hold the write lock while reading the next part
     _read_test_times(db, repo, recent, most=20)
     db.commit()
