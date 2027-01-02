@@ -1834,8 +1834,9 @@ def test_reading_a_run_keeps_how_its_jobs_ended(db, monkeypatch) -> None:
     assert [tuple(r) for r in row] == [(1, 0, 0, 1)]
 
 
-def test_an_artifact_of_many_large_reports_is_refused(monkeypatch, capsys):
-    """Each report is under the limit; together they would unpack to far more."""
+@pytest.mark.parametrize("artifacts", [1, 2])
+def test_a_run_of_many_large_reports_is_refused(monkeypatch, capsys, artifacts):
+    """Each report is under the limit; the two together are not, in one artifact or two."""
     import io
     import zipfile
 
@@ -1853,14 +1854,15 @@ def test_an_artifact_of_many_large_reports_is_refused(monkeypatch, capsys):
     def gh(url, *args):
         if "artifacts?per_page=100" in url:
             run = int(url.split("/runs/")[1].split("/")[0])
+            ids = [10, 11][:artifacts] if run == 1 else [20]
             return json.dumps(
-                [{"id": run, "name": "junit-py", "expired": False}]
+                [{"id": i, "name": f"junit-{i}", "expired": False} for i in ids]
             ).encode()
-        return zipped(2 if url.endswith("/1/zip") else 1)
+        return zipped(1 if url.endswith("/20/zip") else 2 // artifacts)
 
     monkeypatch.setattr(github, "_gh", gh)
     read = collect._each(
         [1, 2], lambda run: github.run_test_times("o/r", run, ("junit-*",))
     )
     assert list(read) == [(2, {"tests.test_a::x": 1.0})]
-    assert "junit-py of run 1 can't be read" in capsys.readouterr().err
+    assert f"junit-{9 + artifacts} of run 1 can't be read" in capsys.readouterr().err
