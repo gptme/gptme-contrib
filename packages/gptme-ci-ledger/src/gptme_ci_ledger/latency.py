@@ -52,11 +52,15 @@ def _pushes(
     ):
         forced[row["pr"], row["detail"]].append(row["at"])
     successes: dict[int, list[str]] = defaultdict(list)
+    failures: dict[int, list[str]] = defaultdict(list)
+    failed_in = ", ".join("?" * len(FAILED))
     for row in db.execute(
-        "SELECT run, completed FROM attempts WHERE repo = ? AND conclusion = 'success'",
-        (repo.name,),
+        "SELECT run, conclusion, completed FROM attempts WHERE repo = ? "
+        f"AND (conclusion = 'success' OR conclusion IN ({failed_in}))",
+        (repo.name, *FAILED),
     ):
-        successes[row["run"]].append(row["completed"])
+        own = successes if row["conclusion"] == "success" else failures
+        own[row["run"]].append(row["completed"])
     found: dict[tuple[int, str, int], dict[str, Any]] = {}
     for row in db.execute(
         "SELECT id, workflow, stage, pr, head_sha, status, conclusion, attempt, created, "
@@ -76,9 +80,12 @@ def _pushes(
         if row["workflow"] in repo.required:
             run = dict(row)
             run["successes"] = list(successes[row["id"]])
+            run["failed_at"] = list(failures[row["id"]])
             # Older ledgers may have a result without an attempts row.
             if row["status"] == "completed" and row["conclusion"] == "success":
                 run["successes"].append(row["completed"])
+            elif row["status"] == "completed" and row["conclusion"] in FAILED:
+                run["failed_at"].append(row["completed"])
             push["runs"].append(run)
     marked = {
         row["number"]: [at for at, draft in json.loads(row["drafts"]) if not draft]
@@ -108,13 +115,24 @@ def _pushes(
 
 
 def _green_at(repo: Repo, push: dict[str, Any]) -> str | None:
-    """When the last of the required workflows passed on this commit."""
-    passed: dict[str, str] = {}
-    for run in push["runs"]:
-        if run["successes"]:
-            name, completed = run["workflow"], min(run["successes"])
-            passed[name] = min(passed.get(name, completed), completed)
-    return max(passed.values()) if set(passed) >= set(repo.required) else None
+    """When every required workflow was first passing at the same time.
+
+    A workflow that passed and then failed on a rerun is failing until it passes
+    again, so an earlier pass doesn't count. A green reached before a later
+    rerun failed still stands.
+    """
+    results: list[tuple[str, bool, str]] = sorted(
+        (at, ok, run["workflow"])
+        for run in push["runs"]
+        for ok, times in ((False, run["failed_at"]), (True, run["successes"]))
+        for at in times
+    )
+    passing: dict[str, bool] = {}
+    for at, ok, workflow in results:
+        passing[workflow] = ok
+        if ok and all(passing.get(name) for name in repo.required):
+            return at
+    return None
 
 
 def _end(push: dict[str, Any]) -> str:

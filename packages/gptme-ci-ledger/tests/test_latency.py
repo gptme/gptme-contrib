@@ -373,6 +373,28 @@ def test_first_green_survives_a_running_or_failed_rerun(repo, rerun_end, conclus
     assert report["push_to_green"]["p50"] == 10
 
 
+def test_a_workflow_failing_on_rerun_is_not_green_until_it_passes_again(repo):
+    repo.pr()
+    lint = repo.run("a", 0, 1, workflow="lint.yml")
+    repo.run("a", 2, 5, "failure", workflow="lint.yml", id=lint, attempt=2)
+    repo.run("a", 0, 10)  # the other required workflow passes while lint fails
+    report = repo.report()
+    assert report["push_to_green"]["count"] == 0
+    assert ends(report) == {"failed": 1}
+    repo.run("a", 12, 20, workflow="lint.yml", id=lint, attempt=3)
+    report = repo.report()
+    assert ends(report) == {"green": 1}
+    assert report["push_to_green"]["p50"] == 20
+
+
+def test_a_rerun_failing_after_both_passed_keeps_the_first_green(repo):
+    repo.pr()
+    lint = repo.run("a", 0, 1, workflow="lint.yml")
+    repo.run("a", 0, 10)
+    repo.run("a", 12, 15, "failure", workflow="lint.yml", id=lint, attempt=2)
+    assert repo.report()["push_to_green"]["p50"] == 10
+
+
 @pytest.mark.parametrize("same_run", [False, True])
 def test_success_before_failure_is_not_recovery(repo, same_run):
     repo.pr()
