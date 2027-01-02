@@ -332,6 +332,7 @@ def test_until_dry_keeps_the_first_wave_when_time_runs_out_between_waves(monkeyp
     assert len(kept) == 1
     assert usage["until_dry_stopped"] == "error"
     assert usage["until_dry_new_groups"] == [1]
+    assert len(usage["until_dry_reasoning_efforts"]) == 1  # wave 2 never started
 
 
 def test_until_dry_does_not_sum_distinct_independence_keys(monkeypatch):

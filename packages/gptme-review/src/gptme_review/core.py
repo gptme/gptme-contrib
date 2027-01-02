@@ -7827,7 +7827,6 @@ def _fanout_until_dry(
 
     reasoning_efforts: list[str | None] = []
     for wave_idx in range(cap):
-        lifecycle.stage("until_dry", wave=wave_idx + 1)
         extra = build_already_found_context(accumulated)
         if extra and base_note:
             wave_note = base_note + "\n\n" + extra
@@ -7838,10 +7837,11 @@ def _fanout_until_dry(
             if wave_idx > 0 and until_dry_later_reasoning_effort is not None
             else reasoning_effort
         )
-        reasoning_efforts.append(wave_reasoning_effort)
         try:
             if deadline is not None:
                 deadline.remaining(f"until-dry wave {wave_idx + 1}")
+            lifecycle.stage("until_dry", wave=wave_idx + 1)
+            reasoning_efforts.append(wave_reasoning_effort)
             kept, usage = fanout_llm_review(
                 **wave_kwargs,
                 note=wave_note,
