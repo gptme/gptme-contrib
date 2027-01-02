@@ -46,7 +46,8 @@ MAX_CACHE_AGE = 30 * 24 * 3600
 MAX_TMP_AGE = 24 * 3600
 
 # tz_identity looks for clock changes from 1970 to 2100, one week at a time. No
-# zone has gone back to its old offset within a week.
+# tzdata zone has gone back to its old offset within a week; a hand-written TZ
+# rule can, so the text of such a rule is hashed as well.
 ZONE_STEP = 7 * 24 * 3600
 ZONE_END = 4102444800
 
@@ -113,7 +114,11 @@ def tz_identity() -> str | None:
         return time.localtime(when).tm_gmtoff
 
     try:
-        rules = [offset(0)]
+        # A rule written out in TZ ("GMT0BST,M3.5.0/1,M3.5.0/3") can hold summer
+        # time for two hours, which no weekly sample lands in. Its text is the
+        # rule itself. A zone name has no comma and is told apart by its offsets.
+        tz = os.environ.get("TZ", "")
+        rules: list[Any] = [tz if "," in tz else "", offset(0)]
         for end in range(ZONE_STEP, ZONE_END, ZONE_STEP):
             changed = offset(end)
             if changed == rules[-1]:
@@ -293,8 +298,8 @@ def write_cache(cache_path: Path, entries: CacheMap, zone: str | None) -> None:
 def prune_cache(keep: Path) -> None:
     """Drop old cache files when a directory gets its first one.
 
-    Keeps the ``MAX_CACHE_FILES`` most recently used files of the last
-    ``MAX_CACHE_AGE`` seconds, and ``keep`` itself. Removing a file another
+    Keeps ``keep`` and the most recently used other files of the last
+    ``MAX_CACHE_AGE`` seconds, ``MAX_CACHE_FILES`` files in all. Removing a file another
     process still wants costs that process one parse, so no lock is needed.
     """
     now = time.time()

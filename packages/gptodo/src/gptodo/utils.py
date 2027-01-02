@@ -1570,8 +1570,10 @@ def load_tasks(
         single_file is None and hasattr(os, "getuid") and not os.environ.get("GPTODO_NO_CACHE")
     )
     cache_path = cache_path_for(tasks_dir, recursive) if use_cache else None
-    use_cache = cache_path is not None
     cache_zone = tz_identity() if cache_path is not None else None
+    if cache_zone is None:
+        cache_path = None  # Nothing could be read or written: skip hashing the files too.
+    use_cache = cache_path is not None
     cache_entries = read_cache(cache_path, cache_zone) if cache_path is not None else {}
     new_cache_entries: CacheMap = {}
     cache_dirty = False

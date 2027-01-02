@@ -293,6 +293,8 @@ def test_tz_identity_tells_rules_apart(set_zone) -> None:
         "GMT0BST,M3.5.0/1,M10.4.0",
         "GMT0BST,M3.5.0/1,M10.5.0",
         "GMT0BST,M3.5.0/1,M10.5.0/3",
+        # Summer time for two hours: no weekly sample lands in it.
+        "GMT0BST,M3.5.0/1,M3.5.0/3",
     ):
         set_zone(zone)
         seen[zone] = tz_identity()
