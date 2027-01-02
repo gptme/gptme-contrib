@@ -104,7 +104,16 @@ class ImportedDefinitions:
         @functools.cache
         def files_for(module: str, importer: Path) -> list[Symbol]:
             tail = module.rpartition(".")[2]
-            return matches(python_files.get(tail, []), module, importer)
+            found = matches(python_files.get(tail, []), module, importer)
+
+            # Select the module before looking for a definition in it. A deeper
+            # suffix match must not hide a re-export in the actual package.
+            def depth(file: Symbol) -> int:
+                path = Path(file.file)
+                return len(path.parts) - (path.stem == "__init__")
+
+            best = min(map(depth, found), default=0)
+            return [file for file in found if depth(file) == best]
 
         self._files_for = files_for
 
@@ -126,12 +135,17 @@ class ImportedDefinitions:
         """
         if candidates is None:
             candidates = self._defs_by_name.get(name, [])
-        found = self._matches(candidates, module, importer)
+        hubs = self._files_for(module, importer) if _is_python(importer) else []
+        if hubs:
+            module_files = {hub.file for hub in hubs}
+            found = [c for c in candidates if c.file in module_files]
+        else:
+            found = self._matches(candidates, module, importer)
         # An import names a top-level symbol; a method is the last resort.
         top_level = [c for c in found if c.parent_class is None]
         if top_level or not _is_python(importer):
             return top_level or found
-        for hub in self._files_for(module, importer):
+        for hub in hubs:
             if (hub.file, name) in seen:
                 continue
             # Named imports first; ``import *`` leaves out private names.
