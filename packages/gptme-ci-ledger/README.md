@@ -124,6 +124,11 @@ for the 7 days before under `previous_week`:
   commit), `passed_unchanged` (it passed on the same commit, so a flaky test or the
   infrastructure) and `unknown`. The first is the best sign of a failure worth acting on,
   not proof: a flaky test can also pass after an unrelated push.
+- An observed failure remains in `ends.failed` while a retry is pending or skipped,
+  unless the push reached green. The failure and outcome use the same timestamp;
+  a failed job before a replacement push counts even if its run finished later.
+- Recovery means the first later success of the failed workflow: a late success of
+  the old commit does not override an earlier success on a replacement push.
 - Failed jobs time a failure only when that same workflow attempt failed. A failed
   job in a successful attempt (for example with `continue-on-error`) is not a
   workflow failure. Without jobs for a known failed attempt, its run end is used.

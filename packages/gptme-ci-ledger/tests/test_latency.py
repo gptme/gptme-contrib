@@ -249,7 +249,8 @@ def test_only_missing_finished_attempts_are_lost(repo, status, attempt, recorded
         repo.run("a", 0, number * 5, conclusion="failure", attempt=number, id=run)
     repo.run("a", 0, None, attempt=attempt, id=run, status=status)
     report = repo.report()
-    assert ends(report) == {"running": 1}
+    # A recorded failure remains an observed outcome while its retry is pending.
+    assert ends(report) == {"failed" if recorded else "running": 1}
     assert report["lost_attempts"] == lost
 
 
@@ -414,6 +415,39 @@ def test_readiness_does_not_apply_to_a_superseded_draft(repo):
     report = repo.report()
     assert report["ready_to_green"]["count"] == 1
     assert report["ready_to_green"]["p50"] == 0
+
+
+def test_a_skipped_retry_keeps_the_recorded_failure(repo):
+    repo.pr()
+    run = repo.run("a", 0, 12, "failure")
+    repo.run("a", 0, 30, "skipped", id=run, attempt=2)
+    report = repo.report()
+    assert ends(report) == {"failed": 1}
+    assert report["push_to_failure"]["unknown"]["p50"] == 12
+    assert report["lost_attempts"] == 0
+
+
+def test_a_failed_job_before_replacement_ends_the_wait(repo):
+    repo.pr()
+    run = repo.run("a", 0, 12, "failure")
+    collect.store_jobs(repo.db, "o/r", run, [failed_job(1, 7)])
+    repo.green("b", 10, 30)
+    report = repo.report()
+    assert ends(report) == {"failed": 1, "green": 1}
+    assert report["push_to_failure"]["fixed_by_push"]["p50"] == 7
+
+
+@pytest.mark.parametrize(
+    ("retry_at", "expected"), [(25, "passed_unchanged"), (50, "fixed_by_push")]
+)
+def test_the_first_recovery_decides_how_a_failure_was_fixed(repo, retry_at, expected):
+    repo.pr()
+    run = repo.run("a", 0, 12, "failure")
+    repo.green("b", 20, 30)
+    repo.run("a", 0, retry_at, id=run, attempt=2)
+    failure = repo.report()["push_to_failure"]
+    assert failure[expected]["count"] == 1
+    assert sum(result["count"] for result in failure.values()) == 1
 
 
 def test_a_job_listed_again_by_a_partial_rerun_waited_once(repo) -> None:

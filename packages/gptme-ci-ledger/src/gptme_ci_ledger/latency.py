@@ -73,9 +73,7 @@ def _pushes(
         )
         if row["stage"] == "pr" and push["ready"] is None:
             push["ready"] = row["created"]
-        if row["workflow"] in repo.required and (
-            row["conclusion"] != "skipped" or successes[row["id"]]
-        ):
+        if row["workflow"] in repo.required:
             run = dict(row)
             run["successes"] = list(successes[row["id"]])
             # Older ledgers may have a result without an attempts row.
@@ -124,12 +122,9 @@ def _end(push: dict[str, Any]) -> str:
     green, later = push["green"], push["next"]
     if green and (later is None or green <= later):
         return "green"
-    last = {run["workflow"]: run for run in push["runs"]}.values()
-    if any(
-        run["conclusion"] in FAILED and (later is None or run["completed"] <= later)
-        for run in last
-    ):
+    if push["failure"]:
         return "failed"
+    last = {run["workflow"]: run for run in push["runs"]}.values()
     if later:
         ready = push["ready"] and push["ready"] <= later
         return "superseded" if ready else "superseded_draft"
@@ -184,19 +179,18 @@ def _failures(
             if first and (push["next"] is None or first[0] <= push["next"]):
                 at, workflow = first
 
-                def passed(push: dict[str, Any]) -> bool:
-                    return any(
-                        run["workflow"] == workflow
-                        and any(completed >= at for completed in run["successes"])
-                        for run in push["runs"]
-                    )
-
-                if passed(push):
-                    kind = "passed_unchanged"
-                elif any(passed(later) for later in pushes[i + 1 :]):
-                    kind = "fixed_by_push"
-                else:
-                    kind = "unknown"
+                recoveries = [
+                    (completed, offset)
+                    for offset, later in enumerate(pushes[i:])
+                    for run in later["runs"]
+                    if run["workflow"] == workflow
+                    for completed in run["successes"]
+                    if completed >= at
+                ]
+                recovered = min(recoveries, default=None)
+                kind = "unknown"
+                if recovered:
+                    kind = "passed_unchanged" if recovered[1] == 0 else "fixed_by_push"
                 push["failure"] = {"at": at, "kind": kind}
 
 
@@ -316,11 +310,11 @@ def latency(db: sqlite3.Connection, repo: Repo, now: datetime) -> dict[str, Any]
     if not repo.required:
         return None
     pulls = _pushes(db, repo, now)
+    _failures(db, repo.name, pulls)
     for pushes in pulls.values():
         for push in pushes:
             push["green"] = _green_at(repo, push)
             push["end"] = _end(push)
-    _failures(db, repo.name, pulls)
     return {
         **_period(db, repo, pulls, iso(now - WEEK), iso(now)),
         "previous_week": _period(db, repo, pulls, iso(now - 2 * WEEK), iso(now - WEEK)),
