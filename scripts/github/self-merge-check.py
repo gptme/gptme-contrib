@@ -177,6 +177,7 @@ if TYPE_CHECKING:
     from gptme_review.greptile_blocking import count_open_blocking_threads
     from gptme_review.internal_modules import new_modules_are_internal
     from gptme_review.logins import login_matches as _login_matches
+    from gptme_review.moved_code import is_moved_cli_code
     from gptme_review.policy import (  # noqa: F401
         blocking_shortfall,
         non_blocking_finding_fps,
@@ -200,6 +201,7 @@ else:
     new_modules_are_internal = _load_review_module(
         "internal_modules"
     ).new_modules_are_internal
+    is_moved_cli_code = _load_review_module("moved_code").is_moved_cli_code
     _release_notes = _load_review_module("release_notes_exemption")
     verbatim_release_notes = _release_notes.verbatim_release_notes
 
@@ -3137,7 +3139,11 @@ def gptme_core_route_to_erik_reasons(
         path = str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
         status = entry.get("status", "")
 
-        if status == "added" and path.startswith("gptme/cli/"):
+        if (
+            status == "added"
+            and path.startswith("gptme/cli/")
+            and not is_moved_cli_code(path, file_shapes)
+        ):
             new_cli_files.add(path)
         # A test that builds a throwaway Click command to exercise the real
         # ``--tools`` option type is not new CLI surface. Only product code
