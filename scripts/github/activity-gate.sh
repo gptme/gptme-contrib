@@ -59,8 +59,9 @@
 #   report" rule above (first sight with someone else holding the ball emits
 #   immediately). This self-heals dropped sessions: a watermark would mark the
 #   issue handled the moment it emitted, so one missed session silenced it
-#   forever. Re-nag cooldown (1h) prevents flooding. Costs 1 REST call per open
-#   assigned issue to read the last commenter.
+#   forever. Re-nag cooldown (1h) prevents flooding. Each run refreshes the
+#   assigned-issue list so updatedAt is current, and reuses a comment body
+#   only while that updatedAt still matches.
 #
 #   Greptile score sweep: Proactively finds PRs with low Greptile scores (< 5/5)
 #   that need code fixes. Greptile updates comments in-place, so updatedAt never
@@ -938,7 +939,9 @@ check_pr_updates() {
     local prs=$2
     [ "$prs" = "[]" ] || [ -z "$prs" ] && return 0
 
-    printf '%s\n' "$prs" | jq -r '.[] | "\(.number)\t\(.updatedAt // "")\t\(tojson)"' | while IFS=$'\t' read -r pr_number updated_at pr_data; do
+    # NUL fields, not tabs. A blank updatedAt must not swallow the PR JSON:
+    # bash read merges consecutive IFS-tab delimiters.
+    while IFS= read -r -d '' pr_number && IFS= read -r -d '' updated_at && IFS= read -r -d '' pr_data; do
         local state_file
         state_file="$STATE_DIR/${repo//\//-}-pr-${pr_number}.state"
 
@@ -990,7 +993,7 @@ check_pr_updates() {
             # First time seeing this PR — seed state, don't report
             echo "$updated_at" > "$state_file"
         fi
-    done
+    done < <(printf '%s\n' "$prs" | jq -j '.[] | (.number | tostring), "\u0000", (.updatedAt // ""), "\u0000", tojson, "\u0000"')
 }
 
 # Check for CI failures on open PRs (state-tracked — only triggers on CI state change)
@@ -1214,12 +1217,17 @@ check_ci_failures() {
 }
 
 # Check for assigned issues with new activity (state-tracked like PRs).
-# Cached at GH_CACHE_TTL_ISSUE (default 300s); assigned-issue updates aren't
-# 2-min-urgent — the gate's state-tracking still fires when cache refreshes.
+# The issue list used to sit in GH_CACHE_TTL_ISSUE (default 600s), which is
+# longer than the comments TTL. Last-actor decisions key the comments cache on
+# updatedAt, so that timestamp has to be from this run: a reply that lands
+# while the list still shows the old value must not validate the old snapshot.
+# Comment bodies stay cached while updatedAt matches, so this is one list call
+# per repo per run, not one comments fetch per issue. GH_CACHE_TTL_ISSUE does
+# not apply here.
 check_assigned_issues() {
     local repo=$1
     local issues
-    issues=$(gh_cache_get_or_fetch "issue-${repo}" "$GH_CACHE_TTL_ISSUE" \
+    issues=$(gh_cache_get_or_fetch "issue-${repo}" 0 \
         "gh issue list --repo '$repo' --assignee '$AUTHOR' --state open \
             --json number,title,updatedAt 2>/dev/null" \
         "[]")
@@ -1232,7 +1240,9 @@ check_assigned_issues() {
     now=$(date +%s)
     cooldown_seconds=3600
 
-    printf '%s\n' "$issues" | jq -r '.[] | [(.number | tostring), (.updatedAt // ""), ((.title // "") | gsub("[\t\r\n]"; " "))] | @tsv' | while IFS=$'\t' read -r issue_number updated_at issue_title; do
+    # NUL fields, not @tsv. @tsv escapes backslashes, and bash read merges a
+    # blank updatedAt into the title.
+    while IFS= read -r -d '' issue_number && IFS= read -r -d '' updated_at && IFS= read -r -d '' issue_title; do
         local state_file last_actor
         state_file="$STATE_DIR/${repo//\//-}-issue-${issue_number}.state"
 
@@ -1273,7 +1283,7 @@ check_assigned_issues() {
         fi
         emit_item "assigned_issue" "$repo" "$issue_number" "$issue_title" "awaiting your reply (last: $last_actor)"
         echo "${updated_at}|${now}" > "$state_file"
-    done
+    done < <(printf '%s\n' "$issues" | jq -j '.[] | (.number | tostring), "\u0000", (.updatedAt // ""), "\u0000", (.title // ""), "\u0000"')
 }
 
 # GitHub's branch-only Actions run index can lag days behind live runs.
@@ -1615,7 +1625,7 @@ check_greptile_scores() {
     local cooldown_seconds=3600  # 1 hour
     local fetch_cache_ttl=3600   # 60 min (= cooldown) — skip API call if score is cached for current HEAD SHA
 
-    printf '%s\n' "$prs" | jq -r '.[] | [(.number | tostring), (.headRefOid // "unknown"), ((.title // "") | gsub("[\t\r\n]"; " "))] | @tsv' | while IFS=$'\t' read -r pr_number head_sha pr_title; do
+    while IFS= read -r -d '' pr_number && IFS= read -r -d '' head_sha && IFS= read -r -d '' pr_title; do
         [ -z "$head_sha" ] && head_sha="unknown"
         local state_file="$STATE_DIR/${repo_safe}-pr-${pr_number}-greptile.state"
         local now
@@ -1841,7 +1851,7 @@ check_greptile_scores() {
         fi
         echo "${greptile_score}:${fetched_at}:${head_sha}:${ai_verdict}::${greptile_reviewed_sha}" > "$state_file"
         emit_item "$item_type" "$repo" "$pr_number" "$pr_title" "$detail" "$item_source" "$item_severity"
-    done
+    done < <(printf '%s\n' "$prs" | jq -j '.[] | (.number | tostring), "\u0000", (.headRefOid // "unknown"), "\u0000", (.title // ""), "\u0000"')
 }
 
 # Surface own-PR Greptile review results that are invisible to the notification path.
@@ -2510,10 +2520,10 @@ check_merge_ready() {
 
     # Filter to PRs with CLEAN merge state and MERGEABLE status
     echo "$prs" | jq -c '.[] | select(.mergeStateStatus == "CLEAN" and .mergeable == "MERGEABLE")' | while read -r pr_data; do
-        local pr_number pr_title head_sha
-        IFS=$'\t' read -r pr_number head_sha pr_title < <(
-            printf '%s\n' "$pr_data" | jq -r '[.number, (.headRefOid // "unknown"), ((.title // "") | gsub("[\t\r\n]"; " "))] | @tsv'
-        )
+        local pr_number="" pr_title="" head_sha=""
+        { IFS= read -r -d '' pr_number && IFS= read -r -d '' head_sha && IFS= read -r -d '' pr_title; } < <(
+            printf '%s\n' "$pr_data" | jq -j '(.number | tostring), "\u0000", (.headRefOid // "unknown"), "\u0000", (.title // ""), "\u0000"'
+        ) || true
         [ -z "$head_sha" ] && head_sha="unknown"
 
         # App checks such as Greptile's have no workflow run and are not CI evidence.

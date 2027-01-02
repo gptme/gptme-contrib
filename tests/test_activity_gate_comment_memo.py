@@ -314,3 +314,85 @@ def test_updated_at_sidecar_file_is_private(tmp_path):
     meta_file = tmp_path / "gh-cache" / "comments-o__r-7.json.updated_at"
     assert meta_file.read_text().strip() == "2027-01-02T07:00:00Z"
     assert meta_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_sidecar_temp_failure_does_not_relabel_the_new_payload(tmp_path):
+    """If the sidecar temp cannot be created, the previous updatedAt must not label the new body."""
+    cache_sh = GATE.parent / "activity-gate-comments-cache.sh"
+    cache_dir = tmp_path / "gh-cache"
+    script = f"""set -euo pipefail
+source "{cache_sh}"
+GH_CACHE_DIR="{cache_dir}"
+_activity_gate_cache_write comments o/r 7 180 'OLD' 'U-old'
+mktemp() {{
+    case "$1" in
+        *.updated_at.*) return 1 ;;
+    esac
+    command mktemp "$@"
+}}
+_activity_gate_cache_write comments o/r 7 180 'NEW' 'U-new'
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-old'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-OLD
+fi
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-new'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-NEW
+fi
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    lines = out.stdout.splitlines()
+    assert lines[0] != "NEW"
+    assert lines[1] != "OLD"
+    if lines[0] != "MISS-OLD":
+        assert lines[0] == "OLD"
+    if lines[1] != "MISS-NEW":
+        assert lines[1] == "NEW"
+
+
+def test_overlapping_cache_writes_keep_payload_with_its_updated_at(tmp_path):
+    """Two writers must not leave one payload labelled with the other's updatedAt."""
+    cache_sh = GATE.parent / "activity-gate-comments-cache.sh"
+    cache_dir = tmp_path / "gh-cache"
+    script = f"""set -euo pipefail
+source "{cache_sh}"
+GH_CACHE_DIR="{cache_dir}"
+GH_CACHE_LOCK_TIMEOUT=5
+cache_file="{cache_dir}/comments-o__r-7.json"
+order="{tmp_path}/order"
+: > "$order"
+mv() {{
+    local dest=$2
+    if [ "$dest" = "$cache_file" ]; then
+        command mv "$1" "$2"
+        echo "$BASHPID" >> "$order"
+        sleep 0.2
+        return
+    fi
+    if [ "$dest" = "${{cache_file}}.updated_at" ]; then
+        local first
+        first=$(head -n 1 "$order" 2>/dev/null || true)
+        if [ -n "$first" ] && [ "$BASHPID" = "$first" ]; then
+            sleep 0.3
+        fi
+        command mv "$1" "$2"
+        return
+    fi
+    command mv "$@"
+}}
+_activity_gate_cache_write comments o/r 7 180 'PA' 'UA' &
+_activity_gate_cache_write comments o/r 7 180 'PB' 'UB' &
+wait
+body=$(cat "$cache_file")
+label=$(cat "${{cache_file}}.updated_at")
+printf 'body=%s label=%s\\n' "$body" "$label"
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    line = out.stdout.strip()
+    assert line in {"body=PA label=UA", "body=PB label=UB"}, line

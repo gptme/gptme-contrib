@@ -20,7 +20,11 @@ from pathlib import Path
 args = sys.argv[1:]
 payload = json.loads(Path(os.environ["ISSUE_PAYLOAD"]).read_text())
 if args[:2] == ["issue", "list"]:
-    print(json.dumps([{"number": 7, "title": "Please help", "updatedAt": payload["updatedAt"]}]))
+    print(json.dumps([{
+        "number": 7,
+        "title": payload.get("title", "Please help"),
+        "updatedAt": payload.get("updatedAt"),
+    }]))
 elif args[:2] in (["pr", "list"], ["run", "list"]):
     print("[]")
 elif args[0] == "api" and "comments" in args[1]:
@@ -83,3 +87,100 @@ def test_assigned_issue_reply_closes_loop_before_comments_ttl(tmp_path, comments
     third = scan("maintainer", "2026-12-30T08:03:00Z")
     assert [item["type"] for item in third] == ["assigned_issue"]
     assert len(calls.read_text().splitlines()) == 3
+
+
+def test_stale_issue_list_ttl_does_not_hide_a_new_reply(tmp_path):
+    """A reply that lands while the 600s issue list would still say U0 is visible.
+
+    The list cache outlives the comments TTL. Last-actor decisions used to
+    bypass that cache; keying comments on a stale list updatedAt hides the reply.
+    """
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text(FAKE_GH)
+    fake_gh.chmod(0o755)
+    payload = tmp_path / "issue.json"
+    calls = tmp_path / "comments-calls"
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "ISSUE_PAYLOAD": str(payload),
+        "COMMENTS_CALLS": str(calls),
+        "GH_CACHE_DIR": str(tmp_path / "cache"),
+        "GH_CACHE_TTL_ISSUE": "600",
+        "GH_CACHE_TTL_COMMENTS": "180",
+        "ACTIVITY_GATE_BYPASS_COMMENTS_CACHE": "0",
+    }
+
+    def scan(actor: str, updated_at: str) -> list[dict]:
+        payload.write_text(json.dumps({"actor": actor, "updatedAt": updated_at}))
+        result = subprocess.run(
+            [
+                str(GATE),
+                "--author",
+                "test-author",
+                "--repo",
+                "o/r",
+                "--state-dir",
+                str(tmp_path / "state"),
+                "--format",
+                "jsonl",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    assert scan("test-author", "2026-12-30T08:00:00Z") == []
+    second = scan("maintainer", "2026-12-30T08:01:00Z")
+    assert [item["type"] for item in second] == ["assigned_issue"]
+    assert len(calls.read_text().splitlines()) == 2
+
+
+def test_assigned_issue_blank_updated_at_keeps_backslash_title(tmp_path):
+    """A missing updatedAt must not swallow the title, and @tsv must not double backslashes."""
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text(FAKE_GH)
+    fake_gh.chmod(0o755)
+    payload = tmp_path / "issue.json"
+    calls = tmp_path / "comments-calls"
+    calls.touch()
+    title = r"Fix C:\path"
+    payload.write_text(
+        json.dumps({"actor": "maintainer", "updatedAt": None, "title": title})
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "ISSUE_PAYLOAD": str(payload),
+        "COMMENTS_CALLS": str(calls),
+        "GH_CACHE_DIR": str(tmp_path / "cache"),
+        "GH_CACHE_TTL_ISSUE": "0",
+        "GH_CACHE_TTL_COMMENTS": "180",
+        "ACTIVITY_GATE_BYPASS_COMMENTS_CACHE": "0",
+    }
+    result = subprocess.run(
+        [
+            str(GATE),
+            "--author",
+            "test-author",
+            "--repo",
+            "o/r",
+            "--state-dir",
+            str(tmp_path / "state"),
+            "--format",
+            "jsonl",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    items = [json.loads(line) for line in result.stdout.splitlines()]
+    assert len(items) == 1
+    assert items[0]["number"] == 7
+    assert items[0]["title"] == title
+    assert items[0]["type"] == "assigned_issue"
