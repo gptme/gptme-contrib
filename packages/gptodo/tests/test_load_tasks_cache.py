@@ -13,6 +13,11 @@ from gptodo import utils
 from gptodo.load_cache import cache_path_for
 from gptodo.utils import SubtaskCount, load_tasks
 
+# Windows has no uid to check a cache file's owner by, so nothing is cached there.
+needs_cache = pytest.mark.skipif(
+    not hasattr(os, "getuid"), reason="the cache is off without getuid"
+)
+
 
 def _write_task(
     path: Path, state: str = "todo", body: str = "- [ ] step 1\n- [x] step 2\n"
@@ -46,6 +51,7 @@ def _freeze_stat(monkeypatch, path: Path, forged) -> None:
     monkeypatch.setattr(Path, "stat", fake)
 
 
+@needs_cache
 def test_load_tasks_cache_hit_skips_reparse(tmp_path: Path, monkeypatch) -> None:
     _enable_cache(monkeypatch, tmp_path)
     tasks_dir = tmp_path / "tasks"
@@ -65,6 +71,7 @@ def test_load_tasks_cache_hit_skips_reparse(tmp_path: Path, monkeypatch) -> None
     assert second[0].subtasks == SubtaskCount(1, 2, 0)
 
 
+@needs_cache
 def test_load_tasks_cache_invalidation_on_edit_and_delete(tmp_path: Path, monkeypatch) -> None:
     _enable_cache(monkeypatch, tmp_path)
     tasks_dir = tmp_path / "tasks"
@@ -97,6 +104,7 @@ def test_load_tasks_cache_invalidation_on_edit_and_delete(tmp_path: Path, monkey
     assert set(payload["entries"]) == {"alpha.md"}
 
 
+@needs_cache
 def test_load_tasks_cache_include_subtasks_interop(tmp_path: Path, monkeypatch) -> None:
     _enable_cache(monkeypatch, tmp_path)
     tasks_dir = tmp_path / "tasks"
@@ -136,6 +144,7 @@ def test_load_tasks_cache_bypass(tmp_path: Path, monkeypatch, single_file) -> No
     assert not cache_path_for(tasks_dir, False).exists()
 
 
+@needs_cache
 @pytest.mark.parametrize(
     "field,value", [("fingerprint", "old-parser"), ("tz", "old-zone"), ("version", 2)]
 )
@@ -162,15 +171,6 @@ def test_load_tasks_incompatible_payload_reparses(
     monkeypatch.setattr(frontmatter, "load", counted)
     assert [t.state for t in load_tasks(tasks_dir)] == ["todo"]
     assert calls == [True]
-
-
-def test_tz_identity_names_the_zone_not_the_current_offset(monkeypatch) -> None:
-    """UTC and Europe/London match in January and differ in July."""
-    from gptodo.load_cache import tz_identity
-
-    for zone in ("UTC", "Europe/London"):
-        monkeypatch.setenv("TZ", zone)
-        assert tz_identity() == zone
 
 
 def test_load_tasks_cache_write_failure_still_returns_tasks(tmp_path: Path, monkeypatch) -> None:

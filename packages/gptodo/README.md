@@ -334,6 +334,7 @@ not migrated. The short-lived task-write locks are unchanged.
 | `GPTODO_EXPIRE_DAYS` | Default `--days` for `expire`. |
 | `GPTODO_ARCHIVE_DAYS` | Default `--older-than` for `archive`. |
 | `GPTODO_EXTRA_FRONTMATTER_FIELDS` | Extra allowed frontmatter fields, comma- or space-separated. |
+| `GPTODO_NO_CACHE=1` | Parse every task file again instead of using the parse cache. |
 | `HOOK_TASK_DONE` | Executable run when a task is marked `done`. |
 | `GITHUB_USERNAME` | Assignee boost for `generate-queue`. |
 | `LINEAR_API_KEY` | Required for `import --source linear`. |
@@ -341,6 +342,15 @@ not migrated. The short-lived task-write locks are unchanged.
 gptodo writes its runtime state under `state/` in the workspace: `issue-cache.json`,
 `agents/`, `sessions/` and `queue-generated.md`. Add the volatile parts to
 `.gitignore`.
+
+Parsed task files are cached in `$XDG_CACHE_HOME/gptodo` (default `~/.cache/gptodo`),
+one file per tasks directory. A changed task is always read again, and the files are safe to
+delete. Whenever it caches a directory for the first time, gptodo also removes cache files
+not used for 30 days and all but the 64 most recently used. It ignores a cache file that
+another user owns or can write to, but believes any file your own user wrote there, so keep
+the directory private to you. Windows has no ownership check, so nothing is cached there.
+A cache is only used by a process whose local time follows the same rules, so changing the
+timezone or its rules leads to one fresh parse.
 
 ## How it fits with gptme
 

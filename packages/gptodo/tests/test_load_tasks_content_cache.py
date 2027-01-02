@@ -5,9 +5,16 @@ from pathlib import Path
 from gptodo import utils
 from gptodo.utils import load_tasks
 
-from .test_load_tasks_cache import _enable_cache, _freeze_stat, _settle, _write_task
+from .test_load_tasks_cache import (
+    _enable_cache,
+    _freeze_stat,
+    _settle,
+    _write_task,
+    needs_cache,
+)
 
 
+@needs_cache
 def test_unchanged_stat_rewrite_after_a_proven_hit(tmp_path: Path, monkeypatch) -> None:
     """An SMB clock behind the observer can make an old stat appear settled."""
     _enable_cache(monkeypatch, tmp_path)
@@ -39,6 +46,7 @@ def test_unchanged_stat_rewrite_after_a_proven_hit(tmp_path: Path, monkeypatch) 
     assert parsed == []
 
 
+@needs_cache
 def test_parse_uses_the_hashed_snapshot_not_a_second_read(tmp_path: Path, monkeypatch) -> None:
     """A writer between the content read and YAML parse cannot poison the cache."""
     _enable_cache(monkeypatch, tmp_path)
@@ -60,6 +68,7 @@ def test_parse_uses_the_hashed_snapshot_not_a_second_read(tmp_path: Path, monkey
     assert load_tasks(tasks)[0].state == "done"
 
 
+@needs_cache
 def test_older_writer_cannot_restore_stale_tasks(tmp_path: Path, monkeypatch) -> None:
     """Last-writer-wins can evict a newer entry, but not validate stale content."""
     _enable_cache(monkeypatch, tmp_path)
@@ -71,13 +80,13 @@ def test_older_writer_cannot_restore_stale_tasks(tmp_path: Path, monkeypatch) ->
     original_stat = alpha.stat()
     real_write = utils.write_cache
 
-    def delayed_write(cache_path, entries):
+    def delayed_write(cache_path, entries, zone):
         # Process B commits newer metadata before process A's old snapshot.
         _write_task(alpha, state="done")
         _freeze_stat(monkeypatch, alpha, original_stat)
         monkeypatch.setattr(utils, "write_cache", real_write)
         assert load_tasks(tasks)[0].state == "done"
-        real_write(cache_path, entries)
+        real_write(cache_path, entries, zone)
 
     monkeypatch.setattr(utils, "write_cache", delayed_write)
     assert load_tasks(tasks)[0].state == "todo"
@@ -145,6 +154,7 @@ def test_bom_crlf_cached_and_uncached_match(tmp_path: Path, monkeypatch) -> None
     assert [asdict(t) for t in first] == [asdict(t) for t in hit] == [asdict(t) for t in uncached]
 
 
+@needs_cache
 def test_lost_cache_entries_recover_once_not_permanently(tmp_path: Path, monkeypatch) -> None:
     """A partial-view writer can cost a reparse, but cannot hide task files."""
     import pickle
