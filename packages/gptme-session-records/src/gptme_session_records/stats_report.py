@@ -23,6 +23,17 @@ def project_label(project: str) -> str:
     return _HOME_RE.sub("~", project.rstrip("/") or "/")
 
 
+def project_contains(project: str | None, text: str) -> bool:
+    """Whether a project's path contains ``text``, in any form a user has at hand.
+
+    That is the stored path, a label copied from a table (``~/app``, or cut as
+    ``…/app``), or ``~/app`` after the shell turned it into this machine's home.
+    """
+    if not project:
+        return False
+    return text in project or _HOME_RE.sub("~", text.lstrip("…")) in project_label(project)
+
+
 def summary_options(func):  # type: ignore[no-untyped-def,unused-ignore]
     """Decorator for commands that print breakdown tables."""
     for option in reversed(
@@ -50,7 +61,7 @@ def without_projects(
     records: list[SessionRecord], excluded: tuple[str, ...]
 ) -> tuple[list[SessionRecord], int]:
     """The records outside the excluded projects, and how many were left out."""
-    kept = [r for r in records if not any(text in (r.project or "") for text in excluded)]
+    kept = [r for r in records if not any(project_contains(r.project, t) for t in excluded)]
     return kept, len(records) - len(kept)
 
 

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 from gptme_sessions import SessionRecord, SessionStore
 from gptme_sessions.cli import cli
@@ -129,3 +130,36 @@ def test_exclude_project(tmp_path: Path):
         assert "No records match your filters." in out
         rc, out = _invoke(["runs", "--json", "--exclude-project", "replay"], tmp_path)
         assert json.loads(out)["total"] == 2
+
+
+def test_runs_says_when_the_exclusion_left_nothing(tmp_path: Path):
+    SessionStore(sessions_dir=tmp_path).append(SessionRecord(project="/home/erin/app"))
+    rc, out = _invoke(["runs", "--exclude-project", "home"], tmp_path)
+    assert rc == 0
+    assert "--exclude-project left out all 1" in out
+    assert "No runs found" not in out
+
+
+@pytest.mark.parametrize(
+    "text", ["~/evals", "/home/erin/evals", "/Users/other/evals", "vals/a", "…als/a/cwd"]
+)
+def test_projects_are_found_by_the_label_that_is_shown(tmp_path: Path, text: str):
+    """Copied from a table, or expanded by the shell on another machine."""
+    store = SessionStore(sessions_dir=tmp_path)
+    for project in ("/home/erin/evals/a/cwd", "/Users/erin/evals/a/cwd", "/home/erin/app"):
+        store.append(SessionRecord(project=project))
+    with patch("gptme_session_records.cli._discover_all", return_value=[]):
+        for option, total in (("--exclude-project", 1), ("--project", 2)):
+            rc, out = _invoke(["stats", "--json", option, text], tmp_path)
+            assert (rc, json.loads(out)["total"]) == (0, total)
+
+
+def test_query_stats_lists_every_group(tmp_path: Path, capsys):
+    """It has no --top, so it must not cut rows that nothing can bring back."""
+    store = SessionStore(sessions_dir=tmp_path)
+    for i in range(12):
+        store.append(SessionRecord(project=f"/home/erin/p{i:02d}"))
+    rc, out = _invoke(["query", "--stats"], tmp_path)
+    assert rc == 0
+    out += capsys.readouterr().out
+    assert all(f"~/p{i:02d}" in out for i in range(12))

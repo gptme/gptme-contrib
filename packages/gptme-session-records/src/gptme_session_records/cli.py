@@ -1066,7 +1066,7 @@ def query(
         if as_json:
             click.echo(json.dumps(s, indent=2))
         else:
-            format_stats(s)
+            format_stats(s, top=None)  # no --top here to get cut rows back
         return
     if sort_by == "subagents":
         records = sorted(records, key=_subagent_count, reverse=True)
@@ -1396,7 +1396,9 @@ def runs(
         # --since always acts as a filter (default: 14d). Only show discovery
         # fallback when the store itself is empty, not when the time window
         # simply has no runs.
-        if store.query():
+        if left_out:
+            click.echo(f"No runs left: --exclude-project left out all {left_out}.")
+        elif store.query():
             click.echo(f"No runs found in the last {_fmt_since(since_days or 14)}.")
         else:
             _show_discovery_fallback(since_days=math.ceil(since_days or 14))

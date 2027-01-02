@@ -23,6 +23,7 @@ from .record import ATTEMPT_KINDS, SessionRecord
 from .stats_report import (
     format_run_analytics as format_run_analytics,  # moved; still imported from here
     format_stats as format_stats,
+    project_contains,
     project_label,
 )
 
@@ -1039,7 +1040,7 @@ class SessionStore:
                 return False
             if outcome and r.outcome != outcome:
                 return False
-            if project and not (r.project and project in r.project):
+            if project and not project_contains(r.project, project):
                 return False
             if since_days is None:
                 return True
