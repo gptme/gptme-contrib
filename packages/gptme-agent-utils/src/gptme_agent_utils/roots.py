@@ -11,15 +11,22 @@ varied in error handling and whether they accepted a ``cwd`` argument.
   made it return the filesystem root).
 - ``cwd`` defaults to ``Path.cwd()`` when *None*, mirroring how ``git`` itself
   resolves the working directory.
+- An explicit ``cwd`` decides which repo is meant. In a linked worktree git
+  exports ``GIT_DIR`` to its hooks, and with that set ``git rev-parse`` calls
+  any ``cwd`` a repo root, even a subfolder or another repo.
 - Returns the *worktree* root, not the shared-state root.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
 __all__ = ["find_repo_root"]
+
+
+_REPO_ROUTING_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
 
 
 def find_repo_root(cwd: Path | None = None) -> Path:
@@ -35,10 +42,14 @@ def find_repo_root(cwd: Path | None = None) -> Path:
         RuntimeError: If ``cwd`` is not inside a git repository or git fails.
     """
     resolved = (cwd or Path.cwd()).resolve()
+    env = None
+    if cwd is not None:
+        env = {k: v for k, v in os.environ.items() if k not in _REPO_ROUTING_VARS}
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             cwd=resolved,
+            env=env,
             capture_output=True,
             text=True,
         )

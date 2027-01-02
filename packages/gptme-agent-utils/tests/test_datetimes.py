@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from gptme_agent_utils.datetimes import parse_datetime
 
@@ -141,3 +141,9 @@ def test_z_suffix_with_microseconds():
     assert result is not None
     assert result.tzinfo == UTC
     assert result.microsecond == 123456
+
+
+def test_plain_date_is_midnight():
+    # yaml.safe_load("wait: 2027-01-05") gives a date, not a string or datetime
+    assert parse_datetime(date(2027, 1, 5)) == datetime(2027, 1, 5, tzinfo=UTC)
+    assert parse_datetime(date(2027, 1, 5), assume_utc=False) == datetime(2027, 1, 5)

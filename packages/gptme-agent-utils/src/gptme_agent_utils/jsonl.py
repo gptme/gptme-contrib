@@ -12,6 +12,8 @@ the de-facto majority pattern, with explicit opt-ins for the strict callers:
 - Corrupt JSON lines and non-dict rows: governed by ``on_invalid`` —
   ``"skip"`` (silent, default), ``"warn"`` (``logging.warning`` per line),
   or ``"raise"`` (``ValueError`` with path and line number).
+- Bytes that aren't valid in ``encoding`` raise ``UnicodeDecodeError`` in every
+  mode. Readers rely on it to report a ledger as unreadable.
 - ``.gz`` paths are opened transparently with :mod:`gzip`.
 """
 

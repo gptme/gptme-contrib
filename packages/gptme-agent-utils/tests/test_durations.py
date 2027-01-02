@@ -49,3 +49,11 @@ def test_explicit_unit_wins_over_default_unit():
 def test_bad_default_unit():
     with pytest.raises(ValueError, match="default_unit must be one of"):
         parse_duration("30", default_unit="x")
+
+
+@pytest.mark.parametrize(
+    "text,unit", [("99999999999d", None), ("99999999999", "d"), ("9" * 400 + "s", None)]
+)
+def test_too_long_is_a_value_error(text, unit):
+    with pytest.raises(ValueError, match="too long"):
+        parse_duration(text, default_unit=unit)

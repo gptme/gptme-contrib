@@ -41,7 +41,8 @@ def parse_duration(value: str, *, default_unit: str | None = None) -> timedelta:
 
     Raises:
         ValueError: On empty input, unknown unit, trailing garbage, negative
-            values, or a bare integer without ``default_unit``.
+            values, a bare integer without ``default_unit``, or a duration
+            longer than ``timedelta`` can hold.
     """
     if default_unit is not None and default_unit not in _UNIT_SECONDS:
         raise ValueError(
@@ -53,9 +54,16 @@ def parse_duration(value: str, *, default_unit: str | None = None) -> timedelta:
     match = _DURATION_RE.fullmatch(text)
     if match is None:
         if default_unit is not None and text.isdigit():
-            return timedelta(seconds=int(text) * _UNIT_SECONDS[default_unit])
+            return _to_timedelta(value, int(text), default_unit)
         raise ValueError(
             f"invalid duration {value!r}: expected <integer><unit> with unit in s/m/h/d/w"
         )
     amount, unit = int(match.group(1)), match.group(2).lower()
-    return timedelta(seconds=amount * _UNIT_SECONDS[unit])
+    return _to_timedelta(value, amount, unit)
+
+
+def _to_timedelta(value: str, amount: int, unit: str) -> timedelta:
+    try:
+        return timedelta(seconds=amount * _UNIT_SECONDS[unit])
+    except OverflowError:
+        raise ValueError(f"duration {value!r} is too long") from None

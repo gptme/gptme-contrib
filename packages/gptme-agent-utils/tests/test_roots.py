@@ -10,6 +10,13 @@ import pytest
 from gptme_agent_utils.roots import find_repo_root
 
 
+@pytest.fixture(autouse=True)
+def _no_inherited_git_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run from a hook, the tests' own ``git init`` would follow its GIT_DIR."""
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def test_find_repo_root_returns_path_with_git(tmp_path: Path) -> None:
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     result = find_repo_root(tmp_path)
@@ -84,3 +91,20 @@ def test_find_repo_root_worktree_returns_worktree_root(tmp_path: Path) -> None:
     )
     # find_repo_root resolves to the *worktree* root, not the base
     assert find_repo_root(wt) == wt.resolve()
+
+
+def test_explicit_cwd_wins_over_an_inherited_git_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git exports GIT_DIR to hooks that run in a linked worktree."""
+    for name in ("hooked", "other"):
+        subprocess.run(["git", "init", str(tmp_path / name)], check=True)
+        (tmp_path / name / "scripts").mkdir()
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "hooked" / ".git"))
+
+    for name in ("hooked", "other"):
+        root = (tmp_path / name).resolve()
+        assert find_repo_root(root / "scripts") == root
+    (tmp_path / "plain").mkdir()
+    with pytest.raises(RuntimeError, match="git rev-parse"):
+        find_repo_root(tmp_path / "plain")
