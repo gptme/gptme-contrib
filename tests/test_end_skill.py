@@ -1016,3 +1016,18 @@ def test_without_proc_a_path_with_a_space_still_classifies(
     argv = check._proc_cmdline(4242)
     assert argv[:3] == ["/usr/bin/python3", f"{home}/gptme", "-n"]
     assert check._classify_cmdline(argv) == "gptme"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("05:07", timedelta(minutes=5, seconds=7)),
+        ("  01:02:03", timedelta(hours=1, minutes=2, seconds=3)),
+        ("3-04:05:06", timedelta(days=3, hours=4, minutes=5, seconds=6)),
+        ("", None),
+        ("x-01:02", None),
+        ("1:2:3:4", None),
+    ],
+)
+def test_ps_elapsed_time_parses(check, value, expected):
+    assert check._parse_etime(value) == expected

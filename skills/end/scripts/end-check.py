@@ -144,15 +144,24 @@ def _proc_tty(pid: int) -> bool | None:
     return tty not in ("?", "??", "-")
 
 
+def _parse_etime(value: str) -> timedelta | None:
+    """Parse `ps -o etime=`: [[dd-]hh:]mm:ss."""
+    days, _, clock = value.strip().rpartition("-")
+    parts = clock.split(":")
+    if not 2 <= len(parts) <= 3 or not all(x.isdigit() for x in parts):
+        return None
+    if days and not days.isdigit():
+        return None
+    h, m, sec = ([0] * (3 - len(parts))) + [int(x) for x in parts]
+    return timedelta(days=int(days or 0), hours=h, minutes=m, seconds=sec)
+
+
 def _ps_start_time(pid: int) -> datetime | None:
-    lstart = " ".join(_ps(pid, "lstart").split())
-    if not lstart:
+    """Now minus elapsed time: no wall-clock or time-zone reconstruction."""
+    elapsed = _parse_etime(_ps(pid, "etime"))
+    if elapsed is None:
         return None
-    try:
-        local = datetime.strptime(lstart, "%a %b %d %H:%M:%S %Y")
-    except ValueError:
-        return None
-    return local.astimezone(timezone.utc)
+    return datetime.now(timezone.utc) - elapsed
 
 
 def _proc_start_time(pid: int) -> datetime | None:
