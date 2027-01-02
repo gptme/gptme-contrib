@@ -9,9 +9,10 @@ same-length rewrite (``state: todo`` → ``state: done``) leaves mtime, size and
 ctime unchanged and an in-place write keeps the inode. Device and inode catch
 an atomic replace whose timestamps were copied.
 
-The payload stores a fingerprint of the gptodo version, ``TaskInfo`` fields
-and the parser functions. ``~/.cache`` outlives a package upgrade; without the
-fingerprint a validation fix would keep serving pickled results.
+The payload stores a fingerprint of the gptodo package source. ``~/.cache``
+outlives a package upgrade, and an editable install (the normal dev setup)
+leaves the version string unchanged, so only the source can say whether the
+code that fills a cached ``TaskInfo`` has moved.
 """
 
 from __future__ import annotations
@@ -49,45 +50,30 @@ def cache_path_for(tasks_dir: Path, recursive: bool) -> Path:
 def parser_fingerprint() -> str:
     """Identity of the code that fills a cached ``TaskInfo``.
 
-    A hand-bumped ``CACHE_VERSION`` is not enough: the cache survives an
-    upgrade, and a new ``default_factory`` field makes an old pickle raise
-    ``AttributeError`` on use.
+    Every module in the package is hashed, not a list of names. A cached entry
+    depends on ``validate_gate`` (``gate``), ``parse_wait`` and ``_as_list``
+    (``utils``), ``parse_waiting_for`` (``waiting``) and frontmatter parsing
+    (``frontmatter_compat``) as much as on ``count_subtasks``; a list of names
+    is exactly what goes stale when a field starts consulting a new helper. A
+    hand-bumped ``CACHE_VERSION`` is not enough either: the cache survives an
+    upgrade, and an editable install leaves the version string unchanged.
+
+    Hashing the whole package over-invalidates on an edit that cannot change a
+    ``TaskInfo`` (``cli.py``), which costs one cold parse. That is cheaper than
+    serving results from code that no longer exists. An unreadable source file
+    raises, so the caller treats the cache as stale rather than trusting it.
     """
-    import dataclasses
-    import importlib.metadata
-    import inspect
+    import gptodo
 
-    from gptodo import utils as utils_mod
-
+    package_dir = Path(gptodo.__file__).resolve().parent
     hasher = hashlib.sha256()
-    try:
-        version = importlib.metadata.version("gptodo")
-    except importlib.metadata.PackageNotFoundError:
-        version = "0"
-    hasher.update(version.encode())
-    hasher.update(b"\0")
-    for name in (
-        "TaskInfo",
-        "SubtaskCount",
-        "normalize_state",
-        "count_subtasks",
-        "validate_task_file",
-        "load_tasks",
-    ):
-        obj = getattr(utils_mod, name)
-        try:
-            blob = inspect.getsource(obj).encode()
-        except (OSError, TypeError):
-            code = getattr(obj, "__code__", None)
-            blob = code.co_code if code is not None else name.encode()
-        hasher.update(name.encode())
+    for path in sorted(package_dir.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        hasher.update(path.relative_to(package_dir).as_posix().encode())
         hasher.update(b"\0")
-        hasher.update(blob)
+        hasher.update(path.read_bytes())
         hasher.update(b"\0")
-    for field in dataclasses.fields(utils_mod.TaskInfo):
-        factory = field.default_factory is not dataclasses.MISSING
-        hasher.update(field.name.encode())
-        hasher.update(b"\x01" if factory else b"\x00")
     return hasher.hexdigest()[:32]
 
 
@@ -119,12 +105,27 @@ def stamp() -> int:
 
 
 def read_cache(cache_path: Path) -> CacheMap:
-    """Return entries, or ``{}`` when missing, stale, or not ours."""
+    """Return entries, or ``{}`` when missing, stale, or not ours.
+
+    The pickled bytes come from the fd that was ownership-checked, never from a
+    fresh path lookup: ``stat`` then ``read_bytes`` is a TOCTOU window in which
+    another user can swap in their own pickle, which ``pickle.loads`` would run.
+    """
     try:
-        st = cache_path.stat()
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        fd = os.open(cache_path, os.O_RDONLY)
+    except OSError:
+        return {}
+    try:
+        if hasattr(os, "getuid") and os.fstat(fd).st_uid != os.getuid():
             return {}
-        payload = pickle.loads(cache_path.read_bytes())
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read()
+    except OSError:
+        return {}
+    finally:
+        os.close(fd)
+    try:
+        payload = pickle.loads(data)
         if (
             isinstance(payload, dict)
             and payload.get("version") == CACHE_VERSION

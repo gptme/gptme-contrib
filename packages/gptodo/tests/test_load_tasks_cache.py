@@ -431,3 +431,69 @@ def test_load_tasks_cache_write_failure_still_returns_tasks(tmp_path: Path, monk
     tasks = load_tasks(tasks_dir)
     assert [t.state for t in tasks] == ["todo"]
     assert list((tmp_path / "cache").rglob(".load-tasks-*.tmp")) == []
+
+
+def test_load_tasks_new_ctime_same_coarse_stat_rereads(tmp_path: Path, monkeypatch) -> None:
+    """A rewrite that keeps inode, size and mtime still re-parses.
+
+    Only ``st_ctime_ns`` moves. Real files cannot produce that reliably — this
+    filesystem advances ``ctime`` in whole ticks, so a rewrite and its ``utime``
+    can land in the same one — so the new ctime is forged. The bytes are
+    identical, so the miss cannot be seen in the returned tasks: count the
+    parses instead.
+    """
+    _enable_cache(monkeypatch, tmp_path)
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    alpha = tasks_dir / "alpha.md"
+    _write_task(alpha, state="todo")
+    _settle(alpha)
+    assert load_tasks(tasks_dir)[0].state == "todo"
+
+    real = alpha.stat()
+    _freeze_stat(
+        monkeypatch,
+        alpha,
+        _stat_like(real, st_ctime_ns=real.st_ctime_ns + 1_000_000),
+    )
+
+    import gptodo.utils as utils_mod
+
+    calls = {"n": 0}
+    real_get = utils_mod._get_frontmatter
+
+    class _Counting:
+        @staticmethod
+        def load(path: Path):
+            calls["n"] += 1
+            return real_get().load(path)
+
+    monkeypatch.setattr(utils_mod, "_get_frontmatter", lambda: _Counting)
+    assert load_tasks(tasks_dir)[0].state == "todo"
+    assert calls["n"] == 1
+
+
+def test_parser_fingerprint_covers_modules_outside_utils(tmp_path: Path, monkeypatch) -> None:
+    """A change in any package module invalidates, not only a named handful.
+
+    The fingerprint used to hash source pulled from a list of ``utils`` names,
+    so editing ``gate.validate_gate`` — which fills a cached ``TaskInfo`` field
+    — kept serving entries parsed by the old rule.
+    """
+    import gptodo
+    from gptodo import load_cache
+
+    pkg = tmp_path / "fakepkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "utils.py").write_text("def count_subtasks():\n    return 0\n")
+    (pkg / "gate.py").write_text("def validate_gate():\n    return []\n")
+    monkeypatch.setattr(gptodo, "__file__", str(pkg / "__init__.py"))
+    try:
+        load_cache.parser_fingerprint.cache_clear()
+        before = load_cache.parser_fingerprint()
+        (pkg / "gate.py").write_text("def validate_gate():\n    return ['needs: erik']\n")
+        load_cache.parser_fingerprint.cache_clear()
+        assert load_cache.parser_fingerprint() != before
+    finally:
+        load_cache.parser_fingerprint.cache_clear()
