@@ -270,3 +270,47 @@ def test_persistent_cache_harness_ignores_host_cache_settings(tmp_path, monkeypa
         include_reviews=True,
     )
     assert reads == 2
+
+
+def test_updated_at_validated_comments_cache_hits_when_unchanged(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        f'PARALLEL_TMPDIR="{tmp_path}/r1"; mkdir -p "$PARALLEL_TMPDIR";'
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z";'
+        f'PARALLEL_TMPDIR="{tmp_path}/r2"; mkdir -p "$PARALLEL_TMPDIR";'
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z"',
+    )
+    assert reads == 1
+    assert len(lines) == 2 and lines[0] == lines[1]
+
+
+def test_updated_at_change_invalidates_comments_cache_within_ttl(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z";'
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:01:00Z";'
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:01:00Z"',
+    )
+    assert reads == 2
+    assert lines[0] != lines[1]
+    assert lines[1] == lines[2]
+
+
+def test_unvalidated_cache_entry_does_not_satisfy_updated_at_read(tmp_path):
+    lines, reads = _run_with_cache(
+        tmp_path,
+        "fetch_issue_comments_json o/r 7;"
+        'fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z"',
+    )
+    assert reads == 2
+    assert lines[0] != lines[1]
+
+
+def test_updated_at_sidecar_file_is_private(tmp_path):
+    _run_with_cache(
+        tmp_path,
+        'umask 022; fetch_issue_comments_json o/r 7 "2027-01-02T07:00:00Z"',
+    )
+    meta_file = tmp_path / "gh-cache" / "comments-o__r-7.json.updated_at"
+    assert meta_file.read_text().strip() == "2027-01-02T07:00:00Z"
+    assert meta_file.stat().st_mode & 0o777 == 0o600

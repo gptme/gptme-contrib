@@ -223,7 +223,8 @@ portable_hash() {
 . "$(dirname "${BASH_SOURCE[0]}")/activity-gate-comments-cache.sh"
 
 fetch_issue_comments_json() {
-    local repo=$1 number=$2 raw memo=""
+    local repo=$1 number=$2 expected_updated_at=${3:-} raw memo=""
+    [ "$expected_updated_at" = "null" ] && expected_updated_at=""
     if [ -n "${PARALLEL_TMPDIR:-}" ]; then
         # Dot-prefixed: the result collector globs $PARALLEL_TMPDIR/*. "__" keeps
         # a-b/c and a/b-c apart: an owner login cannot contain an underscore.
@@ -232,6 +233,8 @@ fetch_issue_comments_json() {
         # repeated fresh reads can still share this run's live snapshot.
         if [ "${ACTIVITY_GATE_BYPASS_COMMENTS_CACHE:-0}" = "1" ]; then
             memo="${memo}-live"
+        elif [ -n "$expected_updated_at" ]; then
+            memo="${memo}-${expected_updated_at//[^A-Za-z0-9_.-]/_}"
         fi
         if [ -s "$memo" ]; then
             cat "$memo"
@@ -239,14 +242,14 @@ fetch_issue_comments_json() {
         fi
     fi
     if declare -F _activity_gate_cache_read >/dev/null 2>&1 \
-            && _activity_gate_cache_read comments "$repo" "$number" "${GH_CACHE_TTL_COMMENTS:-0}" "$memo"; then
+            && _activity_gate_cache_read comments "$repo" "$number" "${GH_CACHE_TTL_COMMENTS:-0}" "$memo" "$expected_updated_at"; then
         return 0
     fi
     raw=$(gh api "repos/${repo}/issues/${number}/comments?per_page=100" --paginate 2>/dev/null) \
         || return 1
     raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
     if declare -F _activity_gate_cache_write >/dev/null 2>&1; then
-        _activity_gate_cache_write comments "$repo" "$number" "${GH_CACHE_TTL_COMMENTS:-0}" "$raw"
+        _activity_gate_cache_write comments "$repo" "$number" "${GH_CACHE_TTL_COMMENTS:-0}" "$raw" "$expected_updated_at"
     fi
     if [ -n "$memo" ]; then
         # BASHPID, not $$: parallel repo subshells share $$.
@@ -935,10 +938,8 @@ check_pr_updates() {
     local prs=$2
     [ "$prs" = "[]" ] || [ -z "$prs" ] && return 0
 
-    echo "$prs" | jq -c '.[]' | while read -r pr_data; do
-        local pr_number updated_at state_file
-        pr_number=$(echo "$pr_data" | jq -r '.number')
-        updated_at=$(echo "$pr_data" | jq -r '.updatedAt')
+    printf '%s\n' "$prs" | jq -r '.[] | "\(.number)\t\(.updatedAt // "")\t\(tojson)"' | while IFS=$'\t' read -r pr_number updated_at pr_data; do
+        local state_file
         state_file="$STATE_DIR/${repo//\//-}-pr-${pr_number}.state"
 
         if [ -f "$state_file" ]; then
@@ -1231,11 +1232,8 @@ check_assigned_issues() {
     now=$(date +%s)
     cooldown_seconds=3600
 
-    echo "$issues" | jq -c '.[]' | while read -r issue_data; do
-        local issue_number updated_at issue_title state_file last_actor
-        issue_number=$(echo "$issue_data" | jq -r '.number')
-        updated_at=$(echo "$issue_data" | jq -r '.updatedAt')
-        issue_title=$(echo "$issue_data" | jq -r '.title')
+    printf '%s\n' "$issues" | jq -r '.[] | [(.number | tostring), (.updatedAt // ""), ((.title // "") | gsub("[\t\r\n]"; " "))] | @tsv' | while IFS=$'\t' read -r issue_number updated_at issue_title; do
+        local state_file last_actor
         state_file="$STATE_DIR/${repo//\//-}-issue-${issue_number}.state"
 
         # Resolution is keyed on the LAST ACTOR, not a timestamp watermark. An
@@ -1244,9 +1242,15 @@ check_assigned_issues() {
         # surfacing until it's actually answered, instead of going permanently
         # silent the moment the gate first emits (or silently seeding on first
         # sight when someone else already holds the ball). See alice#55.
-        # Last-actor decisions must see a reply before the persistent cache TTL.
-        last_actor=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$issue_number" \
-            | jq -r 'last.user.login // empty' 2>/dev/null || true)
+        # Validate persistent comments cache by updatedAt when available; fall
+        # back to live bypass only when updatedAt is missing.
+        if [ -n "$updated_at" ] && [ "$updated_at" != "null" ]; then
+            last_actor=$(fetch_issue_comments_json "$repo" "$issue_number" "$updated_at" \
+                | jq -r 'last.user.login // empty' 2>/dev/null || true)
+        else
+            last_actor=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$issue_number" \
+                | jq -r 'last.user.login // empty' 2>/dev/null || true)
+        fi
         [ -z "$last_actor" ] && last_actor=$(gh api "repos/$repo/issues/$issue_number" \
             --jq '.user.login' 2>/dev/null || true)
 
@@ -1507,13 +1511,21 @@ check_merge_conflicts() {
 # "pending" (current head not reviewed yet — the sweep will get to it), or
 # "none" (never reviewed).
 ai_review_verdict() {
-    local repo=$1 pr_number=$2 head_sha=$3
+    local repo=$1 pr_number=$2 head_sha=$3 expected_updated_at=${4:-}
     local marker
-    marker=$(fetch_issue_comments_json "$repo" "$pr_number" \
-        | jq -r --arg me "$(ai_review_login)" '[.[]
-            | select((.user.login // "" | ascii_downcase) == $me)
-            | .body // "" | capture("<!-- bob-ai-review (?<j>\\{.*?\\}) -->"; "gs").j] | last // empty' \
-        2>/dev/null || true)
+    if [ -n "$expected_updated_at" ] && [ "$expected_updated_at" != "null" ]; then
+        marker=$(fetch_issue_comments_json "$repo" "$pr_number" "$expected_updated_at" \
+            | jq -r --arg me "$(ai_review_login)" '[.[]
+                | select((.user.login // "" | ascii_downcase) == $me)
+                | .body // "" | capture("<!-- bob-ai-review (?<j>\\{.*?\\}) -->"; "gs").j] | last // empty' \
+            2>/dev/null || true)
+    else
+        marker=$(fetch_issue_comments_json "$repo" "$pr_number" \
+            | jq -r --arg me "$(ai_review_login)" '[.[]
+                | select((.user.login // "" | ascii_downcase) == $me)
+                | .body // "" | capture("<!-- bob-ai-review (?<j>\\{.*?\\}) -->"; "gs").j] | last // empty' \
+            2>/dev/null || true)
+    fi
     [ -z "$marker" ] && { echo "none"; return 0; }
 
     local reviewed_sha score findings
@@ -1593,8 +1605,9 @@ ai_review_verdict() {
 check_greptile_scores() {
     local repo=$1
     local prs=$2
-    # Do not stamp a disk-cached snapshot as a newly fetched hourly verdict.
-    # The dark branch also requires a live AI verdict on every cycle.
+    # Do not stamp a disk-cached snapshot as a newly fetched hourly verdict:
+    # Greptile edits its review comment in-place without bumping PR updatedAt,
+    # and the dark branch requires a live AI verdict on every cycle.
     local ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1
     [ "$prs" = "[]" ] || [ -z "$prs" ] && return 0
 
@@ -1602,15 +1615,8 @@ check_greptile_scores() {
     local cooldown_seconds=3600  # 1 hour
     local fetch_cache_ttl=3600   # 60 min (= cooldown) — skip API call if score is cached for current HEAD SHA
 
-    echo "$prs" | jq -c '.[]' | while read -r pr_data; do
-        local pr_number pr_title
-        pr_number=$(echo "$pr_data" | jq -r '.number')
-        pr_title=$(echo "$pr_data" | jq -r '.title')
-
-        # Extract HEAD SHA and read state file once — used for cache lookup,
-        # cooldown check, and state updates throughout this iteration.
-        local head_sha
-        head_sha=$(echo "$pr_data" | jq -r '.headRefOid // "unknown"')
+    printf '%s\n' "$prs" | jq -r '.[] | [(.number | tostring), (.headRefOid // "unknown"), ((.title // "") | gsub("[\t\r\n]"; " "))] | @tsv' | while IFS=$'\t' read -r pr_number head_sha pr_title; do
+        [ -z "$head_sha" ] && head_sha="unknown"
         local state_file="$STATE_DIR/${repo_safe}-pr-${pr_number}-greptile.state"
         local now
         now=$(date +%s)
@@ -2158,7 +2164,8 @@ has_maintainer_waiting_comment() {
     local author="${AUTHOR:-$bot}"
 
     local comments_json bot_comments
-    # This decision can arm a 12-hour cooldown: require a live snapshot.
+    # This decision can arm a 12-hour cooldown, and deleting a handoff comment
+    # does not bump PR updatedAt: require a live snapshot.
     comments_json=$(ACTIVITY_GATE_BYPASS_COMMENTS_CACHE=1 fetch_issue_comments_json "$repo" "$number") || return 1
     bot_comments=$(printf '%s' "$comments_json" | jq -r \
         --arg bot "$bot" --arg author "$author" '
@@ -2504,9 +2511,9 @@ check_merge_ready() {
     # Filter to PRs with CLEAN merge state and MERGEABLE status
     echo "$prs" | jq -c '.[] | select(.mergeStateStatus == "CLEAN" and .mergeable == "MERGEABLE")' | while read -r pr_data; do
         local pr_number pr_title head_sha
-        pr_number=$(echo "$pr_data" | jq -r '.number')
-        pr_title=$(echo "$pr_data" | jq -r '.title')
-        head_sha=$(echo "$pr_data" | jq -r '.headRefOid // "unknown"')
+        IFS=$'\t' read -r pr_number head_sha pr_title < <(
+            printf '%s\n' "$pr_data" | jq -r '[.number, (.headRefOid // "unknown"), ((.title // "") | gsub("[\t\r\n]"; " "))] | @tsv'
+        )
         [ -z "$head_sha" ] && head_sha="unknown"
 
         # App checks such as Greptile's have no workflow run and are not CI evidence.
