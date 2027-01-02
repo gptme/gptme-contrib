@@ -712,6 +712,27 @@ def _parsed_tokens(stage: str) -> tuple[str, ...] | None:
 _LINKED_VALUE_OPTS = {"if", "--from-file", "--to-file"}
 
 
+# diff options whose separate value is a label, regex, name or number, not a file.
+_DIFF_VALUE_OPTS = {
+    "--label",
+    "-L",
+    "--ignore-matching-lines",
+    "-I",
+    "--show-function-line",
+    "-F",
+    "--exclude",
+    "-x",
+    "--ifdef",
+    "-D",
+    "--width",
+    "-W",
+    "--unified",
+    "-U",
+    "--context",
+    "-C",
+}
+
+
 def _path_operands(tokens: list[str]) -> list[str]:
     """Paths a non-grep reader opens, including ``if=`` and ``--from-file``."""
     found: list[str] = []
@@ -725,7 +746,7 @@ def _path_operands(tokens: list[str]) -> list[str]:
         if token == "--":
             found.extend(args)
             break
-        if tokens[0] == "diff" and token in {"--label", "-L"}:
+        if tokens[0] == "diff" and token in _DIFF_VALUE_OPTS:
             next(args, None)
             continue
         name, eq, value = token.partition("=")
@@ -1633,11 +1654,12 @@ def _printed_substitution_values(
     # Keep this narrow: unquoted/malformed tests can print argument diagnostics,
     # and explicit output destinations inside a substitution still need checking.
     presence_arg = r'-[nz]\s+"[^"\\]*"'
+    plain = r"(?:(?:builtin|command)\s+)*"
     if not re.search(r">|/dev/", stage) and any(
         re.fullmatch(pattern, stage.strip(), re.DOTALL)
         for pattern in (
-            rf"test\s+{presence_arg}",
-            rf"\[\s+{presence_arg}\s+\]",
+            rf"{plain}test\s+{presence_arg}",
+            rf"{plain}\[\s+{presence_arg}\s+\]",
             rf"\[\[\s+{presence_arg}\s+\]\]",
         )
     ):

@@ -849,6 +849,8 @@ def test_a_symlink_to_a_credential_file_is_a_read(tmp_path: Path) -> None:
         "expr $(cd .; cat ordinary.txt)",
         "test -n $(cat ordinary.txt)",
         'test -n "$(cat ordinary.txt)" extra',
+        'command -v test -n "$(cat ordinary.txt)"',
+        "command test -n $(cat ordinary.txt)",
     ],
 )
 def test_substitution_traversal_is_independent_of_outer_command(
@@ -879,6 +881,8 @@ def test_substitution_traversal_is_independent_of_outer_command(
         '[ -z "`cat ordinary.txt`" ]',
         '[[ -n "$(cat ordinary.txt)" ]]',
         '[[ -z "`cat ordinary.txt`" ]]',
+        'command test -n "$(cat ordinary.txt)"',
+        'builtin command [ -z "$(cat ordinary.txt)" ]',
     ],
 )
 def test_substitution_traversal_preserves_existing_exemptions(
@@ -924,6 +928,24 @@ def test_diff_label_is_not_an_input_file(label: str, tmp_path: Path) -> None:
     assert actual.returncode == 1
     assert "synthetic-fixture-only" not in actual.stdout + actual.stderr
     assert decision(command, tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "option", ["-I settings", "-F settings", "-x settings", "-D settings", "-W 80"]
+)
+def test_diff_option_values_are_not_input_files(option: str, tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "settings").symlink_to(".env")
+    (tmp_path / "before.txt").write_text("before\n")
+    (tmp_path / "after.txt").write_text("after\n")
+    command = f"diff {option} before.txt after.txt"
+    actual = subprocess.run(
+        shlex.split(command), cwd=tmp_path, capture_output=True, text=True
+    )
+    assert "synthetic-fixture-only" not in actual.stdout + actual.stderr
+    assert decision(command, tmp_path) is None
+    # The same word as an input file is still a read of the credential file.
+    assert decision(f"diff {option} before.txt settings", tmp_path)
 
 
 def test_a_pipe_inside_an_unquoted_substitution_is_checked(tmp_path: Path) -> None:
