@@ -567,3 +567,14 @@ def test_renamed_reexport_beats_a_unique_unrelated_definition(
     if unrelated:
         found = _callers_everywhere(monkeypatch, capsys, root, "use.py", "aaa::read")
         assert found == dict.fromkeys(found, [])
+
+
+def test_definition_in_the_callers_own_file_beats_a_renamed_reexport(
+    monkeypatch, capsys, tmp_path: Path
+):
+    use = "from pkg import read\ndef read(): return 3\ndef go(): return read()\n"
+    files = RENAMED_REEXPORT | {"use.py": use}
+    del files["aaa.py"]
+    root = _write_files(tmp_path, files)
+    found = _callers_everywhere(monkeypatch, capsys, root, "use.py", "use::read")
+    assert found == dict.fromkeys(found, ["use::go"])

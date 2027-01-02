@@ -3714,6 +3714,10 @@ def build_cross_file_call_graph(
         own = [c for c in same_file if caller_class and c.parent_class == caller_class]
         if own and _detect_language(Path(file_path)) in _IMPLICIT_THIS_LANGS:
             return own[0].qualified_id()
+        # A definition in the caller's own file stays the only one: the module
+        # that defines ``read`` is what ``read`` means there.
+        if len(candidates) == 1 and candidates[0].file == file_path:
+            return candidates[0].qualified_id()
         # Before the only definition: an unrelated one of the same name must
         # not win over ``from .core import load as read`` in the imported package.
         for module in modules:
