@@ -345,10 +345,10 @@ gptodo writes its runtime state under `state/` in the workspace: `issue-cache.js
 
 Parsed task files are cached in `$XDG_CACHE_HOME/gptodo` (default `~/.cache/gptodo`),
 one file per tasks directory. A changed task is always read again, and the files are safe to
-delete. gptodo keeps the 64 most recently written ones and drops those older than 30
-days. It ignores a cache file that another user owns or can write to, but believes any
-file your own user wrote there, so keep the directory private to you. Windows has no
-ownership check, so nothing is cached there.
+delete. Whenever it caches a directory for the first time, gptodo also removes cache files
+older than 30 days and all but the 64 most recently written. It ignores a cache file that
+another user owns or can write to, but believes any file your own user wrote there, so keep
+the directory private to you. Windows has no ownership check, so nothing is cached there.
 
 ## How it fits with gptme
 

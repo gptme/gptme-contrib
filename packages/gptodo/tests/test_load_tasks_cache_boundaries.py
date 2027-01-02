@@ -78,32 +78,44 @@ def test_no_cache_file_without_uid_ownership_checks(tmp_path: Path, monkeypatch)
 
 
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="cannot switch zones in-process")
-def test_system_zone_change_with_tz_unset(tmp_path: Path, monkeypatch) -> None:
-    """Abidjan and London are both GMT in January and an hour apart in July."""
+def test_zone_file_change_refreshes_local_dates(tmp_path: Path, monkeypatch) -> None:
+    """Abidjan and London are both GMT in January and an hour apart in July.
+
+    ``TZ=:FILE`` makes the C library read a file of our own, which stands in for
+    /etc/localtime: the setting stays the same while the zone behind it changes.
+    """
     _enable_cache(monkeypatch, tmp_path)
     tasks = _tasks_dir(tmp_path)
     alpha = tasks / "alpha.md"
     alpha.write_text("---\nstate: todo\ncreated: 2026-07-01T12:00:00+00:00\n---\n# A\n")
     os.utime(alpha, (1782907200, 1782907200))  # 2026-07-01 12:00 UTC
     localtime = tmp_path / "localtime"
-    monkeypatch.setattr(load_cache, "SYSTEM_ZONE_FILE", localtime)
-    original_tz = os.environ.get("TZ")
     hours = []
     try:
-        for zone in ("Africa/Abidjan", "Europe/London"):
-            shutil.copyfile(_zone_file(zone), localtime)
-            # Give the C library the zone, then hide TZ again as on a real host.
-            os.environ["TZ"] = zone
-            time.tzset()
-            del os.environ["TZ"]
-            expected = _uncached(tasks, monkeypatch)
-            assert [asdict(t) for t in load_tasks(tasks)] == expected
-            hours.append((expected[0]["created"].hour, expected[0]["modified"].hour))
+        with monkeypatch.context() as patch:
+            for zone in ("Africa/Abidjan", "Europe/London"):
+                shutil.copyfile(_zone_file(zone), localtime)
+                # The C library only reads the file again when TZ has changed.
+                for value in ("UTC", f":{localtime}"):
+                    patch.setenv("TZ", value)
+                    time.tzset()
+                expected = _uncached(tasks, monkeypatch)
+                assert [asdict(t) for t in load_tasks(tasks)] == expected
+                hours.append((expected[0]["created"].hour, expected[0]["modified"].hour))
     finally:
-        if original_tz is not None:
-            os.environ["TZ"] = original_tz
         time.tzset()
     assert hours == [(12, 12), (13, 13)]  # The zones really did disagree.
+
+
+def test_tz_identity_reads_the_system_zone_without_tz(tmp_path: Path, monkeypatch) -> None:
+    zone = tmp_path / "zone"
+    monkeypatch.delenv("TZ", raising=False)
+    monkeypatch.setattr(load_cache, "SYSTEM_ZONE_FILE", zone)
+    seen = {tz_identity()}  # No file: UTC.
+    for rules in (b"rules A", b"rules B"):
+        zone.write_bytes(rules)
+        seen.add(tz_identity())
+    assert len(seen) == 3 and None not in seen
 
 
 def test_tz_identity_reads_the_file_that_tz_names(tmp_path: Path, monkeypatch) -> None:
@@ -142,6 +154,7 @@ class _Planted:
 @needs_cache
 def test_planted_cache_file_cannot_run_code(tmp_path: Path, monkeypatch) -> None:
     _enable_cache(monkeypatch, tmp_path)
+    monkeypatch.setenv("TZ", "UTC")  # A known zone, or the file is never opened.
     tasks = _tasks_dir(tmp_path)
     _write_task(tasks / "alpha.md")
     cache = cache_path_for(tasks, False)
