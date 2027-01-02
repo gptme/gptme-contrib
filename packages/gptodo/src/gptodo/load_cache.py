@@ -47,7 +47,7 @@ MAX_TMP_AGE = 24 * 3600
 
 SYSTEM_ZONE_FILE = Path("/etc/localtime")
 ZONE_DIR = Path(os.environ.get("TZDIR") or "/usr/share/zoneinfo")
-_zone_snapshots: dict[tuple[str | None, Path, Path], str | None] = {}
+_zone_snapshots: dict[str | None, str | None] = {}
 
 
 def cache_path_for(tasks_dir: Path, recursive: bool) -> Path | None:
@@ -108,8 +108,9 @@ def tz_identity() -> str | None:
     may keep its old rules or a caller may reload them with ``tzset``; neither
     the old nor the new file hash can safely label both cases.
     """
-    key = (os.environ.get("TZ"), SYSTEM_ZONE_FILE, ZONE_DIR)
-    rules = _zone_rules(*key)
+    zone_dir = Path(os.environ.get("TZDIR") or ZONE_DIR)
+    key = os.environ.get("TZ")
+    rules = _zone_rules(key, SYSTEM_ZONE_FILE, zone_dir)
     if key not in _zone_snapshots:
         # Never evict a snapshot: revisiting an evicted configuration after a
         # file change could label libc's old dates with the new file's rules.
@@ -185,6 +186,13 @@ def read_cache(cache_path: Path) -> CacheMap:
     # only read a cache whose ownership can be checked. Processes of the same
     # user are trusted; the fingerprint is a compatibility check, not a signature.
     if not hasattr(os, "getuid"):
+        return {}
+    try:
+        # Snapshot before parsing even on a cold miss. Otherwise a rule change
+        # during parsing could tag already converted dates with the new rules.
+        if tz_identity() is None:
+            return {}
+    except Exception:
         return {}
     try:
         fd = os.open(cache_path, os.O_RDONLY)

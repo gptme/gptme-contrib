@@ -148,6 +148,72 @@ def test_zone_file_change_refreshes_local_dates(
         assert hours[1] == (13, 13)  # The zones really did disagree.
 
 
+@needs_cache
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="cannot switch zones in-process")
+def test_changed_tzdir_refreshes_local_dates(tmp_path: Path, monkeypatch) -> None:
+    _enable_cache(monkeypatch, tmp_path)
+    tasks = _tasks_dir(tmp_path)
+    alpha = tasks / "alpha.md"
+    alpha.write_text("---\nstate: todo\ncreated: 2026-07-01T12:00:00+00:00\n---\n# A\n")
+    os.utime(alpha, (1782907200, 1782907200))
+    hours = []
+    try:
+        with monkeypatch.context() as patch:
+            for index, zone in enumerate(("Africa/Abidjan", "Europe/London")):
+                root = tmp_path / str(index)
+                root.mkdir()
+                shutil.copyfile(_zone_file(zone), root / "localtime")
+                patch.setenv("TZDIR", str(root))
+                for value in ("UTC", "localtime"):
+                    patch.setenv("TZ", value)
+                    time.tzset()
+                expected = _uncached(tasks, monkeypatch)
+                assert [asdict(t) for t in load_tasks(tasks)] == expected
+                hours.append(expected[0]["created"].hour)
+    finally:
+        time.tzset()
+    assert hours == [12, 13]
+
+
+@needs_cache
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="cannot switch zones in-process")
+def test_zone_change_during_cold_parse_is_not_cached(tmp_path: Path, monkeypatch) -> None:
+    from gptodo import utils
+
+    _enable_cache(monkeypatch, tmp_path)
+    tasks = _tasks_dir(tmp_path)
+    alpha = tasks / "alpha.md"
+    alpha.write_text("---\nstate: todo\ncreated: 2026-07-01T12:00:00+00:00\n---\n# A\n")
+    zone_file = tmp_path / "zone"
+    shutil.copyfile(_zone_file("Africa/Abidjan"), zone_file)
+    make_entry = utils.make_entry
+    try:
+        with monkeypatch.context() as patch:
+
+            def reload_rules() -> None:
+                for value in ("UTC", f":{zone_file}"):
+                    patch.setenv("TZ", value)
+                    time.tzset()
+
+            def change_zone_after_conversion(*args, **kwargs):
+                # Called by load_tasks after it has converted the task's dates.
+                shutil.copyfile(_zone_file("Europe/London"), zone_file)
+                reload_rules()
+                return make_entry(*args, **kwargs)
+
+            reload_rules()
+            patch.setattr(utils, "make_entry", change_zone_after_conversion)
+            assert load_tasks(tasks)[0].created.hour == 12
+            cache = cache_path_for(tasks, False)
+            assert cache is not None and not cache.exists()
+            patch.setattr(utils, "make_entry", make_entry)
+            expected = _uncached(tasks, monkeypatch)
+            assert expected[0]["created"].hour == 13
+            assert [asdict(t) for t in load_tasks(tasks)] == expected
+    finally:
+        time.tzset()
+
+
 def test_tz_identity_reads_the_system_zone_without_tz(tmp_path: Path, monkeypatch) -> None:
     zone = tmp_path / "zone"
     monkeypatch.delenv("TZ", raising=False)
