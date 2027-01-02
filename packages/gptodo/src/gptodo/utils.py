@@ -1664,6 +1664,8 @@ def load_tasks(
             )
             tasks.append(task)
             # Scripts with and without cronsim share the cache: don't store an unchecked rule.
+            # Entries stored before this check are not read: parser_fingerprint() drops the
+            # whole cache when any gptodo source file changes.
             if identity is not None and recur_was_checked(task.recur):
                 new_cache_entries[cache_key] = make_entry(
                     identity,
