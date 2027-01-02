@@ -519,16 +519,23 @@ When the file being read holds a quoted value that spans lines, such as a
 private key, only counts, file names and quiet modes stay allowed: `cut`, `sed`
 and name patterns would print the later lines.
 Quoted prose and quoted heredoc file contents are data. Literal command
-substitutions passed to printing commands, and expansions in unquoted heredocs,
-are inspected with bounded nesting. Commands that share a line with a heredoc
+substitutions, whatever the outer command is, and expansions in unquoted heredocs,
+are inspected with bounded nesting. The outer command may print its arguments (a
+verbose `curl`, a diagnostic from `export`), so `export $(cat .env)` and
+`docker run -e T=$(cat .env)` are refused; a captured assignment
+(`T=$(cat .env)`) and a quoted `-n`/`-z` presence test stay allowed. Commands that share a line with a heredoc
 are still checked, and a heredoc fed to a shell is checked as commands. A capture
 exempts only the assignment: in `X=$(pwd) cat .env` the read is still printed.
 
 For recursive `rg`, each path is judged by ripgrep's own order: a `-g`/`--iglob`
 glob first, then hidden, ignored and type rules. Git is asked whether a path is
-ignored, so git's own excludes files count only as `git check-ignore` reports them;
-`.ignore`, `.rgignore` and ripgrep's config file are not modelled. This is a guard against mistakes, not against
-someone who wants to get around it.
+ignored. `core.excludesFile` is taken from the global git config only, which is
+the file ripgrep reads, or `git/ignore` in the user's config folder when it is not
+set; a repository-local value does not count, nor does `core.ignoreCase`. Other
+repository-local git settings still apply (`core.worktree`, which ripgrep does not
+read, can point git at a different `.gitignore`). `.ignore`,
+`.rgignore` and ripgrep's config file are not modelled. This is a guard against
+mistakes, not against someone who wants to get around it.
 
 Globs are resolved against possible cwd contexts, retaining the starting
 directory and resolvable visited targets when shell transitions are uncertain. Recursive grep discovery checks
@@ -542,7 +549,10 @@ Redirects are not read as file arguments. The text of `bash -c '...'` or
 `sh -c "..."` is judged like any other command. Plain values of `F=.env`,
 `export F=.env` and `for f in .env*` are followed to the command that uses them.
 A command is judged as written first; the look with values filled in and globs
-followed to folders can only add a refusal.
+followed to folders can only add a refusal. A symlink is a read when its target
+is a credential file, including a chain (`settings` → `.env`) and the file
+named by `dd if=` or `diff --from-file`. A pipe inside `$(...)` or backticks
+belongs to that command.
 
 Not covered: brace expansion (`cat .e{nv,x}`), `while read ... < .env`,
 `$(<.env)`, `mapfile`, `xargs cat` after `ls` or `find`, `eval`, Python and other
@@ -578,7 +588,7 @@ prose/heredoc controls, payload handling, safe reasons and standalone replay.
 | Name patterns, reducing pipelines, captures | Allowed by the print policy; explicit positive controls replace strict refusals |
 | Recursive or glob search | Content-aware, shallow discovery; matching and unrelated-pattern controls retained |
 | Blanket wrapper/syntax refusal, missing roots, strict walk budgets | Retired with the strict parser; ordinary wrapped/prose searches have permit controls |
-| Parser internals, alias reach and reader-environment modeling | Retired with the strict implementation; outside the bounded print checker |
+| Parser internals, shell aliases and reader-environment modeling | Retired with the strict implementation. A symlink to a credential file is still a read |
 | Delegate validation/fallback and installed-policy tests | Replaced by a no-external-process test; the delegate was removed |
 | JSON payloads, `evaluate`/`check`/`main`, process agreement | Retained |
 

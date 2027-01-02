@@ -349,6 +349,32 @@ def _split_pipelines(command: str) -> list[list[str]]:
         elif ch in "'\"":
             quote = ch
             buf.append(ch)
+        elif command.startswith("$(", i):
+            # A pipe inside $(...) belongs to that command, not the outer one.
+            close = _substitution_end(command, i + 2)
+            if close is None:
+                buf.append(ch)
+                i += 1
+                continue
+            buf.append(command[i : close + 1])
+            i = close + 1
+            continue
+        elif ch == "`":
+            end = i + 1
+            while end < len(command):
+                if command[end] == "\\":
+                    end += 2
+                    continue
+                if command[end] == "`":
+                    break
+                end += 1
+            if end >= len(command):
+                buf.append(ch)
+                i += 1
+                continue
+            buf.append(command[i : end + 1])
+            i = end + 1
+            continue
         elif (
             command.startswith(("&&", "||"), i)
             or ch in ";\n"
@@ -680,6 +706,109 @@ def _parsed_tokens(stage: str) -> tuple[str, ...] | None:
     if tokens:
         tokens[0] = os.path.basename(tokens[0])
     return tuple(tokens)
+
+
+# Option values that name a file the reader opens. `of=` is dd's output.
+_LINKED_VALUE_OPTS = {"if", "--from-file", "--to-file"}
+
+
+# diff options whose separate value is a label, regex, name or number, not a file.
+# ``--unified`` and ``--context`` are absent: their value is optional and attached.
+_DIFF_VALUE_OPTS = {
+    "--label",
+    "-L",
+    "--ignore-matching-lines",
+    "-I",
+    "--show-function-line",
+    "-F",
+    "--exclude",
+    "-x",
+    "--ifdef",
+    "-D",
+    "--width",
+    "-W",
+    "-U",
+    "-C",
+}
+
+
+def _path_operands(tokens: list[str]) -> list[str]:
+    """Paths a non-grep reader opens, including ``if=`` and ``--from-file``."""
+    found: list[str] = []
+    pending = False
+    args = iter(tokens[1:])
+    for token in args:
+        if pending:
+            found.append(token)
+            pending = False
+            continue
+        if token == "--":
+            found.extend(args)
+            break
+        if tokens[0] == "diff" and token in _DIFF_VALUE_OPTS:
+            next(args, None)
+            continue
+        name, eq, value = token.partition("=")
+        if eq and name in _LINKED_VALUE_OPTS:
+            found.append(value)
+            continue
+        if token in _LINKED_VALUE_OPTS:
+            pending = True
+            continue
+        if not token.startswith("-"):
+            found.append(token)
+    return found
+
+
+_LINKED_GLOB_MAX = 200
+
+
+def _linked_cred_files(stage: str, cwd: str) -> list[str]:
+    """Credential files reached by a symlink, including one link of a chain.
+
+    The name ``settings`` is not a credential file. ``settings -> .env`` is
+    still a read of ``.env``. A link to anything else is not.
+    """
+    tokens = _command_tokens(stage)
+    if not tokens:
+        return []
+    operands = (
+        _parse_grep(tokens).files
+        if tokens[0] in _GREP_COMMANDS
+        else _path_operands(tokens)
+    )
+    found: list[str] = []
+    paths: list[str] = []
+    for operand in operands:
+        path = _abspath(os.path.expanduser(os.path.expandvars(operand)), cwd)
+        # The shell expands a glob before the reader opens what it matches.
+        paths += (
+            _globbed(path)[:_LINKED_GLOB_MAX]
+            if _GLOB_CHARS_RE.search(operand)
+            else [path]
+        )
+    for path in paths:
+        try:
+            if not os.path.islink(path):
+                continue
+            real = os.path.realpath(path)
+            chain = _link_chain(path)
+        except OSError:
+            continue
+        # Any link of the chain may carry the credential name: ``.env`` can
+        # itself point at a file with an ordinary name.
+        if os.path.isfile(real) and any(map(_is_cred_path, [*chain, real])):
+            found.append(real)
+    return found
+
+
+def _link_chain(path: str) -> list[str]:
+    """The symlinks met on the way from ``path`` to its target, at most 16."""
+    chain: list[str] = []
+    while len(chain) < 16 and os.path.islink(path):
+        chain.append(path)
+        path = os.path.join(os.path.dirname(path), os.readlink(path))
+    return chain
 
 
 def _stage_reads_cred_file(stage: str) -> bool:
@@ -1049,15 +1178,74 @@ def _rg_glob_verdict(g: _Grep, path: str, cwd: str) -> bool | None:
     return None
 
 
+def _git_subprocess_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+@functools.cache
+def _global_excludes_file(home: str, xdg: str) -> str:
+    """``core.excludesFile`` from the global git config, which is what rg reads.
+
+    Without one, git and rg both read ``git/ignore`` in the user's config folder.
+
+    ``home`` and ``xdg`` are the cache key. A repository-local config must not
+    be able to change the answer cached for another home.
+    """
+    config = xdg or (os.path.join(home, ".config") if home else "")
+    default = os.path.join(config, "git", "ignore") if config else ""
+    env = _git_subprocess_env()
+    env["HOME"] = home
+    if xdg:
+        env["XDG_CONFIG_HOME"] = xdg
+    else:
+        env.pop("XDG_CONFIG_HOME", None)
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--global", "--get", "core.excludesFile"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return default
+    if proc.returncode != 0:
+        return default
+    return os.path.expanduser(proc.stdout.strip())
+
+
 def _git_ignored(path: str) -> bool:
-    """Ask git, not rg: .ignore/.rgignore files are not modelled."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    """Whether ripgrep skips ``path`` as gitignored.
+
+    ``git check-ignore`` also applies a repository-local ``core.excludesFile``.
+    Ripgrep does not, and that file is writable from the workspace, so the
+    global value is passed explicitly and the local one cannot hide a file. The
+    same goes for ``core.ignoreCase``: ripgrep matches ignore rules by case.
+    Other repository-local settings still apply; ``core.worktree`` is one that
+    ripgrep ignores and this function does not pin.
+    """
+    excludes = _global_excludes_file(
+        os.environ.get("HOME", ""),
+        os.environ.get("XDG_CONFIG_HOME", ""),
+    )
     try:
         return (
             subprocess.run(
-                ["git", "check-ignore", "-q", "--no-index", "--", path],
+                [
+                    "git",
+                    "-c",
+                    f"core.excludesFile={excludes}",
+                    "-c",
+                    "core.ignoreCase=false",
+                    "check-ignore",
+                    "-q",
+                    "--no-index",
+                    "--",
+                    path,
+                ],
                 cwd=os.path.dirname(path),
-                env=env,
+                env=_git_subprocess_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1264,6 +1452,13 @@ def _pipeline_prints_values(
             for cwd in cwds
             for path in _reached_cred_files(read, cwd, glob_folders=second_look)
         ]
+        for cwd in cwds:
+            for path in _linked_cred_files(read, cwd):
+                if tokens[0] in _GREP_COMMANDS and not _pattern_hits_values(
+                    _parse_grep(tokens), path
+                ):
+                    continue
+                reached.append(path)
         if not reached and not _stage_reads_cred_file(read):
             continue
         multiline = any(map(_has_multiline_value, reached)) or any(
@@ -1443,15 +1638,61 @@ def _drop_captures(command: str) -> str:
     )
 
 
+def _extracts_values(command: str, level: int = 0) -> bool:
+    """True when ``command`` emits credential text that is no longer NAME=value.
+
+    ``cut -d= -f1`` only strips a name when its input still has the ``=``.
+    A value-extracting stage inside ``$(...)`` leaves bare values, and a later
+    name cut then passes them through.
+    """
+    if level >= 8:
+        return False
+    for stages in _split_pipelines(command):
+        for stage in stages:
+            tokens = _command_tokens(stage) or []
+            if tokens and _rewrites_lines(tokens) and not _reduces_to_names(stage):
+                return True
+            for body in _substitution_bodies(stage):
+                if _extracts_values(body, level + 1):
+                    return True
+    return False
+
+
+def _substitution_extracts_values(stage: str, heredocs: tuple[str, ...] = ()) -> bool:
+    bodies = [
+        *_substitution_bodies(stage),
+        *(body for text in heredocs for body in _substitution_bodies(text, True)),
+    ]
+    return any(_extracts_values(body) for body in bodies)
+
+
+def _is_presence_test(stage: str) -> bool:
+    # A quoted unary presence test consumes its argument without printing it.
+    # Keep this narrow: unquoted/malformed tests can print argument diagnostics,
+    # and explicit output destinations inside a substitution still need checking.
+    presence_arg = r'-[nz]\s+"[^"\\]*"'
+    keyword = r"(?:(?:if|elif|while|until|then|do|else|!)\s+)*"
+    plain = keyword + r"(?:(?:builtin|command)\s+)*"
+    return not re.search(r">|/dev/", stage) and any(
+        re.fullmatch(pattern, stage.strip(), re.DOTALL)
+        for pattern in (
+            rf"{plain}test\s+{presence_arg}",
+            rf"{plain}\[\s+{presence_arg}\s+\]",
+            rf"{keyword}\[\[\s+{presence_arg}\s+\]\]",
+        )
+    )
+
+
 def _printed_substitution_values(
     stage: str, cwd: str, level: int = 0, heredocs: tuple[str, ...] = ()
 ) -> bool:
     if level >= 32:
         return False
     stage = _without_captures(stage)
-    tokens = _command_tokens(stage)
-    if not tokens or tokens[0] not in _READERS | {"echo", "printf", "git", "gh"}:
+    if _is_presence_test(stage):
         return False
+    # Substitutions run before the outer command, regardless of its name.
+    # Assignment captures have already been removed above.
     return any(
         _prints_credential_values(_drop_captures(body), cwd)
         or any(
@@ -1576,11 +1817,36 @@ def _shell_refusal(
     return None
 
 
+_MAX_SUBSTITUTION_LEVELS = 16
+
+
+def _substitution_refusal(
+    stage: str, heredocs: tuple[str, ...], cwds: Iterable[str], level: int
+) -> str | None:
+    """Judge each substitution body as a command of its own.
+
+    The body's output becomes the outer command's arguments, so a shell, an
+    environment dump or a variable-held path inside it counts as much as one
+    written at the top level.
+    """
+    if level >= _MAX_SUBSTITUTION_LEVELS or _is_presence_test(stage):
+        return None
+    for body in [
+        *_substitution_bodies(stage),
+        *(b for text in heredocs for b in _substitution_bodies(text, True)),
+    ]:
+        for cwd in cwds:
+            if reason := evaluate(body, cwd, _level=level + 1):
+                return reason
+    return None
+
+
 def evaluate(command: str, cwd: str | None = None, *, _level: int = 0) -> str | None:
     """Return a refusal reason, without executing the inspected command."""
     if not _level:
         _globbed.cache_clear()
         _recursive_candidates.cache_clear()
+        _global_excludes_file.cache_clear()
     try:
         current_cwd = cwd or os.getcwd()
     except OSError:
@@ -1624,10 +1890,26 @@ def evaluate(command: str, cwd: str | None = None, *, _level: int = 0) -> str | 
                 _printed_substitution_values(stage, possible, heredocs=heredocs[i])
                 for possible in possible_cwds
             )
-            and not _names_only_after(stages, i)
+            and not _names_only_after(
+                stages, i, _substitution_extracts_values(stage, heredocs[i])
+            )
             for i, stage in enumerate(stages)
         ):
             return READ_REASON
+        for i, stage in enumerate(stages):
+            if (
+                reason := _substitution_refusal(
+                    stage, heredocs[i], possible_cwds, _level
+                )
+            ) and (
+                # Only stdout reaches the outer pipe: a body that copies to
+                # stderr (`>&2`, `&>`) shows its text whatever follows.
+                re.search(r">&|&>", stage)
+                or not _names_only_after(
+                    stages, i, _substitution_extracts_values(stage, heredocs[i])
+                )
+            ):
+                return reason
         if any(
             _prints_credential_values(segment, possible) for possible in possible_cwds
         ):
@@ -1662,7 +1944,7 @@ def evaluate(command: str, cwd: str | None = None, *, _level: int = 0) -> str | 
                 continue
             if any(
                 _printed_substitution_values(read, cwd) for cwd in cwds
-            ) and not _names_only_after(stages, i):
+            ) and not _names_only_after(stages, i, _substitution_extracts_values(read)):
                 return READ_REASON
             if script := _shell_script(read):
                 if reason := _shell_refusal(stages, i, script, cwds, _level):

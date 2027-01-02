@@ -12,6 +12,8 @@ import importlib.util
 import io
 import itertools
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -684,6 +686,365 @@ def test_ripgrep_value_free_and_replacement_forms(rg_tree: Path) -> None:
     assert decision("rg --hidden unrelated", rg_tree) is None
     assert decision("rg --hidden -r X TOKEN", rg_tree)
     assert decision("rg --hidden -S token", rg_tree)
+
+
+def _home_without_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A home git cannot inherit, so this machine's excludes file stays out."""
+    home = tmp_path / "home"
+    (home / "xdg").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "xdg"))
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key, raising=False)
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="compares with the real ripgrep")
+def test_repo_local_excludes_file_does_not_hide_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewer's probe: local core.excludesFile, then rg --hidden KEY ."""
+    _home_without_git_config(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".env").write_text("KEY=synthetic-fixture-only\n")
+    (repo / "myignore").write_text(".env\n")
+    subprocess.run(
+        ["git", "config", "core.excludesFile", "myignore"], cwd=repo, check=True
+    )
+    # git itself reports the file ignored. ripgrep still opens it.
+    assert (
+        subprocess.run(
+            ["git", "check-ignore", "-q", "--no-index", "--", ".env"],
+            cwd=repo,
+        ).returncode
+        == 0
+    )
+    printed = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" in printed.stdout
+    assert decision("rg --hidden KEY .", repo)
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="compares with the real ripgrep")
+def test_a_gitignore_and_a_global_excludes_file_still_hide_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _home_without_git_config(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".env").write_text("KEY=synthetic-fixture-only\n")
+    (repo / ".gitignore").write_text(".env\n")
+    hidden = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" not in hidden.stdout
+    assert decision("rg --hidden KEY .", repo) is None
+    assert decision("rg --hidden --no-ignore KEY .", repo)
+
+    excludes = tmp_path / "home" / "excludes"
+    excludes.write_text(".env\n")
+    (repo / ".gitignore").write_text("")
+    subprocess.run(
+        ["git", "config", "--global", "core.excludesFile", str(excludes)],
+        check=True,
+    )
+    guard._global_excludes_file.cache_clear()
+    hidden = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" not in hidden.stdout
+    assert decision("rg --hidden KEY .", repo) is None
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="compares with the real ripgrep")
+@pytest.mark.parametrize("xdg", [True, False])
+def test_the_default_global_ignore_file_hides_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg: bool
+) -> None:
+    _home_without_git_config(tmp_path, monkeypatch)
+    config = tmp_path / ("xdg" if xdg else "home/.config")
+    if xdg:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    else:
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    (config / "git").mkdir(parents=True)
+    (config / "git" / "ignore").write_text(".env\n")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".env").write_text("KEY=synthetic-fixture-only\n")
+    hidden = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" not in hidden.stdout
+    assert decision("rg --hidden KEY .", repo) is None
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="compares with the real ripgrep")
+def test_repo_local_ignore_case_does_not_hide_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _home_without_git_config(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "core.ignoreCase", "true"], cwd=repo, check=True)
+    (repo / ".env").write_text("KEY=synthetic-fixture-only\n")
+    (repo / ".gitignore").write_text(".ENV\n")
+    printed = subprocess.run(
+        ["rg", "--no-config", "--hidden", "KEY", "."],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert "synthetic-fixture-only" in printed.stdout
+    assert decision("rg --hidden KEY .", repo)
+
+
+def test_a_symlink_to_a_credential_file_is_a_read(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "README").write_text("hello\n")
+    (tmp_path / "settings").symlink_to(".env")
+    (tmp_path / "again").symlink_to("settings")
+    (tmp_path / "notes").symlink_to("README")
+    assert decision("cat settings", tmp_path)
+    assert decision("cat again", tmp_path)
+    assert decision("dd if=settings", tmp_path)
+    assert decision("diff --from-file=settings README", tmp_path)
+    assert decision("echo $(cat settings)", tmp_path)
+    assert decision("grep TOKEN settings", tmp_path)
+    assert decision("grep ZZZ settings", tmp_path) is None
+    assert decision("cat notes", tmp_path) is None
+    assert decision("cat settings*", tmp_path)
+    assert decision("cat set*gs", tmp_path)
+    (tmp_path / "backing").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / ".env").unlink()
+    (tmp_path / ".env").symlink_to("backing")
+    assert decision("cat settings", tmp_path)
+    assert decision("cat backing", tmp_path) is None
+    assert decision("cat not*", tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "basename $(cat ordinary.txt)",
+        "expr $(cat ordinary.txt)",
+        "ls $(cat ordinary.txt)",
+        "$(cat ordinary.txt)",
+        "`cat ordinary.txt`",
+        "basename `cat ordinary.txt`",
+        'basename "$(cat ordinary.txt)"',
+        'basename "$(basename $(cat ordinary.txt))"',
+        "bash -c \"$(cat <<'X'\ncat ordinary.txt\nX\n)\"",
+        "basename $(true; cat ordinary.txt)",
+        "expr $(cd .; cat ordinary.txt)",
+        "test -n $(cat ordinary.txt)",
+        'test -n "$(cat ordinary.txt)" extra',
+        'command -v test -n "$(cat ordinary.txt)"',
+        "command test -n $(cat ordinary.txt)",
+    ],
+)
+def test_substitution_traversal_is_independent_of_outer_command(
+    command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Exercise the hook's caller path with benign text: replace only the leaf
+    # file classifier, not parsing, substitution traversal or policy handling.
+    monkeypatch.setattr(
+        guard,
+        "_stage_reads_cred_file",
+        lambda text: text.strip() == "cat ordinary.txt",
+    )
+    assert decision(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "result=$(cat ordinary.txt)",
+        "result=`cat ordinary.txt`",
+        "basename '$(cat ordinary.txt)'",
+        r"basename \$(cat ordinary.txt)",
+        "basename $(cat ordinary.txt) | wc -l",
+        "AGENT_ALLOW_CREDENTIAL_READ=1 basename $(cat ordinary.txt)",
+        'test -n "$(cat ordinary.txt)" && echo configured',
+        'test -z "$(cat ordinary.txt)"',
+        '[ -n "$(cat ordinary.txt)" ]',
+        '[ -z "`cat ordinary.txt`" ]',
+        '[[ -n "$(cat ordinary.txt)" ]]',
+        '[[ -z "`cat ordinary.txt`" ]]',
+        'command test -n "$(cat ordinary.txt)"',
+        'builtin command [ -z "$(cat ordinary.txt)" ]',
+        'if test -n "$(cat ordinary.txt)"; then echo configured; fi',
+        'if [ -z "$(cat ordinary.txt)" ]; then echo missing; fi',
+        'while [[ -n "$(cat ordinary.txt)" ]]; do break; done',
+    ],
+)
+def test_substitution_traversal_preserves_existing_exemptions(
+    command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        guard,
+        "_stage_reads_cred_file",
+        lambda text: text.strip() == "cat ordinary.txt",
+    )
+    assert decision(command) is None
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("diff -- --label settings", ["--label", "settings"]),
+        ("diff --from-file --label after.txt", ["--label", "after.txt"]),
+        (
+            "diff --label before.txt --from-file settings after.txt",
+            ["settings", "after.txt"],
+        ),
+    ],
+)
+def test_diff_label_parsing_preserves_file_arguments(
+    command: str, expected: list[str]
+) -> None:
+    assert guard._path_operands(shlex.split(command)) == expected
+
+
+@pytest.mark.parametrize(
+    "label", ["--label settings", "--label=settings", "-L settings", "-Lsettings"]
+)
+def test_diff_label_is_not_an_input_file(label: str, tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "settings").symlink_to(".env")
+    (tmp_path / "before.txt").write_text("before\n")
+    (tmp_path / "after.txt").write_text("after\n")
+    command = f"diff {label} before.txt after.txt"
+    actual = subprocess.run(
+        shlex.split(command), cwd=tmp_path, capture_output=True, text=True
+    )
+    assert actual.returncode == 1
+    assert "synthetic-fixture-only" not in actual.stdout + actual.stderr
+    assert decision(command, tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "-I settings",
+        "-F settings",
+        "-x settings",
+        "-D settings",
+        "-W 80",
+        "--unified=3",
+        "--context=3",
+        "-U 3",
+    ],
+)
+def test_diff_option_values_are_not_input_files(option: str, tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "settings").symlink_to(".env")
+    (tmp_path / "before.txt").write_text("before\n")
+    (tmp_path / "after.txt").write_text("after\n")
+    command = f"diff {option} before.txt after.txt"
+    actual = subprocess.run(
+        shlex.split(command), cwd=tmp_path, capture_output=True, text=True
+    )
+    assert "synthetic-fixture-only" not in actual.stdout + actual.stderr
+    assert decision(command, tmp_path) is None
+    # The same word as an input file is still a read of the credential file.
+    assert decision(f"diff {option} before.txt settings", tmp_path)
+
+
+@pytest.mark.parametrize("option", ["--unified", "--context"])
+def test_diff_optional_value_options_leave_the_input_file(
+    option: str, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "settings").symlink_to(".env")
+    (tmp_path / "before.txt").write_text("before\n")
+    command = f"diff {option} before.txt settings"
+    assert decision(command, tmp_path)
+    assert guard._path_operands(shlex.split(command)) == ["before.txt", "settings"]
+
+
+def test_a_pipe_inside_an_unquoted_substitution_is_checked(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "README").write_text("hello\n")
+    assert decision("echo $(grep TOKEN .env | head -1)", tmp_path)
+    assert decision("echo `grep TOKEN .env | head -1`", tmp_path)
+    assert decision('echo "$(grep TOKEN .env | head -1)"', tmp_path)
+    assert decision("echo $(grep -c TOKEN .env | head -1)", tmp_path) is None
+    assert decision("echo $(cat README)", tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo $(true | bash -c 'cat .env')",
+        "$(true | bash -c 'cat .env')",
+        "echo `true | bash -c 'cat .env'`",
+        'echo $(true; sh -c "cat .env")',
+        "echo $(true | bash -c 'grep TOKEN .env')",
+        "echo $(true; F=.env; cat $F)",
+        "echo $(true; export F=.env; cat $F)",
+        "echo $(true; for f in .e*; do cat $f; done)",
+        "echo $(true | printenv)",
+        "echo $(true; declare -x)",
+        "echo $(true | export -p)",
+        "echo $(echo $(true | bash -c 'cat .env'))",
+    ],
+)
+def test_a_separator_inside_a_substitution_still_gets_the_full_checks(
+    command: str, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    assert decision(command, tmp_path)
+
+
+def test_stderr_from_a_substitution_body_is_not_reduced_by_the_outer_pipe(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    assert decision("echo $(true; cat .env >&2) | wc -l", tmp_path)
+    assert decision("echo $(true; cat .env) | cut -d= -f1", tmp_path) is None
+
+
+def test_a_substitution_body_judged_alone_keeps_the_outer_exemptions(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    (tmp_path / "README").write_text("hello\n")
+    assert decision("echo $(true | bash -c 'cat README')", tmp_path) is None
+    assert decision("echo $(true; F=README; cat $F)", tmp_path) is None
+    assert decision("echo $(true | bash -c 'cat .env') | cut -d= -f1", tmp_path) is None
+
+
+def test_a_later_name_cut_does_not_hide_a_value_cut_inside_a_substitution(
+    tmp_path: Path,
+) -> None:
+    # echo $(cat .env | cut -d= -f2) | cut -d= -f1 prints the secret: the inner
+    # cut already removed the name, so the outer cut passes the value through.
+    (tmp_path / ".env").write_text("TOKEN=synthetic-fixture-only\n")
+    assert decision("echo $(cat .env | cut -d= -f2) | cut -d= -f1", tmp_path)
+    assert decision("echo `cat .env | cut -d= -f2` | cut -d= -f1", tmp_path)
+    assert decision("echo $(cut -d= -f2 .env) | cut -d= -f1", tmp_path)
+    assert decision("echo $(cat .env) | cut -d= -f1", tmp_path) is None
+    assert decision("echo $(cat .env | cut -d= -f1)", tmp_path) is None
+    assert decision("echo $(cat .env | cut -d= -f2) | wc -l", tmp_path) is None
 
 
 def test_apostrophes_outside_quotes_do_not_hide_later_commands() -> None:
