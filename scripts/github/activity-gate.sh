@@ -1242,15 +1242,19 @@ check_assigned_issues() {
     cooldown_seconds=3600
 
     # NUL fields, not @tsv. @tsv escapes backslashes, and bash read merges a
-    # blank updatedAt into the title. Comment count is part of the key because
-    # updatedAt has one-second precision: a reply in that same second does not
-    # change it, but it does change the count.
+    # blank updatedAt into the title. gh issue list exports `comments` as
+    # objects, so the key uses the count only: a body containing '|' would
+    # split the state file. The count is part of the key because updatedAt
+    # has one-second precision.
     while IFS= read -r -d '' issue_number && IFS= read -r -d '' updated_at && IFS= read -r -d '' comment_count && IFS= read -r -d '' issue_title; do
         local state_file last_actor activity_key
         state_file="$STATE_DIR/${repo//\//-}-issue-${issue_number}.state"
+        case "$comment_count" in
+            ""|*[!0-9]*) comment_count=0 ;;
+        esac
         activity_key="$updated_at"
         if [ -n "$updated_at" ] && [ "$updated_at" != "null" ]; then
-            activity_key="${updated_at}#${comment_count:-0}"
+            activity_key="${updated_at}#${comment_count}"
         fi
 
         # Resolution is keyed on the LAST ACTOR, not a timestamp watermark. An
@@ -1290,7 +1294,7 @@ check_assigned_issues() {
         fi
         emit_item "assigned_issue" "$repo" "$issue_number" "$issue_title" "awaiting your reply (last: $last_actor)"
         echo "${activity_key}|${now}" > "$state_file"
-    done < <(printf '%s\n' "$issues" | jq -j '.[] | (.number | tostring), "\u0000", (.updatedAt // ""), "\u0000", ((.comments // 0) | tostring), "\u0000", (.title // ""), "\u0000"')
+    done < <(printf '%s\n' "$issues" | jq -j '.[] | (.number | tostring), "\u0000", (.updatedAt // ""), "\u0000", ((.comments | if type == "array" then length elif type == "number" then . else 0 end) | tostring), "\u0000", (.title // ""), "\u0000"')
 }
 
 # GitHub's branch-only Actions run index can lag days behind live runs.

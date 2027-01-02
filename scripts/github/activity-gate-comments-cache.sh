@@ -14,19 +14,17 @@ _activity_gate_cache_path() {
 
 # Hold the per-entry lock for the whole command. A cache miss is a normal
 # return, so callers invoke this from `||` and set -e stays off inside it.
+# The payload and sidecar are two renames. Without flock, or when the lock
+# times out, skip the operation: an unlocked publish can label one writer's
+# payload with the other's updatedAt.
 _activity_gate_cache_locked() {
     local lock_file=$1
     shift
-    if command -v flock >/dev/null 2>&1; then
-        {
-            # A timed-out lock must not publish or read the pair. The two
-            # renames are only safe while this process holds it.
-            flock -w "${GH_CACHE_LOCK_TIMEOUT:-30}" -x 200 2>/dev/null || return 1
-            "$@"
-        } 200>"$lock_file"
-    else
+    command -v flock >/dev/null 2>&1 || return 1
+    {
+        flock -w "${GH_CACHE_LOCK_TIMEOUT:-30}" -x 200 2>/dev/null || return 1
         "$@"
-    fi
+    } 200>"$lock_file"
 }
 
 _activity_gate_cache_read_locked() {

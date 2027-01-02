@@ -240,3 +240,68 @@ def test_same_second_reply_is_not_hidden_by_updated_at(tmp_path):
     second = scan("maintainer", 2)
     assert [item["type"] for item in second] == ["assigned_issue"]
     assert len(calls.read_text().splitlines()) == 2
+
+
+def test_comment_objects_do_not_enter_the_activity_key(tmp_path):
+    """gh issue list exports comments as objects. A body containing '|' must not be the key."""
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text(FAKE_GH)
+    fake_gh.chmod(0o755)
+    payload = tmp_path / "issue.json"
+    calls = tmp_path / "comments-calls"
+    state = tmp_path / "state"
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "ISSUE_PAYLOAD": str(payload),
+        "COMMENTS_CALLS": str(calls),
+        "GH_CACHE_DIR": str(tmp_path / "cache"),
+        "GH_CACHE_TTL_ISSUE": "0",
+        "GH_CACHE_TTL_COMMENTS": "180",
+        "ACTIVITY_GATE_BYPASS_COMMENTS_CACHE": "0",
+    }
+    stamp = "2026-12-30T08:00:00Z"
+
+    def scan(actor: str, comments: list[dict]) -> list[dict]:
+        payload.write_text(
+            json.dumps(
+                {
+                    "actor": actor,
+                    "updatedAt": stamp,
+                    "comments": comments,
+                }
+            )
+        )
+        result = subprocess.run(
+            [
+                str(GATE),
+                "--author",
+                "test-author",
+                "--repo",
+                "o/r",
+                "--state-dir",
+                str(state),
+                "--format",
+                "jsonl",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    assert scan("test-author", [{"body": "see a|b before you close this"}]) == []
+    recorded = (state / "o-r-issue-7.state").read_text().strip()
+    assert recorded.startswith(f"{stamp}#1|"), recorded
+    assert "a|b" not in recorded
+    assert "|" not in recorded.split("|", 1)[0]
+    second = scan(
+        "maintainer",
+        [
+            {"body": "see a|b before you close this"},
+            {"body": "still waiting"},
+        ],
+    )
+    assert [item["type"] for item in second] == ["assigned_issue"]

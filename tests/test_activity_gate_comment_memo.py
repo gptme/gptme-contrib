@@ -345,13 +345,7 @@ fi
     out = subprocess.run(
         ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
     )
-    lines = out.stdout.splitlines()
-    assert lines[0] != "NEW"
-    assert lines[1] != "OLD"
-    if lines[0] != "MISS-OLD":
-        assert lines[0] == "OLD"
-    if lines[1] != "MISS-NEW":
-        assert lines[1] == "NEW"
+    assert out.stdout.splitlines() == ["OLD", "MISS-NEW"]
 
 
 def test_overlapping_cache_writes_keep_payload_with_its_updated_at(tmp_path):
@@ -420,6 +414,39 @@ _activity_gate_cache_write comments o/r 7 180 'NEW' 'U-new' || true
 kill "$holder" 2>/dev/null || true
 wait "$holder" 2>/dev/null || true
 GH_CACHE_LOCK_TIMEOUT=30
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-old'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-OLD
+fi
+if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-new'); then
+    printf '%s\\n' "$got"
+else
+    echo MISS-NEW
+fi
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    assert out.stdout.splitlines() == ["OLD", "MISS-NEW"]
+
+
+def test_missing_flock_does_not_publish_a_new_pair(tmp_path):
+    """Without flock the two renames are not atomic, so the write must not publish."""
+    cache_sh = GATE.parent / "activity-gate-comments-cache.sh"
+    cache_dir = tmp_path / "gh-cache"
+    script = f"""set -euo pipefail
+source "{cache_sh}"
+GH_CACHE_DIR="{cache_dir}"
+_activity_gate_cache_write comments o/r 7 180 'OLD' 'U-old'
+command() {{
+    if [ "$1" = "-v" ] && [ "$2" = "flock" ]; then
+        return 1
+    fi
+    builtin command "$@"
+}}
+_activity_gate_cache_write comments o/r 7 180 'NEW' 'U-new' || true
+unset -f command
 if got=$(_activity_gate_cache_read comments o/r 7 180 "" 'U-old'); then
     printf '%s\\n' "$got"
 else
