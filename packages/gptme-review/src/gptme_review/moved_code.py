@@ -17,19 +17,53 @@ def _path(entry: Mapping[str, Any]) -> str:
     return str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
 
 
-def _removed_runs(patch: str) -> list[list[str | None]]:
-    """The removed lines of a patch, split where an unchanged line stays between.
+_QUOTES = ('"""', "'''")
 
-    A removed blank line is kept as "": it matters inside a multi-line string.
-    Git may show a blank line of a moved block as unchanged, and then it is missing.
+
+def _spans(run: list[str | None]) -> set[tuple[int, int]] | None:
+    """The line ranges of the top-level statements of a run, None if it isn't code.
+
+    A run that is only the inside of a string (or a method) does not parse whole,
+    and a moved block must be a statement of it, not a slice of a bigger one.
+    """
+    try:
+        body = ast.parse("\n".join(x or "" for x in run)).body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    return {
+        (
+            min([n.lineno, *(d.lineno for d in getattr(n, "decorator_list", []))]) - 1,
+            (n.end_lineno or n.lineno) - 1,
+        )
+        for n in body
+    }
+
+
+def _removed_runs(patch: str) -> list[tuple[list[str | None], set[tuple[int, int]]]]:
+    """The removed lines of a patch that stand alone as code, with their statements.
+
+    A run is split where an unchanged line stays between. A removed blank line is
+    kept as "": it matters inside a multi-line string. Git may show a blank line of
+    a moved block as unchanged, and then it is missing. A run next to an unchanged
+    line with a triple quote may be the inside of a string: it is left out.
     """
     runs: list[list[str | None]] = [[]]
+    quoted = [False]  # whether the unchanged line before or after has a triple quote
     for line in patch.split("\n"):  # splitlines() also cuts at a form feed
         if line.startswith("-"):
             runs[-1].append(line[1:])
         elif line.startswith("@@") or (line.startswith(" ") and line.strip()):
+            has_quote = line.startswith(" ") and any(q in line for q in _QUOTES)
+            if runs[-1] and has_quote:
+                quoted[-1] = True
             runs.append([])
-    return [run for run in runs if any(x and x.strip() for x in run)]
+            quoted.append(has_quote)
+    found = []
+    for run, near_quote in zip(runs, quoted):
+        spans = None if near_quote or not run else _spans(run)
+        if spans:
+            found.append((run, spans))
+    return found
 
 
 def _is_setup(node: ast.stmt) -> bool:
@@ -55,8 +89,12 @@ def _has_multiline_string(node: ast.stmt) -> bool:
     )
 
 
-def _take(block: list[str], exact: bool, runs: list[list[str | None]]) -> bool:
-    """Find `block` in one run and use it up, so it can't count as moved twice.
+def _take(
+    block: list[str],
+    exact: bool,
+    runs: list[tuple[list[str | None], set[tuple[int, int]]]],
+) -> bool:
+    """Find `block` as a statement of one run and use it up, so it can't count twice.
 
     Blank lines are ignored unless `exact`: then the removed lines must hold the
     same blank lines, as they are in a string's value.
@@ -65,10 +103,12 @@ def _take(block: list[str], exact: bool, runs: list[list[str | None]]) -> bool:
     size = len(code)
     if not size:
         return False
-    for run in runs:
+    for run, spans in runs:
         where = [i for i, line in enumerate(run) if line is not None and line.strip()]
         for start in range(len(where) - size + 1):
             first, last = where[start], where[start + size - 1]
+            if (first, last) not in spans:
+                continue
             if [run[i] for i in where[start : start + size]] != code:
                 continue
             if exact and run[first : last + 1] != block:

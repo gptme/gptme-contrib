@@ -136,3 +136,16 @@ def test_a_string_spread_over_lines_has_no_blank_line_shown_as_unchanged() -> No
     lines = _removed(TEXT)
     lines[2] = " "
     assert not is_moved_cli_code(NEW, [_added(TEXT), _source(*lines)])
+
+
+def test_code_inside_a_removed_string_is_not_code_that_moved() -> None:
+    """A docstring example shown in main.py is not the function it looks like."""
+    inside = _source(' EXAMPLE = """', *_removed(HINT), ' """')
+    whole = _source(*_removed(['EXAMPLE = """', *HINT, '"""']))
+    assert not is_moved_cli_code(NEW, [_added(HINT), inside])
+    assert not is_moved_cli_code(NEW, [_added(HINT), whole])
+
+
+def test_a_slice_of_a_bigger_removed_statement_is_not_a_move() -> None:
+    body = _removed(["def outer() -> None:", "    x = 1", "    return None"])
+    assert not is_moved_cli_code(NEW, [_added(["x = 1"]), _source(*body)])
